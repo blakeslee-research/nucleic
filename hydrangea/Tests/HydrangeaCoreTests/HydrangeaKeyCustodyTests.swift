@@ -2155,4 +2155,507 @@ struct HydrangeaKeyCustodyTests {
             #expect(custody.keyForPresence(for: projectA, generation: 1)?.bytes == escrowed.bytes)
         }
     }
+
+    // MARK: - Polling forms of requireExistingKey / ensureKey (the producer tick)
+
+    private func unavailable(_ uuid: UUID, generation: UInt64 = 1) -> HydrangeaKeyCustodyError {
+        .keyUnavailable(projectUUID: uuid, generation: generation)
+    }
+
+    /// A custody whose escrow recovery counts its calls and answers from `escrow`.
+    private func countingEscrowCustody(
+        root: URL, clock: ManualClock, calls: LockedCounter, escrow: EscrowBox
+    ) -> HydrangeaKeyCustody {
+        let custody = HydrangeaKeyCustody.unsafeUnlatchedForTesting(
+            root: root, clock: { clock.read() })
+        custody.bindGenerationAware(
+            escrow: nil, recover: { _, _ in
+                calls.increment()
+                return escrow.get()
+            })
+        return custody
+    }
+
+    @Test("A polling requireExistingKey asks the escrow once per miss lifetime; the default form always asks")
+    func pollingRequireExistingKeyReadsTheEscrowOncePerLifetime() throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let clock = ManualClock()
+        let calls = LockedCounter()
+        let custody = countingMissCustody(root: root, clock: clock, calls: calls)
+
+        // Two ticks inside the lifetime: one escrow read.
+        for _ in 0..<2 {
+            #expect(throws: unavailable(projectA)) {
+                try custody.requireExistingKey(
+                    for: projectA, generation: 1, toleratingRecentRecoveryMiss: true)
+            }
+        }
+        #expect(calls.count == 1)
+        clock.advance(HydrangeaKeyCustody.recoveryMissLifetime - 1)
+        #expect(throws: unavailable(projectA)) {
+            try custody.requireExistingKey(
+                for: projectA, generation: 1, toleratingRecentRecoveryMiss: true)
+        }
+        #expect(calls.count == 1)
+
+        // The default form is a one-off action: never served the recorded miss.
+        #expect(throws: unavailable(projectA)) {
+            try custody.requireExistingKey(for: projectA, generation: 1)
+        }
+        #expect(calls.count == 2)
+
+        // That fresh miss restarted the lifetime; a tick after it elapses reads again.
+        clock.advance(HydrangeaKeyCustody.recoveryMissLifetime - 1)
+        #expect(throws: unavailable(projectA)) {
+            try custody.requireExistingKey(
+                for: projectA, generation: 1, toleratingRecentRecoveryMiss: true)
+        }
+        #expect(calls.count == 2)
+        clock.advance(2)
+        #expect(throws: unavailable(projectA)) {
+            try custody.requireExistingKey(
+                for: projectA, generation: 1, toleratingRecentRecoveryMiss: true)
+        }
+        #expect(calls.count == 3)
+    }
+
+    @Test("A polling ensureKey never mints on a recorded miss, and adopts the escrowed key once it asks again")
+    func pollingEnsureKeyDoesNotMintOnARecordedMiss() throws {
+        let escrowed = try HydrangeaCrypto.ProjectKey(bytes: Data(repeating: 0xEA, count: 32))
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let clock = ManualClock()
+        let calls = LockedCounter()
+        let escrow = EscrowBox()
+        let custody = countingEscrowCustody(
+            root: root, clock: clock, calls: calls, escrow: escrow)
+
+        // A miss is recorded by a plain lookup; then the escrow gains the key behind custody's
+        // back (iCloud Keychain sync from another Mac).
+        #expect(custody.key(for: projectA) == nil)
+        #expect(calls.count == 1)
+        escrow.put(escrowed)
+
+        // The polling form answers "unavailable for now": no escrow read, and above all no mint.
+        for _ in 0..<2 {
+            #expect(throws: unavailable(projectA)) {
+                try custody.ensureKey(for: projectA, toleratingRecentRecoveryMiss: true)
+            }
+        }
+        #expect(calls.count == 1)
+        #expect(!FileManager.default.fileExists(atPath: keyFile(root, projectA).path))
+
+        // Past the lifetime it asks again and adopts the escrowed key rather than a random one.
+        clock.advance(HydrangeaKeyCustody.recoveryMissLifetime + 1)
+        let adopted = try custody.ensureKey(for: projectA, toleratingRecentRecoveryMiss: true)
+        #expect(adopted.bytes == escrowed.bytes)
+        #expect(calls.count == 2)
+        #expect(custody.key(for: projectA)?.bytes == escrowed.bytes)
+    }
+
+    @Test("The polling ensureKey still mints when recovery actually ran and found nothing")
+    func pollingEnsureKeyMintsAfterARealMiss() throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let clock = ManualClock()
+        let calls = LockedCounter()
+        let custody = countingMissCustody(root: root, clock: clock, calls: calls)
+
+        let minted = try custody.ensureKey(for: projectA, toleratingRecentRecoveryMiss: true)
+        #expect(minted.bytes.count == 32)
+        #expect(calls.count == 1)
+        #expect(FileManager.default.fileExists(atPath: keyFile(root, projectA).path))
+        // Held now: later polls are cache hits and neither recover nor mint again.
+        #expect(try custody.ensureKey(for: projectA, toleratingRecentRecoveryMiss: true).bytes
+            == minted.bytes)
+        #expect(calls.count == 1)
+    }
+
+    private enum MissEndingPath: CaseIterable {
+        case forgetForTheProject, forgetEverything, deliveredKey, defaultEnsureKeyMints,
+             peerCustodyWritesTheKeyFile
+    }
+
+    @Test("Every path that makes a key available ends the miss: the next polling lookup uses it")
+    func everyKeyArrivalEndsTheMissForThePollingForms() throws {
+        let escrowed = try HydrangeaCrypto.ProjectKey(bytes: Data(repeating: 0xEB, count: 32))
+        let delivered = try HydrangeaCrypto.ProjectKey(bytes: Data(repeating: 0xEC, count: 32))
+        for path in MissEndingPath.allCases {
+            let root = try temporaryRoot()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let clock = ManualClock()
+            let calls = LockedCounter()
+            let escrow = EscrowBox()
+            let custody = countingEscrowCustody(
+                root: root, clock: clock, calls: calls, escrow: escrow)
+
+            // A polling miss is recorded; a second poll proves it stands.
+            for _ in 0..<2 {
+                #expect(throws: unavailable(projectA)) {
+                    try custody.requireExistingKey(
+                        for: projectA, generation: 1, toleratingRecentRecoveryMiss: true)
+                }
+            }
+            #expect(calls.count == 1)
+
+            let expected: Data
+            var expectedCalls = 1
+            switch path {
+            case .forgetForTheProject:
+                escrow.put(escrowed)
+                custody.forgetRecoveryMisses(for: projectA)
+                expected = escrowed.bytes
+                expectedCalls = 2
+            case .forgetEverything:
+                escrow.put(escrowed)
+                custody.forgetAllRecoveryMisses()
+                expected = escrowed.bytes
+                expectedCalls = 2
+            case .deliveredKey:
+                try custody.installDeliveredKey(delivered, projectUUID: projectA, generation: 1)
+                expected = delivered.bytes
+            case .defaultEnsureKeyMints:
+                // The default form recovers (a second escrow read), finds nothing and mints.
+                expected = try custody.ensureKey(for: projectA).bytes
+                expectedCalls = 2
+            case .peerCustodyWritesTheKeyFile:
+                // A delivery through another custody object over the same directory: the key
+                // directory is read before any recorded miss is consulted.
+                let peer = HydrangeaKeyCustody.unsafeUnlatchedForTesting(root: root)
+                try peer.installDeliveredKey(delivered, projectUUID: projectA, generation: 1)
+                expected = delivered.bytes
+            }
+            // The very next poll uses the key.
+            #expect(try custody.requireExistingKey(
+                for: projectA, generation: 1, toleratingRecentRecoveryMiss: true).bytes == expected)
+            #expect(try custody.ensureKey(for: projectA, toleratingRecentRecoveryMiss: true).bytes
+                == expected)
+            // And so does a one-off action.
+            #expect(try custody.requireExistingKey(for: projectA, generation: 1).bytes == expected)
+            #expect(calls.count == expectedCalls)
+        }
+    }
+
+    @Test("A one-off lookup right after a polling miss is never served the stale miss")
+    func aOneOffLookupAfterADeliveryIsNeverServedAStalePollingMiss() throws {
+        let escrowed = try HydrangeaCrypto.ProjectKey(bytes: Data(repeating: 0xED, count: 32))
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let clock = ManualClock()
+        let calls = LockedCounter()
+        let escrow = EscrowBox()
+        let custody = countingEscrowCustody(
+            root: root, clock: clock, calls: calls, escrow: escrow)
+
+        #expect(throws: unavailable(projectA)) {
+            try custody.requireExistingKey(
+                for: projectA, generation: 1, toleratingRecentRecoveryMiss: true)
+        }
+        // The key lands in the escrow by a path custody cannot see, and nobody forgot the miss.
+        escrow.put(escrowed)
+        #expect(throws: unavailable(projectA)) {
+            try custody.requireExistingKey(
+                for: projectA, generation: 1, toleratingRecentRecoveryMiss: true)
+        }
+        // A capture, a dispatch, a lock append: the always-recover form sees it at once.
+        #expect(try custody.requireExistingKey(for: projectA, generation: 1).bytes
+            == escrowed.bytes)
+        // ...and that hit ends the miss for the polls too.
+        #expect(try custody.requireExistingKey(
+            for: projectA, generation: 1, toleratingRecentRecoveryMiss: true).bytes
+            == escrowed.bytes)
+    }
+
+    // MARK: - A device that mints: remembered recovery failures and paced escrow retries
+
+    /// What the escrow answers a recovery: a key, "found nothing", or a throw (a Keychain status
+    /// other than not-found, distinct values for one account, a malformed item).
+    private final class ScriptedRecovery: @unchecked Sendable {
+        enum Answer { case key(HydrangeaCrypto.ProjectKey), nothing, failure }
+        enum Injected: Error { case keychain }
+        private let lock = NSLock()
+        private var answer: Answer
+        private var asked = 0
+
+        init(_ answer: Answer) { self.answer = answer }
+
+        func set(_ newAnswer: Answer) {
+            lock.lock()
+            answer = newAnswer
+            lock.unlock()
+        }
+
+        var calls: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return asked
+        }
+
+        func recover() throws -> HydrangeaCrypto.ProjectKey? {
+            lock.lock()
+            asked += 1
+            let current = answer
+            lock.unlock()
+            switch current {
+            case .key(let key): return key
+            case .nothing: return nil
+            case .failure: throw Injected.keychain
+            }
+        }
+    }
+
+    /// An escrow writer that counts its calls and fails until told otherwise.
+    private final class ScriptedEscrowWriter: @unchecked Sendable {
+        enum Injected: Error { case keychain }
+        private let lock = NSLock()
+        private var failing = true
+        private var writes = 0
+
+        func succeed() {
+            lock.lock()
+            failing = false
+            lock.unlock()
+        }
+
+        var calls: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return writes
+        }
+
+        func write() throws {
+            lock.lock()
+            writes += 1
+            let fail = failing
+            lock.unlock()
+            if fail { throw Injected.keychain }
+        }
+    }
+
+    /// The Mac shape: mint authority (the unlatched default), a recovery and an escrow writer.
+    private func mintingCustody(
+        root: URL, clock: ManualClock, recovery: ScriptedRecovery,
+        writer: ScriptedEscrowWriter? = nil
+    ) -> HydrangeaKeyCustody {
+        let custody = HydrangeaKeyCustody.unsafeUnlatchedForTesting(
+            root: root, clock: { clock.read() })
+        let escrow: (@Sendable (HydrangeaCrypto.ProjectKey, UUID, UInt64) throws -> Void)?
+        if let writer {
+            escrow = { _, _, _ in try writer.write() }
+        } else {
+            escrow = nil
+        }
+        custody.bindGenerationAware(escrow: escrow, recover: { _, _ in try recovery.recover() })
+        #expect(custody.canMintProjectKeys)
+        return custody
+    }
+
+    @Test("A polling ensureKey on a minting custody asks a throwing recovery once per lifetime and never mints")
+    func pollingEnsureKeyRemembersARecoveryFailure() throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let clock = ManualClock()
+        let recovery = ScriptedRecovery(.failure)
+        let custody = mintingCustody(root: root, clock: clock, recovery: recovery)
+
+        // The first pass asks and surfaces the failure itself.
+        #expect(throws: (any Error).self) {
+            try custody.ensureKey(for: projectA, toleratingRecentRecoveryMiss: true)
+        }
+        #expect(recovery.calls == 1)
+        // Later passes inside the lifetime: no Keychain read, "unavailable for now", no mint.
+        for _ in 0..<3 {
+            #expect(throws: unavailable(projectA)) {
+                try custody.ensureKey(for: projectA, toleratingRecentRecoveryMiss: true)
+            }
+        }
+        #expect(throws: unavailable(projectA)) {
+            try custody.requireExistingKey(
+                for: projectA, generation: 1, toleratingRecentRecoveryMiss: true)
+        }
+        #expect(recovery.calls == 1)
+        #expect(!FileManager.default.fileExists(atPath: keyFile(root, projectA).path))
+
+        // A one-off action in the same window always asks (and does not mint on a failure).
+        #expect(throws: (any Error).self) { try custody.ensureKey(for: projectA) }
+        #expect(recovery.calls == 2)
+        #expect(custody.key(for: projectA) == nil)
+        #expect(recovery.calls == 3)
+        #expect(!FileManager.default.fileExists(atPath: keyFile(root, projectA).path))
+
+        // Other slots are their own.
+        #expect(throws: (any Error).self) {
+            try custody.ensureKey(for: projectB, toleratingRecentRecoveryMiss: true)
+        }
+        #expect(recovery.calls == 4)
+
+        // The lifetime counts from the most recent failure; past it the poll asks again.
+        clock.advance(HydrangeaKeyCustody.recoveryMissLifetime - 1)
+        #expect(throws: unavailable(projectA)) {
+            try custody.ensureKey(for: projectA, toleratingRecentRecoveryMiss: true)
+        }
+        #expect(recovery.calls == 4)
+        clock.advance(2)
+        #expect(throws: (any Error).self) {
+            try custody.ensureKey(for: projectA, toleratingRecentRecoveryMiss: true)
+        }
+        #expect(recovery.calls == 5)
+        #expect(!FileManager.default.fileExists(atPath: keyFile(root, projectA).path))
+    }
+
+    @Test("A remembered failure is never 'no key': the next real answer adopts the escrowed key or mints")
+    func aRememberedFailureDefersToTheNextRealAnswer() throws {
+        let escrowed = try HydrangeaCrypto.ProjectKey(bytes: Data(repeating: 0xEE, count: 32))
+        for answer in [ScriptedRecovery.Answer.key(escrowed), .nothing] {
+            let root = try temporaryRoot()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let clock = ManualClock()
+            let recovery = ScriptedRecovery(.failure)
+            let custody = mintingCustody(root: root, clock: clock, recovery: recovery)
+
+            #expect(throws: (any Error).self) {
+                try custody.ensureKey(for: projectA, toleratingRecentRecoveryMiss: true)
+            }
+            // The Keychain recovers behind custody's back. The poll still answers the remembered
+            // failure as "unavailable", and above all does not mint a key over the escrowed one.
+            recovery.set(answer)
+            #expect(throws: unavailable(projectA)) {
+                try custody.ensureKey(for: projectA, toleratingRecentRecoveryMiss: true)
+            }
+            #expect(!FileManager.default.fileExists(atPath: keyFile(root, projectA).path))
+            #expect(recovery.calls == 1)
+
+            clock.advance(HydrangeaKeyCustody.recoveryMissLifetime + 1)
+            let found = try custody.ensureKey(for: projectA, toleratingRecentRecoveryMiss: true)
+            #expect(recovery.calls == 2)
+            switch answer {
+            case .key(let key): #expect(found.bytes == key.bytes)
+            case .nothing, .failure: #expect(found.bytes != escrowed.bytes)
+            }
+            #expect(custody.key(for: projectA)?.bytes == found.bytes)
+        }
+    }
+
+    private enum FailureEndingPath: CaseIterable {
+        case forgetForTheProject, forgetEverything, deliveredKey, peerCustodyWritesTheKeyFile,
+             oneOffLookupRecovers
+    }
+
+    @Test("Every path that makes a key available ends a remembered failure for the polling forms")
+    func everyKeyArrivalEndsARememberedFailure() throws {
+        let escrowed = try HydrangeaCrypto.ProjectKey(bytes: Data(repeating: 0xEF, count: 32))
+        let delivered = try HydrangeaCrypto.ProjectKey(bytes: Data(repeating: 0xF0, count: 32))
+        for path in FailureEndingPath.allCases {
+            let root = try temporaryRoot()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let clock = ManualClock()
+            let recovery = ScriptedRecovery(.failure)
+            let custody = mintingCustody(root: root, clock: clock, recovery: recovery)
+
+            #expect(throws: (any Error).self) {
+                try custody.ensureKey(for: projectA, toleratingRecentRecoveryMiss: true)
+            }
+            #expect(throws: unavailable(projectA)) {
+                try custody.ensureKey(for: projectA, toleratingRecentRecoveryMiss: true)
+            }
+            #expect(recovery.calls == 1)
+
+            let expected: Data
+            var expectedCalls = 1
+            switch path {
+            case .forgetForTheProject:
+                recovery.set(.key(escrowed))
+                custody.forgetRecoveryMisses(for: projectA)
+                expected = escrowed.bytes
+                expectedCalls = 2
+            case .forgetEverything:
+                recovery.set(.key(escrowed))
+                custody.forgetAllRecoveryMisses()
+                expected = escrowed.bytes
+                expectedCalls = 2
+            case .deliveredKey:
+                try custody.installDeliveredKey(delivered, projectUUID: projectA, generation: 1)
+                expected = delivered.bytes
+            case .peerCustodyWritesTheKeyFile:
+                let peer = HydrangeaKeyCustody.unsafeUnlatchedForTesting(root: root)
+                try peer.installDeliveredKey(delivered, projectUUID: projectA, generation: 1)
+                expected = delivered.bytes
+            case .oneOffLookupRecovers:
+                recovery.set(.key(escrowed))
+                #expect(custody.key(for: projectA)?.bytes == escrowed.bytes)
+                expected = escrowed.bytes
+                expectedCalls = 2
+            }
+            // The very next poll uses the key, without asking the escrow again.
+            #expect(try custody.ensureKey(for: projectA, toleratingRecentRecoveryMiss: true).bytes
+                == expected)
+            #expect(try custody.requireExistingKey(
+                for: projectA, generation: 1, toleratingRecentRecoveryMiss: true).bytes == expected)
+            #expect(recovery.calls == expectedCalls)
+        }
+    }
+
+    @Test("A presence poll is never served a remembered failure")
+    func presencePollsStillAskAfterARememberedFailure() throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let clock = ManualClock()
+        let recovery = ScriptedRecovery(.failure)
+        let custody = mintingCustody(root: root, clock: clock, recovery: recovery)
+
+        #expect(throws: (any Error).self) {
+            try custody.ensureKey(for: projectA, toleratingRecentRecoveryMiss: true)
+        }
+        #expect(custody.keyForPresence(for: projectA, generation: 1) == nil)
+        #expect(recovery.calls == 2)
+    }
+
+    @Test("A polling ensureKey retries a failed escrow write at most once per interval; a one-off retries at once")
+    func pollingEnsureKeyPacesEscrowRetries() throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let clock = ManualClock()
+        let recovery = ScriptedRecovery(.nothing)
+        let writer = ScriptedEscrowWriter()
+        let custody = mintingCustody(
+            root: root, clock: clock, recovery: recovery, writer: writer)
+
+        // The mint writes at once (the first attempt after a key write) and fails.
+        let minted = try custody.ensureKey(for: projectA, toleratingRecentRecoveryMiss: true)
+        #expect(writer.calls == 1)
+        #expect(custody.escrowPending(for: projectA))
+
+        // Polls inside the interval return the held key and leave the Keychain alone.
+        for _ in 0..<3 {
+            #expect(try custody.ensureKey(for: projectA, toleratingRecentRecoveryMiss: true).bytes
+                == minted.bytes)
+        }
+        clock.advance(HydrangeaKeyCustody.escrowRetryInterval - 1)
+        #expect(try custody.ensureKey(for: projectA, toleratingRecentRecoveryMiss: true).bytes
+            == minted.bytes)
+        #expect(writer.calls == 1)
+        #expect(custody.escrowPending(for: projectA))
+
+        // Past it: one retry, and the interval restarts from that attempt.
+        clock.advance(2)
+        _ = try custody.ensureKey(for: projectA, toleratingRecentRecoveryMiss: true)
+        _ = try custody.ensureKey(for: projectA, toleratingRecentRecoveryMiss: true)
+        #expect(writer.calls == 2)
+
+        // A one-off ensure in the same window retries at once.
+        _ = try custody.ensureKey(for: projectA)
+        #expect(writer.calls == 3)
+
+        // A success ends the retries for every form.
+        writer.succeed()
+        _ = try custody.ensureKey(for: projectA)
+        #expect(writer.calls == 4)
+        #expect(!custody.escrowPending(for: projectA))
+        clock.advance(HydrangeaKeyCustody.escrowRetryInterval * 2)
+        _ = try custody.ensureKey(for: projectA, toleratingRecentRecoveryMiss: true)
+        _ = try custody.ensureKey(for: projectA)
+        #expect(writer.calls == 4)
+        #expect(recovery.calls == 1)
+    }
 }

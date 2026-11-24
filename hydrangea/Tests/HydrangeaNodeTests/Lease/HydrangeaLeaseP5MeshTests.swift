@@ -80,6 +80,11 @@ struct HydrangeaLeaseP5MeshTests {
         let waited = mesh.clock.nodeClock.now().timeIntervalSince(started)
         #expect(waited < 5, "released by the lane, not by the 5 s barrier (\(waited) s)")
 
+        // h3-sdk-fix-7 (class T): the waits above only record their failure; an index past the end ends the test process.
+        guard mesh.lease.serving.processes.count >= 1 else {
+            Issue.record("only \(mesh.lease.serving.processes.count) of the 1 expected command processes started (h3-sdk-fix-7: index after a wait)")
+            return
+        }
         mesh.lease.serving.processes[0].finish(0)
         #expect(await handle.wait() == 0)
     }
@@ -103,6 +108,11 @@ struct HydrangeaLeaseP5MeshTests {
         await mesh.link.heal()
         #expect(await mesh.drive(upTo: 8) { mesh.lease.serving.processes.count == 1 })
         #expect(await mesh.guestRead("shared.txt") == "x\n")
+        // h3-sdk-fix-7 (class T): the waits above only record their failure; an index past the end ends the test process.
+        guard mesh.lease.serving.processes.count >= 1 else {
+            Issue.record("only \(mesh.lease.serving.processes.count) of the 1 expected command processes started (h3-sdk-fix-7: index after a wait)")
+            return
+        }
         mesh.lease.serving.processes[0].finish(0)
         #expect(await handle.wait() == 0)
     }
@@ -119,6 +129,11 @@ struct HydrangeaLeaseP5MeshTests {
         // Nothing written: no write-back to wait for.
         let quiet = try await mesh.borrower.exec(F.exec(lease.id))
         #expect(await leaseEventually { mesh.lease.serving.processes.count == 1 })
+        // h3-sdk-fix-7 (class T): the wait above only records its failure; an index past the end ends the test process.
+        guard mesh.lease.serving.processes.count >= 1 else {
+            Issue.record("only \(mesh.lease.serving.processes.count) of the 1 expected command processes started (h3-sdk-fix-7: index after a wait)")
+            return
+        }
         mesh.lease.serving.processes[0].finish(0)
         #expect(await quiet.wait() == 0)
 
@@ -127,6 +142,11 @@ struct HydrangeaLeaseP5MeshTests {
         #expect(await leaseEventually { mesh.lease.serving.processes.count == 2 })
         await mesh.link.sever(F.borrowerID, F.grantorID)
         try await mesh.guestWrite("out/result.txt", "built\n")
+        // h3-sdk-fix-7 (class T): the wait above (`== 2`) only records its failure; an index past the end ends the test process.
+        guard mesh.lease.serving.processes.count >= 2 else {
+            Issue.record("only \(mesh.lease.serving.processes.count) of the 2 expected command processes started (h3-sdk-fix-7: index after a wait)")
+            return
+        }
         mesh.lease.serving.processes[1].finish(0)
 
         let released = LeaseFlag()
@@ -177,6 +197,11 @@ struct HydrangeaLeaseP5MeshTests {
         try await mesh.guestWrite("generated.txt", "g\n")
         try mesh.ownerWrite("notes.txt", "mine\n")
         for _ in 0..<5 { await mesh.advance(0.5) }
+        // h3-sdk-fix-7 (class T): the wait before the writes only records its failure; an index past the end ends the test process.
+        guard mesh.lease.serving.processes.count >= 1 else {
+            Issue.record("only \(mesh.lease.serving.processes.count) of the 1 expected command processes started (h3-sdk-fix-7: index after a wait)")
+            return
+        }
         mesh.lease.serving.processes[0].finish(0)
         let code = LeaseFlag()
         let waiting = Task { code.set(await handle.wait()) }
@@ -201,6 +226,11 @@ struct HydrangeaLeaseP5MeshTests {
 
         await mesh.link.sever(F.borrowerID, F.grantorID)
         try await mesh.guestWrite("out.txt", "never delivered\n")
+        // h3-sdk-fix-7 (class T): the wait before the sever only records its failure; an index past the end ends the test process.
+        guard mesh.lease.serving.processes.count >= 1 else {
+            Issue.record("only \(mesh.lease.serving.processes.count) of the 1 expected command processes started (h3-sdk-fix-7: index after a wait)")
+            return
+        }
         mesh.lease.serving.processes[0].finish(0)
         let code = LeaseFlag()
         let waiting = Task { code.set(await handle.wait()) }

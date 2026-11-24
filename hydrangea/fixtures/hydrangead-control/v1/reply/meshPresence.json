@@ -1,0 +1,1 @@
+{"body":{"cards":[{"hostID":"host-a","presence":{"acceptsMeshDispatch":true,"activeSessionCount":1,"backends":["claudeCode"],"canCreateProjects":false,"canRunAgents":true,"hostName":"build-01","kind":"mac","maxConcurrent":4,"projects":[],"updatedAt":813000000}}],"truncated":true},"id":26,"t":"meshPresence"}

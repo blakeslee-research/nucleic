@@ -274,6 +274,11 @@ struct RootView: View {
                     .help(notice)
                     .accessibilityElement(children: .combine)
                 }
+                // H3 round 6e (E5): two more standing strips in the same style (`GitRecoveryListView.swift`): the
+                // damaged list of folders that agents can write (until the user removes the set-aside file and
+                // relaunches), and interrupted git operations awaiting the user (with the list behind "Review").
+                RememberedRootsDamagedStrip()
+                GitRecoveryStrip()
                 // The pane's page switch reads the selection and, for a project page, the project
                 // lookups (`projectSummary` walks the projection and the peers). It is its own
                 // view so those reads re-run only it, not this whole window.
@@ -447,6 +452,7 @@ struct RootView: View {
         ) {
             if let prompt = store.pendingConflict { ConflictSheet(prompt: prompt) }
         }
+        .presentsPairingRequests()
         // §5.1 key delivery: asked only when no host could take a dispatch without it. Dismissing
         // declines, and the dispatch proceeds without that Mac.
         .alert(

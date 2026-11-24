@@ -727,7 +727,7 @@ private let supportsImmutableFiles: Bool = {
     }
 }()
 
-private func purgeTestDirectory(_ label: String) throws -> URL {
+func purgeTestDirectory(_ label: String) throws -> URL {
     let url = FileManager.default.temporaryDirectory
         .appendingPathComponent("nucleic-\(label)-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
@@ -811,7 +811,7 @@ private actor ProjectKeyLifecycleTestBarrier {
 /// In-memory secret medium for the isolated persistence runtime below. The composition root hands
 /// the runtime `SecretStores.default`, which on this host is the real login keychain; a unit test
 /// must not reconcile or mint a host identity there.
-private final class PurgeSecretStore: VerifiedSecretStore, @unchecked Sendable {
+final class PurgeSecretStore: VerifiedSecretStore, @unchecked Sendable {
     private let lock = NSLock()
     private var values: [String: Data]
 
@@ -880,7 +880,7 @@ private final class PurgeResetIdentityLoader: @unchecked Sendable {
 }
 
 /// The isolated runtime plus everything it owns on disk, so the fixture can take it all back down.
-private struct PurgeIsolatedPersistence {
+struct PurgeIsolatedPersistence {
     let runtime: HydrangeaPersistenceRuntime
     let defaults: UserDefaults
     let suiteName: String
@@ -903,7 +903,7 @@ private struct PurgeIsolatedPersistence {
 /// the purge at all (`applyCredentialRevocation` returns early when the merge yields nothing), so
 /// without this it could only ever pass vacuously. A per-test suite domain materializes on its
 /// first write, which is what makes the merge commit here exactly as it does on a device.
-private func makePurgeIsolatedPersistence(
+func makePurgeIsolatedPersistence(
     database: GRDBMetadataStore, dispatchGate: (any HydrangeaPersistenceServingGate)?
 ) throws -> PurgeIsolatedPersistence {
     let root = try purgeTestDirectory("purge-persistence")

@@ -684,13 +684,35 @@ public actor VZWorkspaceEngine {
             // fresh. The save is consumed either way — the writable disk diverges the instant the guest
             // runs again, so the old RAM image would be inconsistent with it. A restore error falls back
             // to a clean cold boot from the clone, losing the in-RAM state we couldn't restore.
-            if FileManager.default.fileExists(atPath: bundle.savedStateURL.path) {
+            //
+            // A restore rebuilds the *saved* share list (below), so the caller's share list, which the
+            // app checks right before each boot, would not apply to it. A saved state whose shares are
+            // not the ones this boot was asked for is therefore discarded, and the guest boots cold
+            // with the caller's shares.
+            //
+            // The restore below is guarded by the comparison's result itself, not by whether the save is still on
+            // disk after the discard: a delete that fails (an I/O error, an immutable flag) must never let a mismatched
+            // share list restore.
+            let manifest = MacVMSavedStateManifest.load(from: bundle.savedStateManifestURL)
+            let sharesMatch = Self.savedStateSharesMatch(manifest, spec: spec)
+            if FileManager.default.fileExists(atPath: bundle.savedStateURL.path), !sharesMatch {
+                macvmLog.notice(
+                    "discarding saved state of \(spec.name, privacy: .public): the shared folders changed since it was saved; cold-booting")
+                restoreFailures[spec.name] =
+                    "the shared folders changed since it was suspended"
+                Self.discardSavedState(in: bundle)
+                let leftBehind = FileManager.default.fileExists(atPath: bundle.savedStateURL.path)
+                if leftBehind {
+                    macvmLog.error(
+                        "discarding saved state of \(spec.name, privacy: .public) failed: the file is still there; cold-booting without it")
+                }
+            }
+            if sharesMatch, FileManager.default.fileExists(atPath: bundle.savedStateURL.path) {
                 // Restore is config-exact: VZ rejects (VZErrorRestore, code 12, "invalid argument") a
                 // saved state whose configuration differs at all from the restoring one. The caller's
                 // spec comes from the *current* Settings, so a CPU/memory change made while the guest
                 // sat suspended used to fail every resume. Rebuild the hardware the save recorded; the
                 // new Settings apply at the next cold boot, as they would for a running guest.
-                let manifest = MacVMSavedStateManifest.load(from: bundle.savedStateManifestURL)
                 let restoreSpec = manifest.map { $0.restoring(spec) } ?? spec
                 do {
                     let candidate = try makeInstance(restoreSpec)
@@ -1240,6 +1262,34 @@ public actor VZWorkspaceEngine {
     nonisolated static func discardSavedState(in bundle: MacVMBundle) {
         try? FileManager.default.removeItem(at: bundle.savedStateURL)
         try? FileManager.default.removeItem(at: bundle.savedStateManifestURL)
+    }
+
+    /// Whether a saved state may be restored for a boot asked to share `spec.mounts`: the restore
+    /// opens the manifest's shares (``MacVMSavedStateManifest/restoring(_:)``), so it is only taken
+    /// when they are the shares the caller asked for. Every field that decides which host directory
+    /// is opened and how (host path, share name, guest mount point, read-only, host-path recreation)
+    /// must be equal, compared exactly: another spelling of one directory differs, and the answer
+    /// is then a cold boot. The order of the list does not matter: Linux keys its shares by name,
+    /// macOS numbers its devices by list position but the restore keeps the saved list's order for
+    /// the whole boot, so the same shares in another order open the same directories.
+    ///
+    /// No manifest means the restore uses the caller's own spec, so there is nothing to compare.
+    nonisolated static func savedStateSharesMatch(
+        _ manifest: MacVMSavedStateManifest?, spec: MacVMSpec
+    ) -> Bool {
+        guard let manifest else { return true }
+        func tally(_ mounts: [MacVMSpec.Mount]) -> [[String]: Int] {
+            var counts: [[String]: Int] = [:]
+            for m in mounts {
+                let access: String = m.readOnly ? "ro" : "rw"
+                let recreate: String = m.recreateHostPath ? "keep" : "auto"
+                let guestPath: String = m.guestPath.map { "at:" + $0 } ?? "none"
+                let key: [String] = [m.host, m.name, access, recreate, guestPath]
+                counts[key, default: 0] += 1
+            }
+            return counts
+        }
+        return tally(manifest.mounts) == tally(spec.mounts)
     }
 
     /// Whether the named VM is currently suspended — either RAM-paused (still in ``live``) or

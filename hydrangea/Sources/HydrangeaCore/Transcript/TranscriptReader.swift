@@ -164,7 +164,7 @@ public struct TranscriptReader: Sendable {
     public func readHeader() throws -> SessionHeader {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        let handle = try FileHandle(forReadingFrom: url)
+        let handle = try TranscriptFileOpen.openExisting(url, .read)
         defer { try? handle.close() }
         var line = Data()
         while let chunk = try handle.read(upToCount: Self.readChunkSize), !chunk.isEmpty {
@@ -196,7 +196,7 @@ public struct TranscriptReader: Sendable {
         // and every decoded event at once. The returned event array is the controller's canonical
         // history and is unavoidable today; eliminating the other two full-file representations
         // keeps several concurrent long-session hydrations from multiplying peak memory.
-        let handle = try FileHandle(forReadingFrom: url)
+        let handle = try TranscriptFileOpen.openExisting(url, .read)
         defer { try? handle.close() }
         var buffer = Data()
         /// File offset of `buffer`'s first byte.
@@ -295,7 +295,7 @@ public struct TranscriptReader: Sendable {
     ) throws -> ReverseBatch {
         let eventLimit = max(1, maximumEvents)
         let byteLimit = max(1, maximumEncodedBytes)
-        let data = try Data(contentsOf: url, options: .mappedIfSafe)
+        let data = try TranscriptFileOpen.mappedContents(of: url)
         let start = data.startIndex
         var upper = beforeByteOffset.map {
             data.index(start, offsetBy: min(max(0, $0), data.count))
@@ -442,7 +442,7 @@ public actor TranscriptEventCursor: TranscriptEventSource {
         self.throughSeq = throughSeq
         self.includesUnterminatedTail = includesUnterminatedTail
         chunkSize = max(1, readChunkSize)
-        handle = try FileHandle(forReadingFrom: url)
+        handle = try TranscriptFileOpen.openExisting(url, .read)
         var seeked = false
         if let seek, seek.byteOffset > 0,
            (try? handle.seek(toOffset: seek.byteOffset - 1)) != nil,

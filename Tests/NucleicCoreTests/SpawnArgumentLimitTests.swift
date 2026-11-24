@@ -12,9 +12,10 @@ import Testing
 /// not merely failed. `executable` is injectable, so none of them needs git.
 @Suite("Spawn argument ceiling — over-limit argv fails the call, never the process")
 struct SpawnArgumentLimitTests {
-    /// The budget one invocation carries, reserving the `/usr/bin/env` slot a bare executable
-    /// name spends on itself.
-    private var budget: Int { GitRunner.maxArguments }
+    /// The budget one pass-through invocation carries, reserving the `/usr/bin/env` slot a bare
+    /// executable name spends on itself. `echo` is not git, so the host-git prefix is not spent
+    /// (plan section 3.1 step 2): its ceiling is `maxSpawnArguments` less that one slot.
+    private var budget: Int { maxSpawnArguments - 1 }
 
     @Test func overTheCeilingThrowsInsteadOfAborting() async {
         // Absolute path ⇒ spawned directly, so the whole ceiling is available to `args`.
@@ -35,6 +36,8 @@ struct SpawnArgumentLimitTests {
     /// `/usr/bin/env`, which spends one of the 4096 on the executable itself. So `maxArguments`
     /// args launch and one more does not — the off-by-one every batching caller depends on.
     @Test func theReservedEnvSlotIsExact() async throws {
+        // The git batching budget names its two constants: the env slot and the host-git prefix.
+        #expect(GitRunner.maxArguments == maxSpawnArguments - 1 - HostGitHardening.maxPrefixCount)
         let runner = GitRunner(executable: "echo")
 
         let atBudget = try await runner.run(Array(repeating: "x", count: budget), in: "/tmp")

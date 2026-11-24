@@ -35,6 +35,10 @@ public enum NucleicPaths {
     /// from. See ``canonicalDataRoot``, which is this by another name for call sites where the
     /// distinction is the point.
     public static var dataRoot: URL {
+        #if DEBUG
+        // Tests only: a task-local folder wins over everything, and is never cached (nothing here is).
+        if let scoped = testDataRoot { return scoped }
+        #endif
         if let override = ProcessInfo.processInfo.environment[dataDirEnvKey], !override.isEmpty {
             return URL(fileURLWithPath: override, isDirectory: true)
         }
@@ -155,3 +159,10 @@ public enum NucleicPaths {
             ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
     }
 }
+
+#if DEBUG
+extension NucleicPaths {
+    /// Tests only: when set, `dataRoot` returns this folder for the current task and its children.
+    @TaskLocal static var testDataRoot: URL?
+}
+#endif

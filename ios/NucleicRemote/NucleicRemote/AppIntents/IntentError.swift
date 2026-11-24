@@ -16,6 +16,10 @@ enum IntentError: Error, CustomLocalizedStringResourceConvertible {
     /// Cloud lock-screen approvals are off (SyncedSettings.resolveApprovalsViaCloud) — the decision
     /// won't be sent over Nucleic's relay, so open the app to resolve it locally instead.
     case resolveInApp
+    /// A live channel existed but the message was not sent (the SDK's `.noSession` or `.refused`).
+    /// Carries the plain-words reason from `PeerSendFailureMessage`, so a refusal that a retry
+    /// cannot fix is not described as an unreachable Mac.
+    case notSent(String)
 
     var localizedStringResource: LocalizedStringResource {
         switch self {
@@ -29,6 +33,8 @@ enum IntentError: Error, CustomLocalizedStringResourceConvertible {
             "This one's high-risk — open Nucleic to confirm it on the approval card."
         case .resolveInApp:
             "Open Nucleic to approve. Turn on relay approvals in Settings to answer from the lock screen."
+        case .notSent(let reason):
+            "\(reason)"
         }
     }
 }

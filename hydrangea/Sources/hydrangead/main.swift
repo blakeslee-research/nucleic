@@ -82,7 +82,7 @@ enum ClientsCommand {
                  list every client with its state, rights and last connection
                hydrangead clients [...] approve <client> [--rights <right,...>] [--team-id <id>]
                  approve a pending or revoked client (by id, or a name one client holds);
-                 default rights sessions.own,mesh.view,mesh.dispatch
+                 default rights sessions.own,mesh.dispatch (mesh.view is granted by name)
                hydrangead clients [...] revoke <client>
                  revoke a client: its connections close and its leases are released
           rights: sessions.own sessions.all mesh.view mesh.dispatch runner.admin

@@ -184,7 +184,13 @@ enum LoginShellPATH {
         let done = DispatchSemaphore(value: 0)
         process.terminationHandler = { _ in done.signal() }
         do {
+            #if os(Linux)
+            // The shell would inherit this thread's mask with SIGTERM blocked, and the
+            // `process.terminate()` below would never reach a wedged rc file.
+            try SpawnSignalMask.withEmptyMaskForSpawn { try process.run() }
+            #else
             try process.run()
+            #endif
         } catch {
             return nil
         }

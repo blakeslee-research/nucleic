@@ -200,6 +200,11 @@ struct ProjectSettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     let project: Project
+    /// Round 6f (RC-10): the copy of the project this sheet was opened with, frozen at `init`. `project` above is
+    /// re-supplied by the parent whenever the store changes, so a move, an archive or a peer's settings that land while
+    /// the sheet is open show up there. Save compares the fields with THIS copy to find what the user edited and writes
+    /// only those into the project as it is then (`AppStore.projectToSave`); it never writes this copy back.
+    @State private var opened: Project
     /// Keep the sheet within the project window; content beyond this height scrolls.
     let maximumHeight: CGFloat?
 
@@ -257,6 +262,7 @@ struct ProjectSettingsSheet: View {
 
     init(project: Project, maximumHeight: CGFloat? = nil) {
         self.project = project
+        _opened = State(initialValue: project)
         self.maximumHeight = maximumHeight
         _defaultBranch = State(initialValue: project.defaultBranch.value)
         let shipDestination = project.autoShipBranch.map { ShipDestination(stored: $0.value) }
@@ -411,6 +417,10 @@ struct ProjectSettingsSheet: View {
                 }
                 // Control projects are sandboxed project-wide; the toggle is forced on + locked.
                 .disabled(controlled)
+                // H3 round 6d (delta review 9 F4): what a saved sandbox setting changes for Nucleic's own git.
+                Text(HostGitSettingsCaption.sandbox)
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
 
                 if controlled {
                     // Nucleic Control: sandboxed project-wide in Nucleic's shared primary
@@ -530,7 +540,8 @@ struct ProjectSettingsSheet: View {
                                 .textFieldStyle(.roundedBorder)
                         }
                         Text("Runs on the edited files before each lands in trunk. Non-zero exit "
-                            + "rejects that edit back to the agent. Leave blank to land immediately.")
+                            + "rejects that edit back to the agent. Leave blank to land immediately."
+                            + " It runs on this Mac, outside the sandbox, at every edit, on files the agent wrote.")
                             .font(.caption).foregroundStyle(.secondary)
 
                         Divider()
@@ -567,7 +578,9 @@ struct ProjectSettingsSheet: View {
             }
 
             ProjectRemotesSection(
-                root: project.rootPath, sshOverCloudflared: $sshOverCloudflared)
+                root: project.rootPath, sshOverCloudflared: $sshOverCloudflared,
+                cloudflaredAvailable: sandboxEnabled || controlled,
+                repositoryRoutesIgnored: store.hostGitIgnoresRepositoryRoutes(root: project.rootPath))
 
             ProjectMCPSettingsCard(project: project, overrides: $mcpOverrides)
 
@@ -662,54 +675,49 @@ struct ProjectSettingsSheet: View {
     }
 
     private func save() async {
-        var updated = project
-        let branch = defaultBranch.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !branch.isEmpty {
-            updated.defaultBranch = GitRef(branch)
-        }
+        // Round 6f (RC-10): the sheet builds the values it edits, in the form `ProjectSettingsEdit(opened:)` gives for the
+        // project it OPENED with (`opened`, never the re-supplied `project`), and `AppStore.projectToSave` writes into
+        // the project as it is now only the fields that differ from that: a folder moved or a project archived while
+        // this sheet was open, or a setting a peer changed, is never written back from a stale copy.
+        let defaultBranchRef = ProjectSettingsEdit.defaultBranch(text: defaultBranch, fallback: opened.defaultBranch)
         // Push wins over the branch box (which is disabled while it's on) and rides in the same
         // field as its reserved token. Otherwise: blank, or the same as the default branch, means
         // "use the project root repo" — store nil so the resolution falls back to `defaultBranch`
         // (and nested children to their parent).
-        let ship = autoShipBranch.trimmingCharacters(in: .whitespacesAndNewlines)
-        updated.autoShipBranch = if autoShipPush {
-            GitRef(ShipDestination.pushToken)
-        } else if ship.isEmpty || ship == updated.defaultBranch.value {
-            nil
-        } else {
-            GitRef(ship)
-        }
-        updated.suppressPushPRPrompt = !suggestPullRequestAfterAutoshipPush
-        updated.resuscitationOptOut = !allowResuscitation
-        updated.mcp = mcpOverrides.isEmpty ? nil : ProjectMCPConfiguration(overrides: mcpOverrides)
-        let trimmed = image.trimmingCharacters(in: .whitespacesAndNewlines)
-        updated.sandbox = ProjectSandbox(
-            // A control project is sandboxed project-wide regardless, but persist `enabled` so
-            // the stored model matches the locked-on UI; its image is ignored (the shared
-            // primary container always uses the default), so don't persist a stray override.
-            enabled: controlled || sandboxEnabled,
-            image: (controlled || trimmed.isEmpty) ? nil : trimmed,
-            idleTimeoutSeconds: idleMinutes * 60,
-            allowHostExec: allowHostExec,
-            // Per-session containers aren't user-settable yet; preserve any existing choice.
-            perSessionContainers: project.sandbox?.perSessionContainers ?? false,
-            sshOverCloudflared: sshOverCloudflared)
-        // nvrsion (Beta) — only meaningful on control projects; store nil when off so the model
-        // stays clean. Preserve the trunk-branch name from any existing config.
-        let hook = nvrsionPrelandHook.trimmingCharacters(in: .whitespacesAndNewlines)
-        if controlled && nvrsionEnabled {
-            updated.nvrsion = ProjectNvrsion(
-                enabled: true,
-                trunkBranch: project.nvrsion?.trunkBranch ?? ProjectNvrsion.defaultTrunkBranch,
-                prelandHook: hook.isEmpty ? nil : hook,
-                keepWarmIdleSeconds: nvrsionKeepWarm)
-        } else {
-            updated.nvrsion = nil
-        }
+        let autoShip = ProjectSettingsEdit.autoShipBranch(
+            push: autoShipPush, text: autoShipBranch, defaultBranch: defaultBranchRef)
+        // Built by `AppStore.ProjectSandboxSheetFields` (H3 round 6e, review C-17: the sheet's own builder, tested): a
+        // control project is sandboxed project-wide regardless, but `enabled` is persisted so the stored model matches
+        // the locked-on UI; its image is ignored (the shared primary container always uses the default), so no stray
+        // override is persisted; per-session containers aren't user-settable yet, so the existing choice is kept.
+        let sandbox = AppStore.ProjectSandboxSheetFields(
+            enabled: sandboxEnabled, image: image, idleMinutes: idleMinutes, allowHostExec: allowHostExec,
+            sshOverCloudflared: sshOverCloudflared
+        ).sandbox(for: opened)
+        // nvrsion (Beta) — only meaningful on control projects; nil when off so the model stays clean. The trunk-branch
+        // name is the current project's (`projectToSave` keeps it).
+        let edit = ProjectSettingsEdit(
+            defaultBranch: defaultBranchRef,
+            autoShipBranch: autoShip,
+            suppressPushPRPrompt: !suggestPullRequestAfterAutoshipPush,
+            resuscitationOptOut: !allowResuscitation,
+            mcp: ProjectSettingsEdit.mcp(overrides: mcpOverrides),
+            sandbox: sandbox,
+            nvrsion: ProjectSettingsEdit.nvrsion(
+                controlled: controlled, enabled: nvrsionEnabled,
+                trunkBranch: opened.nvrsion?.trunkBranch ?? ProjectNvrsion.defaultTrunkBranch,
+                prelandHook: nvrsionPrelandHook, keepWarmIdleSeconds: nvrsionKeepWarm))
+        // H3 round 6d/6e (honest-use review H1-5, delta review 9 F4, review C-3 and C-7): any stored sandbox value makes
+        // the project's folders count as agent-writable for Nucleic's own git, for good. The sandbox decision inside is
+        // taken against the store's project NOW, never stores nil over a stored value, and changes only the fields
+        // edited here; a project with none gets one only when a sandbox field (the toggle, image, idle time, host
+        // build/run) was changed, and SSH over cloudflared alone counts only with the sandbox on
+        // (`AppStore.projectSandboxToStore`).
+        let updated = AppStore.projectToSave(edited: edit, opened: opened, current: store.project(project.id))
         await store.updateProject(updated)
         // The save above stores the flag; this republishes the project's live sessions without
         // (or with) their ownership stamp so peers update their candidates now.
-        if updated.resuscitationOptOut != project.resuscitationOptOut {
+        if updated.resuscitationOptOut != opened.resuscitationOptOut {
             await store.setProjectResuscitationOptOut(
                 project.id, optedOut: updated.resuscitationOptOut)
         }

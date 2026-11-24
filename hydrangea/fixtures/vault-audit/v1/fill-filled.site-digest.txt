@@ -1,0 +1,6 @@
+domain: hydrangea-vault-site-v1
+entryID: 0b5e3c2a-7d41-4f6e-9a10-000000000001
+origin: https://login.example.com
+rule: SHA-256(domain || 0x00 || entryID lowercase || 0x00 || origin), lowercase hex
+digest: 390eb3dd00447e66eaac63d47cbc5e9b30957b02f3d5c8dc0559663dabf18db9
+field: site:390eb3dd00447e66eaac63d47cbc5e9b30957b02f3d5c8dc0559663dabf18db9

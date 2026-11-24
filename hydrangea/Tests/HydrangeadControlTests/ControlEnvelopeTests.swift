@@ -147,6 +147,170 @@ import Testing
         #expect(ControlClientName.isConforming(long.name))
     }
 
+    // MARK: Node tenancy T4: the mesh view
+
+    private static func json<T: Encodable>(_ value: T) throws -> String {
+        String(
+            decoding: try ProtocolJSON.encode(value, wireDialect: HydrangeadControlAPI.wireDialect),
+            as: UTF8.self)
+    }
+
+    @Test("a bodiless mesh request decodes as the bare case, one with a body as the query case, and each encodes to its own bytes")
+    func meshTwoCasePattern() throws {
+        let cases: [(bare: ControlRequest, query: ControlRequest, tag: String)] = [
+            (.meshPeers, .meshPeersQuery(ControlMeshQuery(hosts: ["host-a"])), "meshPeers"),
+            (.meshSessions, .meshSessionsQuery(ControlMeshQuery(limit: 10)), "meshSessions"),
+            (.meshPresence, .meshPresenceQuery(ControlMeshQuery(maxBytes: 4096)), "meshPresence"),
+        ]
+        for (index, entry) in cases.enumerated() {
+            let id = UInt64(index + 1)
+            #expect(entry.bare.tag == entry.tag && entry.query.tag == entry.tag)
+            let bare = ControlRequestFrame(id: id, request: entry.bare)
+            let query = ControlRequestFrame(id: id, request: entry.query)
+            let bareBytes = try ControlCodec.encode(bare)
+            let queryBytes = try ControlCodec.encode(query)
+            #expect(bareBytes != queryBytes)
+            #expect(try ControlCodec.decodeRequest(bareBytes).request == entry.bare)
+            #expect(try ControlCodec.decodeRequest(queryBytes).request == entry.query)
+            #expect(try Self.json(bare) == #"{"id":\#(id),"t":"\#(entry.tag)"}"#)
+            let bareJSON = try ProtocolJSON.encode(bare, wireDialect: HydrangeadControlAPI.wireDialect)
+            let queryJSON = try ProtocolJSON.encode(query, wireDialect: HydrangeadControlAPI.wireDialect)
+            #expect(try ProtocolJSON.decode(ControlRequestFrame.self, from: bareJSON) == bare)
+            #expect(try ProtocolJSON.decode(ControlRequestFrame.self, from: queryJSON) == query)
+        }
+        // An empty body is still a body: the query case, not the bare one.
+        let empty = Data(#"{"t":"meshSessions","id":9,"body":{}}"#.utf8)
+        #expect(
+            try ProtocolJSON.decode(ControlRequestFrame.self, from: empty).request
+                == .meshSessionsQuery(ControlMeshQuery()))
+    }
+
+    @Test("the mesh tags are listed once each, after the T1 tags, and welcome.verbs carries them")
+    func meshTags() {
+        let requestTags = ["meshPeers", "meshSessions", "meshTranscript", "meshPresence", "meshDiff"]
+        #expect(Array(ControlRequest.tags.suffix(5)) == requestTags)
+        #expect(Array(ControlReply.tags.suffix(5)) == requestTags)
+        #expect(Set(ControlRequest.tags).count == ControlRequest.tags.count)
+        #expect(Set(ControlReply.tags).count == ControlReply.tags.count)
+        #expect(Set(requestTags).isSubset(of: Set(ControlRequest.tags.dropFirst())))
+        // The two forms of a verb share its tag; the reply has one case per tag.
+        #expect(ControlRequest.meshPeersQuery(ControlMeshQuery()).tag == ControlRequest.meshPeers.tag)
+    }
+
+    @Test("every mesh view body round-trips in both encodings, with and without its optionals")
+    func meshBodies() throws {
+        let session = SessionID(rawValue: "S-1")
+        let at = Date(timeIntervalSinceReferenceDate: 813_000_000)
+        let cursor = ControlMeshCursor(epoch: 1, generation: 2, sequence: 3)
+        let diff = WireSessionDiff(
+            sessionID: session, stat: DiffStat(filesChanged: 0, added: 0, removed: 0), files: [],
+            patch: "")
+        let presence = RunnerPresence(
+            hostName: "n", kind: .mac, canRunAgents: true, acceptsMeshDispatch: false,
+            activeSessionCount: 0, backends: [], projects: [], updatedAt: at)
+        let requests: [ControlRequestFrame] = [
+            .init(id: 1, request: .meshPeersQuery(ControlMeshQuery())),
+            .init(
+                id: 2,
+                request: .meshSessionsQuery(
+                    ControlMeshQuery(
+                        hosts: ["h"], project: "p", after: cursor, waitSeconds: 1.5, limit: 2,
+                        maxBytes: 3, page: "t"))),
+            .init(id: 3, request: .meshTranscript(ControlMeshTranscriptRequest(host: "h", sessionID: session))),
+            .init(
+                id: 4,
+                request: .meshTranscript(
+                    ControlMeshTranscriptRequest(
+                        host: "h", sessionID: session, after: 0, limit: 1, maxBytes: 2, waitSeconds: 3))),
+            .init(id: 5, request: .meshPresenceQuery(ControlMeshQuery(hosts: []))),
+            .init(id: 6, request: .meshDiff(ControlMeshDiffRequest(host: "h", sessionID: session))),
+            .init(id: 7, request: .meshDiff(ControlMeshDiffRequest(host: "h", sessionID: session, maxBytes: 9))),
+        ]
+        let replies: [ControlReplyFrame] = [
+            .init(id: 1, reply: .meshPeers(ControlMeshPeers(cursor: cursor, hosts: []))),
+            .init(
+                id: 2,
+                reply: .meshPeers(
+                    ControlMeshPeers(
+                        cursor: cursor,
+                        hosts: [
+                            ControlMeshHost(
+                                deviceID: "h", label: "l", kind: .headless, connected: false,
+                                sessionListReceived: false, servesTranscripts: false),
+                            ControlMeshHost(
+                                deviceID: "g", label: "m", kind: .mac, connected: true, transport: "relay",
+                                grantedScope: .view, dialFailure: "timed out", sessionListReceived: true,
+                                servesTranscripts: true),
+                        ],
+                        truncated: true))),
+            .init(id: 3, reply: .meshSessions(ControlMeshSessions(cursor: cursor, hosts: []))),
+            .init(
+                id: 4,
+                reply: .meshSessions(
+                    ControlMeshSessions(
+                        cursor: cursor,
+                        hosts: [ControlMeshHostSessions(deviceID: "h", projects: [], sessions: [])],
+                        nextPage: "t", truncated: true))),
+            .init(
+                id: 5,
+                reply: .meshTranscript(ControlMeshTranscript(host: "h", sessionID: session, events: [], next: 0))),
+            .init(
+                id: 6,
+                reply: .meshTranscript(
+                    ControlMeshTranscript(
+                        host: "h", sessionID: session, events: [], next: 4, missed: true,
+                        ended: "reverted"))),
+            .init(
+                id: 7,
+                reply: .meshPresence(
+                    ControlMeshPresence(
+                        cards: [ControlMeshPresenceCard(hostID: "h", presence: presence)]))),
+            .init(id: 8, reply: .meshPresence(ControlMeshPresence(cards: [], truncated: true))),
+            .init(id: 9, reply: .meshDiff(ControlMeshDiff(host: "h", diff: diff))),
+        ]
+        for frame in requests {
+            #expect(try ControlCodec.decodeRequest(ControlCodec.encode(frame)) == frame)
+            let json = try ProtocolJSON.encode(frame, wireDialect: HydrangeadControlAPI.wireDialect)
+            #expect(try ProtocolJSON.decode(ControlRequestFrame.self, from: json) == frame)
+        }
+        for frame in replies {
+            #expect(try ControlCodec.decodeReply(ControlCodec.encode(frame)) == frame)
+            let json = try ProtocolJSON.encode(frame, wireDialect: HydrangeadControlAPI.wireDialect)
+            #expect(try ProtocolJSON.decode(ControlReplyFrame.self, from: json) == frame)
+        }
+        // Every optional is omitted when nil.
+        let bareQuery = try Self.json(ControlMeshQuery())
+        #expect(bareQuery == "{}")
+        let quiet = try Self.json(ControlMeshPeers(cursor: cursor, hosts: []))
+        #expect(!quiet.contains("truncated"))
+        let transcript = try Self.json(
+            ControlMeshTranscript(host: "h", sessionID: session, events: [], next: 0))
+        #expect(!transcript.contains("missed") && !transcript.contains("ended"))
+        let host = try Self.json(
+            ControlMeshHost(
+                deviceID: "h", label: "l", kind: .mac, connected: true, sessionListReceived: true,
+                servesTranscripts: true))
+        #expect(
+            !host.contains("transport") && !host.contains("grantedScope") && !host.contains("dialFailure"))
+        let sessions = try Self.json(ControlMeshSessions(cursor: cursor, hosts: []))
+        #expect(!sessions.contains("nextPage") && !sessions.contains("truncated"))
+    }
+
+    @Test("a mesh body from a newer daemon decodes: unknown keys are ignored and ended is an open string")
+    func meshEvolution() throws {
+        let text =
+            #"{"t":"meshTranscript","id":3,"body":{"host":"h","sessionID":"S","events":[],"next":5,"ended":"teleported","extra":1}}"#
+        guard
+            case .meshTranscript(let body) = try ProtocolJSON.decode(
+                ControlReplyFrame.self, from: Data(text.utf8)
+            ).reply
+        else {
+            Issue.record("expected meshTranscript")
+            return
+        }
+        #expect(body.ended == "teleported" && body.next == 5 && body.missed == nil)
+    }
+
     private struct BadFrame: Encodable {
         let t: String
         let id: UInt64

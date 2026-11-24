@@ -82,12 +82,13 @@ struct NucleicRuntimeHostContractTests {
         let spec = Self.containerSpec
         func port(
             host key: String? = nil, token: String? = "tok",
-            prepared: ClaudeCredentialBroker.Preparation
+            prepared: ClaudeCredentialBroker.Preparation, proxied: Bool = false
         ) -> NucleicCredentialPort {
             NucleicCredentialPort(
                 sources: .init(
                     claudeAccessToken: { token }, prepareClaudeContainer: { _ in prepared },
-                    codexPlan: { nil }, hostAnthropicAPIKey: { key }))
+                    codexPlan: { nil }, hostAnthropicAPIKey: { key },
+                    claudeContainerLoginProxied: { proxied }))
         }
 
         let host = try await port(prepared: .ready(accessToken: nil))
@@ -110,10 +111,16 @@ struct NucleicRuntimeHostContractTests {
             (.loginRequired("sign in"), [:]),
             (.unavailable("no home"), [:]),
         ]
+        // With the container login not proxied (the lever off) the port stages the token, as before
+        // E1; with it proxied (E1's decided rule) a Claude container's environment carries no
+        // Claude subscription credential, whatever the preparation handed out.
         for (preparation, expected) in cases {
-            let env = try await port(prepared: preparation)
+            let env = try await port(prepared: preparation, proxied: false)
                 .agentEnvironment(for: .claudeCode, placement: .container(spec))
             #expect(env == expected, "\(preparation)")
+            let proxiedEnv = try await port(prepared: preparation, proxied: true)
+                .agentEnvironment(for: .claudeCode, placement: .container(spec))
+            #expect(proxiedEnv.isEmpty, "\(preparation)")
         }
         let codex = try await port(prepared: .ready(accessToken: "x"))
             .agentEnvironment(for: .codex, placement: .container(spec))

@@ -17,7 +17,7 @@ import Testing
 /// same code. So a pass summary whose `routedLevel` and facet bytes match those references is the
 /// summary the pre-change code published.
 @MainActor
-@Suite("Remote Intelligence level memo", .serialized, .isolatedContainerSettings)
+@Suite("Remote Intelligence level memo", .serialized, .isolatedContainerSettings, .hostGitTestTrust)
 struct RemoteIntelligenceLevelMemoTests {
     private func makeStore(repo: GitTestRepo) -> AppStore {
         let database = try! GRDBMetadataStore(path: nil)
@@ -228,7 +228,7 @@ struct RemoteIntelligenceLevelMemoTests {
 }
 
 /// `NucleicFacetCodec.encode` builds in place what `roundTripEncode` serializes and parses.
-@Suite("Facet codec in-place build")
+@Suite("Facet codec in-place build", .hostGitTestTrust)
 struct NucleicFacetCodecDirectBuildTests {
     private struct Edge: Codable {
         enum Kind: String, Codable { case one, two }

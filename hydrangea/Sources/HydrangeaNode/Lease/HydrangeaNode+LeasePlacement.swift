@@ -31,7 +31,11 @@ extension HydrangeaNode {
         where lease.local.owner == session.sessionID {
             warm[lease.grantorDeviceID, default: []].insert(lease.local.workspace.name)
         }
-        let peers = inputs.peers.map { peer in
+        // T3 backstop (tenancy plan §7.1.2 table F): this node never borrows from a guest pin,
+        // whatever its card publishes. The election inputs already leave guests out; this list is
+        // checked on its own so a change there cannot open it.
+        let guests = await guestPinIDs()
+        let peers = inputs.peers.filter { !guests.contains($0.deviceID) }.map { peer in
             HydrangeaLeasePlacement.Peer(
                 standby: peer,
                 capabilities: capabilities?(peer.deviceID) ?? Self.presumedLeaseCapabilities(peer),

@@ -169,6 +169,14 @@ public actor PeerClient {
         /// production; a stored property rather than an init parameter so a test can stand in for
         /// a build that predates guests.
         public var advertisesCanHoldGuests: Bool = true
+        /// Whether a dial advertises `WireClientCapabilities.canEnforceGuests` (tenancy plan §7.1, owner decision s).
+        /// True in production, where this build enforces the guest rules at every serving site; `HydrangeaNode` sets it,
+        /// and a test stands in for a build that holds guests without enforcing them (1042). `package`, not SDK surface.
+        package var advertisesCanEnforceGuests: Bool = true
+        /// Whether a dial advertises `WireClientCapabilities.canHoldVaultEntries` (credential vault plan §6.1). False by
+        /// default; the node sets it exactly when its vault replicator runs. A stored property like
+        /// `advertisesCanHoldGuests`. `package`, not SDK surface, like `advertisesCanEnforceGuests`.
+        package var advertisesCanHoldVaultEntries: Bool = false
 
         public init(
             deviceID: String, deviceLabel: String, releaseChannel: ReleaseChannel? = nil,
@@ -262,7 +270,12 @@ public actor PeerClient {
                 // Tenancy plan §3.5: this build applies the guest roster rules (pins a gossiped
                 // guest at its grant's floor, ignores a guest's roster, filters its own pushes per
                 // recipient), so a host may push guest members to it.
-                canHoldGuests: advertisesCanHoldGuests)
+                canHoldGuests: advertisesCanHoldGuests,
+                // T3 (tenancy plan §7.1): this build also enforces the guest rules at every
+                // serving site, which is what a host now requires before it names a guest to us.
+                canEnforceGuests: advertisesCanEnforceGuests,
+                // Vault plan §6.1: this node holds and replicates vault entries, so a host may send it vault kinds.
+                canHoldVaultEntries: advertisesCanHoldVaultEntries)
         }
     }
 
@@ -351,6 +364,14 @@ public actor PeerClient {
         /// applied, including an empty one. Only a received list says which sessions the peer
         /// dropped. Local only: presence is never persisted or sent.
         public var sessionListReceived: Bool
+        /// T4: whether the peer's `.dashboard` has arrived on the current connection; reset wherever
+        /// `sessionListReceived` is. The list is requested before the dashboard, so between the two
+        /// replies `sessionListReceived` is true while `dashboard` is still the last connection's.
+        /// Not in the public init: local, never sent.
+        package var dashboardReceived: Bool = false
+        /// T4: the peer's welcome advertised `canSyncTranscripts`, so transcript fetches are served.
+        /// Not in the public init: local, never sent.
+        package var canSyncTranscripts: Bool = false
 
         public init(
             deviceID: String, label: String, kind: PeerKind = .mac,
@@ -817,10 +838,66 @@ public actor PeerClient {
     /// applies it (a replay no-ops there) and fans it out to *its* clients in turn.
     public func pushCredentialRevocation(_ tombstones: [CredentialTombstone]) async {
         guard !tombstones.isEmpty else { return }
+        let ordinary = tombstones.filter { !$0.kind.isVaultEntry }
+        let carriesVault = ordinary.count != tombstones.count
         for (deviceID, client) in liveClients
         where peerCapabilities[deviceID]?.canRevokeCredentials == true {
-            await client.send(.credentialRevoke(tombstones))
+            // Vault plan §6.1: no vault tombstone to a peer that did not advertise `canHoldVaultEntries`, nor to one
+            // pinned here as a guest (tenancy T3 N1: a guest receives nothing from the vault). The pin is read fresh,
+            // as `pushCredentialProvision` does, so a host made a guest since its session began is caught.
+            var sent = peerCapabilities[deviceID]?.canHoldVaultEntries == true ? tombstones : ordinary
+            if carriesVault, sent.count != ordinary.count {
+                if let pin = await store.device(deviceID), pin.isGuest { sent = ordinary }
+                // The session may have dropped or been replaced while the pin was read.
+                guard let live = liveClients[deviceID], live === client else { continue }
+                if peerCapabilities[deviceID]?.canHoldVaultEntries != true { sent = ordinary }
+            }
+            guard !sent.isEmpty else { continue }
+            await client.send(.credentialRevoke(sent))
         }
+    }
+
+    /// Whether `deviceID`'s live session's `Welcome` advertised `canHoldVaultEntries` (credential vault plan §6.1). False
+    /// when no session to it is live.
+    package func peerAdvertisesVaultEntries(_ deviceID: String) async -> Bool {
+        liveClients[deviceID] != nil && peerCapabilities[deviceID]?.canHoldVaultEntries == true
+    }
+
+    /// Whether `deviceID`'s live session's `Welcome` advertised `canHostVaultExecutors` (credential vault plan §6.2): a
+    /// broker opens `org.hydrangea.vault.fill` only to a host for which this is true. False when no session to it is live.
+    package func peerHostsVaultExecutors(_ deviceID: String) async -> Bool {
+        liveClients[deviceID] != nil && peerCapabilities[deviceID]?.canHostVaultExecutors == true
+    }
+
+    /// Push vault records to one host this device dialed (`ClientMsg.credentialProvision`), the client-to-host leg of
+    /// vault replication (vault plan §6.1.2). Carries vault records only: every record whose kind is not a vault kind is
+    /// dropped first. False, sending nothing, when the host is not live, did not advertise `canHoldVaultEntries`, is
+    /// pinned here as a guest, or no vault record remains.
+    @discardableResult
+    package func pushCredentialProvision(_ envelope: SealedCredentialEnvelope, to deviceID: String) async -> Bool {
+        let records = envelope.records.filter { $0.kind.isVaultEntry }
+        guard !records.isEmpty, let client = liveClients[deviceID],
+              peerCapabilities[deviceID]?.canHoldVaultEntries == true
+        else { return false }
+        // Guests receive nothing from the vault in V2 (tenancy T3 N1); the pin is read fresh, as `consume` does.
+        if let pin = await store.device(deviceID), pin.isGuest { return false }
+        // The session may have dropped or been replaced while the pin was read.
+        guard let live = liveClients[deviceID], live === client,
+              peerCapabilities[deviceID]?.canHoldVaultEntries == true
+        else { return false }
+        await client.send(.credentialProvision(SealedCredentialEnvelope(records: records)))
+        return true
+    }
+
+    /// `envelope` without vault records when the peer did not advertise `canHoldVaultEntries`; nil when nothing remains.
+    static func vaultFiltered(
+        _ envelope: SealedCredentialEnvelope, peerHoldsVaultEntries: Bool
+    ) -> SealedCredentialEnvelope? {
+        guard !peerHoldsVaultEntries, envelope.records.contains(where: { $0.kind.isVaultEntry }) else {
+            return envelope
+        }
+        let records = envelope.records.filter { !$0.kind.isVaultEntry }
+        return records.isEmpty ? nil : SealedCredentialEnvelope(records: records)
     }
 
     /// Route a peer's delegated intelligence requests (HYDRANGEA_RUNNER §5) into this
@@ -891,13 +968,13 @@ public actor PeerClient {
             for: deviceID)
     }
 
-    /// `push` as peer `deviceID` may receive it (tenancy plan §3.5, rules 4 and 7): keyed on its
-    /// pin and the `canHoldGuests` bit its welcome advertised. Unchanged when the push holds no
-    /// guest and the peer is not one.
+    /// `push` as peer `deviceID` may receive it (tenancy plan §3.5, rules 4 and 7; §7.1): keyed on
+    /// its pin and the `canEnforceGuests` bit its welcome advertised (G5). Unchanged when the push
+    /// holds no guest and the peer is not one.
     private func roster(_ push: MeshRosterPush, for deviceID: String) async -> MeshRosterPush {
         MeshRosterFilter.outbound(
             push, to: deviceID, recipient: await store.device(deviceID),
-            recipientHoldsGuests: peerCapabilities[deviceID]?.canHoldGuests == true)
+            recipientEnforcesGuests: peerCapabilities[deviceID]?.canEnforceGuests == true)
     }
 
     /// This Mac's own dialable addresses — sent in every hello, and pushed to connected peers
@@ -1060,6 +1137,104 @@ public actor PeerClient {
     private func finishFetch(_ requestID: String) {
         fetchSinks[requestID]?.continuation.finish()
         fetchSinks[requestID] = nil
+    }
+
+    // MARK: - Session diff fetch (tenancy T4)
+
+    /// What `PeerClient.fetchDiff` is waiting for: the callers that asked for one (device, session)
+    /// while a single `ClientMsg.fetchDiff` is in flight.
+    private struct DiffWaiters {
+        /// The id of the caller that sent the request; the deadline watcher settles only the
+        /// request it was started for.
+        let token: Int
+        var callers: [Int: CheckedContinuation<PeerDiffResult, Never>]
+        var deadline: Task<Void, Never>?
+    }
+    /// In-flight diff requests by (device, session). `ClientMsg.fetchDiff` carries no request id, so
+    /// the key is all a reply can be matched by (see `consume`'s `.sessionDiff` and `.wireError`
+    /// arms); a second call for a key already here joins the request instead of sending another.
+    private var diffWaiters: [SessionSubscriptionKey: DiffWaiters] = [:]
+    private var diffCallerSeq = 0
+
+    /// T4: the host's `WireSessionDiff` for one session, correlated by (device, session): a second
+    /// call for the same key while one is in flight joins it. `.notConnected` when this device has
+    /// no live connection to `deviceID` (or it drops while the diff is awaited), `.refused` with the
+    /// host's `WireError` when the host answers that it has no diff for the session (a guest
+    /// refused gets `.unknownSession`, existence not disclosed), `.timedOut` when nothing came back
+    /// within `timeout`. A cancelled caller leaves with `.timedOut`. A request the connection did not take (its send
+    /// answered anything but `.sent`) is `.notConnected` at once, without waiting out `timeout`.
+    package func fetchDiff(
+        _ sessionID: SessionID, on deviceID: String, timeout: Duration = .seconds(15)
+    ) async -> PeerDiffResult {
+        guard let client = liveClients[deviceID] else { return .notConnected }
+        let key = SessionSubscriptionKey(deviceID: deviceID, sessionID: sessionID)
+        diffCallerSeq += 1
+        let callerID = diffCallerSeq
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if var joined = diffWaiters[key] {
+                    joined.callers[callerID] = continuation
+                    diffWaiters[key] = joined
+                    return
+                }
+                let deadline = Task { [weak self] in
+                    try? await Task.sleep(for: timeout)
+                    guard !Task.isCancelled else { return }
+                    await self?.diffDeadlinePassed(key, token: callerID)
+                }
+                diffWaiters[key] = DiffWaiters(
+                    token: callerID, callers: [callerID: continuation], deadline: deadline)
+                // A request that was not sent will never be answered: its waiters leave at once, not after `timeout`.
+                Task { [weak self] in
+                    let sent = await client.send(.fetchDiff(sessionID))
+                    if sent != .sent { await self?.diffNotSent(key, token: callerID) }
+                }
+            }
+        } onCancel: {
+            Task { await self.abandonDiff(key, callerID: callerID) }
+        }
+    }
+
+    /// Settles every caller waiting on `key` with `result` and forgets the request. A reply or a
+    /// deadline for a key nobody waits on is dropped.
+    private func settleDiff(_ key: SessionSubscriptionKey, _ result: PeerDiffResult) {
+        guard let waiters = diffWaiters.removeValue(forKey: key) else { return }
+        waiters.deadline?.cancel()
+        for continuation in waiters.callers.values { continuation.resume(returning: result) }
+    }
+
+    private func diffDeadlinePassed(_ key: SessionSubscriptionKey, token: Int) {
+        guard diffWaiters[key]?.token == token else { return }
+        settleDiff(key, .timedOut)
+    }
+
+    /// The request for `key` was not sent (the connection has no session, or the frame was refused): every caller waiting
+    /// on it, those that joined included, leaves with `.notConnected`. Only the request `token` sent: a settled one, or a
+    /// newer request for the same key, is left alone.
+    private func diffNotSent(_ key: SessionSubscriptionKey, token: Int) {
+        guard diffWaiters[key]?.token == token else { return }
+        settleDiff(key, .notConnected)
+    }
+
+    /// One caller was cancelled: it leaves, the request stays for the others, and the last one out
+    /// ends it (a late reply is then dropped).
+    private func abandonDiff(_ key: SessionSubscriptionKey, callerID: Int) {
+        guard var waiters = diffWaiters[key],
+              let continuation = waiters.callers.removeValue(forKey: callerID) else { return }
+        continuation.resume(returning: .timedOut)
+        if waiters.callers.isEmpty {
+            waiters.deadline?.cancel()
+            diffWaiters[key] = nil
+        } else {
+            diffWaiters[key] = waiters
+        }
+    }
+
+    /// Every diff waiting on `deviceID` settles with `result` (the connection is gone).
+    private func settleDiffs(on deviceID: String, _ result: PeerDiffResult) {
+        for key in Array(diffWaiters.keys) where key.deviceID == deviceID {
+            settleDiff(key, result)
+        }
     }
 
     // MARK: - Hydrangea replication fetches (HYDRANGEA_SHARDING §8.1)
@@ -1629,27 +1804,60 @@ public actor PeerClient {
         openSessionSubs.removeAll()
     }
 
-    /// Send user input to a session on a peer Mac (its owner runs it).
-    public func sendRemoteInput(_ input: AgentInput, to sessionID: SessionID, on deviceID: String) async {
-        await liveClients[deviceID]?.send(.sendInput(sessionID, input))
+    /// T4: unsubscribe one open remote session (`.unsubscribe` to the host) and finish its stream; every
+    /// other open remote session is left alone. `closeRemoteSession()` still ends all of them. A key
+    /// with no open subscription sends nothing.
+    package func closeRemoteSession(_ sessionID: SessionID, on deviceID: String) {
+        let key = SessionSubscriptionKey(deviceID: deviceID, sessionID: sessionID)
+        guard let continuation = openSessionSubs.removeValue(forKey: key) else { return }
+        if let client = liveClients[deviceID] {
+            Task { await client.send(.unsubscribe(sessionID)) }
+        }
+        continuation.finish()
     }
 
-    /// Answer an approval in a peer Mac's session.
-    public func respondRemoteApproval(_ id: ApprovalID, _ decision: Decision, on deviceID: String) async {
-        await liveClients[deviceID]?.send(.approvalRespond(id, decision))
+    /// Send user input to a session on a peer Mac (its owner runs it). The result says whether
+    /// the input went out: `.noSession` when this device has no connection to `deviceID` right
+    /// now (or the connection has no session yet), `.refused` when the input could not be encoded
+    /// (an input nested deeper than the wire allows; it is never altered to fit, and it was not
+    /// delivered). Only `.sent` means the input was handed to the connection.
+    @discardableResult
+    public func sendRemoteInput(
+        _ input: AgentInput, to sessionID: SessionID, on deviceID: String
+    ) async -> SyncClient.SendResult {
+        guard let client = liveClients[deviceID] else { return .noSession }
+        return await client.send(.sendInput(sessionID, input))
+    }
+
+    /// Answer an approval in a peer Mac's session. The result says whether the answer went out:
+    /// `.noSession` when this device has no connection to `deviceID` right now, `.refused` when
+    /// the answer could not be encoded (an updated input nested deeper than the wire allows;
+    /// it is never altered to fit, so the approval must be answered on the host itself). Only
+    /// `.sent` may retire the approval card.
+    @discardableResult
+    public func respondRemoteApproval(
+        _ id: ApprovalID, _ decision: Decision, on deviceID: String
+    ) async -> SyncClient.SendResult {
+        guard let client = liveClients[deviceID] else { return .noSession }
+        return await client.send(.approvalRespond(id, decision))
     }
 
     /// Send any control-scope verb to a peer Mac (mesh session parity): favorite / archive /
     /// delete / interrupt / rename / model / effort / start-chat — the same wire verbs a phone
     /// uses, and mesh Macs grant each other control scope. The owner's `sessionUpdated` /
     /// `sessionList` / `dashboard` broadcasts carry the result back into this Mac's mirrored
-    /// presence. Returns false when the peer isn't connected, so the caller can surface the
-    /// failure instead of pretending the verb landed.
+    /// presence. The result tells the caller whether the verb went out, so it can surface the
+    /// failure instead of pretending the verb landed: `.noSession` when there is no connection
+    /// to `deviceID` right now (or the connection has no session yet), `.refused` when the
+    /// message could not be encoded (say, an approval answer whose updated input nests deeper
+    /// than the wire allows; it is never altered to fit, and `SyncClient` logs the reason).
+    /// Only `.sent` means the verb was handed to the connection.
     @discardableResult
-    public func sendCommand(_ msg: ClientMsg, to deviceID: String) async -> Bool {
-        guard let client = liveClients[deviceID] else { return false }
-        await client.send(msg)
-        return true
+    public func sendCommand(
+        _ msg: ClientMsg, to deviceID: String
+    ) async -> SyncClient.SendResult {
+        guard let client = liveClients[deviceID] else { return .noSession }
+        return await client.send(msg)
     }
 
     // MARK: - Live lanes (HYDRANGEA_CONVERGENCE_B5_PLAN.md §4.1, M1)
@@ -1728,8 +1936,16 @@ public actor PeerClient {
         guard running else { return }
         let records = await store.all()
         var dialable: Set<String> = []
-        for record in records where record.kind.canOwnSessions && record.capabilities.canHost {
-            guard record.deviceID != config.deviceID else { continue }  // never dial ourselves
+        var guests: Set<String> = []
+        for record in records {
+            guard isDialable(record) else {
+                if record.isGuest { guests.insert(record.deviceID) }
+                // G4: a guest the kind-and-capability rule alone would have dialed.
+                if record.isGuest, record.kind.canOwnSessions, record.capabilities.canHost {
+                    GuestServingPolicy.logNotDialing(deviceID: record.deviceID, kind: record.kind)
+                }
+                continue
+            }
             dialable.insert(record.deviceID)
             if presence[record.deviceID] == nil {
                 presence[record.deviceID] = PeerPresence(
@@ -1745,8 +1961,22 @@ public actor PeerClient {
             task.cancel()
             loops[id] = nil
             presence[id] = nil
+            // A pin that became a guest (T3-9) loses its live session now, not at its next event.
+            if guests.contains(id), let client = liveClients[id] {
+                Task { await client.disconnect() }
+            }
         }
         publish()
+    }
+
+    /// The one dial rule (tenancy plan §7.1, F8): a pin is dialed only when it is a member whose kind can own sessions
+    /// and that can host. Trust decides, not kind: a guest is never dialed, whatever kind it declares and whatever
+    /// capabilities it was pinned with. Never this device itself. `reconcile` starts loops by it and `manage` stops a
+    /// running loop by it, so a pin that becomes a guest (T3-9) stops being dialed.
+    private func isDialable(_ record: PairedDevice) -> Bool {
+        guard record.deviceID != config.deviceID else { return false }
+        guard !record.isGuest else { return false }
+        return record.kind.canOwnSessions && record.capabilities.canHost
     }
 
     // MARK: - Pairing (the joining Mac's side of "Pair another Mac…")
@@ -1893,9 +2123,28 @@ public actor PeerClient {
                     case .ready(let welcome):
                         // A guest pairing must not land on a host that would hold it as a
                         // member: refuse before `pin` stores anything (tenancy plan §3.5.7).
-                        if requireGuestHolder, !welcome.capabilities.canHoldGuests {
+                        // Since T3 the host must enforce the guest rules, not only hold guests
+                        // (N9): a 1042 Mac advertises `canHoldGuests` and pins the joiner as a
+                        // member through its old alert.
+                        if requireGuestHolder, !welcome.capabilities.canEnforceGuests {
                             await client.disconnect()
                             throw PeerPairError.hostCannotHoldGuests
+                        }
+                        // T3-8 (owner decision v): pasting a code chooses to join a Mac or a
+                        // runner. A Mac pins nothing for a host that declares any other kind; that
+                        // device must meet the pairing sheet, so it pairs from its own side. A
+                        // joiner of another kind (a `hydrangead` pairing as `headless`) is
+                        // unchanged.
+                        if config.selfKind == .mac, welcome.kind != .mac, welcome.kind != .cloud {
+                            let hostID = await client.hostKey()
+                                .map(DeviceIdentity.hostID(ofStaticKey:))
+                                ?? DeviceIdentity.hostID(ofStaticKey: payload.hostStaticKey)
+                            GuestServingPolicy.logRefusedToJoin(
+                                deviceID: hostID, kind: welcome.kind)  // G15
+                            await client.disconnect()
+                            throw PeerPairError.declined(
+                                "This device declares itself \(welcome.kind.rawValue), not a Mac or a "
+                                    + "runner. Pair it from its own side (hydrangead pair --code).")
                         }
                         let record = try await pin(
                             welcome: welcome, client: client, payload: payload)
@@ -2125,9 +2374,9 @@ public actor PeerClient {
                 consecutiveFailures = 0
                 damping = false
             }
-            guard let record = await store.device(deviceID),
-                  record.kind.canOwnSessions
-            else { return }
+            // The same rule as `reconcile` (`isDialable`): a pin that became a guest, or lost what
+            // made it dialable, stops its loop here.
+            guard let record = await store.device(deviceID), isDialable(record) else { return }
 
             let persistedEndpoints = Self.endpoints(for: record.addresses)
             var liveEndpoints: [PeerEndpoint] = []
@@ -2270,6 +2519,7 @@ public actor PeerClient {
                 $0.transport = nil
                 $0.dialFailure = failure
                 $0.sessionListReceived = false
+                $0.dashboardReceived = false
                 if !holding {
                     $0.sessions = []
                     $0.dashboard = nil
@@ -2314,6 +2564,7 @@ public actor PeerClient {
                         $0.sessions = []
                         $0.dashboard = nil
                         $0.sessionListReceived = false
+                        $0.dashboardReceived = false
                     }
                     heldSince = nil
                     await redialBackoff(deviceID, delay - remaining, epoch: seenResetEpoch)
@@ -2400,6 +2651,15 @@ public actor PeerClient {
             switch event {
             case .ready(let welcome):
                 deadline.cancel()
+                // Backstop (tenancy plan §7.1, table F, critic): a host pinned here as a guest is
+                // never dialed (`isDialable`); should a session reach its welcome anyway, it is
+                // closed before any other arm can act on what that host sends (credential
+                // revocations, pool credentials, intelligence requests, casts, reverts, lock pushes).
+                if let pin = await store.device(deviceID), pin.isGuest {
+                    GuestServingPolicy.logNotDialing(deviceID: deviceID, kind: pin.kind)  // G4
+                    await client.disconnect()
+                    break eventLoop
+                }
                 guard await refreshRecord(deviceID: deviceID, welcome: welcome) else {
                     await client.disconnect()
                     break eventLoop
@@ -2426,6 +2686,8 @@ public actor PeerClient {
                     $0.label = welcome.host.hostName
                     $0.connected = true
                     $0.sessionListReceived = false
+                    $0.dashboardReceived = false
+                    $0.canSyncTranscripts = welcome.capabilities.canSyncTranscripts
                     $0.transport = transport
                     $0.grantedScope = welcome.grantedScope
                     $0.appFacets = welcome.host.appFacets
@@ -2489,7 +2751,10 @@ public actor PeerClient {
                 // answers with `credentialNeeded`, which we seal + provision below.
                 if welcome.capabilities.canReceiveSealedCredentials,
                    let manifest = await credentialManifest?() {
-                    await client.send(.credentialManifest(manifest))
+                    // Vault plan §6.1: no vault descriptor, lease or tombstone to a host without the bit.
+                    await client.send(.credentialManifest(
+                        welcome.capabilities.canHoldVaultEntries
+                            ? manifest : manifest.removingVaultEntryKinds()))
                 }
                 // Mesh casting: subscribe to the peer's cast feed with cursors covering every
                 // origin we hold — the peer serves the gaps (its own casts AND any it mirrors),
@@ -2565,13 +2830,30 @@ public actor PeerClient {
                 // fresh here so an unpair that just landed is honoured. Without the handler — or
                 // before the welcome, or if the pin vanished mid-flight — we fall back to the
                 // identity-free responder, which seals no restricted kind.
+                //
+                // Never to a guest (tenancy plan §7.1, G8), whatever kind it declares: T6 widens
+                // recipients by grant. The `.ready` backstop already closed a guest's session; this
+                // re-reads the pin in case it became a guest since.
+                if let pin = await store.device(deviceID), pin.isGuest {
+                    GuestServingPolicy.logNoSeal(deviceID: deviceID)
+                    break
+                }
+                // Vault plan §6.1: the reply carries no vault record to a host without the bit, whichever responder
+                // sealed it; read after the responder runs, so a host that reconnected meanwhile is judged as it is now.
                 if becameReady, let authenticatedSeal = authenticatedSealCredentials,
                    let pinnedKind = await store.device(deviceID)?.kind
                 {
-                    if let envelope = await authenticatedSeal(need, deviceID, pinnedKind) {
+                    if let envelope = await authenticatedSeal(need, deviceID, pinnedKind),
+                       let envelope = Self.vaultFiltered(
+                           envelope, peerHoldsVaultEntries: peerCapabilities[deviceID]?.canHoldVaultEntries == true)
+                    {
                         await client.send(.credentialProvision(envelope))
                     }
-                } else if let envelope = await sealCredentials?(need) {
+                } else if let envelope = await sealCredentials?(need),
+                          let envelope = Self.vaultFiltered(
+                              envelope,
+                              peerHoldsVaultEntries: peerCapabilities[deviceID]?.canHoldVaultEntries == true)
+                {
                     await client.send(.credentialProvision(envelope))
                 }
             case .credentialUpdate(let envelope):
@@ -2587,6 +2869,12 @@ public actor PeerClient {
                 // `deviceID` and the kind *we* pinned for it, read fresh so an unpair that just
                 // landed is honoured. Without the handler, or before the welcome cleared the pin,
                 // the identity-free lander runs and lands no producer-restricted kind.
+                //
+                // Track S: a credential from a guest sender is dropped (tenancy plan §3.9, §7.1, G9).
+                if let pin = await store.device(deviceID), pin.isGuest {
+                    GuestServingPolicy.logDroppedRecords(envelope.records.count, deviceID: deviceID)
+                    break
+                }
                 if becameReady, let authenticatedLand = authenticatedLandCredentialUpdate,
                    let pinnedKind = await store.device(deviceID)?.kind
                 {
@@ -2602,7 +2890,10 @@ public actor PeerClient {
                 if envelope.records.contains(where: {
                     $0.kind == .hydrangeaProjectKeyBundle
                 }), let manifest = await credentialManifest?() {
-                    await client.send(.credentialManifest(manifest))
+                    // Vault plan §6.1: as in `.ready`, no vault kind to a host without the bit.
+                    await client.send(.credentialManifest(
+                        peerCapabilities[deviceID]?.canHoldVaultEntries == true
+                            ? manifest : manifest.removingVaultEntryKinds()))
                 }
             case .credentialRevoked(let tombstones):
                 // The peer landed a mesh-wide credential deletion — clear our copy, record the
@@ -2678,7 +2969,10 @@ public actor PeerClient {
                     }
                 }
             case .dashboard(let snapshot):
-                setPresence(deviceID) { $0.dashboard = snapshot }
+                setPresence(deviceID) {
+                    $0.dashboard = snapshot
+                    $0.dashboardReceived = true
+                }
             // Open remote session (mesh session sync): stream the viewed peer session's transcript +
             // approvals to the app. Only when this peer is the one being viewed and the id matches.
             case .snapshot(let snap):
@@ -2777,7 +3071,22 @@ public actor PeerClient {
                 directBox?.deliver(.go)
             case .directDecline(let reason):
                 directBox?.deliver(.decline(reason))
+            case .sessionDiff(let diff):
+                // T4: the host's answer to `fetchDiff`, matched by (device, session); nobody
+                // waiting drops it, as before.
+                settleDiff(
+                    SessionSubscriptionKey(deviceID: deviceID, sessionID: diff.sessionID), .diff(diff))
             case .wireError(let wire):
+                // T4: a diff refusal carries no request id, so it settles a waiting diff only when
+                // it has the diff's code, a session this device waits on, and the diff's message
+                // (`ConnectionHandler.noDiffMessage`): a refused `.subscribe` is the same code and
+                // session with another message and must not settle one.
+                if wire.code == .unknownSession, wire.message == ConnectionHandler.noDiffMessage,
+                   let refusedSession = wire.sessionID {
+                    settleDiff(
+                        SessionSubscriptionKey(deviceID: deviceID, sessionID: refusedSession),
+                        .refused(wire))
+                }
                 // Pre-session failures ("handshake closed" from a one-sided revoke or a host
                 // mid-restart) arrive here too, not just as `.failed` — gate them the same way
                 // so a redialing-but-offline peer reads as a quiet gray dot, not a cryptic
@@ -2839,6 +3148,8 @@ public actor PeerClient {
             continuation.finish()
             openSessionSubs[key] = nil
         }
+        // T4: a diff waiting on this connection dies with it.
+        settleDiffs(on: deviceID, .notConnected)
         return becameReady
     }
 
@@ -2891,7 +3202,9 @@ public actor PeerClient {
             hydrangeaStorage: welcome.capabilities.hydrangeaStorage,
             observedAt: now,
             // Live, not sticky: `MeshRosterMerge` reads it as the sender's bit (rule 7).
-            lastAdvertisedCanHoldGuests: welcome.capabilities.canHoldGuests)
+            lastAdvertisedCanHoldGuests: welcome.capabilities.canHoldGuests,
+            lastAdvertisedCanHoldVaultEntries: welcome.capabilities.canHoldVaultEntries,
+            lastAdvertisedCanHostVaultExecutors: welcome.capabilities.canHostVaultExecutors)
     }
 
     private func recordStorageObservation(
@@ -3052,6 +3365,21 @@ public actor PeerClient {
         guard !host.isEmpty else { return nil }
         return (host, port)
     }
+}
+
+// MARK: - Session diff result (tenancy T4)
+
+/// The outcome of `PeerClient.fetchDiff`. Also reachable as `PeerClient.PeerDiffResult`.
+package enum PeerDiffResult: Sendable, Equatable {
+    case diff(WireSessionDiff)
+    /// The host's `WireError` (a guest refused gets `.unknownSession`, existence not disclosed).
+    case refused(WireError)
+    case notConnected
+    case timedOut
+}
+
+extension PeerClient {
+    package typealias PeerDiffResult = HydrangeaMesh.PeerDiffResult
 }
 
 // MARK: - Dial failures

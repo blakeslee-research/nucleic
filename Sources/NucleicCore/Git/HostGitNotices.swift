@@ -1,0 +1,733 @@
+import Foundation
+import HydrangeaCore
+#if canImport(CryptoKit)
+import CryptoKit
+#else
+import Crypto
+#endif
+// os.Logger on Darwin; the stderr shim (HydrangeaCore's PortableLogging) elsewhere.
+#if canImport(os)
+import os
+#endif
+
+/// What the user sees (section 3.10) and the repository hash of the log lines (section 3.13).
+enum HostGitNotices {
+    static let dedupeInterval: TimeInterval = 600
+
+    /// Installs the one sink notices are delivered to.
+    static func install(_ sink: @escaping @Sendable (HostGitNotice) -> Void) {
+        hostGitNoticeState.lock.withLock { hostGitNoticeState.sink = sink }
+    }
+
+    /// Dedupes by `noticeKey` (per repository, kind, detail, the verb where it selects the text, and key set; once per
+    /// repository or per run for the kinds `repetition` says), then calls the sink.
+    static func post(_ notice: HostGitNotice) {
+        let key = noticeKey(notice)
+        let once = notice.kind.repetition != .everyInterval
+        #if DEBUG
+        if let capture = testCapture {
+            capture.record(notice: notice, key: key, once: once)
+            return
+        }
+        #endif
+        let now = Date()
+        // The sink is called outside the lock: it may post again, or take its own time.
+        let sink: (@Sendable (HostGitNotice) -> Void)? = hostGitNoticeState.lock.withLock {
+            let admitted = once
+                ? HostGitDedupe.admit(key: key, now: now, in: &hostGitNoticeState.onceTimes, interval: .infinity)
+                : HostGitDedupe.admit(key: key, now: now, in: &hostGitNoticeState.noticeTimes)
+            guard admitted else { return nil }
+            return hostGitNoticeState.sink
+        }
+        sink?(notice)
+    }
+
+    /// Writes one host-git log line (section 3.13). A line with the same `dedupeKey` is written at most once
+    /// per `dedupeInterval`; `nil` writes every time. Never throws, never blocks on a sink.
+    static func log(_ line: String, dedupeKey: String?) {
+        let level = HostGitLogLevel.of(line)
+        #if DEBUG
+        if let capture = testCapture {
+            capture.record(line: line, level: level, dedupeKey: dedupeKey)
+            return
+        }
+        #endif
+        if let dedupeKey {
+            let now = Date()
+            let admitted = hostGitNoticeState.lock.withLock {
+                HostGitDedupe.admit(key: dedupeKey, now: now, in: &hostGitNoticeState.logTimes)
+            }
+            guard admitted else { return }
+        }
+        switch level {
+        case .info: hostGitLogger.info("\(line, privacy: .public)")
+        case .notice: hostGitLogger.notice("\(line, privacy: .public)")
+        case .error: hostGitLogger.error("\(line, privacy: .public)")
+        case .fault: hostGitLogger.fault("\(line, privacy: .public)")
+        }
+    }
+
+    /// A config key as notices and log lines may show it (section 3.10).
+    static func redact(key: String) -> String {
+        // `section.subsection.name`: the subsection is everything between the first and the last dot.
+        guard let first = key.firstIndex(of: "."), let last = key.lastIndex(of: "."), first < last else { return key }
+        let section = key[key.startIndex..<first]
+        let subsection = key[key.index(after: first)..<last]
+        let name = key[key.index(after: last)...]
+        let redactedSections: Set<String> = ["credential", "url", "http", "lfs", "remote", "includeif"]
+        let hides = redactedSections.contains(section.lowercased())
+            || subsection.contains("://") || subsection.contains("@") || subsection.contains("/")
+            // Not in 3.10's list: a subsection with a space or a control character could forge a log field.
+            || subsection.unicodeScalars.contains { $0.value < 0x21 || $0.value == 0x7F }
+        guard hides else { return key }
+        return "\(section).….\(name)"
+    }
+
+    /// First 8 hex digits of SHA-256 of the canonical common directory (log lines, section 3.13).
+    static func repositoryHash(commonDirectory: String) -> String {
+        let digest = SHA256.hash(data: Data(commonDirectory.utf8))
+        return digest.prefix(4).map { byte in
+            let hex = String(byte, radix: 16)
+            return byte < 0x10 ? "0" + hex : hex
+        }.joined()
+    }
+
+    /// The de-duplication key of a notice (section 3.10; round 6d, delta review 9 S5-2).
+    ///
+    /// - `everyInterval` kinds: repository, kind, detail, the verb's text group (`Kind.textVerb`) and key set, so a cause
+    ///   never hides another for ten minutes (an `init` refusal and a later link refusal of the same folder, two different
+    ///   location causes, two profile failures), while verbs that read the same text (`status`, `diff`, `log` of one
+    ///   refused repository) still collapse into one banner. A detail that is not 1 to 40 plain characters counts as `?`,
+    ///   so no value can multiply the keys.
+    /// - `oncePerRepository` kinds: repository, kind and detail (hooks, signing): one banner per repository, cause and
+    ///   app run. Round 6e (review A1, S3-5): the detail is part of the key, so a `signingSkipped` `global-key` no longer
+    ///   hides a later `unsigned` (nor `hooksSkipped` `global` a later `repository`). Still no flood: the posters pass only
+    ///   fixed codes (signing: `unsigned`, `no-key`, `no-program`, `global-key`; hooks: `repository`, `global`), and any
+    ///   other detail counts as `-` or `?` (`keyPart`), so a repository has at most ten such keys (the six codes, plus
+    ///   `-` and `?` for each kind); the once table keeps at most 256 keys, oldest dropped first (`HostGitDedupe`).
+    /// - `oncePerRun` kinds: the kind only (the ignored global config).
+    static func noticeKey(_ notice: HostGitNotice) -> String {
+        let repository = notice.commonDirectory ?? notice.workTree ?? "-"
+        let kind = notice.kind.rawValue
+        switch notice.kind.repetition {
+        case .oncePerRun:
+            return "once\u{1F}\(kind)"
+        case .oncePerRepository:
+            return "once\u{1F}\(repository)\u{1F}\(kind)\u{1F}\(keyPart(notice.detail))"
+        case .everyInterval:
+            let detail = keyPart(notice.detail)
+            let verb = notice.kind.textVerb(notice.verb)
+            let keys = notice.redactedKeys.sorted().joined(separator: "\u{1E}")
+            let key = "\(repository)\u{1F}\(kind)\u{1F}\(detail)\u{1F}\(verb)\u{1F}\(keys)"
+            // Round 6e (review B6): a refused commit is about ONE chat's worktree, and its banner names that folder; a
+            // second chat's refusal in the same project must show too, so the key carries the work tree (the table
+            // stays bounded at 256 keys).
+            guard notice.kind == .operationInProgress else { return key }
+            return key + "\u{1F}" + (notice.workTree ?? "-")
+        }
+    }
+
+    /// `-` for nil or empty; the text when it is 1 to 40 ASCII letters, digits, `.`, `_` and `-`; `?` otherwise.
+    private static func keyPart(_ text: String?) -> String {
+        guard let text, !text.isEmpty else { return "-" }
+        guard text.utf8.count <= 40 else { return "?" }
+        let plain = text.utf8.allSatisfy { byte in
+            switch byte {
+            case 0x30...0x39, 0x41...0x5A, 0x61...0x7A, 0x2E, 0x5F, 0x2D: return true
+            default: return false
+            }
+        }
+        return plain ? text : "?"
+    }
+}
+
+/// How often a notice kind may show (round 6d).
+enum HostGitNoticeRepetition: Sendable, Equatable {
+    /// At most once per `HostGitNotices.dedupeInterval` per key (the rule of section 3.10).
+    case everyInterval
+    /// Once per repository while the app runs (T8, T9: told once, not on every commit).
+    case oncePerRepository
+    /// Once while the app runs (H2-3: the global config is the user's, not a repository's).
+    case oncePerRun
+}
+
+extension HostGitNotice.Kind {
+    /// How often a notice of this kind may show.
+    var repetition: HostGitNoticeRepetition {
+        switch self {
+        case .hooksSkipped, .signingSkipped: return .oncePerRepository
+        case .globalConfigIgnored: return .oncePerRun
+        case .configRefused, .locationRefused, .localRemote, .identityChanged, .lfsMissing, .unsupportedLayout,
+             .indexRefused, .profileUnavailable, .repositoryFilter, .excludesOutside, .partialClone, .stashGitlink,
+             .mergeGitlink, .autostashPresent, .operationInProgress, .gitProtocolRemote, .linkedFolder, .setupReplaced,
+             .indexRecovered:
+            return .everyInterval
+        }
+    }
+
+    /// True for a notice that reports a repair, not a refusal: the presenter should not replace a banner already showing
+    /// with it (`indexRecovered`, M32).
+    var isLowPriority: Bool {
+        self == .indexRecovered
+    }
+
+    /// The part of `verb` that selects this kind's text, for the de-duplication key: the fixed phrase or verb the text
+    /// uses, or `-` when the text does not depend on the verb.
+    func textVerb(_ verb: String) -> String {
+        switch self {
+        case .locationRefused, .setupReplaced:
+            return verb == "init" || verb == "clone" ? verb : "-"
+        case .stashGitlink:
+            return verb == "merge" || verb == "pull" ? "merge" : "stash"
+        case .autostashPresent:
+            return HostGitRefusal.autostashAction(verb)
+        case .operationInProgress:
+            // Round 6e (review B1): `branch` is the unexpected-HEAD refusal (M17b), a text of its own.
+            if verb == HostGitUnexpectedHead.noticeVerb { return verb }
+            // Round 6g (review RD, RD6f-4): `branch-after` is the refusal after a porcelain call (M17c), its own text.
+            if verb == HostGitUnexpectedHead.afterCallNoticeVerb { return verb }
+            // Round 6h (review Z, Z6g-19): `branch-moved` is M17c's other cause, its own text.
+            if verb == HostGitUnexpectedHead.branchMovedNoticeVerb { return verb }
+            return HostGitPendingOperation(rawValue: verb)?.rawValue ?? "-"
+        case .partialClone:
+            switch verb {
+            case "checkout", "switch", "restore", "read-tree": return "checkout"
+            case "merge", "pull": return "merge"
+            case "rebase", "cherry-pick", "revert", "reset", "stash", "worktree": return verb
+            default: return "-"
+            }
+        case .configRefused, .localRemote, .identityChanged, .lfsMissing, .unsupportedLayout, .indexRefused,
+             .profileUnavailable, .repositoryFilter, .excludesOutside, .mergeGitlink, .hooksSkipped, .signingSkipped,
+             .globalConfigIgnored, .gitProtocolRemote, .linkedFolder, .indexRecovered:
+            return "-"
+        }
+    }
+}
+
+/// Round 6d: the banner texts (section 3.10) of the new notice kinds and the corrected texts of existing ones, for
+/// `AppStore.hostGitNoticeText` (`HostGitNoticeWording` in `AppStore+HostGit.swift`) to ask first: where this returns a
+/// text it replaces the wording's own; where it returns nil the wording's own text stands. Pure. Each text takes from the
+/// notice only fixed codes, a checked remote or extension name, and the verb to select a fixed phrase; never a path, hash,
+/// URL or value. The plan's number is in each comment.
+enum HostGitNoticeTexts {
+    /// The text of `notice`, or nil where this round changed nothing. `subject` is “<display name>” or "this repository";
+    /// `ownTools` is F3's sentence with its leading space for a project that is not Nucleic Control, else "".
+    static func text(_ notice: HostGitNotice, subject: String, ownTools: String) -> String? {
+        let detail = notice.detail ?? ""
+        switch notice.kind {
+        case .locationRefused:
+            // Part J's `init` and `clone` texts stand; so do M3 (`pointer-mismatch`) and the text for no or an unknown code.
+            guard notice.verb != "init", notice.verb != "clone",
+                  let refusal = HostGitLocationRefusal(detailCode: detail), refusal != .pointerMismatch
+            else { return nil }
+            return location(refusal, subject: subject, ownTools: ownTools)
+        case .unsupportedLayout:
+            // M8, corrected (T3).
+            return HostGitLocationRefusal.unsupportedLayout.text(subject: subject)
+        case .profileUnavailable:
+            return profileUnavailable(detail: detail, keys: notice.redactedKeys, subject: subject)
+        case .excludesOutside:
+            // M27 for the user's own file (T4); M35 for its unplaceable spelling (round 6e, A2-7); M11b's text stands
+            // otherwise.
+            switch HostGitProfileFailure(rawValue: detail) {
+            case .usersExcludesInsideRoot?:
+                return HostGitRefusal.usersExcludesInsideRootText(subject: subject)
+            case let form? where form == .usersExcludesFileForm || form == .usersAttributesFileForm:
+                return HostGitRefusal.usersFileFormText(form, subject: subject)
+            default:
+                return nil
+            }
+        case .stashGitlink:
+            // M14 and M14b, corrected (R6-5).
+            if notice.verb == "merge" || notice.verb == "pull" { return HostGitRefusal.mergeWithGitlinkText(subject: subject) }
+            return HostGitRefusal.stashWithGitlinkText(subject: subject)
+        case .mergeGitlink:
+            return HostGitRefusal.mergeWithGitlinkText(subject: subject)
+        case .autostashPresent:
+            // Round 6e (review B5): the folder to act in, the notice's work tree (the runner posts the call's work tree, or
+            // its git directory without one); shown by `HostGitRefusal.autostashPlace` (last component, escaped, bounded).
+            return HostGitRefusal.autostashText(verb: notice.verb, subject: subject, folder: notice.workTree)
+        case .operationInProgress:
+            // Round 6e (review B5, B6): the worktree's folder (its last component, escaped and bounded) when the
+            // notice carries it; M17b for the unexpected-HEAD refusal (verb `branch`, review B1).
+            let folder = notice.workTree.map { HostGitRefusal.folderName(of: $0) }
+            let occasion = HostGitCommitOccasion(rawValue: detail) ?? .snapshot
+            if notice.verb == HostGitUnexpectedHead.noticeVerb {
+                return HostGitRefusal.unexpectedHeadText(occasion: occasion, subject: subject, folder: folder)
+            }
+            // Round 6g (review RD, RD6f-4): M17c for the refusal after a porcelain call (verb `branch-after`).
+            if notice.verb == HostGitUnexpectedHead.afterCallNoticeVerb {
+                return HostGitRefusal.unexpectedHeadAfterCallText(occasion: occasion, subject: subject, folder: folder)
+            }
+            // Round 6h (review Z, Z6g-19): M17c for a branch moved while git ran (verb `branch-moved`).
+            if notice.verb == HostGitUnexpectedHead.branchMovedNoticeVerb {
+                return HostGitRefusal.unexpectedHeadAfterCallText(
+                    occasion: occasion, subject: subject, folder: folder, branchMoved: true)
+            }
+            return HostGitRefusal.operationInProgressText(
+                HostGitPendingOperation(rawValue: notice.verb) ?? .merge, occasion: occasion, subject: subject,
+                folder: folder)
+        case .hooksSkipped:
+            return hooksSkipped(detail: detail, verb: notice.verb, subject: subject)
+        case .signingSkipped:
+            return signingSkipped(detail: detail, subject: subject)
+        case .globalConfigIgnored:
+            return globalConfigIgnored(subject: subject)
+        case .gitProtocolRemote:
+            return HostGitRefusal.gitProtocolRemoteText(remoteName: detail)
+        case .linkedFolder:
+            return HostGitRefusal.linkedFolderText(HostGitLinkedFolderStep(rawValue: detail) ?? .chatStart, subject: subject)
+        case .setupReplaced:
+            // Round 6e (review A1, S3-3): detail `before-spawn` is M31b (git never ran).
+            return HostGitRefusal.setupDestinationReplacedText(
+                HostGitSetupVerb(rawValue: notice.verb) ?? .initialise,
+                beforeSpawn: detail == HostGitRefusal.setupBeforeSpawnDetail)
+        case .indexRecovered:
+            return indexRecovered(detail: detail, subject: subject)
+        case .configRefused, .localRemote, .identityChanged, .lfsMissing, .indexRefused, .repositoryFilter, .partialClone:
+            return nil
+        }
+    }
+
+    /// M3's variants and the new location texts by cause (T1, T2, rules 1 and 5), with F3's sentence where the cause is
+    /// something in the git folder that the user's own git would also read (as M3's variant had it).
+    static func location(_ refusal: HostGitLocationRefusal, subject: String, ownTools: String) -> String {
+        let text = refusal.text(subject: subject)
+        switch refusal {
+        case .gitEntryNotRegular, .linkBelowRoot, .pointerMismatch:
+            return text + ownTools
+        case .sharedObjectStore, .tooManyRefs, .tooManyPacks, .reftable, .symbolicBranch, .separateGitDirectory,
+             .unsupportedLayout, .noRepository, .lfsStoreTooLarge, .unreadableState, .readTimedOut:
+            return text
+        }
+    }
+
+    /// M11 with its corrected reasons and closing sentences (T5, T6, M26), and M27; nil for the reasons whose banner is
+    /// unchanged (the wording's own text stands).
+    static func profileUnavailable(detail: String, keys: [String], subject: String) -> String? {
+        guard let failure = HostGitProfileFailure(rawValue: detail) else { return nil }
+        let opening = "Nucleic paused git in \(subject): it couldn't prepare the private copy of git settings it runs git "
+            + "with, so it didn't run git there"
+        switch failure {
+        case .unknownExtension:
+            // T6: named when the poster passes `extensions.<name>` among the keys.
+            return HostGitRefusal.unknownExtensionText(name: extensionName(in: keys), subject: subject)
+        case .buildFailed:
+            return opening + " (\(HostGitRefusal.reason(failure))). Nucleic tries again on the next git call; if this "
+                + "keeps happening, check that the disk has free space."
+        case .repositoryBusy:
+            // M26 (T5).
+            return opening + " (\(HostGitRefusal.reason(failure))). Change counts, commits and new chats for this "
+                + "project wait until it has finished; try again then."
+        case .usersExcludesInsideRoot:
+            return HostGitRefusal.usersExcludesInsideRootText(subject: subject)
+        case .usersExcludesFileForm, .usersAttributesFileForm:
+            // M35 (round 6e, A2-7).
+            return HostGitRefusal.usersFileFormText(failure, subject: subject)
+        case .dataRootExposed, .unreadableConfig, .unwritableEntry, .tooManyFilters, .excludesOutsideRepository:
+            return nil
+        }
+    }
+
+    /// The extension's name from a key `extensions.<name>` (git lists keys in lower case), when it is 1 to 40 ASCII
+    /// letters, digits and `-`; nil otherwise.
+    static func extensionName(in keys: [String]) -> String? {
+        let prefix = "extensions."
+        for key in keys where key.utf8.starts(with: prefix.utf8) {
+            let name = String(decoding: Array(key.utf8.dropFirst(prefix.utf8.count)), as: UTF8.self)
+            let plain = !name.isEmpty && name.utf8.count <= 40 && name.utf8.allSatisfy { byte in
+                switch byte {
+                case 0x30...0x39, 0x41...0x5A, 0x61...0x7A, 0x2D: return true
+                default: return false
+                }
+            }
+            if plain { return name }
+        }
+        return nil
+    }
+
+    /// M18 (T8): detail `repository` (or none) or `global`; verb `push` or anything else (a commit).
+    ///
+    /// Round 6e (review A2, A2-8): neutral about what was done. The builder posts it when it BUILDS a profile (verb
+    /// `commit`, whatever call caused the build, a status refresh included), and once per repository, so a text saying
+    /// "Nucleic committed in …" could be the first and only one a user who never committed through Nucleic sees. The text
+    /// now states what holds at build time, for commits and pushes alike; `verb` no longer changes it.
+    static func hooksSkipped(detail: String, verb: String, subject: String) -> String {
+        if detail == "global" {
+            return "Nucleic's own git does not run the git hooks your global `core.hooksPath` names (for example "
+                + "pre-commit or pre-push checks) when it commits or pushes in \(subject). Hooks run programs on files "
+                + "agents can change, so Nucleic never runs them. Your own git still runs them; CI should too."
+        }
+        return "Nucleic's own git does not run the git hooks of \(subject) (for example pre-commit or pre-push checks) "
+            + "when it commits or pushes there. Agents can change hooks and the files they read, so Nucleic never runs "
+            + "them. Your own git still runs them; CI should too."
+    }
+
+    /// M19 (T9): detail `unsigned` (or none), `no-key`, `no-program` or `global-key`. Round 6e (review A1, S1-1): a commit
+    /// is left unsigned only when it would fail under the user's global settings (`HostGitHardening.signingPlan`), so
+    /// every unsigned text says so; `unsigned` is the wording for a repository that names its own key or program (the
+    /// one use of the repository's names), `no-key` and `no-program` for one that names none.
+    static func signingSkipped(detail: String, subject: String) -> String {
+        let howTo = "set it in your global git config, for example in an `[includeIf \"gitdir:…\"]` section for this "
+            + "folder."
+        switch detail {
+        case "global-key":
+            return "Nucleic signed its commit in \(subject) with the key from your global git config, not the one this "
+                + "repository's own git config names: Nucleic doesn't use a repository's own signing settings in a "
+                + "project agents can change. To sign with that key, " + howTo
+        case "no-key":
+            return "Nucleic made its commit in \(subject) unsigned: your global git config turns signing on with the "
+                + "ssh format but names no key (`user.signingKey`) and no `gpg.ssh.defaultKeyCommand`, so git couldn't "
+                + "have signed it. To have Nucleic sign there, set one of them in your global git config."
+        case "no-program":
+            return "Nucleic made its commit in \(subject) unsigned: your global git config turns signing on, but Nucleic "
+                + "found no signing program for its format (`gpg`, `gpgsm` or `ssh-keygen`) outside the folders agents "
+                + "can change, so git couldn't have signed it. To have Nucleic sign there, install the program or name "
+                + "it in your global git config (`gpg.program`, `gpg.x509.program` or `gpg.ssh.program`)."
+        case "conditional-include":
+            // M36 (round 6f, S2-4; round 6g, H3-D133 revised: Nucleic reads the user's settings without the repository's).
+            return "Your global git config includes a file only for some repositories (an `[includeIf "
+                + "\"hasconfig:…\"]` or `[includeIf \"onbranch:…\"]` section). In \(subject), a repository agents can "
+                + "change, Nucleic reads your settings without the repository's own: a `hasconfig:` section never matches "
+                + "this repository's remotes there, and an `onbranch:` section follows the branch checked out there, which "
+                + "agents can change. So that file's settings, such as a signing key, may not apply to Nucleic's commits "
+                + "there as you intend. To make that choice yours, use an `[includeIf \"gitdir:…\"]` section for this "
+                + "folder instead."
+        case "pinned-identity":
+            // M45 (round 6g, review RB, RB6f-1; H3-D127 revised; round 6h, Y6g-6: the identity stays the project's own).
+            return "Nucleic signs its commits in \(subject) with the key of the email address your own git config gives "
+                + "for this folder, but each commit carries the name and email address this project's own git config "
+                + "names, which agents can change in a project like this. So a commit can carry your signature next to an "
+                + "identity you didn't choose, and if you have no key for that address of yours, the commit fails. To "
+                + "choose which of your keys signs here, set `user.email` (and `user.signingKey`) for this folder in your "
+                + "own git config with an `[includeIf \"gitdir:…\"]` section; the identity the commits carry stays the "
+                + "project's own while its git config names one."
+        default:
+            return "Nucleic made its commit in \(subject) unsigned: your global git config turns signing on but gives "
+                + "git no key or program it can sign with here, and this repository's own git config names a signing key "
+                + "or signing program, which Nucleic doesn't use in a project agents can change. To have Nucleic sign "
+                + "there, " + howTo
+        }
+    }
+
+    /// M20 (H2-3). `subject` names the project the link leads into.
+    /// Round 6h (RA-2): no longer advises moving the file out and linking to it (that imports a file agents could change).
+    static func globalConfigIgnored(subject: String) -> String {
+        "Nucleic doesn't read your global git config: it is reached through a link into \(subject), a folder agents can "
+            + "change. Until your global git config is a file outside every folder agents work in, Nucleic's git runs "
+            + "without your name, email and other global settings, so its commits may carry no name or the wrong one. "
+            + "Agents could have changed that file while it was there: check its content before you use it again."
+    }
+
+    /// M32 (delta review 7 F3): detail `completed` or `rolled-back` (anything else: the general line). Round 6g (H3-D142):
+    /// no `git status` (it runs the filters the repository names); the changes Nucleic lists instead.
+    static func indexRecovered(detail: String, subject: String) -> String {
+        switch detail {
+        case "completed":
+            return "Nucleic finished an interrupted update of the git index of \(subject)."
+        case "rolled-back":
+            return "Nucleic undid an interrupted update of the git index of \(subject), so the index is as it was before "
+                + "that update; check the changes Nucleic lists there before you commit."
+        default:
+            return "Nucleic repaired an interrupted update of the git index of \(subject); check the changes Nucleic lists "
+                + "there before you commit."
+        }
+    }
+
+    /// M33 (delta review 9 F4): the caption under the project settings' sandbox toggle. The one source: the sheet shows
+    /// it through `HostGitSettingsCaption.sandbox` (below, public: the app target cannot see this internal enum). True
+    /// while a saved sandbox value ends the exemption for good and Save stores one only when a sandbox field changed
+    /// (`AppStore.projectSandboxToStore`); change both together.
+    static let sandboxSettingsCaption = "Once sandbox settings have been saved for a project, Nucleic's own git no longer "
+        + "uses that repository's own ssh command, credential helper or signing settings, for good (your global ones "
+        + "still apply). Saving other settings doesn't do this."
+
+    /// M48 (round 6g, decision l, H3-D149): the Remotes card's note for a project whose folder lies inside an
+    /// agent-writable root (`AppStore.hostGitIgnoresRepositoryRoutes(root:)`). Shown also when the repository has no push
+    /// URL or rewrite of its own (the card cannot tell without reading the repository's config outside the profile).
+    static let repositoryRoutesCaption = "In this project Nucleic's own git doesn't use the repository's own push URLs "
+        + "or URL rewrites (`pushurl`, `insteadOf`, `pushInsteadOf`, `lfs.pushurl`), because agents can change them: it "
+        + "fetches and pushes with the first URL shown here and the rules in your global git config. Git LFS files can "
+        + "still go elsewhere: to the Git LFS server that the repository's settings or the project's `.lfsconfig` file "
+        + "name, if they name one."
+}
+
+/// The caption text the settings sheet shows, from the one source `HostGitNoticeTexts.sandboxSettingsCaption`.
+public enum HostGitSettingsCaption {
+    public static let sandbox = HostGitNoticeTexts.sandboxSettingsCaption
+    /// Round 6g (M48): the Remotes card's note, from the one source `HostGitNoticeTexts.repositoryRoutesCaption`.
+    public static let repositoryRoutes = HostGitNoticeTexts.repositoryRoutesCaption
+}
+
+extension HostGitNoticeTexts {
+    /// Round 6d, 6e (review C-11, the reviewer's rule): the file of folders remembered as agent-writable was found
+    /// damaged (or its folder is not one Nucleic may trust). The state stands until the user removes what `remove` names
+    /// from `folder` (Nucleic's own data folder, `<data folder>/host-git`) and restarts; with nothing to remove the folder
+    /// itself is the problem. A name is shown only when it is plain ASCII (letters, digits, `.`, `-`, `_`; at most 80);
+    /// any other is counted. The folder is shown as the app's data folder spells it.
+    static func rememberedRootsDamaged(folder: String, remove: [String]) -> String {
+        let lead = "Nucleic can't trust its list of folders that agents can write (the folders of projects you deleted, "
+            + "and of chats that moved between your Macs), so its own git treats every project as one agents can write: "
+            + "it doesn't use a repository's own ssh command, credential helper or signing settings (your global ones "
+            + "still apply). "
+        let place = "\u{201C}\(folder)\u{201D}"
+        guard !remove.isEmpty else {
+            return lead + "Its folder \(place) isn't a folder of yours that only you can change. This stays so until it "
+                + "is (not a link, owned by you, writable only by you) and you restart Nucleic."
+        }
+        let plain = remove.filter { name in
+            !name.isEmpty && name.utf8.count <= 80 && name.utf8.allSatisfy { byte in
+                (0x30...0x39).contains(byte) || (0x41...0x5A).contains(byte) || (0x61...0x7A).contains(byte)
+                    || byte == 0x2E || byte == 0x2D || byte == 0x5F
+            }
+        }
+        var named = plain.map { "\u{201C}\($0)\u{201D}" }.joined(separator: ", ")
+        let others = remove.count - plain.count
+        if others > 0 {
+            named += (named.isEmpty ? "" : " and ") + "\(others) other file\(others == 1 ? "" : "s") named "
+                + "\u{201C}remembered-roots.json.damaged-…\u{201D}"
+        }
+        return lead + "This stays so until you remove \(named) from the folder \(place) and restart Nucleic. Removing "
+            + "it means the folders that list named count as yours again; keep it while you're unsure."
+    }
+}
+
+/// Round 6d: texts of the git recovery view (`AppStore+GitRecovery.swift`) for records the app did not act on.
+enum HostGitRecoveryTexts {
+    /// M30 (delta review 7 F8, honest-use review H2-8): the action that deletes the rejected record.
+    static let discardAction = "Discard"
+
+    /// M30b: the label in front of free text taken from a record (`attention.reason`, `stash.retainedReason`,
+    /// `promotion.note`). Whoever can write the repository can write that text, so it never reads as the app's words.
+    static let recordedLabel = "recorded in the repository:"
+
+    /// M30: a record found in the repository failed the app's checks and was not acted on.
+    static func rejectedRecord(subject: String) -> String {
+        "A record of an interrupted git operation in \(subject) failed Nucleic's checks, so Nucleic didn't act on it. "
+            + "Agents can write such records, so what it says may not come from Nucleic. Choose \(discardAction) to "
+            + "remove the record; that changes no branch and no file of yours."
+    }
+
+    /// `text` from a record as the view may show it: `recordedLabel`, then the text in quotation marks with every control
+    /// character (line breaks included) as a space, trimmed, at most 200 characters (then `…`). Nil when nothing is left.
+    static func recorded(_ text: String) -> String? {
+        var cleaned = String.UnicodeScalarView()
+        for scalar in text.unicodeScalars {
+            let control = scalar.value < 0x20 || (0x7F...0x9F).contains(scalar.value)
+                || scalar.value == 0x2028 || scalar.value == 0x2029
+            cleaned.append(control ? Unicode.Scalar(UInt8(0x20)) : scalar)
+        }
+        let trimmed = String(cleaned).trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return nil }
+        let shown = trimmed.count > 200 ? String(trimmed.prefix(200)) + "…" : trimmed
+        return "\(recordedLabel) “\(shown)”"
+    }
+
+    /// M16b (delta review 8 F1, section 7 rule 3): recovery after a crash found an autostash and did not abort the merge.
+    /// Round 6e (review B5): `folder`, when given (`HostGitRefusal.folderName(of:)`), names the worktree the merge is in,
+    /// so the user runs the command there; nil keeps the round-6d text. The app's own merges are no longer left this way
+    /// (`HostGitPlumbingCommit.endAppMerge`); this text remains for a caller that still aborts with `merge --abort`.
+    static func autostashKept(subject: String, folder: String? = nil) -> String {
+        let place = folder.map { " (the folder \($0))" } ?? ""
+        let there = folder == nil ? "" : ", in that folder,"
+        // Round 6e (review B, B5; E1): `git merge --quit` first, which only stores the set-aside changes; `--continue`
+        // and `--abort` would apply them.
+        // Round 6h (H3-D159, replacing round 6f's and 6g's guarded commands for the user): the command is for the agent
+        // of one of the project's chats, in its sandbox (no caller runs `merge --abort` today: a fallback text).
+        return "Nucleic didn't abort the interrupted merge in \(subject)\(place) by itself: git set changes aside there "
+            + "(an autostash), and aborting would bring them back in a repository agents can change. To end the merge "
+            + "without bringing them back, ask the agent of one of this project's chats\(there) "
+            + "\(HostGitRefusal.agentCommandLead)`git merge --quit`. The changes then stay in the repository's stash "
+            + "list, where the agent can show them or bring them back. \(HostGitRefusal.agentSandboxReason) Nucleic "
+            + "checks again on the next launch."
+    }
+
+    /// M16b for a rebase (round 6e, review B5): a stopped rebase of a ship has no abort that only stores its autostash,
+    /// so recovery leaves it for the user and says where (`folder`, when given) and how.
+    /// Round 6e (wiring, E1's note; round 6h: now the app's End Rebase runs it): `rebase --quit` only STORES the
+    /// autostash (measured, 2.47.3: "Autostash exists; creating a new stash entry", the branch not moved, HEAD left
+    /// detached where the rebase stopped), while `--continue` and `--abort` would apply it.
+    static func rebaseAutostashKept(subject: String, folder: String? = nil) -> String {
+        let place = folder.map { " (the folder \($0))" } ?? ""
+        // Round 6h (H3-D159, H3-D170): the way out is the app's own action End Rebase on the recovery item that shows
+        // this text (`rebase --quit` through the runner, then `symbolic-ref` of HEAD); no command for the user.
+        return "Nucleic didn't abort the interrupted rebase in \(subject)\(place) by itself: git set changes aside there "
+            + "(an autostash), and aborting would bring them back in a repository agents can change. Choose "
+            + "\(endRebaseAction) in the list of interrupted git operations: Nucleic then ends the rebase without "
+            + "bringing the changes back (they stay in the repository's stash list) and puts the folder back on its "
+            + "branch without changing any file. The files stay as the stopped rebase left them: the chat's agent can "
+            + "resolve or undo them in its sandbox, and the chat can't ship until it has."
+    }
+
+    /// M52 (round 6h, H3-D170): the recovery action that ends a rebase stopped with an autostash.
+    static let endRebaseAction = "End Rebase"
+
+    /// M49a (round 6g, review RD, RD6f-7; H3-D136 revised): the journal folder itself could not be read, so no store
+    /// action can act on it safely; the text gives the way out. `reason` is escaped by the caller.
+    /// Round 6h (review Z, Z6g-13): a Finder step on the one item `nucleic-operations` (Finder moves a link, not its
+    /// target).
+    static func journalFolderUnreadable(reason: String) -> String {
+        "Nucleic can't read the folder that holds its records of interrupted git operations in this repository "
+            + "(\(reason)), so its git operations here wait. It is the item named `nucleic-operations` in the "
+            + "repository's `.git` folder. If you didn't make it that way, move that one item to the Trash: in Finder "
+            + "choose Go \u{25B8} Go to Folder\u{2026}, go to the repository's `.git` folder, and drag "
+            + "`nucleic-operations` to the Trash (if it is a link, Finder moves the link, not the folder it points to). "
+            + "Then restart Nucleic. Records of interrupted operations in it are then lost; changes they set aside stay "
+            + "in the repository's stash list."
+    }
+
+    /// M49c (round 6h; W6's 6g note): as M49b, for a record written by a newer version of Nucleic.
+    static let journalEntryChangedNewerBuild = "A record of an interrupted git operation in this repository, written by "
+        + "a newer version of Nucleic, changed after Nucleic listed it, so Nucleic offers no action for it now. Restart "
+        + "Nucleic to list it again."
+
+    /// M49b (round 6g, review RD, RD6f-7; H3-D136 revised): a `<name>.json` entry that could not be read changed after it
+    /// was listed, so no action is offered for it now.
+    static let journalEntryChanged = "A record of an interrupted git operation in this repository couldn't be read, and "
+        + "it changed after Nucleic listed it, so Nucleic offers no action for it now. Restart Nucleic to list it again."
+}
+
+#if DEBUG
+extension HostGitNotices {
+    /// Tests only: when set, `log` and `post` record into this capture, with its clock and its own de-duplication state,
+    /// instead of writing to the logger or calling the installed sink.
+    @TaskLocal static var testCapture: HostGitLogCapture?
+}
+
+/// Tests only: a per-task record of host-git log lines and notices (H3-D40: task-local, never process-wide).
+final class HostGitLogCapture: @unchecked Sendable {
+    private let lock = NSLock()
+    private let clock: @Sendable () -> Date
+    private var offset: TimeInterval = 0
+    private var capturedLines: [(level: String, line: String)] = []
+    private var capturedNotices: [HostGitNotice] = []
+    private var logTimes: [String: Date] = [:]
+    private var noticeTimes: [String: Date] = [:]
+    /// The keys of the once-only kinds (round 6d), never expiring while the capture lives.
+    private var onceTimes: [String: Date] = [:]
+
+    /// `now` is the capture's clock; `advance(by:)` adds to whatever it returns.
+    init(now: @escaping @Sendable () -> Date = { Date() }) {
+        clock = now
+    }
+
+    /// The lines written, in order; `level` is `info`, `notice`, `error` or `fault` (section 3.13's column).
+    var lines: [(level: String, line: String)] {
+        lock.withLock { capturedLines }
+    }
+
+    /// The notices that passed de-duplication, in order.
+    var notices: [HostGitNotice] {
+        lock.withLock { capturedNotices }
+    }
+
+    /// The number of keys `log`'s de-duplication state holds (at most 256).
+    var dedupeKeyCount: Int {
+        lock.withLock { logTimes.count }
+    }
+
+    /// Moves the capture's clock forward.
+    func advance(by seconds: TimeInterval) {
+        lock.withLock { offset += seconds }
+    }
+
+    fileprivate func record(line: String, level: HostGitLogLevel, dedupeKey: String?) {
+        lock.withLock {
+            if let dedupeKey {
+                let now = clock().addingTimeInterval(offset)
+                guard HostGitDedupe.admit(key: dedupeKey, now: now, in: &logTimes) else { return }
+            }
+            capturedLines.append((level: level.rawValue, line: line))
+        }
+    }
+
+    fileprivate func record(notice: HostGitNotice, key: String, once: Bool) {
+        lock.withLock {
+            let now = clock().addingTimeInterval(offset)
+            let admitted = once
+                ? HostGitDedupe.admit(key: key, now: now, in: &onceTimes, interval: .infinity)
+                : HostGitDedupe.admit(key: key, now: now, in: &noticeTimes)
+            guard admitted else { return }
+            capturedNotices.append(notice)
+        }
+    }
+}
+#endif
+
+// MARK: - Private state
+
+private let hostGitLogger = Logger(subsystem: "com.nucleic", category: "hostgit")
+
+private final class HostGitNoticeState: @unchecked Sendable {
+    let lock = NSLock()
+    var sink: (@Sendable (HostGitNotice) -> Void)?
+    var noticeTimes: [String: Date] = [:]
+    var logTimes: [String: Date] = [:]
+    /// The keys of the once-only notice kinds (round 6d): admitted with no expiry, bounded like the others.
+    var onceTimes: [String: Date] = [:]
+}
+
+private let hostGitNoticeState = HostGitNoticeState()
+
+/// The level of a line, from its leading `hostgit.<name>` token (section 3.13's level column).
+private enum HostGitLogLevel: String {
+    case info, notice, error, fault
+
+    static func of(_ line: String) -> HostGitLogLevel {
+        let token = line.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true).first.map(String.init) ?? ""
+        switch token {
+        case "hostgit.executable", "hostgit.lfs.push", "hostgit.mount.ok", "hostgit.userPrograms",
+             "hostgit.capture.gated", "hostgit.index.staged":
+            return .info
+        case "hostgit.read.profile":
+            return fields(of: line)["event"] == "fallback" ? .notice : .info
+        case "hostgit.profile.after":
+            let fields = fields(of: line)
+            return fields["replay"] == "lost" || fields["head"] == "replaced" ? .notice : .info
+        case "hostgit.location.refused", "hostgit.config.refused", "hostgit.transport.refused", "hostgit.lfs.missing",
+             "hostgit.mount.refused", "hostgit.version.refused", "hostgit.index.refused":
+            return .notice
+        case "hostgit.location.changed", "hostgit.config.tamper":
+            return .error
+        case "hostgit.quarantine":
+            return .fault
+        default:
+            // A line no row names: visible in the soak without being an error.
+            return .notice
+        }
+    }
+
+    private static func fields(of line: String) -> [String: String] {
+        var result: [String: String] = [:]
+        for word in line.split(separator: " ").dropFirst() {
+            guard let equals = word.firstIndex(of: "=") else { continue }
+            result[String(word[word.startIndex..<equals])] = String(word[word.index(after: equals)...])
+        }
+        return result
+    }
+}
+
+/// The de-duplication of log lines and notices: a dictionary from key to last write, bounded at 256 keys (H3-D123).
+private enum HostGitDedupe {
+    static let capacity = 256
+
+    /// True when `key` may be written now (and records it); false within `interval` of its last write. When the table is
+    /// full, entries older than `interval` are dropped first, then the oldest. Round 6d: `interval` `.infinity` admits a
+    /// key once while the table keeps it (the once-only notice kinds); a full table then drops its oldest key, which may
+    /// show again (after 256 other such repositories).
+    static func admit(
+        key: String, now: Date, in table: inout [String: Date], interval: TimeInterval = HostGitNotices.dedupeInterval
+    ) -> Bool {
+        if let last = table[key], now.timeIntervalSince(last) < interval {
+            return false
+        }
+        if table[key] == nil && table.count >= capacity {
+            table = table.filter { now.timeIntervalSince($0.value) < interval }
+            while table.count >= capacity, let oldest = table.min(by: { $0.value < $1.value }) {
+                table.removeValue(forKey: oldest.key)
+            }
+        }
+        table[key] = now
+        return true
+    }
+}

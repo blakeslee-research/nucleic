@@ -210,6 +210,21 @@ enum SharedProjectSettingsFields {
             // local-only security setting and its absent-value default is off.
             project.sandbox ?? ProjectSandbox(allowHostExec: false)
         }
+        // H3 round 6d (honest-use review H1-5): a stored sandbox value makes the project's folders agent-writable for
+        // Nucleic's git for good. A peer's field that leaves a project with no value exactly as no value reads (sandbox
+        // off, no image, the default idle time, SSH over cloudflared off: the wire form of nil) is applied by keeping
+        // nil; a value that differs (a sandbox switched on, an image, another idle time, SSH over cloudflared on) is
+        // stored as before. A project that already has a value takes every field as before.
+        // H3 round 6e (review C-7): "SSH over cloudflared" has no effect while the sandbox is off (it is read only through
+        // `effectiveSandbox`), so for a project with no value it alone never creates one while the result stays off.
+        func storeSandbox(_ sandbox: ProjectSandbox) {
+            if project.sandbox == nil {
+                var asNoValueReads = sandbox
+                if !asNoValueReads.enabled { asNoValueReads.sshOverCloudflared = false }
+                if asNoValueReads == ProjectSandbox(allowHostExec: false) { return }
+            }
+            project.sandbox = sandbox
+        }
         func newNvrsion() -> ProjectNvrsion { project.nvrsion ?? ProjectNvrsion() }
         switch field {
         case defaultBranch:
@@ -238,7 +253,7 @@ enum SharedProjectSettingsFields {
             guard let flag = value.boolValue else { return false }
             var sandbox = newSandbox()
             sandbox.enabled = flag
-            project.sandbox = sandbox
+            storeSandbox(sandbox)
         case sandboxImage:
             var sandbox = newSandbox()
             if value == .null {
@@ -248,17 +263,17 @@ enum SharedProjectSettingsFields {
             } else {
                 return false
             }
-            project.sandbox = sandbox
+            storeSandbox(sandbox)
         case sandboxIdleTimeoutSeconds:
             guard let seconds = integer(value, in: 1...Int(Int32.max)) else { return false }
             var sandbox = newSandbox()
             sandbox.idleTimeoutSeconds = seconds
-            project.sandbox = sandbox
+            storeSandbox(sandbox)
         case sandboxSSHOverCloudflared:
             guard let flag = value.boolValue else { return false }
             var sandbox = newSandbox()
             sandbox.sshOverCloudflared = flag
-            project.sandbox = sandbox
+            storeSandbox(sandbox)
         case nvrsionEnabled:
             guard let flag = value.boolValue else { return false }
             var nvrsion = newNvrsion()
@@ -840,7 +855,9 @@ extension AppStore {
     private func sharedProjectBranchExists(_ branch: String, in root: String) async -> Bool {
         let git = GitRunner()
         for ref in ["refs/heads/\(branch)", "refs/remotes/origin/\(branch)"] {
-            if let result = try? await git.run(["rev-parse", "--verify", "--quiet", ref], in: root),
+            // H3 round 6d (delta review 8 F7): `ref` starts with `refs/`, so the marker is hygiene only.
+            if let result = try? await git.run(
+                ["rev-parse", "--verify", "--quiet", "--end-of-options", ref], in: root),
                 result.ok
             {
                 return true
@@ -963,7 +980,12 @@ extension AppStore {
             stopSharedProjectSettingsPeers()
             return
         }
-        let wanted = Set(meshPeers.filter { $0.connected && $0.kind == .mac }.map(\.deviceID))
+        // T3 (tenancy plan §7.1.2 table F): project settings flow between the user's own Macs only.
+        // A guest that declares `mac` is not a peer, so no view is opened to it.
+        let guestIDs = pairedGuestDeviceIDs
+        let wanted = Set(meshPeers
+            .filter { $0.connected && $0.kind == .mac && !guestIDs.contains($0.deviceID) }
+            .map(\.deviceID))
         for (id, peer) in store.peerTasks where !wanted.contains(id) {
             peer.task.cancel()
             store.peerTasks[id] = nil
@@ -999,5 +1021,6 @@ extension AppStore {
 
     private func isConnectedMacPeer(_ id: String) -> Bool {
         meshPeers.contains { $0.deviceID == id && $0.connected && $0.kind == .mac }
+            && !pairedGuestDeviceIDs.contains(id)
     }
 }

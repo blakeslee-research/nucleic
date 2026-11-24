@@ -1,4 +1,6 @@
 import Foundation
+import HydrangeaCore
+import HydrangeaRuntime
 
 /// **SSH over cloudflared** (Project Settings ▸ Remotes) — reach a project's `origin` host through a
 /// Cloudflare tunnel instead of over the open internet.
@@ -128,11 +130,54 @@ public enum CloudflaredSSH {
     ///
     /// Everything outside the markers is preserved, and the file is written 0600 under a 0700 `.ssh`
     /// because OpenSSH refuses a group/world-writable config outright.
-    public static func writeUserSSHConfig(stanza: String?, homeDir: String) {
+    ///
+    /// The home is a directory the container can write, so `.ssh` and `.ssh/config` are whatever the
+    /// container made them, and nothing here follows a link or opens a special file. Each name is
+    /// looked at with `lstat` first: `.ssh` must be absent or a real directory and `config` absent
+    /// or a regular file. A symbolic link or any other kind at either name is removed (the link
+    /// itself, never its target; a directory at `config` with what is in it, as the scrub removes
+    /// such entries), unread, and one line from a closed vocabulary is logged (no path, no
+    /// content). The existing config is read with a no-follow, bounded read (a config larger than
+    /// ``configReadLimit``, or one that cannot be read as a regular file, is left exactly as it is,
+    /// and one line says so), and the result is written by a temporary file in the same directory
+    /// renamed over the name (`SecretFile.write`, mode 0600), which replaces the directory entry
+    /// and never follows a link. What remains is a swap within the few system calls between the
+    /// `lstat` of a name and the operation on it; the caller re-checks the home directly before
+    /// this call.
+    public static func writeUserSSHConfig(
+        stanza: String?, homeDir: String,
+        log: any HydrangeaLogSink = NucleicLogSink.claudeAuth
+    ) {
         let fm = FileManager.default
         let sshDir = (homeDir as NSString).appendingPathComponent(".ssh")
         let path = (sshDir as NSString).appendingPathComponent("config")
-        let existing = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
+
+        // `.ssh`: absent or a real directory; anything else goes, unread.
+        switch directoryKind(atPath: sshDir) {
+        case .directory, .absent:
+            break
+        case .other:
+            guard removeEntry(atPath: sshDir) else { return }
+            log.notice("SSH config: removed a link or special entry at .ssh")
+        }
+
+        // `config`: absent or a regular file; anything else goes, unread.
+        var existing = ""
+        switch ClaudeSessionHomeScrub.entryKind(atPath: path) {
+        case .absent:
+            break
+        case .symlink, .other:
+            guard removeEntry(atPath: path) else { return }
+            log.notice("SSH config: removed a link or special entry at .ssh/config")
+        case .regularFile:
+            guard let data = ClaudeSessionHomeScrub.readRegularFile(
+                atPath: path, limit: configReadLimit)
+            else {
+                log.notice("SSH config: left unchanged (too large or not readable as a regular file)")
+                return
+            }
+            existing = String(data: data, encoding: .utf8) ?? ""
+        }
         if stanza == nil && existing.isEmpty { return }
 
         var text = stripManagedBlock(from: existing)
@@ -144,11 +189,44 @@ public enum CloudflaredSSH {
             try? fm.removeItem(atPath: path)
             return
         }
-        try? fm.createDirectory(
-            atPath: sshDir, withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700])
-        try? text.write(toFile: path, atomically: true, encoding: .utf8)
-        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+        // `.ssh` is created without following anything (a non-recursive create fails on an
+        // existing name), then looked at once more: only a real directory is written into.
+        if directoryKind(atPath: sshDir) == .absent {
+            try? fm.createDirectory(
+                atPath: sshDir, withIntermediateDirectories: false,
+                attributes: [.posixPermissions: 0o700])
+        }
+        guard directoryKind(atPath: sshDir) == .directory else { return }
+        _ = try? SecretFile.write(Data(text.utf8), to: URL(fileURLWithPath: path))
+    }
+
+    /// The largest `~/.ssh/config` ``writeUserSSHConfig(stanza:homeDir:log:)`` reads: an ssh config
+    /// is a few kilobytes, and a larger one is left alone.
+    static let configReadLimit = 1024 * 1024
+
+    private enum DirectoryKind { case absent, directory, other }
+
+    /// What is at `path`, without following a link at its last component: absent, a real
+    /// directory, or anything else (a link, a regular file, a FIFO, a socket, a device).
+    private static func directoryKind(atPath path: String) -> DirectoryKind {
+        switch ClaudeSessionHomeScrub.entryKind(atPath: path) {
+        case .absent: return .absent
+        case .symlink, .regularFile: return .other
+        case .other:
+            // Not a link (`lstat`), so what `fileExists` reports is this entry's own kind.
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) else {
+                return .other
+            }
+            return isDirectory.boolValue ? .directory : .other
+        }
+    }
+
+    /// Removes the directory entry at `path` itself (a link is unlinked, its target untouched).
+    /// True when the name is gone afterwards.
+    private static func removeEntry(atPath path: String) -> Bool {
+        try? FileManager.default.removeItem(atPath: path)
+        return ClaudeSessionHomeScrub.entryKind(atPath: path) == .absent
     }
 
     // MARK: - Install

@@ -204,6 +204,7 @@ import HydrangeaProtocol
         let session = Session(
             id: sessionID, projectID: .generate(), backend: .claudeCode, title: "live fetch",
             status: .idle, transcriptPath: url.path, createdAt: now, updatedAt: now)
+        TestProcessGuards.install()
         let controller = SessionController(
             session: session, backend: ScriptedBackend { _, _ in }, transcript: writer,
             now: { now })

@@ -3,7 +3,7 @@ import Testing
 
 @testable import NucleicCore
 
-@Suite("ProjectRelocator — path math + git relink")
+@Suite("ProjectRelocator — path math + git relink", .hostGitTestTrust)
 struct ProjectRelocatorTests {
 
     // MARK: - rewrite (pure)
@@ -218,7 +218,7 @@ struct ProjectRelocatorTests {
 }
 
 @MainActor
-@Suite("AppStore.moveProject — end to end", .serialized, .isolatedContainerSettings)
+@Suite("AppStore.moveProject — end to end", .serialized, .isolatedContainerSettings, .hostGitTestTrust)
 struct AppStoreMoveTests {
     private func makeStore(repo: GitTestRepo) -> AppStore {
         let database = try! GRDBMetadataStore(path: nil)

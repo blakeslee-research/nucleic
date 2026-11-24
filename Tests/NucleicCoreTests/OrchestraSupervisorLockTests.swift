@@ -12,7 +12,7 @@ import Testing
 /// mid-fan-out), and it keeps them deterministic — a worker allowed to run would finish instantly
 /// against a scripted backend and clear its own scope.
 @MainActor
-@Suite("Orchestra supervisor-held locks", .serialized, .isolatedContainerSettings)
+@Suite("Orchestra supervisor-held locks", .serialized, .isolatedContainerSettings, .hostGitTestTrust)
 struct OrchestraSupervisorLockTests {
     private func makeStore(repo: GitTestRepo) -> AppStore {
         let database = try! GRDBMetadataStore(path: nil)

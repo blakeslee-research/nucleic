@@ -125,7 +125,14 @@ public struct HydrangeaLaneAdoption: Sendable {
             throw Failure.baseNotHere(base)
         }
         let ref = "refs/heads/\(request.branch)"
-        if let holder = await checkedOut(ref, in: request.repoPath, except: lane) {
+        let holder: String?
+        do {
+            holder = try await checkedOut(ref, in: request.repoPath, except: lane)
+        } catch {
+            undoCut()
+            throw Failure.git("worktree list: \(error)")
+        }
+        if let holder {
             undoCut()
             throw Failure.branchCheckedOutElsewhere(holder)
         }
@@ -161,15 +168,18 @@ public struct HydrangeaLaneAdoption: Sendable {
         let previousTip = await revParse(ref, in: request.repoPath)
         var parkedRef: String?
         do {
+            // h3-sdk-fix-6-r2 (review sdk-3 F-2): `--no-deref` on every ref update of an adoption. Without it a branch
+            // that is a symbolic ref to another moved the OTHER branch to the lane's base, with no ancestry check (E,
+            // 2.47.3); the runner's step 5b now refuses such a named ref before git runs.
             if let previousTip, previousTip != base {
                 let park = "\(Self.incomingRefPrefix)/\(request.ownerDeviceID)/\(request.branch)"
-                _ = try await git.checked(["update-ref", park, previousTip], in: request.repoPath)
+                _ = try await git.checked(["update-ref", "--no-deref", park, previousTip], in: request.repoPath)
                 parkedRef = park
                 _ = try await git.checked(
-                    ["update-ref", ref, base, previousTip], in: request.repoPath)
+                    ["update-ref", "--no-deref", ref, base, previousTip], in: request.repoPath)
             } else if previousTip == nil {
                 _ = try await git.checked(
-                    ["update-ref", ref, base, String(repeating: "0", count: base.count)],
+                    ["update-ref", "--no-deref", ref, base, String(repeating: "0", count: base.count)],
                     in: request.repoPath)
             }
             _ = try await git.checked(["symbolic-ref", "HEAD", ref], in: destination.path)
@@ -231,27 +241,39 @@ public struct HydrangeaLaneAdoption: Sendable {
     private func restoreBranch(
         _ ref: String, previousTip: String?, parked: String?, repo: String
     ) async {
+        // h3-sdk-fix-6-r2 (review sdk-3 F-2): `--no-deref`, as above; a dereferencing `update-ref -d` of a symbolic
+        // branch deleted the branch it names (E, 2.47.3: `main` gone, the symbolic ref left).
         if let previousTip {
-            _ = try? await git.run(["update-ref", ref, previousTip], in: repo, timeout: 30)
+            _ = try? await git.run(["update-ref", "--no-deref", ref, previousTip], in: repo, timeout: 30)
         } else {
-            _ = try? await git.run(["update-ref", "-d", ref], in: repo, timeout: 30)
+            _ = try? await git.run(["update-ref", "--no-deref", "-d", ref], in: repo, timeout: 30)
         }
         if let parked {
-            _ = try? await git.run(["update-ref", "-d", parked], in: repo, timeout: 30)
+            _ = try? await git.run(["update-ref", "--no-deref", "-d", parked], in: repo, timeout: 30)
         }
     }
 
     /// Unlinks a worktree attached for this adoption, keeping the files: the lane is a plain
     /// directory again.
     private func detach(_ lane: URL, repo: String) async {
-        let link = lane.appendingPathComponent(".git")
-        if let text = try? String(contentsOf: link, encoding: .utf8),
-            let admin = LaneWorktree.adminDirectory(fromLink: text)
-        {
-            try? FileManager.default.removeItem(at: admin)
+        // h3-sdk-fix-4-p1 (lane review 2, S1-A): the lane's folder reached from its anchor with no link followed (the
+        // walk `LaneWorktree.attach` checked); its `.git` removed through that walk's descriptors (a file or a link
+        // unlinked as itself, a directory emptied through its own descriptor, nothing on another volume entered),
+        // never by path. A folder no longer reached so keeps its `.git` (nothing is removed through a link).
+        let folder = LaneFolder(root: lane, checkout: repo, nodeRoot: nil)
+        // Review MF5: the admin directory only when it is the lane's own entry of `repo`'s registry (its `commondir`
+        // names `repo`'s common directory and its `gitdir` names `<lane>/.git`; the common directory's parent resolved,
+        // review S11); an entry of any other repository or worktree that the agent-written `.git` names stays.
+        let adminEntry = HostGitSDKWorktreeAdmin.laneEntry(lane: lane.path, repository: repo)
+            .map { (common: $0.commonDirectory, name: $0.name) }
+        if let adminEntry {
+            try? HostGitSDKWorktreeAdmin.removeAdminDirectory(
+                commonDirectory: adminEntry.common, named: adminEntry.name, profileRoot: nil)
         }
-        try? FileManager.default.removeItem(at: link)
-        _ = try? await git.run(["worktree", "prune"], in: repo, timeout: 60)
+        if folder.refusal == nil { try? folder.removeEntry(".git") }
+        if let adminEntry {
+            _ = try? HostGitSDKWorktreeAdmin.prune(commonDirectory: adminEntry.common, path: lane.path, profileRoot: nil)
+        }
     }
 
     private func revParse(_ ref: String, in repo: String) async -> String? {
@@ -264,11 +286,21 @@ public struct HydrangeaLaneAdoption: Sendable {
     }
 
     /// The worktree (other than `lane`) that has `ref` checked out, if any.
-    private func checkedOut(_ ref: String, in repo: String, except lane: URL) async -> String? {
-        guard let result = try? await git.run(
-            ["worktree", "list", "--porcelain"], in: repo, timeout: 30),
-            result.ok
-        else { return nil }
+    ///
+    /// h3-sdk-int-4 (assigned correction two): `worktree list` runs WITHOUT the profile and is bounded by the runner's
+    /// cap for such reads (`HostGitHardening.unprofiledReadTimeout`); killed at the cap it throws
+    /// `HostGitSDKRefusal.readTimedOut` (h3-sdk-fix-7: there is no include look). That refusal is thrown,
+    /// never read as "no other worktree holds it" (before: `try?` gave nil and the adoption moved the branch). A
+    /// non-zero exit is a failure too: git's `worktree list` always names at least the main worktree and exits 0, so
+    /// no exit status means "no worktrees" (128: a fatal error such as a repository git cannot read; 129: a usage
+    /// error); before, every one of them read as "nobody holds it" as well.
+    private func checkedOut(_ ref: String, in repo: String, except lane: URL) async throws -> String? {
+        let result = try await git.run(
+            ["worktree", "list", "--porcelain"], in: repo, timeout: HostGitHardening.unprofiledReadTimeout)
+        guard result.ok else {
+            throw GitError.commandFailed(
+                command: "git worktree list --porcelain", status: result.status, stderr: result.stderr)
+        }
         var path: String?
         let lanePath = lane.standardizedFileURL.resolvingSymlinksInPath().path
         for line in result.stdout.split(separator: "\n", omittingEmptySubsequences: false) {

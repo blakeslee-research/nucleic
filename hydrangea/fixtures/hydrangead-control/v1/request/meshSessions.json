@@ -1,0 +1,1 @@
+{"body":{"after":{"epoch":7001,"generation":3,"sequence":42},"hosts":["host-a"],"limit":50,"maxBytes":131072,"page":"opaque-page-token","project":"example.org/acme/widgets","waitSeconds":25},"id":24,"t":"meshSessions"}

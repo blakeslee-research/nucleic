@@ -1,5 +1,6 @@
 import Foundation
 import HydrangeaCore
+import HydrangeaProtocol
 #if canImport(Darwin)
 import Darwin
 #elseif canImport(Glibc)
@@ -90,8 +91,12 @@ public struct LaneApplyBlock: Codable, Sendable, Equatable {
         self.reset = reset
     }
 
+    /// h3-sdk-fix-5-q1 (review sdk-2, S5): `path` is a peer's (an op's) and `reason` may name it again (an error's
+    /// text): both escaped and bounded (`HydrangeaPathBytes.printable`), so a name holding a newline or a terminal
+    /// sequence cannot forge a line. A reason already escaped is escaped once more (its backslashes doubled): safe.
     public var logLine: String {
-        "apply blocked at \(reset ? "reset " : "op ")\(opSeq) on \(path): \(reason)"
+        "apply blocked at \(reset ? "reset " : "op ")\(opSeq) on \(HydrangeaPathBytes.printable(path)): "
+            + "\(HydrangeaPathBytes.printable(reason, limit: 300))"
             + " (since \(Int(since.timeIntervalSince1970)))"
     }
 }
@@ -149,8 +154,12 @@ public enum LaneBackup {
         do {
             let destination = callRoot.appendingPathComponent(path)
             try makeParents(of: path, under: callRoot, fileSystem: fs)
-            let temp = destination.deletingLastPathComponent()
-                .appendingPathComponent(".lane-backup-\(UUID().uuidString.prefix(8))").path
+            // h3-sdk-fix-5-q1: the copy's folder cut at 0x2F BYTES, as `makeParents` cuts (corelibs' URL path API cuts at
+            // clusters, so for `a/\u{301}b` the temp went to the call directory and the sync below synced another
+            // folder). Every write here stays BY PATH through the seam: see the note on the final write in the report
+            // h3-sdk-fix-5-q1 (what a descriptor walk would need).
+            let folder = HydrangeaPathBytes.parent(destination.path) ?? callRoot.path
+            let temp = folder + "/.lane-backup-\(UUID().uuidString.prefix(8))"
             let digest: String
             let size: UInt64
             if let target {
@@ -178,7 +187,7 @@ public enum LaneBackup {
                     try? fs.remove(temp)
                     throw written(error)
                 }
-                syncDirectory(destination.deletingLastPathComponent().path)
+                syncDirectory(folder)
                 let back: String
                 do { back = try self.digest(of: destination.path, fileSystem: fs) } catch {
                     throw LaneBackupError.verifyMismatch
@@ -245,13 +254,34 @@ public enum LaneBackup {
         }
     }
 
+    /// h3-sdk-fix-4-p1 (review 10 S2-9, lane review 2 S5-4): the folders above `path` in the call's directory, cut at
+    /// 0x2F BYTES (as `HydrangeaPathBytes.components` cuts; written out here, this file does not import that module).
+    /// A `Character` split kept `l\u{600}/a` or `a/\u{301}b` as one "component", so its single-level `mkdir` failed
+    /// and the backup blocked the lane. Each one is made through the seam when missing; one that is there must be a
+    /// real directory by `lstat` (no link followed), else the backup fails (`ENOTDIR`) rather than write through it.
+    /// Everything here is below a call directory this backup has just made exclusively under the node's own backup
+    /// root.
     private static func makeParents(
         of path: String, under callRoot: URL, fileSystem fs: any LaneFileSystem
     ) throws {
-        var current = callRoot
-        for component in path.split(separator: "/").dropLast() {
-            current = current.appendingPathComponent(String(component))
-            do { try fs.createDirectory(current.path) } catch { throw written(error) }
+        let parts = path.utf8.split(separator: 0x2F, omittingEmptySubsequences: false)
+            .map { String(decoding: $0, as: UTF8.self) }.dropLast()
+        guard parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && !$0.utf8.contains(0) }) else {
+            throw LaneBackupError.writeFailed(EINVAL)
+        }
+        var current = callRoot.path
+        for component in parts {
+            current += "/" + component
+            let status: LaneFileStatus
+            do {
+                status = try fs.lstat(current)
+            } catch let failure as LaneFileError where failure.code == ENOENT {
+                do { try fs.createDirectory(current) } catch { throw written(error) }
+                continue
+            } catch {
+                throw written(error)
+            }
+            guard status.kind == .directory else { throw LaneBackupError.writeFailed(ENOTDIR) }
         }
     }
 

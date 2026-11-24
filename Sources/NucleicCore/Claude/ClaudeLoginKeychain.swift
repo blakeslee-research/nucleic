@@ -8,8 +8,9 @@ import HydrangeaPluginClaude
 ///
 /// Nucleic mediates the OAuth flow itself (``ClaudeOAuth`` via ``ClaudeCredentialBroker``): sign-in
 /// and refresh both write the rotated result into *Nucleic's own* Keychain item with newest-wins
-/// reconciliation, and the broker briefly exports a 0600 `.credentials.json` into a session home
-/// only to seed the container, then removes it.
+/// reconciliation. The login never leaves that store as a file: nothing exports a
+/// `.credentials.json` into a session home and nothing reads one back, because a session home is a
+/// directory the container can write.
 ///
 /// Nucleic reads and writes ONLY its own item (`xyz.blakeslee.nucleic.credentials`). It never reads
 /// Claude Code's `Claude Code-credentials` — or any other application's — Keychain item: that would
@@ -21,10 +22,6 @@ public enum ClaudeLoginKeychain {
     private static let ownedAccount = "claude-oauth"
     #endif
 
-    /// Serializes the read-compare-write across sessions: every `SessionController` lives in one
-    /// process, so an in-process lock is enough to keep two turns from racing the same update.
-    private static let lock = NSLock()
-
     /// Kill switch for credential persistence. Tests set this before exercising session code so
     /// they never inspect or mutate the developer's real login; CI may also set
     /// `NUCLEIC_DISABLE_LOGIN_SYNC=1`.
@@ -32,38 +29,16 @@ public enum ClaudeLoginKeychain {
     public nonisolated(unsafe) static var disabled: Bool =
         ProcessInfo.processInfo.environment["NUCLEIC_DISABLE_LOGIN_SYNC"] == "1"
 
-    // MARK: - Reconciliation (write-back)
+    // MARK: - Reconciliation (newest wins)
 
-    /// Adopt a valid container login when Nucleic has none, or write it back when it is strictly
-    /// newer. This captures first-time sandbox login as well as access/refresh-token rotation.
-    public static func writeBackIfNewer(fromContainerFile path: String) {
-        guard !disabled else { return }
-        guard let fileJSON = try? String(contentsOfFile: path, encoding: .utf8) else { return }
-        lock.lock()
-        defer { lock.unlock() }
-        let current = read()
-        guard shouldWriteBack(candidate: fileJSON, current: current) else { return }
-        write(fileJSON)
-    }
-
-    /// Whether `candidate` should replace Nucleic's current credential. A valid container login is
-    /// adopted when Nucleic has none (for example, after the user logs in inside a fresh sandbox).
-    /// Otherwise the candidate must be strictly newer by `expiresAt`; an unparseable existing value
-    /// is never overwritten. The comparator itself lives in NucleicProtocol
-    /// (`ClaudeCredentialFormat`) so the phone vault reconciles with the exact same rule.
+    /// Whether `candidate` should replace Nucleic's current credential. A valid login is adopted
+    /// when Nucleic has none; otherwise the candidate must be strictly newer by `expiresAt`, and an
+    /// unparseable existing value is never overwritten. Used by the mesh landing and the broker's
+    /// own refresh, never for a login read from a session home: nothing reads one (E1). The
+    /// comparator itself lives in NucleicProtocol (`ClaudeCredentialFormat`) so the phone vault
+    /// reconciles with the exact same rule.
     public static func shouldWriteBack(candidate: String, current: String?) -> Bool {
         ClaudeCredentialFormat.shouldReplace(candidate: candidate, current: current)
-    }
-
-    // MARK: - Reconciliation (export)
-
-    /// Whether Nucleic's login should overwrite an existing sandbox `.credentials.json`. A sandbox
-    /// can hold the newest rotated refresh-token lineage after a crash, so a strictly newer valid
-    /// file is preserved; missing or invalid files are repaired from the owned value.
-    public static func shouldExport(keychain: String, toExistingFile existing: String?) -> Bool {
-        guard let existing, isValidLogin(existing), let fileExp = expiresAt(existing) else { return true }
-        guard let keyExp = expiresAt(keychain) else { return true }
-        return keyExp >= fileExp
     }
 
     // MARK: - Pure parsing (shared with the phone via NucleicProtocol's ClaudeCredentialFormat)
@@ -87,23 +62,11 @@ public enum ClaudeLoginKeychain {
         ClaudeCredentialFormat.isValidLogin(json)
     }
 
-    // MARK: - Session-home export
+    // MARK: - Session-home login file
 
-    /// Reconcile a session's file with the canonical credential, then export the freshest login.
-    /// This is shared by ordinary turn setup and the CLI broker so a refresh performed for one
-    /// session is propagated before any concurrently-starting session can use an older token.
-    static func reconcileAndExport(into claudeHome: String) {
-        let path = (claudeHome as NSString).appendingPathComponent(".credentials.json")
-        writeBackIfNewer(fromContainerFile: path)
-        guard let json = read(), !json.isEmpty else { return }
-        let existing = try? String(contentsOfFile: path, encoding: .utf8)
-        guard shouldExport(keychain: json, toExistingFile: existing) else { return }
-        guard (try? json.write(toFile: path, atomically: true, encoding: .utf8)) != nil else { return }
-        try? SecretFile.restrictToOwner(path: path, isDirectory: false)
-    }
-
-    /// Remove the full OAuth credential after a broker operation. Session processes authenticate
-    /// with `CLAUDE_CODE_OAUTH_TOKEN` and never receive the rotating refresh-token lineage.
+    /// Remove a `.credentials.json` from a session home, unread. No login is written into a home any
+    /// more, so this only deletes a file an older build or the container left there; the file is
+    /// never read back into the store (a container could plant any login in it).
     static func removeExportedCredential(from claudeHome: String) {
         let path = (claudeHome as NSString).appendingPathComponent(".credentials.json")
         try? FileManager.default.removeItem(atPath: path)

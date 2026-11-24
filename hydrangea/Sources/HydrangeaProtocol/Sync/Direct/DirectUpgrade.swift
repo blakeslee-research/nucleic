@@ -99,6 +99,12 @@ public actor DirectHostUpgrader {
     }
 
     public func start(remoteOffer: DirectPunchOffer) async {
+        // The client's token is stamped on every probe and RUDP datagram; one that is not `PunchWire.tokenLength` bytes
+        // is a malformed offer, declined before any socket is opened.
+        guard remoteOffer.token.count == PunchWire.tokenLength else {
+            await sendDecline("malformed direct offer")
+            return
+        }
         guard !finished, state == nil else {
             await sendDecline("direct attempt already in flight")
             return
@@ -211,7 +217,11 @@ public actor DirectClientUpgrader {
     /// `directSelect` (nil ⇒ the attempt failed; caller backs off on relay).
     public func answer(_ hostOffer: DirectPunchOffer, budget: Duration = .seconds(12)) async -> DirectSelect? {
         guard !finished, let state, winner == nil else { return nil }
-        guard punchWorthAttempting(local: state.natClass, remote: hostOffer.natClass) else {
+        // The host's token, stamped on every probe and RUDP datagram: a wrong length is a malformed answer, abandoned
+        // like any failed attempt (the session stays on the relay).
+        guard hostOffer.token.count == PunchWire.tokenLength,
+              punchWorthAttempting(local: state.natClass, remote: hostOffer.natClass)
+        else {
             await abandon()
             return nil
         }

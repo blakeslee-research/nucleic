@@ -16,7 +16,9 @@ enum TranscriptFetchSeek {
         let reader = TranscriptRenderIndex.Reader(transcriptURL: transcriptURL)
         // Growth allowed: a running chat's writer appends the canonical line before its record.
         guard let validation = try? reader.validate(allowingCanonicalGrowth: true),
-              let data = try? Data(contentsOf: reader.indexURL, options: .mappedIfSafe),
+              // No link followed, no FIFO blocked on, regular file under the side-file limit only.
+              let data = try? SessionFileOpen.mapRegularFile(
+                  reader.indexURL.path, limit: TranscriptRenderIndex.maximumSideFileBytes),
               let headerLF = data.firstIndex(of: 0x0A)
         else { return nil }
         let recordsStart = data.index(after: headerLF)

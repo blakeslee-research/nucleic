@@ -87,8 +87,8 @@ public actor TranscriptWriter {
         encoder.dateEncodingStrategy = .iso8601
         renderIndexAppender = nil
 
-        FileManager.default.createFile(atPath: url.path, contents: nil)
-        fileHandle = try FileHandle(forWritingTo: url)
+        // Created with O_CREAT|O_EXCL, never through a link at the name (TranscriptFileOpen).
+        fileHandle = try TranscriptFileOpen.createTruncated(url)
         lastSeq = 0
 
         var headerLine = try encoder.encode(header)
@@ -130,7 +130,8 @@ public actor TranscriptWriter {
             transcriptLog.error(
                 "Transcript tail repair failed \(path, privacy: .public): \(reason, privacy: .public); closing the torn line in place")
         }
-        fileHandle = try FileHandle(forWritingTo: url)
+        // Refused (the init throws) when the name is a link or not a regular file.
+        fileHandle = try TranscriptFileOpen.openExisting(url, .write)
         try fileHandle.seekToEnd()
         if terminateTornLine { try? fileHandle.write(contentsOf: Data([0x0A])) }
         self.lastSeq = lastSeq
@@ -162,7 +163,7 @@ public actor TranscriptWriter {
         self.writeGate = writeGate
         isReadOnly = true
         // A read-only descriptor: opening also proves the file exists, like the appending init.
-        fileHandle = try FileHandle(forReadingFrom: url)
+        fileHandle = try TranscriptFileOpen.openExisting(url, .read)
         if let knownLastSeq {
             lastSeq = knownLastSeq
         } else {
@@ -287,7 +288,7 @@ public actor TranscriptWriter {
             assertionFailure("rewrite prefix does not match the caller's decoded events")
         }
 
-        let source = try FileHandle(forReadingFrom: url)
+        let source = try TranscriptFileOpen.openExisting(url, .read)
         defer { try? source.close() }
         // Windows cannot rename over an open file; elsewhere nothing appends during the rewrite.
         try? fileHandle.close()
@@ -314,7 +315,7 @@ public actor TranscriptWriter {
         // Reattach to whatever the transcript is now (old bytes after a failure, new after a
         // publish): the old descriptor may point at a replaced inode.
         do {
-            let reopened = try FileHandle(forWritingTo: url)
+            let reopened = try TranscriptFileOpen.openExisting(url, .write)
             try reopened.seekToEnd()
             fileHandle = reopened
         } catch {

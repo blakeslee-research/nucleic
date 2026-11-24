@@ -344,6 +344,11 @@ public extension HydrangeaNode {
         /// `WorkspaceLeaseServer`). Nil, or an empty `Configuration.leaseServing`: the node
         /// grants nothing and advertises no `canServeWorkspaceLeases`.
         public var workspaceLeases: (any WorkspaceLeaseServing)? = nil
+        /// The credential vault's host half (credential vault plan §6.1, V2-D11): the entry store,
+        /// this device's sealing key, the box opener, the audit sink and the recently-deleted rule.
+        /// Nil: the vault stays off, the node advertises no `canHoldVaultEntries`, and every
+        /// `vault-entry/` kind that arrives is dropped, never handed to `credentials`.
+        public var vault: (any HydrangeaVaultHostDelegate)? = nil
         /// Asks the relay whether a device holds its own room, for a lease borrower whose grantor
         /// has gone silent (C5 P5). A node with a resuscitation monitor asks that instead (it is
         /// the same probe); this source is for a node without one, so a borrower with no

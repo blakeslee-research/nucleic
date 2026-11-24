@@ -48,8 +48,11 @@ struct HydrangeaServiceAccountingTests {
     private func hold(
         _ reason: HydrangeaHoldingReason, project: UUID, service: HydrangeaService
     ) async throws {
+        // An `.unassigned` ledger must say since when, or the ledger's validation refuses it.
+        let now = Date()
         try await service.store.writeHoldingLedger(HydrangeaHoldingLedger(
-            projectUUID: project, holdingReason: reason, updatedAt: Date()))
+            projectUUID: project, holdingReason: reason,
+            unassignedSince: reason == .unassigned ? now : nil, updatedAt: now))
     }
 
     @Test func combinedUsageSumsBothRootsByProject() async throws {
@@ -105,6 +108,164 @@ struct HydrangeaServiceAccountingTests {
             (main.bytesByProject[mirrored] ?? 0) + (trace.bytesByProject[mirrored] ?? 0))
         #expect(both.bytesCountedAgainstCap > 6_000)
         #expect(both.overCap)
+    }
+
+    // MARK: - 1043: one unmeasured project, and the budget's transitions
+
+    private func policy(cap: UInt64, revision: UInt64) -> HydrangeaServiceStoragePolicy {
+        HydrangeaServiceStoragePolicy(
+            role: .optimize, capBytes: cap, snapshotSeconds: 60, revision: revision)
+    }
+
+    /// 1042: nine restored accounts and one placeholder, and the whole Mac advertised nothing. The
+    /// cap reads only the bytes counted against it, so a project whose walk is still deferred does
+    /// not blank the budget when its ledger says it is the user's own — and does when it is not, and
+    /// when its ledger is not there to say. The two `budget:` lines are logged on the edges only.
+    @Test func anUnmeasuredProjectBlanksTheBudgetOnlyWhenItCouldCountAgainstTheCap() async throws {
+        let r = try rig(); defer { r.cleanup() }
+        try await put(1_024, into: r.service.store, project: mirrored, service: r.service, fill: 1)
+        try await put(1_024, into: r.service.store, project: owned, service: r.service, fill: 1)
+        try await hold(.replica, project: mirrored, service: r.service)
+        let store = r.service.store
+        store.setUsageMeasurementDeferred(true)
+        await store.setUsageVerificationDelay(.seconds(3600))
+
+        // Both projects unmeasured: unknown, advertising nothing — and logged once, not per tick.
+        await r.service.updatePolicy(policy(cap: 1 << 30, revision: 1))
+        let unknown = try #require(await r.service.currentStorageAdvertisement())
+        #expect(!unknown.acceptsNewPlacements)
+        #expect(unknown.advertisedRemainingBytes == 0)
+        await r.service.reevaluateBudget()
+        await r.service.reevaluateBudget()
+        let expectedUnknown =
+            "budget: usage unknown (project=00000000 unmeasured, 2 of 2 projects), advertising nothing"
+        #expect(r.service.budgetTransitionLines == [expectedUnknown])
+
+        // The replica lands; the other project has no ledger, so it may yet count: still unknown,
+        // and no second line for the same state.
+        #expect(await store.verifyRestoredUsage(project: mirrored))
+        await store.notifyUsageVerification()
+        let stillUnknown = try #require(await r.service.currentStorageAdvertisement())
+        #expect(!stillUnknown.acceptsNewPlacements)
+        #expect(r.service.budgetTransitionLines == [expectedUnknown])
+
+        // Its ledger names it the user's own project: the counted figure is exact without it.
+        try await hold(.owner, project: owned, service: r.service)
+        await r.service.reevaluateBudget()
+        let known = try #require(await r.service.currentStorageAdvertisement())
+        #expect(known.acceptsNewPlacements)
+        #expect(known.advertisedRemainingBytes > 0)
+        let reading = try await store.strictUsageReading()
+        #expect(reading.unmeasured == [owned])
+        #expect(reading.projectCount == 2)
+        #expect(r.service.budgetTransitionLines.count == 2)
+        let again = r.service.budgetTransitionLines[1]
+        #expect(again.hasPrefix("budget: usage known again bytes=\(reading.measured.bytesTotal) after "), "\(again)")
+        #expect(again.hasSuffix(" ms"), "\(again)")
+        await r.service.reevaluateBudget()
+        #expect(r.service.budgetTransitionLines.count == 2, "known stays known without a line")
+
+        // The replica's bytes still count: a cap below them is over cap, with the owner unmeasured.
+        await r.service.updatePolicy(policy(cap: 512, revision: 2))
+        let snapshot = await r.service.storeSnapshot(peers: [])
+        #expect(snapshot.overCap)
+        #expect(snapshot.bytesCountedAgainstCap > 512)
+
+        // The store's own strict total is unchanged: any unmeasured project makes it throw.
+        await #expect(throws: HydrangeaUsageNotYetMeasured.self) {
+            _ = try await store.strictTotalUsage()
+        }
+        // And when the last walk lands the budget stays known, with no further line.
+        #expect(await store.verifyRestoredUsage(project: owned))
+        await store.notifyUsageVerification()
+        #expect(r.service.budgetTransitionLines.count == 2)
+    }
+
+    /// The same edges when an unmeasured replica goes unknown again after being known: a second
+    /// unknown line, a second known one.
+    @Test func theBudgetLinesFireOncePerTransitionNotPerEvaluation() async throws {
+        let r = try rig(); defer { r.cleanup() }
+        try await put(1_024, into: r.service.store, project: mirrored, service: r.service, fill: 1)
+        try await hold(.replica, project: mirrored, service: r.service)
+        let store = r.service.store
+        store.setUsageMeasurementDeferred(true)
+        await store.setUsageVerificationDelay(.seconds(3600))
+        await r.service.updatePolicy(policy(cap: 1 << 30, revision: 1))
+        #expect(r.service.budgetTransitionLines.count == 1)
+        #expect(r.service.budgetTransitionLines[0].hasPrefix("budget: usage unknown (project=00000000 unmeasured, 1 of 1 projects)"))
+        for _ in 0..<3 { await r.service.reevaluateBudget() }
+        #expect(r.service.budgetTransitionLines.count == 1)
+        #expect(await store.verifyRestoredUsage(project: mirrored))
+        await store.notifyUsageVerification()
+        #expect(r.service.budgetTransitionLines.count == 2)
+        #expect(r.service.budgetTransitionLines[1].hasPrefix("budget: usage known again bytes="))
+        for _ in 0..<3 { await r.service.reevaluateBudget() }
+        #expect(r.service.budgetTransitionLines.count == 2)
+    }
+
+    /// Trace projects share the main project ids, so a replica's trace bytes count against the cap.
+    /// A trace root whose walk has not landed answers nil to the auxiliary provider, and the budget
+    /// reads that as unknown — it does not count the trace root as zero and advertise capacity the
+    /// node does not have. The provider's type is public, so it cannot say *which* trace project is
+    /// unmeasured: no exemption is applied to it, and an owner's ledger does not make it known.
+    @Test func anUnmeasuredTraceRootBlanksTheBudgetInsteadOfCountingAsZero() async throws {
+        let r = try rig(); defer { r.cleanup() }
+        try await put(1_024, into: r.service.store, project: mirrored, service: r.service, fill: 1)
+        try await put(8_192, into: r.trace, project: mirrored, service: r.service, fill: 2)
+        try await hold(.replica, project: mirrored, service: r.service)
+        r.trace.setUsageMeasurementDeferred(true)
+        await r.trace.setUsageVerificationDelay(.seconds(3600))
+        r.service.setAuxiliaryUsage { try? await r.trace.strictTotalUsage() }
+
+        // The main store is measured, the trace project is not: unknown, advertising nothing.
+        await r.service.updatePolicy(policy(cap: 1 << 30, revision: 1))
+        let unknown = try #require(await r.service.currentStorageAdvertisement())
+        #expect(!unknown.acceptsNewPlacements)
+        #expect(unknown.advertisedRemainingBytes == 0)
+        #expect(r.service.budgetTransitionLines.count == 1)
+        #expect(r.service.budgetTransitionLines[0].hasPrefix("budget: usage unknown ("))
+        #expect(r.service.budgetTransitionLines[0].contains("trace root usage unavailable"),
+                "\(r.service.budgetTransitionLines)")
+
+        // An exempt ledger on the main side does not make the trace root known (the fallback form).
+        try await hold(.owner, project: mirrored, service: r.service)
+        await r.service.reevaluateBudget()
+        let stillUnknown = try #require(await r.service.currentStorageAdvertisement())
+        #expect(!stillUnknown.acceptsNewPlacements)
+        #expect(r.service.budgetTransitionLines.count == 1, "the same unknown state logs no second line")
+
+        // The replica's trace walk lands: known again, and its bytes count with the main store's.
+        try await hold(.replica, project: mirrored, service: r.service)
+        #expect(await r.trace.verifyRestoredUsage(project: mirrored))
+        await r.service.reevaluateBudget()
+        let known = try #require(await r.service.currentStorageAdvertisement())
+        #expect(known.acceptsNewPlacements)
+        #expect(r.service.budgetTransitionLines.count == 2)
+        #expect(r.service.budgetTransitionLines[1].hasPrefix("budget: usage known again bytes="))
+        let main = try await r.service.store.strictTotalUsage()
+        let trace = try await r.trace.strictTotalUsage()
+        let snapshot = await r.service.storeSnapshot(peers: [])
+        #expect(snapshot.bytesCountedAgainstCap ==
+            (main.bytesByProject[mirrored] ?? 0) + (trace.bytesByProject[mirrored] ?? 0))
+    }
+
+    /// The cap's allow-list has one copy: the unmeasured-project exemption and the counted-bytes
+    /// rule both read it, so a reason cannot count in one and be exempt in the other.
+    @Test func theCapAllowListIsOneRuleForEveryHoldingReason() async throws {
+        let r = try rig(); defer { r.cleanup() }
+        let counted: [HydrangeaHoldingReason] = [.pinned, .replica, .unassigned]
+        let exempt: [HydrangeaHoldingReason] = [.owner, .materialized, .unknown]
+        for reason in counted + exempt {
+            #expect(HydrangeaService.holdingReasonCountsAgainstCap(reason) == counted.contains(reason))
+            let project = UUID()
+            try await put(1_024, into: r.service.store, project: project, service: r.service, fill: 1)
+            try await hold(reason, project: project, service: r.service)
+            let usage = try await r.service.store.strictTotalUsage()
+            let bytes = try #require(usage.bytesByProject[project])
+            let only = HydrangeaStoreTotalUsage(bytesTotal: bytes, bytesByProject: [project: bytes])
+            #expect(await r.service.bytesCountedAgainstCap(from: only) == (counted.contains(reason) ? bytes : 0),
+                    "\(reason)")
+        }
     }
 }
 

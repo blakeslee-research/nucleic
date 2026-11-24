@@ -327,7 +327,7 @@ public actor SessionTransferCoordinator {
         guard let package, let item = package.item(identity),
               resumeFrom >= 0, resumeFrom <= item.chunkCount
         else { throw SessionTransferError.unexpectedReply }
-        let handle = try FileHandle(forReadingFrom: item.url)
+        let handle = try TransferTranscriptFile.openForReading(item.url)
         defer { try? handle.close() }
         if resumeFrom > 0 { try handle.seek(toOffset: UInt64(resumeFrom * TransferChunk.maxDataBytes)) }
 

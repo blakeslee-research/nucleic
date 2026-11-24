@@ -801,9 +801,16 @@ extension HydrangeaNode {
         // main store is never idle, its trace orphans growing — and only over a project the trace
         // root holds anything of. On 1027 a no-op trace pass (`completed manifests=0`) followed
         // every main one. Not begun for a run a stopping producer has cancelled.
+        //
+        // "Holds anything" is the trace root's directory for the project, never a usage figure:
+        // the trace store defers its measures from construction (1043), and `usage(project:)`
+        // answers an empty usage for a project not yet measured, which means "unknown", not
+        // "holds nothing" — gating on it skipped the trace pass of every unmeasured project. The
+        // cost is one listing of the trace root per pass, and a cheap pass over a directory the
+        // trace GC has emptied but not removed.
         if report.outcome != .skippedKeyMissing, !Task.isCancelled,
            let trace = durabilityRuntimeBox.traceReplication.current,
-           await !trace.store.shards.usage(project: due.projectUUID).isEmpty
+           await trace.store.shards.knownProjects().contains(due.projectUUID)
         {
             _ = await trace.collectGarbage(
                 projectUUID: due.projectUUID, mode: serverDependencies.garbageCollectionMode,

@@ -345,6 +345,17 @@ extension ProjectDescriptor {
     /// Return the credential-free network clone URL which may be published to another device.
     /// Local transports and paths deliberately remain valid for explicit local callers of
     /// ``validatedCloneURL(_:)``, but never cross this publication boundary.
+    ///
+    /// h3-sdk-fix-7 (item 6): a `<scheme>://` URL must first pass `HydrangeaRemoteURLBytes.schemeURL` (the normalised
+    /// remote's byte rule, which does not depend on how Foundation parses the URL): a password holding `/`, `?` or `#`,
+    /// or an `@` in the path, publishes nothing. What is published for a URL that passes is unchanged (user, password,
+    /// query and fragment cleared).
+    ///
+    /// "Credential-free" means the URL's userinfo is never published. Two shapes cannot be told from a URL that holds
+    /// no credential, so they ARE published as they are (h3-sdk-fix-9, the stated residual): a token placed in the
+    /// URL's path (`https://forge.example/<token>/repo`), which reads as a path; and a password in a URL that has no
+    /// `@` (`https://user:12345/o/r`), which reads as host `user` and port `12345`. A caller must not keep a secret in
+    /// either place and rely on this function to drop it.
     public static func publishableCloneURL(_ raw: String) -> String? {
         guard raw.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
         let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -353,6 +364,7 @@ extension ProjectDescriptor {
         else { return nil }
 
         if value.range(of: "://") != nil {
+            guard case .parts = HydrangeaRemoteURLBytes.schemeURL(Array(value.utf8)) else { return nil }
             guard var components = URLComponents(string: value),
                   let scheme = components.scheme?.lowercased(),
                   ["https", "ssh", "git"].contains(scheme),

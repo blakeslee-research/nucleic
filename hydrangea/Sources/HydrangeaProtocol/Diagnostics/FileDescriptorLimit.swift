@@ -203,7 +203,9 @@ public enum FileDescriptorLimit {
     /// For a diagnostic line, taken at most once a minute and only above a threshold; not a probe
     /// to call on a hot path.
     public static func descriptorBreakdown() -> DescriptorBreakdown? {
-        #if canImport(Darwin)
+        // libproc (`proc_pidinfo`, `proc_pidfdinfo`) is macOS-only: `canImport(Darwin)` is also true
+        // on iOS, whose SDK lacks it, so the iOS app (which links this module) did not compile.
+        #if os(macOS)
         let pid = getpid()
         let needed = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
         guard needed > 0 else { return nil }
@@ -244,6 +246,9 @@ public enum FileDescriptorLimit {
             if !path.isEmpty { paths.append(path) }
         }
         return DescriptorBreakdown.make(kinds: kinds, vnodePaths: paths)
+        #elseif canImport(Darwin)
+        // iOS and the other non-macOS Darwin platforms: no libproc and no `/proc`, so no listing.
+        return nil
         #else
         guard let dir = opendir("/proc/self/fd") else { return nil }
         let own = dirfd(dir)

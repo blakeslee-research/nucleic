@@ -42,11 +42,23 @@ public extension HydrangeaNode {
         try await persistenceCoordinator.credentialTombstones()
     }
 
+    /// Record the embedder's credential deletions; returns the ones that changed the table. Credential vault plan §6.1
+    /// (W4, as on the thirteenth path): a vault deletion originates only through the replicator, never from the
+    /// embedder, so every `vault-entry/` kind (a malformed one included) is dropped first. A vault tombstone recorded here
+    /// would skip the replicator's checks and audit and be served to members after every hello.
     @discardableResult
     func recordCredentialTombstones(
         _ tombstones: [CredentialTombstone]
     ) async throws -> [CredentialTombstone] {
-        try await persistenceCoordinator.recordCredentialTombstones(tombstones)
+        let ordinary = tombstones.filter { !$0.kind.isVaultEntry }
+        if ordinary.count != tombstones.count {
+            diagnosticsLog.append(
+                subsystem: .server,
+                message: "vault: dropped \(tombstones.count - ordinary.count) tombstone(s) from the embedder",
+                at: serverDependencies.clock.now())
+        }
+        guard !ordinary.isEmpty else { return [] }
+        return try await persistenceCoordinator.recordCredentialTombstones(ordinary)
     }
 
     func settings() async throws -> HydrangeaSettingsSnapshot {
@@ -716,8 +728,11 @@ public struct HydrangeaFleetGateSummary: Codable, Sendable, Equatable {
     /// with no re-seal to undo it", and a device that holds no sealed shards can have no hole.
     /// Counting phones there would also make the gate unpassable in perpetuity while any phone is
     /// paired, since iOS links no Hydrangea crypto and so cannot honestly advertise the bit.
+    /// Guest pins are left out of every gate (tenancy plan §7.1.2 table F): a guest is never a
+    /// durability placement member and holds no shards, whatever kind it declares, so a guest
+    /// declaring `mac` must neither count toward nor hold down the crypto floor.
     public init(pairedDevices: [HydrangeaPairedDevice]) {
-        self.init(rows: pairedDevices.map(Row.init))
+        self.init(rows: pairedDevices.filter { !$0.isGuest }.map(Row.init))
     }
 
     /// The three facts a paired device contributes to the gates — and the whole input surface.
@@ -1839,8 +1854,11 @@ extension HydrangeaNode {
                 if let label = deviceByID[hostID]?.label, !label.isEmpty { return label }
                 return String(hostID.prefix(8))
             })
+        // Controllers are the user's own phones and member devices that do not own sessions; a
+        // guest is never counted as one, whatever kind it declares (tenancy plan §7.1.2 table F).
         let controllerIDs = Set(
-            pairedDeviceSnapshot.filter { !$0.kind.canOwnSessions }.map(\.deviceID))
+            pairedDeviceSnapshot.filter { !$0.kind.canOwnSessions && !$0.isGuest }
+                .map(\.deviceID))
         let mesh = MeshStatus(
             state: diagnosticState,
             enabledTransports: configuration.transports.enabled,

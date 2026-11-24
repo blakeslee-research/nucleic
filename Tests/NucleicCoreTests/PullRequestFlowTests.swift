@@ -11,7 +11,7 @@ import FoundationNetworking
 /// `GitHubCredentialStore` token — serializing within this suite keeps it from racing its own
 /// sibling tests. (Cross-suite races on the same global store are an accepted pre-existing risk;
 /// see `CredentialMeshTests`.)
-@Suite("WorktreeManager.openPullRequest — ship flow (WORKTREE_MANAGER §6.3)", .serialized)
+@Suite("WorktreeManager.openPullRequest — ship flow (WORKTREE_MANAGER §6.3)", .serialized, .localGitTransport)
 struct PullRequestFlowTests {
     func manager() -> GitWorktreeManager {
         GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })

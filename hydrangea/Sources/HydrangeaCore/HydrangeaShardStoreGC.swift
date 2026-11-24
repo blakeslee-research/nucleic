@@ -475,6 +475,14 @@ struct HydrangeaManifestGraph: Sendable {
         /// Fan-outs read from disk / named from the graph because the warm phase vouches for them.
         var listedFanouts = 0
         var reusedFanouts = 0
+        /// Where this walk's time went (1043), by the monotonic clock, with no call of its own:
+        /// `statTime` the stat calls (each fan-out's directory stamp, the existence check of every
+        /// manifest of a reused fan-out, and the file stamp of every cached manifest);
+        /// `listTime` the directory listings and the sort of their names; `decodeTime` the
+        /// manifests it had to read and verify. The three never overlap.
+        var statTime = Duration.zero
+        var listTime = Duration.zero
+        var decodeTime = Duration.zero
         /// A second file for an id already listed in an earlier fan-out: (fan-out index, id).
         var duplicates: [(fanout: UInt16, id: String)] = []
     }
@@ -506,6 +514,7 @@ struct HydrangeaManifestGraph: Sendable {
             return result
         }
         let crypto = HydrangeaCrypto(projectKey: key)
+        let clock = ContinuousClock()
         for index in nodes.indices { nodes[index].listedIn = .max }
         // Present manifests by fan-out tag, taken once before any is refreshed: only consulted
         // for a fan-out the warm phase vouches for.
@@ -518,13 +527,16 @@ struct HydrangeaManifestGraph: Sendable {
         for position in fanouts.indices {
             let name = fanouts[position]
             let fanoutPath = rootPath + "/" + name
+            let directoryStatStart = clock.now
             guard let stamp = HydrangeaGCDirectoryStamp(path: fanoutPath) else {
                 result.storeUnreadable = true
                 return result
             }
+            result.statTime += directoryStatStart.duration(to: clock.now)
             let tag = HydrangeaGCWarmState.fanoutTag(name)
             var names: [String] = []
             var reused = false
+            let reuseCheckStart = clock.now
             if tag != .max, let vouched = walked[name], vouched.stamp == stamp,
                let held = tagged[tag], held.count == vouched.manifests
             {
@@ -539,23 +551,35 @@ struct HydrangeaManifestGraph: Sendable {
                     names.append(id)
                 }
             }
+            result.statTime += reuseCheckStart.duration(to: clock.now)
             if reused {
                 result.reusedFanouts += 1
             } else {
+                let listStart = clock.now
                 guard let listed = HydrangeaGCWarmState.blobNames(inFanout: fanoutPath) else {
                     result.storeUnreadable = true
                     return result
                 }
+                result.listTime += listStart.duration(to: clock.now)
                 names = listed
                 result.listedFanouts += 1
             }
+            let sortStart = clock.now
             names.sort()
+            result.listTime += sortStart.duration(to: clock.now)
             let fanoutIndex = UInt16(position)
             for id in names {
+                let refreshStart = clock.now
                 let (node, outcome) = refresh(
                     path: fanoutPath + "/" + id, id: id, project: project, crypto: crypto,
                     fanoutTag: tag)
-                if outcome == .decoded { result.decoded += 1 }
+                // A cached manifest cost a stat; one that was read cost the read.
+                if outcome == .decoded {
+                    result.decoded += 1
+                    result.decodeTime += refreshStart.duration(to: clock.now)
+                } else {
+                    result.statTime += refreshStart.duration(to: clock.now)
+                }
                 result.listed += 1
                 guard let node else {
                     result.unreadable = id
@@ -742,8 +766,10 @@ struct HydrangeaGCPassStats: Sendable, Equatable {
     var shardRefs = 0
     var graphBytes = 0
     var bytesFreed: UInt64 = 0
-    /// Highest footprint seen during the pass minus the footprint at its start; nil where the
-    /// footprint cannot be read (everywhere but Darwin).
+    /// Highest footprint seen during the pass minus the footprint at its start — or, when this
+    /// pass seeded its graph from the persisted cache (1043), minus the footprint just after the
+    /// seed (`seedDeltaBytes` is the seed's own part); nil where the footprint cannot be read
+    /// (everywhere but Darwin).
     var peakFootprintDeltaBytes: UInt64?
     var elapsedSeconds: Double = 0
     /// The phase in which the pass's highest footprint sample was taken (1041): `warm` (listing
@@ -764,14 +790,45 @@ struct HydrangeaGCPassStats: Sendable, Equatable {
     /// the warm phase vouched for them unchanged (1041). Not on the line; tests and diagnostics.
     var tailFanoutsListed = 0
     var tailFanoutsReused = 0
+    /// The footprint the seed from the persisted graph cache added (1043): the footprint just
+    /// after the seed minus the footprint at the pass's entry, 0 when this pass did not seed (a
+    /// later pass of the process, no file, a file ignored) or the footprint cannot be read. It is
+    /// NOT part of `peakFootprintDeltaBytes`, which is measured from just after the seed: the
+    /// graph a relaunch loads from the file is resident whatever the pass then does, and on 1042
+    /// it was 296 MB of that pass's reported 296 MB peak.
+    var seedDeltaBytes: UInt64 = 0
+    /// `approximateBytes` of the project's graph when the highest footprint sample was taken: what
+    /// the graph weighed at the pass's peak (a seeded graph is in it from the first sample).
+    var graphBytesAtPeak = 0
+    /// The exclusive tail (1043), from the moment the pass got through its door to the end of the
+    /// pass, and where that time went. `tailStatMs`: stat calls over the manifests and fan-out
+    /// directories (the directory stamps, the existence check of every manifest of a fan-out
+    /// named from the graph, and the file stamp of every cached manifest). `tailListMs`: directory
+    /// listings (the manifest fan-outs the tail listed and every objects fan-out) and the sort of
+    /// their names. `tailDecodeMs`: manifests read and verified in the tail. `tailMarkMs`: the
+    /// mark's presence check of every reachable shard. `tailSweepMs`: choosing and removing the
+    /// candidates (the age of each unreached manifest, unprotected shard and quarantined file,
+    /// then the removals), without the objects listings above. The five never overlap, so they sum
+    /// to at most `tailMs`; what is left is the graph's own bookkeeping (resetting `listedIn`,
+    /// grouping nodes by fan-out, forgetting, compaction, `shrinkToFit`), the reachability
+    /// bitsets and the retention transition. All of it is 0 for a pass that never reached its
+    /// tail.
+    var tailMs = 0
+    var tailStatMs = 0
+    var tailListMs = 0
+    var tailDecodeMs = 0
+    var tailMarkMs = 0
+    var tailSweepMs = 0
 
     /// `gc pass: project=39E59D6F outcome=completed manifests=… decoded=… shards=… refs=…
     /// graphBytes=… bytesFreed=… peakFootprintDeltaBytes=… elapsedMs=…`; a busy pass adds
     /// `busy=…` after the outcome (and `abortedBusy=true` before it, when the warm phase stopped);
     /// one turned away by an activity lease adds `leaseHolder=<file>:<line> leaseAgeMs=…`. Every
     /// line then ends `warmMs=… tailWaitMs=… resumed=… decodedThisPass=…` (1040) and
-    /// `peakPhase=… graphNodes=…` (1041) and `cacheSeeded=…` (1042), before the `abortedAt=` of a
-    /// pass that was turned away.
+    /// `peakPhase=… graphNodes=…` (1041) and `cacheSeeded=…` (1042) and
+    /// `seedDeltaBytes=… graphBytesAtPeak=… tailMs=… tailFanouts=<listed>/<named from the graph>
+    /// tailStatMs=… tailListMs=… tailSweepMs=… tailMarkMs=… tailDecodeMs=…` (1043), before the
+    /// `abortedAt=` of a pass that was turned away. Read the fields by name, never by position.
     var line: String {
         "gc pass: project=\(projectUUID.uuidString.prefix(8)) outcome=\(outcome.rawValue)"
             + (abortedBusy ? " abortedBusy=true" : "")
@@ -785,6 +842,10 @@ struct HydrangeaGCPassStats: Sendable, Equatable {
             + " warmMs=\(warmMs) tailWaitMs=\(tailWaitMs) resumed=\(resumed)"
             + " decodedThisPass=\(decodedThisPass)"
             + " peakPhase=\(peakPhase) graphNodes=\(graphNodes) cacheSeeded=\(cacheSeeded)"
+            + " seedDeltaBytes=\(seedDeltaBytes) graphBytesAtPeak=\(graphBytesAtPeak)"
+            + " tailMs=\(tailMs) tailFanouts=\(tailFanoutsListed)/\(tailFanoutsReused)"
+            + " tailStatMs=\(tailStatMs) tailListMs=\(tailListMs) tailSweepMs=\(tailSweepMs)"
+            + " tailMarkMs=\(tailMarkMs) tailDecodeMs=\(tailDecodeMs)"
             + (abortedAt.map { " abortedAt=\($0)" } ?? "")
     }
 
@@ -1009,6 +1070,38 @@ struct HydrangeaGCWarmState: Sendable {
         var st = stat()
         guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return false }
         return UInt64(truncatingIfNeeded: st.st_size) == byteCount
+    }
+
+    /// What the age check and the unchanged fingerprint read of a file: its modification time,
+    /// size and inode, from one `lstat(2)` (1043).
+    struct LstatFacts: Equatable, Sendable {
+        var modified: Date
+        var size: UInt64
+        var inode: UInt64
+    }
+
+    /// The facts of the entry at `path`, nil when `lstat` fails (the same case in which
+    /// `FileManager.attributesOfItem` throws). Never follows a symlink, as `attributesOfItem`
+    /// does not: a link answers for itself. On Darwin `attributesOfItem` also lists and reads
+    /// every extended attribute of the entry (`listxattr`, `getxattr`) — 316 of the 1,372 samples
+    /// of a CPU sample of 1042's GC pass were there, and the age check needs the mtime only. The
+    /// date is built as Foundation builds `.modificationDate` (seconds and nanoseconds from the
+    /// reference date), so an age comparison cannot move by a rounding step.
+    static func lstatFacts(atPath path: String) -> LstatFacts? {
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return nil }
+        #if canImport(Darwin)
+        let seconds = Int64(st.st_mtimespec.tv_sec)
+        let nanoseconds = Int64(st.st_mtimespec.tv_nsec)
+        #else
+        let seconds = Int64(st.st_mtim.tv_sec)
+        let nanoseconds = Int64(st.st_mtim.tv_nsec)
+        #endif
+        let interval = (TimeInterval(seconds) - 978_307_200) + 1.0e-9 * TimeInterval(nanoseconds)
+        return LstatFacts(
+            modified: Date(timeIntervalSinceReferenceDate: interval),
+            size: UInt64(truncatingIfNeeded: Swift.max(0, Int64(st.st_size))),
+            inode: UInt64(truncatingIfNeeded: st.st_ino))
     }
 }
 

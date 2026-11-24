@@ -459,7 +459,7 @@ struct HydrangeaValidatedClosureMemoTests {
             try Data("\(name)\n".utf8).write(
                 to: URL(fileURLWithPath: repo).appendingPathComponent("\(name).txt"))
             try await sh(["add", "-A"], in: repo)
-            try await sh(["commit", "-m", name], in: repo)
+            try await sh(["commit", "--allow-empty", "-m", name], in: repo)
         }
     }
 

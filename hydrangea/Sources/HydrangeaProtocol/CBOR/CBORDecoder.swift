@@ -58,7 +58,7 @@ private struct _CBORDecoder: Decoder {
 
     private func typeMismatch(_ type: Any.Type, _ desc: String) -> DecodingError {
         DecodingError.typeMismatch(
-            type, .init(codingPath: codingPath, debugDescription: "Expected \(desc), got \(value)"))
+            type, .init(codingPath: codingPath, debugDescription: "Expected \(desc), got \(value.shape)"))
     }
 }
 
@@ -83,7 +83,10 @@ private enum CBORNumber {
             guard n <= UInt64(Int64.max) else { throw overflow(Int64.self, path) }
             return -1 - Int64(n)
         case .float(let d) where d == d.rounded():
-            return Int64(d)
+            // A whole float in range converts exactly as before; one out of range (1e300, ±inf,
+            // 2^63) is an overflow error where `Int64(d)` trapped.
+            guard let n = Int64(exactly: d) else { throw overflow(Int64.self, path) }
+            return n
         default:
             throw mismatch(Int64.self, v, path)
         }
@@ -92,17 +95,59 @@ private enum CBORNumber {
     static func uint64(_ v: CBORValue, _ path: [CodingKey]) throws -> UInt64 {
         switch v {
         case .unsigned(let n): return n
-        case .float(let d) where d >= 0 && d == d.rounded(): return UInt64(d)
+        case .float(let d) where d >= 0 && d == d.rounded():
+            // `-0.0` passes `d >= 0`; its magnitude converts to 0, as `UInt64(d)` did.
+            guard let n = UInt64(exactly: d.magnitude) else { throw overflow(UInt64.self, path) }
+            return n
         default: throw mismatch(UInt64.self, v, path)
         }
     }
 
+    /// `int64` narrowed to `T`, an overflow error (never a trap) when it does not fit.
+    static func signed<T: FixedWidthInteger & SignedInteger>(
+        _ type: T.Type, _ v: CBORValue, _ path: [CodingKey]
+    ) throws -> T {
+        guard let n = T(exactly: try int64(v, path)) else { throw overflow(T.self, path) }
+        return n
+    }
+
+    /// `uint64` narrowed to `T`, an overflow error (never a trap) when it does not fit: a byte
+    /// above 255 in a `Data` integer array, for one.
+    static func unsigned<T: FixedWidthInteger & UnsignedInteger>(
+        _ type: T.Type, _ v: CBORValue, _ path: [CodingKey]
+    ) throws -> T {
+        guard let n = T(exactly: try uint64(v, path)) else { throw overflow(T.self, path) }
+        return n
+    }
+
     static func mismatch(_ t: Any.Type, _ v: CBORValue, _ path: [CodingKey]) -> DecodingError {
         DecodingError.typeMismatch(
-            t, .init(codingPath: path, debugDescription: "Cannot decode \(t) from \(v)"))
+            t, .init(codingPath: path, debugDescription: "Cannot decode \(t) from \(v.shape)"))
     }
     static func overflow(_ t: Any.Type, _ path: [CodingKey]) -> DecodingError {
         DecodingError.dataCorrupted(.init(codingPath: path, debugDescription: "\(t) overflow"))
+    }
+}
+
+private extension CBORValue {
+    /// What a decoding error says about the item it could not use: the major type and, for a
+    /// string or a collection, its length, never its contents. Interpolating the item itself would
+    /// print its whole subtree by reflection, and `JSONValue` probes three or four types per level
+    /// with `try?`, so every level of a nested value would print everything below it: work
+    /// proportional to size times depth, and a recursion as deep as the value, from any peer.
+    var shape: String {
+        switch self {
+        case .unsigned: return "unsigned integer"
+        case .negative: return "negative integer"
+        case .bytes(let b): return "byte string(\(b.count))"
+        case .text(let s): return "text string(\(s.utf8.count))"
+        case .array(let items): return "array(\(items.count))"
+        case .map(let pairs): return "map(\(pairs.count))"
+        case .bool: return "bool"
+        case .null: return "null"
+        case .undefined: return "undefined"
+        case .float: return "float"
+        }
     }
 }
 
@@ -127,15 +172,15 @@ private struct CBORSingleValueDecoding: SingleValueDecodingContainer {
     }
     func decode(_ type: Double.Type) throws -> Double { try CBORNumber.double(value, codingPath) }
     func decode(_ type: Float.Type) throws -> Float { Float(try CBORNumber.double(value, codingPath)) }
-    func decode(_ type: Int.Type) throws -> Int { Int(try CBORNumber.int64(value, codingPath)) }
-    func decode(_ type: Int8.Type) throws -> Int8 { Int8(try CBORNumber.int64(value, codingPath)) }
-    func decode(_ type: Int16.Type) throws -> Int16 { Int16(try CBORNumber.int64(value, codingPath)) }
-    func decode(_ type: Int32.Type) throws -> Int32 { Int32(try CBORNumber.int64(value, codingPath)) }
+    func decode(_ type: Int.Type) throws -> Int { try CBORNumber.signed(Int.self, value, codingPath) }
+    func decode(_ type: Int8.Type) throws -> Int8 { try CBORNumber.signed(Int8.self, value, codingPath) }
+    func decode(_ type: Int16.Type) throws -> Int16 { try CBORNumber.signed(Int16.self, value, codingPath) }
+    func decode(_ type: Int32.Type) throws -> Int32 { try CBORNumber.signed(Int32.self, value, codingPath) }
     func decode(_ type: Int64.Type) throws -> Int64 { try CBORNumber.int64(value, codingPath) }
-    func decode(_ type: UInt.Type) throws -> UInt { UInt(try CBORNumber.uint64(value, codingPath)) }
-    func decode(_ type: UInt8.Type) throws -> UInt8 { UInt8(try CBORNumber.uint64(value, codingPath)) }
-    func decode(_ type: UInt16.Type) throws -> UInt16 { UInt16(try CBORNumber.uint64(value, codingPath)) }
-    func decode(_ type: UInt32.Type) throws -> UInt32 { UInt32(try CBORNumber.uint64(value, codingPath)) }
+    func decode(_ type: UInt.Type) throws -> UInt { try CBORNumber.unsigned(UInt.self, value, codingPath) }
+    func decode(_ type: UInt8.Type) throws -> UInt8 { try CBORNumber.unsigned(UInt8.self, value, codingPath) }
+    func decode(_ type: UInt16.Type) throws -> UInt16 { try CBORNumber.unsigned(UInt16.self, value, codingPath) }
+    func decode(_ type: UInt32.Type) throws -> UInt32 { try CBORNumber.unsigned(UInt32.self, value, codingPath) }
     func decode(_ type: UInt64.Type) throws -> UInt64 { try CBORNumber.uint64(value, codingPath) }
     func decode<T: Decodable>(_ type: T.Type) throws -> T {
         try _CBORDecoder(value: value, codingPath: codingPath).decode(T.self)

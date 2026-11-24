@@ -80,20 +80,23 @@ public enum HydrangeaResuscitationLedger {
         public var isEmpty: Bool { upserts.isEmpty && removals.isEmpty }
     }
 
-    /// Folds peer views into `known` (the stored candidates, by session). Only a connected peer's
-    /// received list is authoritative: a session it no longer lists, tombstones, archives or
-    /// publishes without a stamp stops being a candidate. A disconnected peer changes nothing,
-    /// because keeping its sessions is the ledger's whole purpose, and neither does a connected
-    /// peer whose list has not arrived yet (`listed == false`): its empty or held-over rows say
-    /// nothing about what it dropped. A peer may only nominate sessions it owns itself. An
-    /// unchanged summary is not rewritten.
+    /// Folds peer views into `known` (the stored candidates, by session). Every connected peer's
+    /// rows add and update candidates, whether or not its list has arrived on this connection:
+    /// held-over rows are that peer's own last summaries, so they may nominate and refresh. Only a
+    /// connected peer's *received* list (`listed`) may remove: a session it no longer lists,
+    /// tombstones, archives or publishes without a stamp stops being a candidate. Until the list
+    /// arrives the peer removes nothing (Canary 1041: its empty or held-over rows say nothing
+    /// about what it dropped); gating additions on the flag too froze the ledger whenever the
+    /// flag went missing (Canary 1042). A disconnected peer changes nothing, because keeping its
+    /// sessions is the ledger's whole purpose. A peer may only nominate sessions it owns itself.
+    /// An unchanged summary is not rewritten.
     public static func reconcile(
         peers: [HydrangeaResuscitationPeerView],
         known: [SessionID: HydrangeaResuscitationCandidate],
         now: Date
     ) -> Changes {
         var changes = Changes()
-        for peer in peers where peer.connected && peer.listed {
+        for peer in peers where peer.connected {
             var listed: Set<SessionID> = []
             for summary in peer.sessions {
                 listed.insert(summary.sessionID)
@@ -102,7 +105,7 @@ public enum HydrangeaResuscitationLedger {
                       let candidate = HydrangeaResuscitationCandidate(
                           summary: summary, observedAt: now)
                 else {
-                    if known[summary.sessionID]?.ownerDeviceID == peer.deviceID {
+                    if peer.listed, known[summary.sessionID]?.ownerDeviceID == peer.deviceID {
                         changes.removals.insert(summary.sessionID)
                     }
                     continue
@@ -111,12 +114,20 @@ public enum HydrangeaResuscitationLedger {
                     changes.upserts.append(candidate)
                 }
             }
+            guard peer.listed else { continue }
             for (id, candidate) in known
             where candidate.ownerDeviceID == peer.deviceID && !listed.contains(id) {
                 changes.removals.insert(id)
             }
         }
         return changes
+    }
+
+    /// The peers `reconcile` defers removals for: connected, but their session list has not
+    /// arrived on this connection. Sorted by device ID. The ledger is pure, so its caller logs
+    /// this (the app's `foldHydrangeaPeerSnapshot`, once per connection and peer).
+    public static func removalsDeferred(peers: [HydrangeaResuscitationPeerView]) -> [String] {
+        peers.filter { $0.connected && !$0.listed }.map(\.deviceID).sorted()
     }
 
     /// Whether `candidate` can be rebuilt here. `heldSeq` is this Mac's contiguous mirror prefix

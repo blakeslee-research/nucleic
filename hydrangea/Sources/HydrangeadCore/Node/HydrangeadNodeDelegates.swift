@@ -110,6 +110,12 @@ enum HydrangeadNodeFactory {
         // Lending is the daemon's opt-in (`leases.serve`): with no server or no classes the node
         // grants nothing and advertises no `canServeWorkspaceLeases`.
         delegates.workspaceLeases = workspaceLeases
+        // The vault (credential vault plan §6.1, W4 step 7): entries in the node's rooted store,
+        // sealed to the same key the credential files' manifest advertises. Only over the daemon's
+        // own credential delegate, whose sealing key it reads.
+        if let daemonCredentials = credentials as? HydrangeadCredentialDelegate {
+            delegates.vault = HydrangeadVaultDelegate(credentials: daemonCredentials)
+        }
         var node = Self.configuration(configuration)
         node.leaseServing = leaseServing
         return try HydrangeaNode(configuration: node, delegates: delegates)

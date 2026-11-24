@@ -1982,14 +1982,39 @@ import HydrangeaTestSupport
     }
 
     @Test func controlSocketPathIsShortStableAndOffTmp() {
+        // Under the run's data root (a test run always has one: `scripts/lib/run-tests.sh` makes a
+        // short throwaway root, the data-root seam routes `run/` through `NucleicPaths`): the socket
+        // is `<root>/run/<name>.sock`, under the AF_UNIX `sun_path` cap, and stable per name.
         let path = ApprovalServerRegistry.controlSocketPath(for: "nucleic-control-claude")
-        // App-owned runtime dir, NOT `/tmp` — the OS can reap `/tmp` out from under a long-lived
-        // listener, which used to permanently brick the shared control server.
-        #expect(path.hasSuffix("/Nucleic/run/nucleic-control-claude.sock"))
-        #expect(!path.hasPrefix("/tmp/"))
+        #expect(path == NucleicPaths.runDirectory.path + "/nucleic-control-claude.sock")
+        #expect(path.hasSuffix("/run/nucleic-control-claude.sock"))
         #expect(path.utf8.count < 104)  // AF_UNIX sun_path cap
         // Stable per logical container name, so the server and the relay always agree where to meet.
         #expect(path == ApprovalServerRegistry.controlSocketPath(for: "nucleic-control-claude"))
+        // Every shared control container's sockets (control and token proxy) fit under this root.
+        for name in ContainerManager.allSharedControlContainerNames {
+            for socket in [
+                ApprovalServerRegistry.controlSocketPath(for: name),
+                ApprovalServerRegistry.proxySocketPath(for: name),
+            ] {
+                #expect(socket.utf8.count < 104, "\(socket) exceeds the AF_UNIX sun_path cap")
+            }
+        }
+        // The DEFAULT root (no override): `<Application Support>/Nucleic`, spelled here as
+        // `NucleicPaths.dataRoot` spells it, given to the path only through the task-local seam.
+        // App-owned runtime dir, NOT `/tmp` — the OS can reap `/tmp` out from under a long-lived
+        // listener, which used to permanently brick the shared control server.
+        let defaultRoot = (FileManager.default.urls(
+            for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true))
+            .appendingPathComponent("Nucleic", isDirectory: true)
+        let defaultPath = NucleicPaths.$testDataRoot.withValue(defaultRoot) {
+            ApprovalServerRegistry.controlSocketPath(for: "nucleic-control-claude")
+        }
+        #expect(defaultPath.hasSuffix("/Nucleic/run/nucleic-control-claude.sock"))
+        #expect(!defaultPath.hasPrefix("/tmp/"))
+        #expect(!defaultPath.hasPrefix("/private/tmp/"))
+        #expect(defaultPath.utf8.count < 104)  // AF_UNIX sun_path cap
     }
 
     // MARK: - Cancellation propagation into in-flight handler tasks

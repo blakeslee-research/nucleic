@@ -74,7 +74,7 @@ struct SessionStorageArchiverTests {
 
     @Test func compressOmitsRegenerablePathsAndKeepsResumeState() throws {
         let (root, dir) = try makeSessionDir()
-        defer { try? FileManager.default.removeItem(at: root) }
+        defer { removeScratchRoot(root) }
         let home = dir.appendingPathComponent("claude-home", isDirectory: true)
         try writeFiles(excludedHomePaths + keptHomePaths, under: home)
         try writeFiles(["transcript.render-index.jsonl"], under: dir)
@@ -100,7 +100,7 @@ struct SessionStorageArchiverTests {
 
     @Test func slimArchiveShrinksLegacyArchivePreservingEverythingElse() throws {
         let (root, dir) = try makeSessionDir()
-        defer { try? FileManager.default.removeItem(at: root) }
+        defer { removeScratchRoot(root) }
         let home = dir.appendingPathComponent("claude-home", isDirectory: true)
         try writeFiles(excludedHomePaths + keptHomePaths, under: home)
         // A payload big enough that shedding it visibly shrinks the archive even after gzip.
@@ -154,7 +154,7 @@ struct SessionStorageArchiverTests {
 
     @Test func slimArchiveSkipsUnpackedAndUnreadableSessions() throws {
         let (root, dir) = try makeSessionDir()
-        defer { try? FileManager.default.removeItem(at: root) }
+        defer { removeScratchRoot(root) }
         try writeFiles(["file-history/abc/1.txt"], under: dir.appendingPathComponent("claude-home"))
         // A live directory is never slimmed (only archives are rewritten).
         #expect(try SessionStorageArchiver.slimArchive(sessionDir: dir) == false)
@@ -172,7 +172,7 @@ struct SessionStorageArchiverTests {
 
     @Test func compressThenUnpackRoundTripsContents() throws {
         let (root, dir) = try makeSessionDir()
-        defer { try? FileManager.default.removeItem(at: root) }
+        defer { removeScratchRoot(root) }
         let archive = SessionStorageArchiver.archiveURL(forSessionDir: dir)
 
         try SessionStorageArchiver.compress(sessionDir: dir)
@@ -193,7 +193,7 @@ struct SessionStorageArchiverTests {
 
     @Test func directoryWinsOverAStaleArchive() throws {
         let (root, dir) = try makeSessionDir()
-        defer { try? FileManager.default.removeItem(at: root) }
+        defer { removeScratchRoot(root) }
         // An archive beside a live directory may be stale: a read keeps the directory and deletes
         // nothing; the full reconcile (here at the start of compress) moves the unreadable archive
         // to quarantine — never deletes it — and the directory is then packed normally.
@@ -239,7 +239,7 @@ struct SessionStorageArchiverTests {
 
     @Test func anUnreadableEntryFailsTheWalkBeforeAnythingIsWritten() throws {
         let (root, dir) = try makeSessionDir()
-        defer { try? FileManager.default.removeItem(at: root) }
+        defer { removeScratchRoot(root) }
         try writeFiles(["projects/cwd/backend-session.jsonl"], under: dir.appendingPathComponent("claude-home"))
         let before = try SessionStorageArchiver.archiveMemberList(of: dir)
         // The walk's error path, injected (an EACCES/EIO on one subdirectory).
@@ -267,7 +267,7 @@ struct SessionStorageArchiverTests {
         defer {
             try? FileManager.default.setAttributes(
                 [.posixPermissions: 0o700], ofItemAtPath: dir.appendingPathComponent("claude-home/locked").path)
-            try? FileManager.default.removeItem(at: root)
+            removeScratchRoot(root)
         }
         try writeFiles(["locked/secret.txt"], under: dir.appendingPathComponent("claude-home"))
         try FileManager.default.setAttributes(
@@ -280,7 +280,7 @@ struct SessionStorageArchiverTests {
 
     @Test func aMemberRemovedBetweenTheWalkAndTarFailsTheCompress() throws {
         let (root, dir) = try makeSessionDir()
-        defer { try? FileManager.default.removeItem(at: root) }
+        defer { removeScratchRoot(root) }
         let doomed = dir.appendingPathComponent("claude-home/.claude.json")
         let hook: SessionStorageArchiver.FaultHook = { point in
             if point == .afterMemberWalk { try FileManager.default.removeItem(at: doomed) }
@@ -295,7 +295,7 @@ struct SessionStorageArchiverTests {
 
     @Test func aTarThatDropsAMemberFailsVerification() throws {
         let (root, dir) = try makeSessionDir()
-        defer { try? FileManager.default.removeItem(at: root) }
+        defer { removeScratchRoot(root) }
         let scripts = FileManager.default.temporaryDirectory
             .appendingPathComponent("nucleic-fake-tar-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: scripts, withIntermediateDirectories: true)
@@ -332,7 +332,7 @@ struct SessionStorageArchiverTests {
 
     @Test func compressRequiresTheTranscriptWhenTheSessionHasEvents() throws {
         let (root, dir) = try makeSessionDir()
-        defer { try? FileManager.default.removeItem(at: root) }
+        defer { removeScratchRoot(root) }
         try FileManager.default.removeItem(at: dir.appendingPathComponent("transcript.jsonl"))
         #expect(throws: SessionStorageArchiver.ArchiveError.self) {
             try withMutations {
@@ -346,7 +346,7 @@ struct SessionStorageArchiverTests {
     /// rewrite them, and the original stays byte-identical.
     @Test func slimOfAnArchiveMissingTheTranscriptKeepsTheOriginal() throws {
         let (root, dir) = try makeSessionDir()
-        defer { try? FileManager.default.removeItem(at: root) }
+        defer { removeScratchRoot(root) }
         try writeFiles(excludedHomePaths, under: dir.appendingPathComponent("claude-home"))
         try FileManager.default.removeItem(at: dir.appendingPathComponent("transcript.jsonl"))
         try packLegacyArchive(dir)
@@ -365,7 +365,7 @@ struct SessionStorageArchiverTests {
 
     @Test func aQuarantinedSessionIsLeftAloneByEveryAutomaticPass() throws {
         let (root, dir) = try makeSessionDir()
-        defer { try? FileManager.default.removeItem(at: root) }
+        defer { removeScratchRoot(root) }
         try writeFiles(excludedHomePaths, under: dir.appendingPathComponent("claude-home"))
         try packLegacyArchive(dir)
         let archive = SessionStorageArchiver.archiveURL(forSessionDir: dir)
@@ -490,7 +490,7 @@ struct SessionStorageArchiverTests {
 
     @Test func unpackWithNothingToRestoreReportsFalse() throws {
         let (root, dir) = try makeSessionDir()
-        defer { try? FileManager.default.removeItem(at: root) }
+        defer { removeScratchRoot(root) }
         try FileManager.default.removeItem(at: dir)
         // Neither a directory nor an archive: the same "transcript gone" state readers
         // already tolerate, reported rather than thrown.
@@ -499,7 +499,7 @@ struct SessionStorageArchiverTests {
 
     @Test func compressIsANoOpWhenAlreadyCompressed() throws {
         let (root, dir) = try makeSessionDir()
-        defer { try? FileManager.default.removeItem(at: root) }
+        defer { removeScratchRoot(root) }
         try SessionStorageArchiver.compress(sessionDir: dir)
         // A second pass over the same state (the sweep racing itself across passes)
         // observes the archive and settles without error or data movement.
@@ -512,7 +512,7 @@ struct SessionStorageArchiverTests {
 
     @Test func codexRuntimePrunePreservesNativeAndCanonicalTranscripts() throws {
         let (root, dir) = try makeSessionDir()
-        defer { try? FileManager.default.removeItem(at: root) }
+        defer { removeScratchRoot(root) }
         let home = dir.appendingPathComponent("claude-home", isDirectory: true)
         let files = [
             ".codex/.tmp/bundle", ".codex/tmp/download", ".codex/computer-use/app",
@@ -552,7 +552,7 @@ struct SessionStorageArchiverTests {
 
     @Test func historicPruneRewritesCompressedSessionAndKeepsItPacked() throws {
         let (root, dir) = try makeSessionDir()
-        defer { try? FileManager.default.removeItem(at: root) }
+        defer { removeScratchRoot(root) }
         let home = dir.appendingPathComponent("claude-home", isDirectory: true)
         for relativePath in [
             ".codex/.tmp/bundle", ".codex/plugins/.plugin-appserver/codex",
@@ -591,7 +591,7 @@ struct SessionStorageArchiverTests {
 
     @Test func codexRuntimePruneDoesNotFollowSymlinkedParents() throws {
         let (root, dir) = try makeSessionDir()
-        defer { try? FileManager.default.removeItem(at: root) }
+        defer { removeScratchRoot(root) }
         let home = dir.appendingPathComponent("claude-home", isDirectory: true)
         let codex = home.appendingPathComponent(".codex", isDirectory: true)
         let outside = root.appendingPathComponent("outside", isDirectory: true)

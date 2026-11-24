@@ -77,6 +77,8 @@ public enum ControlSocketRejectionReason: String, Sendable, CaseIterable {
   case tokenHandlerLimit = "token-handler-limit"
   case globalHandlerLimit = "global-handler-limit"
   case requestTooLarge = "request-too-large"
+  /// The listener's admission resolver found no valid key on the request.
+  case unauthenticated = "unauthenticated"
 }
 
 /// A failure sorted by `ControlSocketTelemetry.attribute`.

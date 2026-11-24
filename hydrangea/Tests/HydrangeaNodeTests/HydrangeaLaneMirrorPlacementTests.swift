@@ -9,6 +9,28 @@ import HydrangeaProtocol
 
 private let projectUUID = UUID(uuidString: "B9B90000-0000-4000-8000-0000000000B9")!
 
+/// `git worktree prune` as plain git in `repository` (not through the SDK runner, which refuses it): the test process's
+/// environment minus the location keys, at most 60 seconds; the exit status, -1 when it could not run or timed out.
+private func plainGitWorktreePrune(in repository: String) -> Int32 {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+    process.arguments = ["git", "worktree", "prune"]
+    process.currentDirectoryURL = URL(fileURLWithPath: repository)
+    var environment = ProcessInfo.processInfo.environment
+    for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"] { environment[key] = nil }
+    process.environment = environment
+    process.standardOutput = FileHandle.nullDevice
+    process.standardError = FileHandle.nullDevice
+    do { try process.run() } catch { return -1 }
+    let deadline = Date().addingTimeInterval(60)
+    while process.isRunning, Date() < deadline { usleep(20_000) }
+    guard !process.isRunning else {
+        process.terminate()
+        return -1
+    }
+    return process.terminationStatus
+}
+
 private func sid(_ raw: String) -> SessionID { SessionID(rawValue: raw) }
 private func lane(_ raw: String) -> LaneSubject { .session(sessionID: sid(raw)) }
 
@@ -56,7 +78,7 @@ final class MirrorPlacementKnob<Value: Sendable>: @unchecked Sendable {
 /// from the disk before the lanes run. Three lane services over the fake mesh of
 /// `HydrangeaLaneMirrorTests`, the third Mac staging, and so placing mirrors, under its worktree
 /// base `mirror-base`, where its `.lanes/` is too.
-@Suite(.serialized) struct HydrangeaLaneMirrorPlacementTests {
+@Suite(.serialized, .localGitTransport) struct HydrangeaLaneMirrorPlacementTests {
     typealias Mesh = HydrangeaLaneMirrorTests.Mesh
     typealias Member = HydrangeaLaneMirrorTests.Member
     static let ownerID = HydrangeaLaneMirrorTests.ownerID
@@ -824,7 +846,8 @@ final class MirrorPlacementKnob<Value: Sendable>: @unchecked Sendable {
         // entry, missing but locked, and the record and cursor stay.
         await mesh.mirror.stop()
         try FileManager.default.removeItem(at: tree)
-        _ = try await GitRunner().checked(["worktree", "prune"], in: mesh.mirrorRepo)
+        // Plain git, as a user's own prune: the SDK runner refuses `worktree prune` (H3).
+        #expect(plainGitWorktreePrune(in: mesh.mirrorRepo) == 0)
         #expect(try await Self.worktreeList(mesh.mirrorRepo).contains("locked nucleic mirror alpha-lead"))
         // Relaunched: the state describing nothing goes, so its attach is a reset, and the
         // locked entry is cleared before the tree registers again at the same path.

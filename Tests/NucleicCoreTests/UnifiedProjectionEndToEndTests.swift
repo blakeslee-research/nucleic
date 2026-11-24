@@ -17,7 +17,7 @@ import HydrangeaTestSupport
 @MainActor
 @Suite(
     "Unified projection end to end", .serialized, .isolatedContainerSettings,
-    .serializedHydrangeaNodeOverride)
+    .serializedHydrangeaNodeOverride, .hostGitTestTrust)
 struct UnifiedProjectionEndToEndTests {
     @Test("Two-store loopback projects, acts, disconnects, and reconnects symmetrically")
     func twoStoreLoopback() async throws {
@@ -781,11 +781,13 @@ private struct UnifiedProjectionPeerRuntime: HydrangeaPeerClientRuntime {
     func closeRemoteSession() async { await client.closeRemoteSession() }
     func sendRemoteInput(
         _ input: AgentInput, to sessionID: SessionID, on deviceID: String
-    ) async { await client.sendRemoteInput(input, to: sessionID, on: deviceID) }
+    ) async -> SyncClient.SendResult {
+        await client.sendRemoteInput(input, to: sessionID, on: deviceID)
+    }
     func respondRemoteApproval(
         _ id: ApprovalID, _ decision: Decision, on deviceID: String
-    ) async { await client.respondRemoteApproval(id, decision, on: deviceID) }
-    func sendCommand(_ message: ClientMsg, to deviceID: String) async -> Bool {
+    ) async -> SyncClient.SendResult { await client.respondRemoteApproval(id, decision, on: deviceID) }
+    func sendCommand(_ message: ClientMsg, to deviceID: String) async -> SyncClient.SendResult {
         await client.sendCommand(message, to: deviceID)
     }
     func fetchTranscript(

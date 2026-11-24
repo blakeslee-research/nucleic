@@ -400,16 +400,21 @@ extension AppStore {
     // MARK: Providers
 
     /// What the gate projects for one session: its lock identity (the Orchestra supervisor for a
-    /// worker), canonical worktree + git dir (identical guest paths), and lock domain.
+    /// worker), canonical worktree + git dir (identical guest paths), and lock domain. The git dir
+    /// is the project's recorded common directory, `<canonical root>/.git`, the root being the
+    /// first of `SessionController.vmShareRoots(for:)` (H3-D14), never what the worktree's
+    /// agent-writable `.git` file names (hydrangea/docs/HYDRANGEA_HOST_GIT_HARDENING_PLAN.md,
+    /// section 3.8).
     func hydrangeaGateSessionInfo(_ id: SessionID) async -> HydrangeaGateSessionInfo? {
         guard let controller = await remoteController(for: id) else { return nil }
         let session = await controller.snapshot.session
         let worktree = session.worktreePath.map { GitWorktreeManager.canonical($0) }
+        let recordedRoot = SessionController.vmShareRoots(for: project(session.projectID)).first
         return HydrangeaGateSessionInfo(
             sessionID: id,
             lockIdentity: orchestraLockOwner(of: id) ?? id,
             worktree: worktree,
-            gitDir: worktree.flatMap { GitDirResolver.commonDir(forWorktree: $0) },
+            gitDir: worktree == nil ? nil : recordedRoot.map { ($0 as NSString).appendingPathComponent(".git") },
             domain: hydrangeaGateLockDomain(for: session)?.ref)
     }
 

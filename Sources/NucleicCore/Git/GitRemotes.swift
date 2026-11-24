@@ -127,11 +127,22 @@ public struct GitRemoteManager: Sendable {
 
     /// Every remote configured in `root`, in git's order. Empty when the path isn't a repo or
     /// git fails — this feeds a settings list, where an error banner is the caller's job.
+    ///
+    /// H3 round 6e (finding D, wiring step): the listing runs under the app-owned profile (a repository's `include.path`
+    /// no longer reaches it). A remote whose fetch or push URL `validateURL` refuses is not listed as a usable remote:
+    /// `GitRemote` has no way to carry an entry without its value, so it is dropped and one log line names the remote
+    /// (escaped and bounded), never its URL.
     public func list(in root: String) async -> [GitRemote] {
         guard let out = try? await git.checked(["remote", "-v"], in: root, timeout: 30) else {
             return []
         }
-        return Self.parse(remoteVerbose: out)
+        return Self.parse(remoteVerbose: out).filter { remote in
+            guard Self.validateURL(remote.fetchURL) != nil || Self.validateURL(remote.pushURL) != nil else { return true }
+            HostGitNotices.log(
+                "hostgit.remote.unlisted remote=\(HostGitRefusal.shownName(remote.name)) reason=url-refused",
+                dedupeKey: nil)
+            return false
+        }
     }
 
     // MARK: - Mutation

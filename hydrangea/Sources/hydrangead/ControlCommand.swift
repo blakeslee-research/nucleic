@@ -16,6 +16,14 @@ let controlUsage = """
       approvals | approve <approval> | deny <approval> [reason]
       pair open | pair close <window> | pair requests | pair accept <request> |
       pair decline <request> | pair join <code> | pair devices | pair revoke <device>
+      mesh peers [options]                      the hosts this node dials (needs mesh.view)
+      mesh sessions [options]                   their projects and sessions, one page at a time
+      mesh transcript <host> <session> [after] [options]
+      mesh follow <host> <session>              a session's transcript, one event per line, live
+      mesh presence [options]                   the runner cards the mesh publishes
+      mesh diff <host> <session> [options]      a session's diff
+        options: --host <device> (repeatable) | --project <id-or-repo-key> | --limit <n> |
+        --max-bytes <n> | --page <token> | --after <epoch:generation:sequence> | --wait <seconds>
     """
 
 enum ControlCommand {
@@ -44,6 +52,12 @@ enum ControlCommand {
         let words = Array(arguments)
         if words.count == 2, words[0] == "follow" {
             return await follow(SessionID(rawValue: words[1]), path: path)
+        }
+        if words.first == "mesh", words.dropFirst().first == "follow" {
+            guard let target = HydrangeadMeshWords.followTarget(words.dropFirst()) else {
+                return usageFailure(nil)
+            }
+            return await meshFollow(host: target.host, target.session, path: path)
         }
         guard let request = request(words) else { return usageFailure(nil) }
         do {
@@ -97,6 +111,56 @@ enum ControlCommand {
         }
     }
 
+    /// Print a remote session's transcript, one event per line (the event as JSON), following it
+    /// with long waits until the node's view of it ends (node tenancy T4; needs `mesh.view`).
+    static func meshFollow(host: String, _ session: SessionID, path: String) async -> Int32 {
+        do {
+            let client = try await HydrangeadControlClient.connect(
+                path: path, client: "hydrangead control")
+            defer { client.close() }
+            var after: UInt64?
+            let clock = ContinuousClock()
+            while true {
+                let asked = clock.now
+                let page = try await client.meshTranscript(
+                    ControlMeshTranscriptRequest(
+                        host: host, sessionID: session, after: after, waitSeconds: 30))
+                for event in page.events {
+                    let data = try ProtocolJSON.encode(
+                        event, wireDialect: HydrangeadControlAPI.wireDialect)
+                    print(String(decoding: data, as: UTF8.self))
+                }
+                if page.missed == true {
+                    FileHandle.standardError.write(
+                        Data("hydrangead: events were missed before this point\n".utf8))
+                }
+                after = page.next
+                // Whatever the daemon names (an unknown reason too), a view that ended ends the follow.
+                if let ended = page.ended {
+                    FileHandle.standardError.write(
+                        Data("hydrangead: the view of this session ended: \(ended)\n".utf8))
+                    return 0
+                }
+                // An empty page that came back long before its wait is not a reason to ask again at
+                // once: pace a daemon that does not park.
+                if page.events.isEmpty, clock.now - asked < .seconds(1) {
+                    try await Task.sleep(for: .seconds(1))
+                }
+            }
+        } catch let error as ControlError {
+            return failure("\(error.code.rawValue): \(error.message)", code: 1)
+        } catch {
+            return failure(String(describing: error), code: 1)
+        }
+    }
+
+    /// `mesh peers|sessions|transcript|presence|diff ...` (node tenancy T4); nil when the words do
+    /// not form one, which the command answers with usage. (`mesh follow` is handled by
+    /// ``run(_:)``, which loops; the words are parsed by ``HydrangeadMeshWords``.)
+    static func meshRequest(_ words: ArraySlice<String>) -> ControlRequest? {
+        HydrangeadMeshWords.request(words)
+    }
+
     static func request(_ words: [String]) -> ControlRequest? {
         func text(_ from: Int) -> String { words.dropFirst(from).joined(separator: " ") }
         switch (words.first, words.count) {
@@ -134,6 +198,7 @@ enum ControlCommand {
                 ControlApprovalResolve(
                     approvalID: ApprovalID(rawValue: words[1]),
                     decision: .deny(reason: words.count > 2 ? text(2) : nil)))
+        case ("mesh", 2...): return meshRequest(words.dropFirst())
         case ("pair", 2...):
             switch (words[1], words.count) {
             case ("open", 2): return .pairingOpen

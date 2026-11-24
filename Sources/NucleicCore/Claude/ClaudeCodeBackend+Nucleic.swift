@@ -512,9 +512,14 @@ extension ClaudeModelProxyHost {
             translatedAPIKeyPlaceholder: NucleicCredentialPort.translatedAPIKeyPlaceholder,
             containerBaseURL:
                 "http://127.0.0.1:\(WorkspaceGuestContract.nucleicProxy.bridgePort)",
-            containerLeases: approvalServerRegistry.map {
-                NucleicContainerModelProxyLeases(registry: $0, credentialPort: host?.credentials)
-            },
+            // nil where the registry cannot listen (no `Network`): the plugin then knows this host
+            // has no container credential proxy (companion item E1, table ES row ES4).
+            containerLeases: ApprovalServerRegistry.hostsContainerTokenProxy
+                ? approvalServerRegistry.map { registry -> any ClaudeContainerModelProxyLeasing in
+                    NucleicContainerModelProxyLeases(
+                        registry: registry, credentialPort: host?.credentials)
+                }
+                : nil,
             credentialServedObserver: { ClaudeCodeBackend.brokerObserver(session: $0) },
             uploadPumpQueueLabel: ClaudeTokenProxy.uploadPumpQueueLabel,
             log: NucleicLogSink.claudeAuth)
@@ -534,6 +539,16 @@ struct NucleicContainerModelProxyLeases: ClaudeContainerModelProxyLeasing {
         tokenProvider: @escaping ClaudeTokenProxy.TokenProvider
     ) async -> Bool {
         await registry.acquireTokenProxy(
+            for: container, socketPath: socketPath, target: target,
+            credentialPort: credentialPort, session: session, tokenProvider: tokenProvider)
+    }
+
+    /// The lease's key comes from the registry's key table; it is never logged here.
+    func acquireKeyed(
+        container: String, socketPath: String, target: TranslationTarget?, session: SessionID?,
+        tokenProvider: @escaping ClaudeTokenProxy.TokenProvider
+    ) async -> ClaudeContainerModelProxyGrant {
+        await registry.acquireTokenProxyKeyed(
             for: container, socketPath: socketPath, target: target,
             credentialPort: credentialPort, session: session, tokenProvider: tokenProvider)
     }

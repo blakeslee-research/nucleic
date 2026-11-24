@@ -692,6 +692,39 @@ public enum ContainerServiceSettings {
         #endif
     }
 
+    /// Whether the container's token proxy refuses a request that carries no valid per-session lease
+    /// key (403: none, or one it does not know) instead of admitting it. **Default off (legacy
+    /// mode):** a request without a key, or with a stale one, is still admitted against its bearer,
+    /// and logged at a rate limit, so agents that predate lease keys (and processes that outlive
+    /// their lease) keep working.
+    ///
+    /// The mode is set when a proxy object is created and is not re-read after that: it applies from
+    /// the next listener creation (a new container listener, or one rebuilt after the last lease
+    /// ended). A listener repair restarts the same proxy and keeps its mode, so flipping the setting
+    /// does not change a listener that is already serving.
+    public static let claudeTokenProxyRequireLeaseKeyKey = "nucleic.claude.tokenProxy.requireLeaseKey"
+
+    public static var claudeTokenProxyRequireLeaseKey: Bool {
+        defaults.bool(forKey: claudeTokenProxyRequireLeaseKeyKey)
+    }
+
+    /// What a container's token proxy does with a request to a path other than `POST /v1/messages`
+    /// and `HEAD /api/hello` on its Anthropic-bound upstream (companion item E1, table EP): the value
+    /// `observe` only logs such a request and forwards it (the log-only day of drill E1-O2);
+    /// anything else, absent included, refuses it locally. Read when a listener is created, like
+    /// ``claudeTokenProxyRequireLeaseKey``, so a change applies from the next listener creation.
+    /// The typed accessor, `claudeTokenProxyPathPolicy`, is declared beside the listener that reads
+    /// it (`ApprovalServerRegistry.swift`): it names a plugin type this file does not import.
+    public static let claudeTokenProxyPathPolicyKey = "nucleic.claude.tokenProxy.pathPolicy"
+
+    /// Tenancy T5's predicate: a Claude container started on this host now is proxied or refused,
+    /// never given the access token. True when the token-proxy setting is on and this build hosts
+    /// the container listener (`Network`); false on Linux `nucleicd`, on Windows with the setting
+    /// off or unset, and with the setting off anywhere.
+    public static var claudeContainerLoginProxied: Bool {
+        claudeTokenProxyEnabled && ApprovalServerRegistry.hostsContainerTokenProxy
+    }
+
     /// Whether the app keeps the sandbox **base image** up to date automatically. Two effects, both
     /// gated on this and the container service being on: (1) a periodic registry check (a cheap
     /// manifest-digest HEAD, `ContainerEngine.checkDefaultImageUpdate`) that surfaces a newer image in
@@ -1742,20 +1775,30 @@ public struct ProjectSummary: Identifiable, Sendable, Equatable, Hashable {
 // MARK: - Slug derivation (WORKTREE_MANAGER §2)
 
 public enum Slug {
-    /// Lowercased, kebab-cased, alphanumerics + dashes only, collapsed and trimmed.
+    /// Lowercased, kebab-cased, ASCII letters and digits + dashes only, collapsed and trimmed.
+    ///
+    /// Round 6d (review 10 S1-2): ASCII only, so a slug can never start with a combining mark or end with a Prepend code
+    /// point, either of which hides the `/` next to it from every `Character`-level path test (an Orchestra supervisor's
+    /// task `"\u{36F}evil"` made a worktree `<base>/\u{36F}evil` that the old `hasPrefix(root + "/")` placed outside
+    /// every agent-writable root). The name is decomposed first, so a letter with a diacritic keeps its base letter
+    /// (`Café` gives `cafe`); every other non-ASCII scalar is dropped, as any other unwanted character always was. The
+    /// output is `[a-z0-9-]`, no leading or trailing `-`, never empty: `fallback` (an app constant: "session",
+    /// "project", "repo"), or "session" if `fallback` is itself empty. A slug is computed only for a NEW name (a new
+    /// worktree in `GitWorktreeManager.create`, a new project folder, an export file): existing worktrees and folders
+    /// keep the names they have.
     public static func sanitize(_ raw: String, fallback: String = "session") -> String {
         var out = ""
         var lastWasDash = false
-        for scalar in raw.lowercased().unicodeScalars {
+        for scalar in raw.decomposedStringWithCanonicalMapping.lowercased().unicodeScalars {
             if scalar == "-" || scalar == "_" || scalar == " " || scalar == "." || scalar == "/" {
                 if !lastWasDash && !out.isEmpty { out.append("-"); lastWasDash = true }
-            } else if scalar.properties.isAlphabetic || ("0"..."9").contains(scalar) {
+            } else if ("a"..."z").contains(scalar) || ("0"..."9").contains(scalar) {
                 out.unicodeScalars.append(scalar)
                 lastWasDash = false
             }
-            // anything else is dropped
+            // anything else is dropped (every non-ASCII scalar, marks included)
         }
         while out.hasSuffix("-") { out.removeLast() }
-        return out.isEmpty ? fallback : out
+        return out.isEmpty ? (fallback.isEmpty ? "session" : fallback) : out
     }
 }

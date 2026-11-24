@@ -3,7 +3,7 @@ import Testing
 
 @testable import NucleicCore
 
-@Suite("GitRemoteManager — parse/validate + real remote CRUD")
+@Suite("GitRemoteManager — parse/validate + real remote CRUD", .localGitTransport)
 struct GitRemoteManagerTests {
 
     // MARK: - parse (pure)

@@ -19,7 +19,7 @@ import Testing
 /// over and that nothing routes around it. The reservation is scoped to Orchestra, so an ordinary
 /// chat's blocking worker (same code path) must be untouched.
 @MainActor
-@Suite("Orchestra worker model reservation", .serialized, .isolatedContainerSettings)
+@Suite("Orchestra worker model reservation", .serialized, .isolatedContainerSettings, .hostGitTestTrust)
 struct OrchestraWorkerModelReservationTests {
     private func makeStore(repo: GitTestRepo) -> AppStore {
         let database = try! GRDBMetadataStore(path: nil)

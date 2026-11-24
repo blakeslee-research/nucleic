@@ -96,6 +96,8 @@ import HydrangeaProtocol
         #expect(!FileManager.default.fileExists(atPath: stale.path))
         #expect(await mesh.standby.stats.relocatedLanes == 1)
         #expect(await mesh.standbyMatchesOwner())
+        // h3-sdk-fix-8 (N1, harness wait, no expectation changed): the attach may land after the frames stop moving.
+        await mesh.settle(until: { LaneWorktree.isAttached(replica.treeRoot) })
         #expect(LaneWorktree.isAttached(replica.treeRoot))
         // The lane's state stays under the durability root, never beside the worktrees.
         #expect(!FileManager.default.fileExists(atPath: placed + "/lane.json"))

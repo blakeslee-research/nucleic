@@ -7,7 +7,7 @@ import HydrangeaCore
 
 /// Live project convergence: the mesh ref lease that serializes merges into one branch across
 /// every Mac, asserted through the real integrate path (`integrateOpenSession`).
-@Suite("Mesh ref lease", .serialized, .serializedHydrangeaNodeOverride)
+@Suite("Mesh ref lease", .serialized, .serializedHydrangeaNodeOverride, .hostGitTestTrust)
 @MainActor
 struct AppStoreMeshRefLeaseTests {
     @Test("lease paths live under .git and never overlap a worktree file")

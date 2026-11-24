@@ -295,6 +295,12 @@ import HydrangeaTestSupport
             return ""
         }
         let names = dialed.map(host)
+        // h3-sdk-fix-6-r2 (h3-sdk-linux-1 F-MESH): on a slow machine the poll can end short; the expectation above has
+        // then failed, and slicing past the end would trap and kill the whole test process. Stop here instead.
+        guard names.count >= expected else {
+            await client.stop()
+            return
+        }
         let stale = { (index: Int) in "stale-\(index).local" }
         #expect(Array(names[0..<10]) == (0..<10).map(stale))
         #expect(Array(names[10..<16]) == [0, 1, 2, 3, 4, 5].map(stale))

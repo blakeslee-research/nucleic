@@ -1306,7 +1306,7 @@ final class AppNodePeerClientRuntime: HydrangeaPeerClientRuntime, @unchecked Sen
 
     // MARK: Requests
 
-    func sendCommand(_ message: ClientMsg, to deviceID: String) async -> Bool {
+    func sendCommand(_ message: ClientMsg, to deviceID: String) async -> SyncClient.SendResult {
         let kind: AppNodeSentCommand.Kind
         switch message {
         case .startChat(let request), .startChatDirect(let request):
@@ -1336,7 +1336,7 @@ final class AppNodePeerClientRuntime: HydrangeaPeerClientRuntime, @unchecked Sen
         default:
             break
         }
-        return true
+        return .sent
     }
 
     func openRemoteSession(
@@ -1356,20 +1356,22 @@ final class AppNodePeerClientRuntime: HydrangeaPeerClientRuntime, @unchecked Sen
         _ input: AgentInput,
         to sessionID: SessionID,
         on deviceID: String
-    ) async {
+    ) async -> SyncClient.SendResult {
         _ = input
         _ = sessionID
         _ = deviceID
+        return .sent
     }
 
     func respondRemoteApproval(
         _ id: ApprovalID,
         _ decision: Decision,
         on deviceID: String
-    ) async {
+    ) async -> SyncClient.SendResult {
         _ = id
         _ = decision
         _ = deviceID
+        return .sent
     }
 
     func fetchTranscript(
@@ -1857,11 +1859,13 @@ struct HydrangeaMaterializationLoopbackPeerRuntime: HydrangeaPeerClientRuntime {
     func closeRemoteSession() async { await client.closeRemoteSession() }
     func sendRemoteInput(
         _ input: AgentInput, to sessionID: SessionID, on deviceID: String
-    ) async { await client.sendRemoteInput(input, to: sessionID, on: deviceID) }
+    ) async -> SyncClient.SendResult {
+        await client.sendRemoteInput(input, to: sessionID, on: deviceID)
+    }
     func respondRemoteApproval(
         _ id: ApprovalID, _ decision: Decision, on deviceID: String
-    ) async { await client.respondRemoteApproval(id, decision, on: deviceID) }
-    func sendCommand(_ message: ClientMsg, to deviceID: String) async -> Bool {
+    ) async -> SyncClient.SendResult { await client.respondRemoteApproval(id, decision, on: deviceID) }
+    func sendCommand(_ message: ClientMsg, to deviceID: String) async -> SyncClient.SendResult {
         await commandLog.record(message)
         switch message {
         case .createProject: await createGate.wait()

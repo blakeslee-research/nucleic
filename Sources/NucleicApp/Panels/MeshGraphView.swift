@@ -162,13 +162,21 @@ enum MeshGraphGeometry {
 /// combined box instead, sliding every glyph up by half a caption — and leaving the links, which
 /// are drawn to the layout points, ending inside the text.
 struct MeshGraphNodeBadge: View {
+    @Environment(AppStore.self) private var store
     let node: MeshGraph.Node
     let diameter: CGFloat
     let selected: Bool
 
+    /// A guest is found by looking its node up in the pins: `MeshGraphDevice` carries no trust,
+    /// and a guest's declared kind says nothing about what it is (tenancy plan §7.1).
+    private var isGuest: Bool { store.isGuestDevice(node.id) }
+
     private var tint: Color {
         guard node.online else { return .secondary }
         if node.isSelf { return .accentColor }
+        // Purple, which nothing else on the canvas uses, so a guest that declares `mac` is never
+        // read as a green session-owning host.
+        if isGuest { return .purple }
         return node.kind.canOwnSessions ? .green : .blue
     }
 
@@ -189,7 +197,7 @@ struct MeshGraphNodeBadge: View {
                     .rotationEffect(.degrees(-90))
                     .padding(-3.5)
             }
-            Image(systemName: MeshGraphStyle.symbol(for: node))
+            Image(systemName: isGuest ? MeshGraphStyle.guestSymbol : MeshGraphStyle.symbol(for: node))
                 .font(.system(size: 15))
                 .foregroundStyle(node.online ? Color.primary : Color.secondary)
             if node.lastError != nil, !node.online {
@@ -201,7 +209,7 @@ struct MeshGraphNodeBadge: View {
         }
         .frame(width: diameter, height: diameter)
         .overlay(alignment: .top) {
-            Text(node.isSelf ? "\(node.label) (this Mac)" : node.label)
+            Text(node.isSelf ? "\(node.label) (this Mac)" : (isGuest ? "\(node.label) (guest)" : node.label))
                 .font(.caption2)
                 .fontWeight(node.isSelf ? .semibold : .regular)
                 .foregroundStyle(node.online ? Color.primary : Color.secondary)
@@ -212,7 +220,15 @@ struct MeshGraphNodeBadge: View {
                 .offset(y: diameter + 4)
         }
         .contentShape(Rectangle())
-        .help(MeshGraphStyle.tooltip(for: node))
+        .help(MeshGraphStyle.tooltip(for: node, guest: isGuest))
+    }
+}
+
+extension AppStore {
+    /// Whether `deviceID` is pinned on this Mac as a guest. `MeshGraphDevice` carries no trust, so
+    /// the graph asks the pins, which carry it since the node fold passes it through.
+    func isGuestDevice(_ deviceID: String) -> Bool {
+        pairedDevices.contains { $0.deviceID == deviceID && $0.isGuest }
     }
 }
 
@@ -287,11 +303,13 @@ private struct MeshGraphDetailCard: View {
 
     private var links: [MeshGraph.Edge] { graph.edges(touching: node.id) }
 
+    private var isGuest: Bool { store.isGuestDevice(node.id) }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 8) {
-                Image(systemName: MeshGraphStyle.symbol(for: node))
-                Text(node.isSelf ? "\(node.label) (this Mac)" : node.label)
+                Image(systemName: isGuest ? MeshGraphStyle.guestSymbol : MeshGraphStyle.symbol(for: node))
+                Text(node.isSelf ? "\(node.label) (this Mac)" : (isGuest ? "\(node.label) (guest)" : node.label))
                     .fontWeight(.semibold)
                 if node.isIndirect {
                     Text("known through a peer")
@@ -339,6 +357,8 @@ private struct MeshGraphDetailCard: View {
     /// Kind, capacity and dispatch posture on one line — the presence-card facts the graph's
     /// glyph can only hint at.
     private var summaryLine: String {
+        // A guest's kind is only what it says it is, and it is never a dispatch candidate here.
+        if isGuest { return "Guest · says it is \(GuestGrantSummary.kindPhrase(node.kind))" }
         var parts: [String] = [node.kind.displayName]
         if node.hasPresenceCard {
             parts.append("\(node.activeSessionCount)/\(node.maxConcurrent.map(String.init) ?? "∞") sessions")
@@ -411,8 +431,11 @@ enum MeshGraphStyle {
         }
     }
 
-    static func tooltip(for node: MeshGraph.Node) -> String {
-        var parts: [String] = [node.isSelf ? "\(node.label) (this Mac)" : node.label]
+    /// A guest's glyph, whatever kind it declares.
+    static let guestSymbol = "person.badge.key"
+
+    static func tooltip(for node: MeshGraph.Node, guest: Bool = false) -> String {
+        var parts: [String] = [node.isSelf ? "\(node.label) (this Mac)" : (guest ? "\(node.label) (guest)" : node.label)]
         parts.append(node.online ? "online" : "offline")
         if let transport = node.transport { parts.append("via \(transport.label)") }
         else if node.inbound, !node.isSelf { parts.append("inbound") }

@@ -103,6 +103,8 @@ private struct ArrivalRepository: HydrangeaTransferRepository {
         #expect(replica.options.parkRoot != nil)
         #expect(same(await mesh.standby.stagedTree(Mesh.session), final))
         #expect(await mesh.standbyMatchesOwner())
+        // h3-sdk-fix-7 (harness wait, no expectation changed): the attach may land after the frames stop moving.
+        await mesh.settle(until: { LaneWorktree.isAttached(final) })
         #expect(LaneWorktree.isAttached(final))
         let prepared = try #require(await mesh.standby.preparedCheckout(Mesh.session))
         #expect(same(prepared.tree, final))
@@ -115,7 +117,8 @@ private struct ArrivalRepository: HydrangeaTransferRepository {
             nativeCut: NativeCut(
                 backend: .codex, backendSessionID: "b", relativePath: "r.jsonl", byteLength: 0,
                 sha256: "", stepIndex: 1))
-        await mesh.settle()
+        // h3-sdk-int-4 (harness wait, no expectation changed): the first fence may land after the frames stop moving.
+        await mesh.settle(until: { replica.state.checkpoint?.stepIndex == 1 })
         #expect(replica.state.checkpoint?.stepIndex == 1)
         try Data("local edit\n".utf8).write(to: final.appendingPathComponent("notes.txt"))
         try mesh.write("notes.txt", "owner v2\n")
@@ -209,6 +212,12 @@ private struct ArrivalRepository: HydrangeaTransferRepository {
         whole.append(Data("{\"type\":\"assistant\"}\n".utf8))
         try whole.write(to: ownerNative)
         await mesh.advance(1)
+        // h3-sdk-int-4 (harness wait, no expectation changed): the standby stages the grown file with its next fence.
+        await mesh.settle(until: {
+            let revision = await mesh.standby.preparedCheckout(Mesh.session)?.native?.revision
+            return FileManager.default.contents(atPath: placement.path) == whole
+                && revision == HydrangeaLaneKey.digest(whole)
+        })
         #expect(FileManager.default.contents(atPath: placement.path) == whole)
         #expect(inode(placement) == placed)
         #expect(await mesh.standby.preparedCheckout(Mesh.session)?.native?.revision
@@ -377,6 +386,8 @@ private struct ArrivalRepository: HydrangeaTransferRepository {
                 stepIndex: 1))
         await mesh.settle()
         let replica = try #require(await mesh.standby.replica(Mesh.subject))
+        // h3-sdk-int-4 (harness wait, no expectation changed): the fence may land after the frames stop moving.
+        await mesh.settle(until: { replica.state.checkpoint?.nativeCut?.byteLength == UInt64(whole.count) })
         #expect(replica.state.checkpoint?.nativeCut?.byteLength == UInt64(whole.count))
         #expect(FileManager.default.contents(atPath: staged.path) == whole)
         #expect(inode(staged) == placed)

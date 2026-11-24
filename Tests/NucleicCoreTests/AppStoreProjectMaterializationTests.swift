@@ -106,7 +106,20 @@ struct AppStoreProjectMaterializationTests {
             defaultBranch: "main", createdAt: now)
         try await fixture.database.saveProject(project)
         await fixture.store.loadProjects()
+        pinSenders(fixture)
         return project
+    }
+
+    /// The devices these tests send from, pinned as member Macs: a sender-attributed start or
+    /// materialization only ever arrives on a pinned connection, and the store refuses a sender it
+    /// has no pin for (tenancy plan §7.1, the sender rule). Appended, so a test's own pins stay.
+    private func pinSenders(_ fixture: AppStoreHydrangeaFixture) {
+        for deviceID in ["origin-host", "other-host"]
+        where !fixture.store.pairedDevices.contains(where: { $0.deviceID == deviceID }) {
+            fixture.store.pairedDevices.append(PairedDevice(
+                deviceID: deviceID, label: deviceID, staticPublicKey: Data(),
+                pairedAt: now, lastSeenAt: now, kind: .mac))
+        }
     }
 
     // MARK: - §5.3 destination
@@ -331,6 +344,7 @@ struct AppStoreProjectMaterializationTests {
     func aMaterializationClaimingAnotherOriginIsRefusedAtTheSeam() async throws {
         let fixture = try await AppStoreHydrangeaFixture()
         defer { fixture.cleanup() }
+        pinSenders(fixture)
         let source = makeSource(
             pin: makePin(projectUUID: UUID()),
             originProjectID: ProjectID(rawValue: "origin-side"), requestID: "acq-seam")
@@ -724,7 +738,8 @@ struct AppStoreProjectMaterializationTests {
         } catch let error as WireError {
             #expect(error.code == .backpressure)
         }
-        #expect(fixture.store.lastError?.contains("clone git@127.0.0.1:") == true)
+        // The clone call has carried `--end-of-options` before the URL since round 6d (`ProjectCloner.clone`).
+        #expect(fixture.store.lastError?.contains("--end-of-options git@127.0.0.1:") == true)
     }
 
     // MARK: - §6.1 start receipts

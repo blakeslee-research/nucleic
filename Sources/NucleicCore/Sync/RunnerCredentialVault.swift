@@ -312,7 +312,7 @@ public struct RunnerCredentialVault: Sendable {
         return true
     }
 
-    // MARK: - Mirror-back (runner → device, the syncClaudeLoginBack analogue)
+    // MARK: - Mirror-back (runner → device)
 
     /// The kinds whose in-place refresh the runner mirrors back to devices — the rotating OAuth
     /// logins (Claude ~daily, Codex and Grok on their own cadence). Static keys and file configs don't

@@ -39,6 +39,14 @@ private func runSystemTar(_ arguments: [String]) throws {
     }
 }
 
+/// Removes a scratch `sessions/` root and the private work directory the archiver keeps
+/// beside it (the work directory is never removed by the archiver itself).
+func removeScratchRoot(_ root: URL) {
+    let work = SessionStorageWorkDirectory.url(forSessionsRoot: root)
+    try? FileManager.default.removeItem(at: root)
+    if let work { try? FileManager.default.removeItem(at: work) }
+}
+
 /// The archiver's own read path, with the settings switch out of the picture.
 @Suite("Session storage containment — archiver reads")
 struct SessionStorageContainmentArchiverTests {
@@ -65,13 +73,20 @@ struct SessionStorageContainmentArchiverTests {
     }
 
     private func stagingLeftovers(in root: URL) -> [String] {
-        ((try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? [])
+        let inRoot = ((try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? [])
             .filter { $0.hasPrefix(".") && ($0.hasSuffix(".read") || $0.hasSuffix(".restore")) }
+        // Scratch and staging now live in the private work directory beside the root: whatever it
+        // still holds after an operation is a leftover too.
+        let inWork = SessionStorageWorkDirectory.url(forSessionsRoot: root).map {
+            ((try? FileManager.default.contentsOfDirectory(atPath: $0.path)) ?? [])
+                .map { ".work/" + $0 }
+        } ?? []
+        return inRoot + inWork
     }
 
     @Test func stagedReadExtractsWholeSessionAndLeavesArchiveByteIdentical() throws {
         let fixture = try makePackedSession()
-        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        defer { removeScratchRoot(fixture.root) }
         let before = try Data(contentsOf: fixture.archive)
 
         let seen = try SessionStorageArchiver.withStagedSession(sessionDir: fixture.dir) { staged in
@@ -96,7 +111,7 @@ struct SessionStorageContainmentArchiverTests {
 
     @Test func stagedReadOfOneMemberExtractsOnlyThatMember() throws {
         let fixture = try makePackedSession()
-        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        defer { removeScratchRoot(fixture.root) }
         let before = try Data(contentsOf: fixture.archive)
 
         let read = try SessionStorageArchiver.withStagedSession(
@@ -113,7 +128,7 @@ struct SessionStorageContainmentArchiverTests {
 
     @Test func stagedReadOfAMissingMemberThrowsAndKeepsTheArchive() throws {
         let fixture = try makePackedSession()
-        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        defer { removeScratchRoot(fixture.root) }
         let before = try Data(contentsOf: fixture.archive)
 
         #expect(throws: (any Error).self) {
@@ -127,7 +142,7 @@ struct SessionStorageContainmentArchiverTests {
 
     @Test func crashMidExtractionLeavesTheArchiveIntactAndNoCanonicalDirectory() throws {
         let fixture = try makePackedSession()
-        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        defer { removeScratchRoot(fixture.root) }
         let before = try Data(contentsOf: fixture.archive)
 
         // Extract for real, then die before anything is validated or handed out — the shape of a
@@ -162,7 +177,7 @@ struct SessionStorageContainmentArchiverTests {
 
     @Test func aTruncatedExtractionFailsValidationAgainstTheListing() throws {
         let fixture = try makePackedSession()
-        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        defer { removeScratchRoot(fixture.root) }
         let before = try Data(contentsOf: fixture.archive)
 
         // tar "succeeds" but a file is short — what a full disk or a torn write looks like.
@@ -205,7 +220,7 @@ struct SessionStorageContainmentArchiverTests {
 
     @Test func restoreForHydrationKeepsTheArchiveWhenMutationsAreOff() throws {
         let fixture = try makePackedSession()
-        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        defer { removeScratchRoot(fixture.root) }
         let before = try Data(contentsOf: fixture.archive)
 
         #expect(SessionStorageArchiver.restoreForHydration(
@@ -223,7 +238,7 @@ struct SessionStorageContainmentArchiverTests {
 
     @Test func restoreForHydrationPrefersAnExistingDirectoryAndNeverReplacesIt() throws {
         let fixture = try makePackedSession()
-        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        defer { removeScratchRoot(fixture.root) }
         let before = try Data(contentsOf: fixture.archive)
 
         // A directory that is not what the archive holds (newer writes, or the partial leftovers
@@ -242,7 +257,7 @@ struct SessionStorageContainmentArchiverTests {
 
     @Test func restoreForHydrationWithMutationsOnKeepsTheOldConsumingUnpack() throws {
         let fixture = try makePackedSession()
-        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        defer { removeScratchRoot(fixture.root) }
 
         #expect(SessionStorageArchiver.restoreForHydration(
             sessionDir: fixture.dir, mutationsEnabled: true))
@@ -255,7 +270,7 @@ struct SessionStorageContainmentArchiverTests {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("nucleic-containment-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
+        defer { removeScratchRoot(root) }
         let dir = root.appendingPathComponent("BBBBBBBB-2222-3333-4444-555555555555", isDirectory: true)
         #expect(!SessionStorageArchiver.restoreForHydration(
             sessionDir: dir, mutationsEnabled: false))

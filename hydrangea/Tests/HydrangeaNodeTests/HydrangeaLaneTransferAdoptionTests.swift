@@ -45,7 +45,7 @@ private final class CountingArrivalRepository: HydrangeaTransferRepository, @unc
 /// keeping its cursor and checking nothing out; a lane that is not clean is kept aside and the
 /// arrival is staged afresh; no lane there is today's arrival. Over the fake mesh of
 /// `HydrangeaLaneMirrorTests`, the third Mac mirroring `alpha-lead` at `mirror-base/alpha-lead`.
-@Suite(.serialized) struct HydrangeaLaneTransferAdoptionTests {
+@Suite(.serialized, .localGitTransport) struct HydrangeaLaneTransferAdoptionTests {
     typealias Mesh = HydrangeaLaneMirrorTests.Mesh
     typealias Member = HydrangeaLaneMirrorTests.Member
     typealias Placement = HydrangeaLaneMirrorPlacementTests

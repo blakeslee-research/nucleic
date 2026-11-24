@@ -350,6 +350,8 @@ struct LeaseTestMesh {
     let host: SyncHost
     let listener: LeaseTestListener
     let hostLiveViews: LeaseRecordingLiveViews
+    /// The host's pin store; `connect` seeds each borrower's pin here (T3-7, owner decision u).
+    let pairedStore: InMemoryPairedDeviceStore
     let ledger = LeaseConnectionLedger()
 
     /// `leaseServing` and `serving` decide the node's lease role; `hostLiveViews` makes the host
@@ -389,36 +391,43 @@ struct LeaseTestMesh {
             node: node, generationID: 1,
             hostBridge: HydrangeaHostDelegateBridge(observation: host, control: nil),
             transferPayloadsAvailable: false, liveViews: hostServesLiveViews ? liveViews : nil)
-        let syncHost = SyncHost(identity: DeviceIdentity(), bridge: adapter)
+        let pairedStore = InMemoryPairedDeviceStore()
+        let syncHost = SyncHost(identity: DeviceIdentity(), bridge: adapter, store: pairedStore)
         let listener = LeaseTestListener()
         try await syncHost.start(listener: listener)
         return LeaseTestMesh(
             clock: clock, serving: serving ?? FakeLeaseServing(), node: node, adapter: adapter,
-            host: syncHost, listener: listener, hostLiveViews: liveViews)
+            host: syncHost, listener: listener, hostLiveViews: liveViews, pairedStore: pairedStore)
     }
 
-    /// Pair and connect a client; its `openView` reaches the adapter's routing.
+    /// Pin and connect a client; its `openView` reaches the adapter's routing.
+    ///
+    /// T3-7 (owner decision u): a first pairing of any declared kind, a kind-less `Hello` (read as
+    /// `iphone`) included, now waits for the bridge's answer, and this fixture's node is never
+    /// started, so `requestInboundPairing` declines it. These tests are about leases, not pairing,
+    /// so the borrower's member pin is seeded in the host's store and it connects in reconnect
+    /// mode, as a paired device would.
     func connect(
         deviceID: String = LeaseNodeFixtures.borrowerID, scope: DeviceScope = .control,
         transport: SyncTransportHint = .lan
     ) async throws -> SyncClient {
         let payload = await host.beginPairing()
         let (clientEnd, serverEnd) = LeaseTestChannel.pair(transport: transport)
-        listener.push(serverEnd)
         let identity = DeviceIdentity()
+        await pairedStore.upsert(PairedDevice(
+            deviceID: deviceID, label: "Device \(deviceID)",
+            staticPublicKey: identity.staticPublicKey, scope: scope, pairedAt: Date(),
+            kind: .iphone))
+        listener.push(serverEnd)
         let hostStaticKey = payload.hostStaticKey
-        ledger.remember(deviceID) { channel in
+        let make: LeaseConnectionLedger.Maker = { channel in
             SyncClient(
                 channel: channel, identity: identity, hostStaticKey: hostStaticKey,
                 mode: .reconnect, deviceID: deviceID, deviceLabel: "Device \(deviceID)",
                 scopeClaim: scope, clientCaps: WireClientCapabilities(canReceiveLiveViews: true))
         }
-        let client = SyncClient(
-            channel: clientEnd, identity: identity, hostStaticKey: hostStaticKey,
-            mode: .pair(secret: payload.pairingSecret), deviceID: deviceID,
-            deviceLabel: "Device \(deviceID)", scopeClaim: scope,
-            clientCaps: WireClientCapabilities(canReceiveLiveViews: true))
-        return try await ready(client)
+        ledger.remember(deviceID, make)
+        return try await ready(make(clientEnd))
     }
 
     /// A paired device connecting again (a new connection, the same identity), as after a drop.

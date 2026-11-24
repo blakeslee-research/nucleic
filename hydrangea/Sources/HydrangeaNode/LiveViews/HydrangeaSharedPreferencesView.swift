@@ -263,8 +263,14 @@ extension HydrangeaNode {
             apply: { records, deviceID in
                 await delegate.applySharedPreferences(records, from: deviceID)
             },
+            // Tenancy plan §7.1.2 table D: a guest pin answers nil whatever kind it declares, so
+            // the producer's `.mac` check fails closed for a guest on its own (T3 serves guests
+            // no S2 values; the guest-safe keys wait for T4).
             peerKind: { [weak self] deviceID in
-                await self?.pairedDevices().first { $0.deviceID == deviceID }?.kind
+                guard let pin = await self?.pairedDevices().first(where: {
+                    $0.deviceID == deviceID
+                }), !pin.isGuest else { return nil }
+                return pin.kind
             },
             log: { line in log.append(subsystem: .server, message: line, at: clock.now()) },
             sleep: { try await clock.sleep($0) })

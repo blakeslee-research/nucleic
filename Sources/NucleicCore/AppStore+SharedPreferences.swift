@@ -204,6 +204,10 @@ enum SharedPreferencesRegistry {
         "nucleic.credentialTombstones", "nucleic.environmentUsage.v1", "nucleic.msg.v1",
         // Per-Mac wiring.
         "nucleic.covalenceSessionMirror", "nucleic.mcp", "nucleic.sqlite", "nucleic.ephemeral",
+        // Not preferences: the vault executor class identifiers of the credential vault plan's table X2
+        // (`VaultExecutorRegistry.macOSGuestClass` / `linuxGuestClass` in hydrangea), listed so the scan
+        // classifies them; nothing stores or shares a value under these names.
+        "nucleic.macos-guest-ax", "nucleic.linux-guest-atspi",
     ]
 
     /// Key families that stay on this Mac, by prefix: the interpolated families, and the
@@ -1221,7 +1225,12 @@ extension AppStore {
             return
         }
         startSharedPreferencesObserver()
-        let wanted = Set(meshPeers.filter { $0.connected && $0.kind == .mac }.map(\.deviceID))
+        // T3 (tenancy plan §7.1.2 table F): shared values flow between the user's own Macs only. A
+        // guest that declares `mac` is not a peer, so no view is opened to it.
+        let guestIDs = pairedGuestDeviceIDs
+        let wanted = Set(meshPeers
+            .filter { $0.connected && $0.kind == .mac && !guestIDs.contains($0.deviceID) }
+            .map(\.deviceID))
         for (id, peer) in store.peerTasks where !wanted.contains(id) {
             peer.task.cancel()
             store.peerTasks[id] = nil
@@ -1257,5 +1266,6 @@ extension AppStore {
 
     private func isConnectedMacPeerForPreferences(_ id: String) -> Bool {
         meshPeers.contains { $0.deviceID == id && $0.connected && $0.kind == .mac }
+            && !pairedGuestDeviceIDs.contains(id)
     }
 }

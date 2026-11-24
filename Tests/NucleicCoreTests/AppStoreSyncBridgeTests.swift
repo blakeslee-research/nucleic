@@ -47,18 +47,26 @@ struct AppStoreSyncBridgeTests {
         store.openSessionID = sessionID
         await store.awaitOpenSessionSettled()
 
-        // Stand the sync server up with the live store as its authority.
+        // Stand the sync server up with the live store as its authority. The phone is already
+        // paired (its pin seeded) and reconnects over IK: since T3-7 a first pairing asks the
+        // bridge, and the `AppStore` bridge declines every ask by design (the node route answers
+        // pairing), so a `.pair` client would be refused here.
         let hostIdentity = DeviceIdentity()
-        let host = SyncHost(identity: hostIdentity, bridge: store, store: InMemoryPairedDeviceStore())
+        let phoneIdentity = DeviceIdentity()
+        let pairings = InMemoryPairedDeviceStore()
+        await pairings.upsert(PairedDevice(
+            deviceID: "iphone-1", label: "iPhone",
+            staticPublicKey: phoneIdentity.staticPublicKey, scope: .control,
+            pairedAt: Date(timeIntervalSince1970: 1_700_000_000), kind: .iphone))
+        let host = SyncHost(identity: hostIdentity, bridge: store, store: pairings)
         let listener = ManualListener()
         try await host.start(listener: listener)
         let (clientCh, serverCh) = MemoryChannel.pair()
         listener.push(serverCh)
-        let payload = await host.beginPairing()
 
         let client = SyncClient(
-            channel: clientCh, identity: DeviceIdentity(), hostStaticKey: payload.hostStaticKey,
-            mode: .pair(secret: payload.pairingSecret), deviceID: "iphone-1", deviceLabel: "iPhone")
+            channel: clientCh, identity: phoneIdentity, hostStaticKey: hostIdentity.staticPublicKey,
+            mode: .reconnect, deviceID: "iphone-1", deviceLabel: "iPhone")
         let recorder = EventRecorder()
         await recorder.consume(client.start())
 
@@ -100,17 +108,24 @@ struct AppStoreSyncBridgeTests {
         store.openSessionID = sessionID
         await store.awaitOpenSessionSettled()
 
-        let host = SyncHost(
-            identity: DeviceIdentity(), bridge: store, store: InMemoryPairedDeviceStore())
+        // Seeded pin and an IK reconnect (T3-7: the `AppStore` bridge declines every first
+        // pairing ask, so a `.pair` client would be refused).
+        let hostIdentity = DeviceIdentity()
+        let peerIdentity = DeviceIdentity()
+        let pairings = InMemoryPairedDeviceStore()
+        await pairings.upsert(PairedDevice(
+            deviceID: "peer-mac", label: "Peer Mac",
+            staticPublicKey: peerIdentity.staticPublicKey, scope: .control,
+            pairedAt: Date(timeIntervalSince1970: 1_700_000_000), kind: .iphone))
+        let host = SyncHost(identity: hostIdentity, bridge: store, store: pairings)
         let listener = ManualListener()
         try await host.start(listener: listener)
         let (clientChannel, serverChannel) = MemoryChannel.pair()
         listener.push(serverChannel)
-        let payload = await host.beginPairing()
         let client = SyncClient(
-            channel: clientChannel, identity: DeviceIdentity(),
-            hostStaticKey: payload.hostStaticKey,
-            mode: .pair(secret: payload.pairingSecret),
+            channel: clientChannel, identity: peerIdentity,
+            hostStaticKey: hostIdentity.staticPublicKey,
+            mode: .reconnect,
             deviceID: "peer-mac", deviceLabel: "Peer Mac")
         let recorder = EventRecorder()
         await recorder.consume(client.start())
@@ -222,6 +237,10 @@ struct AppStoreSyncBridgeTests {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
         let store = makeStore(repo: repo)  // no projects added → nothing resolves
+        // A transfer offer arrives on a pinned connection: the sender is a paired member Mac.
+        store.pairedDevices = [PairedDevice(
+            deviceID: "host-A", label: "Host A", staticPublicKey: Data(),
+            pairedAt: Date(timeIntervalSince1970: 1), kind: .mac)]
 
         let offer = TransferOffer(
             transferID: "x",
@@ -247,6 +266,10 @@ struct AppStoreSyncBridgeTests {
         let store = makeStore(repo: repo)
         let project = try #require(await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
         let baseSHA = try await repo.revParse("HEAD")
+        // A transfer offer arrives on a pinned connection: the sender is a paired member Mac.
+        store.pairedDevices = [PairedDevice(
+            deviceID: "host-A", label: "Host A", staticPublicKey: Data(),
+            pairedAt: Date(timeIntervalSince1970: 1), kind: .mac)]
 
         let offer = TransferOffer(
             transferID: "x",

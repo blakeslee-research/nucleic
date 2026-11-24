@@ -1,5 +1,6 @@
 import Foundation
 import HydrangeaCore
+import HydrangeaProtocol
 
 #if canImport(os)
 import os
@@ -204,14 +205,14 @@ public struct LaneCapturer: Sendable {
         }
         switch await classify(root, git: git, timeout: min(timeout, gitClassifyTimeout)) {
         case .failure(let reason):
-            laneListLog.warning("LANELIST \(root, privacy: .public) degraded: \(reason.text, privacy: .public)")
+            laneListLog.warning("LANELIST \(HydrangeaPathBytes.printable(root), privacy: .public) degraded: \(HydrangeaPathBytes.printable(reason.text, limit: 240), privacy: .public)")
             return LaneListing(paths: [], base: nil, scope: scope, completeness: .degraded(reason.text))
         case .success(false):
             switch walkListing(root, scope: scope) {
             case .success(let paths):
                 return LaneListing(paths: paths, base: nil, scope: scope, completeness: .notRepository)
             case .failure(let reason):
-                laneListLog.warning("LANELIST \(root, privacy: .public) degraded: \(reason.text, privacy: .public)")
+                laneListLog.warning("LANELIST \(HydrangeaPathBytes.printable(root), privacy: .public) degraded: \(HydrangeaPathBytes.printable(reason.text, limit: 240), privacy: .public)")
                 return LaneListing(paths: [], base: nil, scope: scope, completeness: .degraded(reason.text))
             }
         case .success(true):
@@ -219,7 +220,7 @@ public struct LaneCapturer: Sendable {
             case .success(let paths):
                 return LaneListing(paths: paths, base: await head(root, git), scope: scope)
             case .failure(let reason):
-                laneListLog.warning("LANELIST \(root, privacy: .public) degraded: \(reason.text, privacy: .public)")
+                laneListLog.warning("LANELIST \(HydrangeaPathBytes.printable(root), privacy: .public) degraded: \(HydrangeaPathBytes.printable(reason.text, limit: 240), privacy: .public)")
                 return LaneListing(paths: [], base: nil, scope: scope, completeness: .degraded(reason.text))
             }
         }
@@ -230,9 +231,22 @@ public struct LaneCapturer: Sendable {
     private static func classify(
         _ root: String, git: GitRunner, timeout: TimeInterval
     ) async -> Result<Bool, LaneListFailure> {
+        // H3 (h3-sdk-fix-3, the open point of h3-sdk-fix-2): git finds a repository by walking up from `root`, so a lane
+        // whose own `.git` is gone, inside another repository, would list that repository's subtree. A repository here
+        // is one whose `.git` entry is in `root` itself, a real directory or a regular file by `lstat`; anything else at
+        // that name is degraded (no paths), and an absent one with a repository above is degraded too.
+        let ownGitEntry = lstatFileType(root + "/.git")
+        if let ownGitEntry, ownGitEntry != .typeDirectory, ownGitEntry != .typeRegular {
+            return .failure(LaneListFailure(text: "the lane's .git is neither a directory nor a file"))
+        }
         do {
             let result = try await git.run(["rev-parse", "--show-toplevel"], in: root, timeout: timeout)
-            if result.ok { return .success(true) }
+            if result.ok {
+                guard ownGitEntry != nil else {
+                    return .failure(LaneListFailure(text: "no .git in the lane; a repository above it is not listed"))
+                }
+                return .success(true)
+            }
             if result.status == 128, result.stderr.contains("not a git repository") {
                 return .success(false)
             }
@@ -278,7 +292,8 @@ public struct LaneCapturer: Sendable {
         }
         switch await lsFiles(lsFilesArguments, in: root, git: git, timeout: timeout) {
         case .success(let all):
-            laneListLog.notice("LANELIST \(fallback, privacy: .public); filtered an unscoped ls-files of \(root, privacy: .public)")
+            // h3-sdk-fix-5-q1 (review sdk-2, S5): the fallback's reason may carry git's stderr (a path an agent named).
+            laneListLog.notice("LANELIST \(HydrangeaPathBytes.printable(fallback, limit: 240), privacy: .public); filtered an unscoped ls-files of \(HydrangeaPathBytes.printable(root), privacy: .public)")
             let matcher = LaneScopeMatcher(scope)
             return .success(all.filter { matcher.contains($0) })
         case .failure(let reason):
@@ -310,7 +325,7 @@ public struct LaneCapturer: Sendable {
         _ args: [String], in root: String, git: GitRunner, timeout: TimeInterval = gitListTimeout
     ) async -> Result<Set<String>, LaneListFailure> {
         do {
-            let result = try await git.run(args, in: root, timeout: timeout)
+            let result = try await git.run(args, in: root, timeout: timeout, outputLimit: 128 << 20)
             guard result.ok else {
                 return .failure(LaneListFailure(text: "exit \(result.status) \(firstLine(result.stderr))"))
             }
@@ -320,12 +335,63 @@ public struct LaneCapturer: Sendable {
             if !warning.isEmpty {
                 return .failure(LaneListFailure(text: "ls-files warned: \(firstLine(warning))"))
             }
-            return .success(Set(result.stdout.split(separator: "\0").map(String.init).filter {
-                !$0.isEmpty && !isGitInternal($0)
-            }))
+            return .success(listedNames(result.stdout, root: root))
         } catch {
             return .failure(LaneListFailure(text: "\(error)"))
         }
+    }
+
+    /// h3-sdk-fix-4-p1 (review 10 S2-10; lane review 2 S2-A): `git ls-files -z` output cut at NUL BYTES (a `Character`
+    /// split merged a name starting with a combining mark into the NUL before it, and both names left the lane), then:
+    /// - a name that is not UTF-8 (possible on Linux) reaches this file already repaired to U+FFFD by `GitRunner`
+    ///   (which hands out a `String`): a listed name holding U+FFFD that names nothing on disk is such a name. It is
+    ///   REFUSED visibly (counted in one log line): the lane's paths are `String`s on the wire and in every follower's
+    ///   state, so it cannot travel faithfully, and its repaired spelling would name another file (or two such names
+    ///   one). A file whose name really holds U+FFFD travels as before.
+    /// - names that are the same characters in other bytes (`\u{E9}` and `e\u{301}`, two files on ext4) are BOTH left
+    ///   out, visibly (`byteDistinct`): a `Set<String>` would keep one of them at random and the follower would
+    ///   confuse the two.
+    static func listedNames(_ output: String, root: String) -> Set<String> {
+        var names: [String] = []
+        var undecodable: [String] = []
+        for piece in HydrangeaPathBytes.split(output.utf8) {
+            let name = String(decoding: piece, as: UTF8.self)
+            if isGitInternal(name) { continue }
+            if name.unicodeScalars.contains("\u{FFFD}"), lstatFileType(root + "/" + name) == nil {
+                undecodable.append(name)
+                continue
+            }
+            names.append(name)
+        }
+        if let first = undecodable.first {
+            let count = undecodable.count
+            let shown = HydrangeaPathBytes.printable(first)
+            laneListLog.warning("LANELIST \(HydrangeaPathBytes.printable(root), privacy: .public): \(count, privacy: .public) listed names are not UTF-8 and cannot travel in a lane; left out (first, repaired: \(shown, privacy: .public))")
+        }
+        return byteDistinct(names, root: root)
+    }
+
+    /// `names` as a set, leaving out (and saying so once) every name another of them equals as a `String` while
+    /// differing in bytes (canonically equivalent spellings): such names are two files on ext4 and in git, one key
+    /// for every `String`-keyed table of the lane.
+    static func byteDistinct(_ names: [String], root: String) -> Set<String> {
+        var byString: [String: String] = [:]
+        var collided = Set<HydrangeaPathBytes.PathKey>()
+        for name in names {
+            if let other = byString[name] {
+                if !HydrangeaPathBytes.same(other, name) {
+                    collided.insert(HydrangeaPathBytes.PathKey(other))
+                    collided.insert(HydrangeaPathBytes.PathKey(name))
+                }
+            } else {
+                byString[name] = name
+            }
+        }
+        guard !collided.isEmpty else { return Set(names) }
+        let count = collided.count
+        let shown = collided.sorted().prefix(2).map { HydrangeaPathBytes.printable($0.path) }.joined(separator: ", ")
+        laneListLog.warning("LANELIST \(HydrangeaPathBytes.printable(root), privacy: .public): \(count, privacy: .public) names are the same characters in other bytes; none of them travels (\(shown, privacy: .public))")
+        return Set(names.filter { !collided.contains(HydrangeaPathBytes.PathKey($0)) })
     }
 
     private static func head(_ root: String, _ git: GitRunner) async -> String? {
@@ -341,9 +407,9 @@ public struct LaneCapturer: Sendable {
         _ root: String, scope: Set<String>?,
         fileType: (String) -> FileAttributeType? = LaneCapturer.lstatFileType
     ) -> Set<String> {
-        var paths = Set<String>()
+        var paths: [String] = []
         _ = enumerate(root, scope: scope, fileType: fileType, into: &paths)
-        return paths
+        return byteDistinct(paths, root: root)
     }
 
     /// The listing outside a repository: every file and symlink, `.git/` excluded.
@@ -359,13 +425,14 @@ public struct LaneCapturer: Sendable {
         fileType: (String) -> FileAttributeType? = LaneCapturer.lstatFileType,
         openDirectory: (String) -> Int32? = LaneCapturer.openDirectory
     ) -> Result<Set<String>, LaneListFailure> {
-        var paths = Set<String>()
+        var paths: [String] = []
         if let failure = enumerate(
             root, scope: scope, fileType: fileType, openDirectory: openDirectory, into: &paths)
         {
             return .failure(failure)
         }
-        return .success(paths)
+        // h3-sdk-fix-4-p1 (S2-A): canonically equivalent spellings are two files here; neither travels.
+        return .success(byteDistinct(paths, root: root))
     }
 
     /// The errno opening `path` as a directory gives, or nil when it opens.
@@ -397,7 +464,7 @@ public struct LaneCapturer: Sendable {
     private static func enumerate(
         _ root: String, scope: Set<String>?, fileType: (String) -> FileAttributeType?,
         openDirectory: (String) -> Int32? = LaneCapturer.openDirectory,
-        into result: inout Set<String>
+        into result: inout [String]
     ) -> LaneListFailure? {
         let fm = FileManager.default
         let matcher = scope.map(LaneScopeMatcher.init)
@@ -439,13 +506,42 @@ public struct LaneCapturer: Sendable {
             let type = fileType(root + "/" + next)
             if type == .typeDirectory, let failure = check(next) { return failure }
             guard type == .typeRegular || type == .typeSymbolicLink else { continue }
-            result.insert(next)
+            result.append(next)
         }
         return nil
     }
 
     static func isGitInternal(_ path: String) -> Bool {
-        path == ".git" || path.hasPrefix(".git/") || path.contains("/.git/")
+        // H3 (h3-lane-fix-1, S1-1, S1-2): left out of every listing as not part of the tree, never as a failure: a
+        // component a folding disk takes for `.git` (`HydrangeaProtectedNames`, git's own rule; `.GIT`, `.git.`,
+        // `.g\u{200C}it`, `git~1`, a nested `sub/.git` too), and a component `.nucleic` in any such spelling (where a
+        // device keeps its worktrees, lanes, trunk and attachments; a root lane's follower refuses it).
+        // h3-sdk-fix-6-r1 (h3-sdk-linux-1's mismatch): `.nucleic` at ANY depth, compared exactly as the root lane's
+        // follower compares it (`LaneTreeGate.validated`: `spellsReserved` per component, so `sub/.Nucleic/x` too). It
+        // used to be the first component only, so an honest `sub/.nucleic/…` (a nested project's own lanes and
+        // worktrees) was sent and then held on every root-lane follower for good. Silent, as git's own internals are.
+        // Review sdk-3 S5-5: and a follower's leftover of a rename cycle (`isSwapLeftover`).
+        HydrangeaProtectedNames.hasGitComponent(path)
+            || HydrangeaProtectedNames.components(path).contains {
+                HydrangeaProtectedNames.spellsReserved($0, HydrangeaProtectedNames.nucleicDirectory)
+            }
+            || isSwapLeftover(path)
+    }
+
+    /// h3-sdk-fix-6-r1 (review sdk-3, S5-5): whether a component of `path` is a rename cycle's temporary name
+    /// (`swapPrefix` followed by ASCII digits only, compared as bytes). A follower makes such a name between the two
+    /// renames of one batch (`batchOrder`); a batch cut between them leaves it as a real file, and a standby promoted
+    /// before its next reset would list it and send it on. No writer makes one, so the capture leaves it out. Any
+    /// component, not only the last, so git's listing and the disk walk (which skips below a directory it leaves out)
+    /// agree.
+    static func isSwapLeftover(_ path: String) -> Bool {
+        guard path.utf8.contains(0x2E) else { return false }
+        let prefix = Array(swapPrefix.utf8)
+        return HydrangeaPathBytes.components(path).contains { component in
+            let name = Array(component.utf8)
+            return name.count > prefix.count && name.starts(with: prefix)
+                && name.dropFirst(prefix.count).allSatisfy { $0 >= 0x30 && $0 <= 0x39 }
+        }
     }
 
     /// Directory names a listing's scope and the disk walk leave out wherever they sit in a path:
@@ -458,13 +554,15 @@ public struct LaneCapturer: Sendable {
         }
     }
 
+    /// h3-sdk-fix-4-p1 (review 10 S3-3): the last component cut at 0x2F bytes (a `Character` split missed a slash
+    /// after a Prepend-ended folder, so `x\u{600}/node_modules` was not seen as excluded).
     private static func lastComponent(of path: String) -> Substring {
-        path.split(separator: "/", omittingEmptySubsequences: true).last ?? Substring(path)
+        Substring(HydrangeaPathBytes.nonEmptyComponents(path).last ?? path)
     }
 
-    /// Whether any component of the relative `path` is one of `excludedDirectoryNames`.
+    /// Whether any component of the relative `path` is one of `excludedDirectoryNames` (cut at 0x2F bytes).
     public static func isInExcludedDirectory(_ path: String) -> Bool {
-        path.split(separator: "/", omittingEmptySubsequences: true).contains(where: isExcludedDirectoryName)
+        HydrangeaPathBytes.nonEmptyComponents(path).contains { isExcludedDirectoryName(Substring($0)) }
     }
 
     /// `scope` without the paths inside an excluded directory.
@@ -492,8 +590,9 @@ public struct LaneCapturer: Sendable {
     ) -> LaneSeedOutcome {
         if let reason = listing.degradedReason {
             degradedReason = reason
-            let logRoot = root
-            let logReason = reason
+            // h3-sdk-fix-5-q1 (review sdk-2, S5): the reason may carry git's stderr; escaped and bounded.
+            let logRoot = HydrangeaPathBytes.printable(root)
+            let logReason = HydrangeaPathBytes.printable(reason, limit: 240)
             laneListLog.warning("LANESEED \(logRoot, privacy: .public) refused: \(logReason, privacy: .public)")
             return .refused(reason)
         }
@@ -523,7 +622,7 @@ public struct LaneCapturer: Sendable {
         rebuildChunkHomes()
         logUnreadable(unreadable, during: "LANESEED")
         if !retaining.isEmpty {
-            let logRoot = root
+            let logRoot = HydrangeaPathBytes.printable(root)
             let parkedEditCount = retaining.count
             laneListLog.notice("LANESEED \(logRoot, privacy: .public): \(parkedEditCount) parked edits kept out of the seed")
         }
@@ -531,8 +630,13 @@ public struct LaneCapturer: Sendable {
     }
 
     private func logUnreadable(_ unreadable: [(String, LaneReadFailure)], during stage: String) {
-        guard let (path, failure) = unreadable.first else { return }
-        laneListLog.warning("\(stage, privacy: .public) \(root, privacy: .public): \(unreadable.count) paths unreadable, kept as uncertain (first \(path, privacy: .public): \(failure.description, privacy: .public))")
+        guard let (first, failure) = unreadable.first else { return }
+        // h3-sdk-fix-5-q1 (review sdk-2, S5): the path is an agent's (a listed name); escaped and bounded, as is the
+        // failure's text (a `LaneFileError` names the path too).
+        let path = HydrangeaPathBytes.printable(first)
+        let reason = HydrangeaPathBytes.printable(failure.description, limit: 240)
+        let logRoot = HydrangeaPathBytes.printable(root)
+        laneListLog.warning("\(stage, privacy: .public) \(logRoot, privacy: .public): \(unreadable.count) paths unreadable, kept as uncertain (first \(path, privacy: .public): \(reason, privacy: .public))")
     }
 
     /// Diffs disk against the shadow for `listing`'s scope, updates the shadow, and returns the
@@ -616,14 +720,35 @@ public struct LaneCapturer: Sendable {
 
         // A removal and an addition with the same content in one capture travel as a rename.
         var renamedTo = Set<String>()
+        var renames: [LaneOp] = []
         for (path, entry, _) in written where added.contains(path) && !removed.isEmpty {
             guard let from = removed.first(where: { $0.value.sameContent(as: entry) })?.key
             else { continue }
             removed[from] = nil
             renamedTo.insert(path)
-            capture.ops.append(.rename(from: from, to: path))
+            renames.append(.rename(from: from, to: path))
         }
-        for path in removed.keys.sorted() { capture.ops.append(.delete(path: path)) }
+        // The order one capture's ops travel in (h3-sdk-fix-4-p1, lane review 2 S2-B, S3-D): by dependency
+        // (`batchOrder`): an op that frees a name (a delete, a rename's source) travels before one that takes it or
+        // needs it as a directory, names compared as the follower's volume may fold them; otherwise renames first,
+        // then deletes, as before; writes and links last. A cycle of renames goes through a temporary name.
+        let shadowNow = shadow
+        // h3-sdk-fix-5-q1 (review sdk-2, B-5): the cycle's temporary name is chosen against the FOLDED names of the tree
+        // (`foldKey`, as a case- or normalisation-insensitive follower compares them), so it never lands on a lane file
+        // that differs from it only in case or normal form (a Linux writer's `.HYDRANGEA-SWAP-1`, which an APFS
+        // follower's rename would replace). Folded only when a cycle asks (rare): a capture without one pays nothing.
+        var foldedTaken: Set<String>?
+        capture.ops.append(contentsOf: Self.batchOrder(
+            renames: renames.compactMap { op -> (from: String, to: String)? in
+                if case .rename(let from, let to) = op { return (from, to) }
+                return nil
+            },
+            deletes: removed.keys.sorted(),
+            isTaken: { candidate in
+                let keys = foldedTaken ?? Self.foldedNames(shadowNow.keys).union(Self.foldedNames(listing.paths))
+                foldedTaken = keys
+                return keys.contains(Self.foldKey(candidate))
+            }))
         for (path, entry, bytes) in written where !renamedTo.contains(path) {
             capture.ops.append(entry.op(at: path))
             for (id, chunk) in bytes {
@@ -638,9 +763,10 @@ public struct LaneCapturer: Sendable {
         rebuildChunkHomes()
         logUnreadable(unreadable, during: "LANECAPTURE")
         if let first = unlisted.first {
-            let logRoot = root
+            // h3-sdk-fix-5-q1 (review sdk-2, S5): an agent's path; escaped and bounded.
+            let logRoot = HydrangeaPathBytes.printable(root)
             let unlistedPathCount = unlisted.count
-            let firstUnlistedPath = first
+            let firstUnlistedPath = HydrangeaPathBytes.printable(first)
             laneListLog.notice("LANECAPTURE \(logRoot, privacy: .public): \(unlistedPathCount) shadow paths left out of the listing still exist, kept as uncertain (first \(firstUnlistedPath, privacy: .public))")
         }
         if listing.base != base, let next = listing.base {
@@ -653,6 +779,8 @@ public struct LaneCapturer: Sendable {
     /// Whether `path` is gone as `lstat` tells it: no such path (`ENOENT`, `ENOTDIR`), or no longer
     /// a file or symlink. Any other answer, an error included, is not proof.
     private func isAbsent(_ path: String) -> Bool {
+        // Review SF2: a name `read` takes as absent is absent here too.
+        guard Self.isSafeListedPath(path), parentsAreRealDirectories(path) else { return true }
         do {
             let status = try fileSystem.lstat(root + "/" + path)
             return status.kind == .directory || status.kind == .other
@@ -759,6 +887,10 @@ public struct LaneCapturer: Sendable {
     /// `hashing` false, an unchanged size and mtime reuse the previous entry without a read,
     /// unless the path is uncertain.
     private func read(_ path: String, hashing: Bool, previous: Shadow? = nil) -> LaneRead {
+        // H3 (review SF2): the names come from git's listing of the lane's index, which an agent can write. A name with
+        // an empty, `.`, `..` or `.git` component, or one below a component that is not a real directory (a link to a
+        // folder outside the lane), is absent: nothing outside the lane is ever read into the stream.
+        guard Self.isSafeListedPath(path), parentsAreRealDirectories(path) else { return .absent }
         let full = root + "/" + path
         let status: LaneFileStatus
         do {
@@ -788,20 +920,87 @@ public struct LaneCapturer: Sendable {
             {
                 return .present(previous.entry, status.mtime, [:])
             }
-            return load(full, status: status, executable: executable)
+            return load(full, status: status, executable: executable, relative: path)
         case .directory, .other:
             return .absent
         }
+    }
+
+    /// Review SF2: a relative path whose every component is a name (no empty, `.`, `..` or `.git` component).
+    private static func isSafeListedPath(_ path: String) -> Bool {
+        // H3 (h3-lane-fix-1, S1-1): `.git` in any spelling a folding disk takes for it (`HydrangeaProtectedNames`, the
+        // replica gate's own rule), so the capture never emits a path a follower refuses by name. `.nucleic` is left
+        // out of the listing instead (`isGitInternal`), since a name refused here reads as absent.
+        // Cut at `/` bytes, as the kernel and the replica's gate cut it. h3-sdk-fix-4-p1 (lane review 2, S3-B): the
+        // refusal of a path that `split(separator: "/")` cuts elsewhere is gone: every walk of this file now cuts at
+        // bytes too (`parentsAreRealDirectories`, `openListed`), so a name that begins with a combining mark, or one
+        // that ends with a Prepend code point, is an ordinary lane path, as the replica already took it.
+        guard !path.isEmpty, path.utf8.first != UInt8(ascii: "/"), !path.utf8.contains(0) else { return false }
+        return !HydrangeaProtectedNames.components(path).contains {
+            $0.isEmpty || $0 == "." || $0 == ".." || HydrangeaProtectedNames.isGitDirectory($0)
+        }
+    }
+
+    /// Review SF2: every directory component of `path` below the root is a real directory by `lstat` (through the
+    /// file-system seam), never a link.
+    private func parentsAreRealDirectories(_ path: String) -> Bool {
+        var prefix = root
+        // h3-sdk-fix-4-p1: cut at 0x2F bytes (`HydrangeaPathBytes`), never by `Character`.
+        for component in HydrangeaPathBytes.components(path).dropLast() {
+            prefix += "/" + component
+            guard let status = try? fileSystem.lstat(prefix), status.kind == .directory else { return false }
+        }
+        return true
+    }
+
+    /// Review SF2, the open itself: on the real file system the file is opened by a descriptor walk from the root, each
+    /// directory component `O_DIRECTORY | O_NOFOLLOW` relative to the last and the file `O_NOFOLLOW | O_NONBLOCK`, so a
+    /// component swapped for a link after the `lstat`s above fails the open (`ELOOP`/`ENOTDIR`); the descriptor must be
+    /// the regular file the `lstat` saw. Any other file system (the tests' fault seam; the node's seed through a lane
+    /// folder held open, `LaneHeldTree`, which opens through its own held descriptors) opens through it.
+    private func openListed(_ full: String, relative: String) throws -> any LaneFileReader {
+        #if os(Windows)
+        return try fileSystem.open(full)
+        #else
+        guard fileSystem is LiveLaneFileSystem else { return try fileSystem.open(full) }
+        func failure(_ operation: String) -> LaneFileError { LaneFileError(code: errno, operation: operation, path: full) }
+        var directory = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard directory >= 0 else { throw failure("open") }
+        // h3-sdk-fix-4-p1: cut at 0x2F bytes, as the kernel cuts (a `Character` split kept `l/\u{301}x` whole).
+        let parts = HydrangeaPathBytes.components(relative)
+        guard !parts.isEmpty, parts.allSatisfy({ HydrangeaPathBytes.isComponent($0) }) else {
+            _ = close(directory)
+            throw LaneFileError(code: ENOENT, operation: "open", path: full)
+        }
+        for part in parts.dropLast() {
+            let next = openat(directory, part, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            let saved = errno
+            _ = close(directory)
+            guard next >= 0 else { throw LaneFileError(code: saved == ELOOP ? ENOTDIR : saved, operation: "open", path: full) }
+            directory = next
+        }
+        defer { _ = close(directory) }
+        // Review 2 S5-9: `O_NOCTTY` too, as the replica's `openRegular` (a terminal never becomes the controlling one).
+        let file = openat(
+            directory, parts[parts.count - 1], O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY | O_CLOEXEC)
+        guard file >= 0 else { throw failure("open") }
+        var info = stat()
+        guard fstat(file, &info) == 0, UInt32(info.st_mode) & UInt32(S_IFMT) == UInt32(S_IFREG) else {
+            _ = close(file)
+            throw LaneFileError(code: ENOENT, operation: "open", path: full)
+        }
+        return LiveLaneFileReader(fd: file, path: full)
+        #endif
     }
 
     /// A regular file's content, read in pieces of at most `readPieceBytes` and hashed as it
     /// streams. Bytes are kept only while the file stays within `maxFileBytes`: one `lstat` says
     /// is larger is never held, and one that grows past the cap while read is dropped and
     /// described by digest only.
-    private func load(_ full: String, status: LaneFileStatus, executable: Bool) -> LaneRead {
+    private func load(_ full: String, status: LaneFileStatus, executable: Bool, relative: String) -> LaneRead {
         let reader: any LaneFileReader
         do {
-            reader = try fileSystem.open(full)
+            reader = try openListed(full, relative: relative)
         } catch {
             return Self.failed(error)
         }
@@ -849,6 +1048,128 @@ public struct LaneCapturer: Sendable {
         }
     }
 
+    // MARK: - One batch's order (h3-sdk-fix-4-p1, lane review 2 S2-B, S3-D)
+
+    /// The name a cycle of renames parks a source under, in the source's own folder, with a number no listed or
+    /// shadowed path has (`isTaken`). Never the replica's own temporary prefix (`.lane-`).
+    static let swapPrefix = ".hydrangea-swap-"
+
+    /// The renames and deletes of one capture in the order a follower can apply them one by one against its tree as it
+    /// was before the batch: an op that FREES a name (a delete; a rename's source) travels before an op that TAKES a
+    /// name related to it (a rename's destination): the same name, a proper ancestor of it (a file or link there must
+    /// go before the name can be a directory: `rm l; mkdir l; mv a l/a`, or `mv l m; mkdir l; mv a l/a`), or a path
+    /// below it (a directory must be emptied before the name can be a file: `rm -r d; mv y d`). Names are compared as
+    /// the follower's volume may fold them (`foldKey`: a case-only or normal-form difference is the same name, so
+    /// `rm l; mkdir L; mv a L/a` orders too). Where nothing requires otherwise the old order holds: renames by
+    /// destination, then deletes, sorted (a rename into a directory whose other files the batch deletes lands before
+    /// the follower prunes that directory). Writes and links take names and free none, so they always come after
+    /// everything returned here. Deletes free names and take none, so they never wait.
+    ///
+    /// A cycle (two renames each taking a name the other frees, possible only through folding: `mv x Y; mv y X` from a
+    /// Linux writer to a case-insensitive follower) is broken through a temporary name in the source's folder:
+    /// `rename(s → <folder>/.hydrangea-swap-<n>)` first, `rename(that → t)` later. The wire format (`LaneOp.rename`) allows
+    /// any name; the follower holds the temporary entry for the length of the batch only.
+    ///
+    /// Safety never depends on this order: the replica checks every op on its own against its disk as it is.
+    static func batchOrder(
+        renames: [(from: String, to: String)], deletes: [String], isTaken: (String) -> Bool
+    ) -> [LaneOp] {
+        enum Free { case delete(Int), rename(Int) }
+        var freedAt: [String: [Free]] = [:]
+        var freedBelow: [String: [Free]] = [:]
+        func noteFree(_ path: String, _ free: Free) {
+            let key = foldKey(path)
+            freedAt[key, default: []].append(free)
+            for ancestor in HydrangeaPathBytes.ancestors(key) { freedBelow[ancestor, default: []].append(free) }
+        }
+        for (index, path) in deletes.enumerated() { noteFree(path, .delete(index)) }
+        for (index, rename) in renames.enumerated() { noteFree(rename.from, .rename(index)) }
+        // h3-sdk-fix-5-q1 (review sdk-2, B-5): every name the batch itself frees or takes, folded: a temporary name equal
+        // to one of them once folded would meet it on a folding follower (a delete of `.HYDRANGEA-SWAP-1` there has not
+        // run yet when the cycle parks a source).
+        var batchKeys = Set(freedAt.keys)
+        for rename in renames { batchKeys.insert(foldKey(rename.to)) }
+
+        var ops: [LaneOp] = []
+        var deleteDone = [Bool](repeating: false, count: deletes.count)
+        enum Visit { case new, onStack, done }
+        var visit = [Visit](repeating: .new, count: renames.count)
+        /// Where a rename's source stands now (its own path, or the temporary name a cycle parked it under).
+        var source = renames.map(\.from)
+        var swaps = 0
+        func swapName(for path: String) -> String {
+            let folder = HydrangeaPathBytes.parent(path).map { $0 + "/" } ?? ""
+            while true {
+                swaps += 1
+                let candidate = folder + swapPrefix + String(swaps)
+                if !batchKeys.contains(foldKey(candidate)), !isTaken(candidate) { return candidate }
+            }
+        }
+        func prerequisites(of index: Int) -> [Free] {
+            let key = foldKey(renames[index].to)
+            var found = freedAt[key] ?? []
+            for ancestor in HydrangeaPathBytes.ancestors(key) { found += freedAt[ancestor] ?? [] }
+            found += freedBelow[key] ?? []
+            return found
+        }
+        func emitDelete(_ index: Int) {
+            guard !deleteDone[index] else { return }
+            deleteDone[index] = true
+            ops.append(.delete(path: deletes[index]))
+        }
+        // Depth first; each rename is entered once, so the recursion is at most as deep as the longest chain of renames
+        // each waiting on the next (one per folder level or per name in honest batches).
+        func emitRename(_ index: Int) {
+            guard visit[index] == .new else { return }
+            visit[index] = .onStack
+            for free in prerequisites(of: index) {
+                switch free {
+                case .delete(let other):
+                    emitDelete(other)
+                case .rename(let other) where other != index:
+                    switch visit[other] {
+                    case .new:
+                        emitRename(other)
+                    case .onStack:
+                        // A cycle: `other` waits for this one. Its source moves out of the way now; `other` later moves
+                        // it from there. Only once per rename (its source then no longer holds the name).
+                        if HydrangeaPathBytes.same(source[other], renames[other].from) {
+                            let parked = swapName(for: renames[other].from)
+                            ops.append(.rename(from: renames[other].from, to: parked))
+                            source[other] = parked
+                        }
+                    case .done:
+                        break
+                    }
+                case .rename:
+                    break
+                }
+            }
+            ops.append(.rename(from: source[index], to: renames[index].to))
+            visit[index] = .done
+        }
+        let byDestination = renames.indices.sorted {
+            renames[$0].to.utf8.lexicographicallyPrecedes(renames[$1].to.utf8)
+        }
+        for index in byDestination { emitRename(index) }
+        for index in deletes.indices { emitDelete(index) }
+        return ops
+    }
+
+    /// A path as the follower's volume may compare it: ASCII paths lowercased byte by byte (cheap, and what every
+    /// folding volume does to them); others folded per component (`HydrangeaPathBytes.fold`: canonical decomposition
+    /// and case folding), joined at 0x2F. Over-folding only adds an ordering edge.
+    /// h3-sdk-fix-6-r1: the package's one path fold key (`HydrangeaPathBytes.foldKey`, the same body moved there), so the
+    /// replica's key guard compares exactly as this order does.
+    static func foldKey(_ path: String) -> String {
+        HydrangeaPathBytes.foldKey(path)
+    }
+
+    /// h3-sdk-fix-5-q1 (review sdk-2, B-5): `names` as a folding follower may compare them (`foldKey`).
+    static func foldedNames<S: Sequence>(_ names: S) -> Set<String> where S.Element == String {
+        Set(names.map { foldKey($0) })
+    }
+
     /// `data` cut into keyed chunks, in order.
     func cut(_ data: Data) -> [(String, Data)] {
         guard !data.isEmpty else { return [] }
@@ -893,14 +1214,14 @@ struct LaneScopeMatcher: Sendable {
     func isAncestor(_ path: String) -> Bool { ancestors.contains(path) }
 
     /// Calls `body` with each prefix of `path` that ends before a `/`, shortest first, stopping at
-    /// the first `true`. Splits on characters, as `hasPrefix` compares them.
+    /// the first `true`. h3-sdk-fix-4-p1 (review 10 S3-3): cut at 0x2F BYTES, as the kernel and the listing cut; a
+    /// `Character` walk missed a slash merged with a mark or a Prepend code point, so a scoped capture left out a path
+    /// the full listing shows. The empty prefix before a leading `/` is offered too (h3-sdk-int-2, supervisor's
+    /// decision): `HydrangeaPathBytes.ancestors` skips it, and without it an entry `""` stopped covering `/a`.
     @discardableResult
     private static func forEachPrefix(of path: String, _ body: (String) -> Bool) -> Bool {
-        var index = path.startIndex
-        while index < path.endIndex {
-            if path[index] == "/" && body(String(path[..<index])) { return true }
-            index = path.index(after: index)
-        }
+        if path.utf8.first == HydrangeaPathBytes.slash, body("") { return true }
+        for prefix in HydrangeaPathBytes.ancestors(path) where body(prefix) { return true }
         return false
     }
 }

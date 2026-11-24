@@ -20,7 +20,7 @@ struct GitTestRepo {
         try await git.checked(["config", "commit.gpgsign", "false"], in: root)
         try write("README.md", "# test repo\n")
         try await git.checked(["add", "-A"], in: root)
-        try await git.checked(["commit", "-q", "-m", "initial"], in: root)
+        try await git.checked(["commit", "--allow-empty", "-q", "-m", "initial"], in: root)
     }
 
     func write(_ relative: String, _ contents: String, in base: String? = nil) throws {

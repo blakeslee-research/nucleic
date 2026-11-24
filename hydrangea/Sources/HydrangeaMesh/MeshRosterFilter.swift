@@ -7,29 +7,30 @@ import HydrangeaCore
 import os
 #endif
 
-/// Per-recipient roster filtering (tenancy plan §3.5, rules 4 and 7). Every site that sends a
-/// `MeshRosterPush` to one peer passes it through here first, so what a peer learns about the
-/// group depends on what that peer is:
+/// Per-recipient roster filtering (tenancy plan §3.5, rules 4 and 7; §7.1, owner decision s). Every site that sends a
+/// `MeshRosterPush` to one peer passes it through here first, so what a peer learns about the group depends on what
+/// that peer is:
 ///
-/// - **A guest recipient** receives only members of kind `mac` (plus `cloud` when its grant holds
-///   `mesh.runner`), so it can dial them. Never phones, `headless` members, other guests, or
-///   tombstones.
-/// - **A recipient that did not advertise `canHoldGuests`** (a build from before the guest rules)
-///   receives no guest members, so it can never auto-pin one at control scope through gossip.
-/// - **Everyone else** receives the push unchanged: the same value, so a mesh with no guests sends
-///   byte-identical rosters to what it sent before this filter existed.
+/// - **A guest recipient** receives only members of kind `mac` (plus `cloud` when its grant holds `mesh.runner`), so it
+///   can dial them. Never phones, `headless` members, other guests, or tombstones.
+/// - **A recipient that does not enforce the guest rules** receives no guest members. Since T3 the bit that says so is
+///   `canEnforceGuests` (on the recipient's `Hello` when it dialed us, on its `Welcome` when we dialed it): a 1042 Mac
+///   advertises `canHoldGuests` but enforces nothing, so it must never learn a guest and serve it as a member.
+/// - **Everyone else** receives the push unchanged: the same value, so a mesh with no guests sends byte-identical rosters
+///   to what it sent before this filter existed.
 public enum MeshRosterFilter {
-    /// The roster `recipient` may receive. `recipient` is the recipient's pin in the sender's
-    /// store (nil when it has none, which is treated as a member); `recipientHoldsGuests` is
-    /// whether its most recent handshake advertised `canHoldGuests`.
+    /// The roster `recipient` may receive. `recipient` is the recipient's pin in the sender's store (nil when it has none,
+    /// which is treated as a member). Pass as `recipientHoldsGuests` whether the recipient's most recent handshake
+    /// advertised `canEnforceGuests` (tenancy plan §7.1): the parameter keeps its T2 name so the public signature does not
+    /// change, but a recipient that only holds guests without enforcing them must get none.
     public static func push(
         _ push: MeshRosterPush, for recipient: PairedDevice?, recipientHoldsGuests: Bool
     ) -> MeshRosterPush {
         filtered(push, for: recipient, recipientHoldsGuests: recipientHoldsGuests).push
     }
 
-    /// The filtered push plus how many guest members a recipient without `canHoldGuests` was
-    /// denied (zero for a guest recipient, whose filter is an allow-list, and for a holder).
+    /// The filtered push plus how many guest members a recipient that does not enforce the guest rules was denied (zero
+    /// for a guest recipient, whose filter is an allow-list, and for an enforcing one).
     static func filtered(
         _ push: MeshRosterPush, for recipient: PairedDevice?, recipientHoldsGuests: Bool
     ) -> (push: MeshRosterPush, withheldGuests: Int) {
@@ -49,17 +50,17 @@ public enum MeshRosterFilter {
         return (MeshRosterPush(members: members, tombstones: push.tombstones), withheld)
     }
 
-    /// `filtered` for one send to `recipientID`, logging what a recipient without
-    /// `canHoldGuests` was denied.
+    /// `filtered` for one send to `recipientID`, logging (G5) what a recipient that does not enforce the guest rules was
+    /// denied. `recipientEnforcesGuests` is the `canEnforceGuests` bit of the recipient's most recent handshake.
     static func outbound(
         _ push: MeshRosterPush, to recipientID: String, recipient: PairedDevice?,
-        recipientHoldsGuests: Bool
+        recipientEnforcesGuests: Bool
     ) -> MeshRosterPush {
-        let result = filtered(push, for: recipient, recipientHoldsGuests: recipientHoldsGuests)
+        let result = filtered(push, for: recipient, recipientHoldsGuests: recipientEnforcesGuests)
         if result.withheldGuests > 0 {
             MeshRosterLog.notice(
                 "mesh: roster to \(MeshRosterLog.shortID(recipientID)) withheld "
-                    + "\(result.withheldGuests) guest member(s): peer lacks canHoldGuests")
+                    + "\(result.withheldGuests) guest member(s): peer lacks canEnforceGuests")
         }
         return result.push
     }
@@ -69,10 +70,12 @@ public enum MeshRosterFilter {
     }
 }
 
-/// The roster and guest-pairing log lines (`mesh: …`, `pairing: …`), written to the module's
-/// `mesh-lifecycle` category so one category reads the whole membership story.
+/// The roster and guest-pairing log lines (`mesh: …`, `pairing: …`, `credentials: …`), written to the module's
+/// `mesh-lifecycle` category so one category reads the whole membership story. Each line is also kept in
+/// `MeshLifecycleLogLines`, so tests assert the exact shapes on the production path.
 enum MeshRosterLog {
     static func notice(_ message: String) {
+        MeshLifecycleLogLines.shared.append(message)
         meshLifecycleLog.notice("\(message, privacy: .public)")
     }
 

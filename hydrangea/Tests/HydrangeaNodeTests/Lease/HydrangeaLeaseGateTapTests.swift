@@ -72,6 +72,12 @@ struct HydrangeaLeaseGateTapTests {
 
         #expect(await leaseEventually { sink.taken.count == 6 })
         let taken = sink.taken
+        // h3-sdk-linux-2 (class T): the wait above only RECORDS its failure; under load fewer than six events had
+        // arrived and `taken[5]` below trapped, which ends the whole test process. Record and stop instead.
+        guard taken.count >= 6 else {
+            Issue.record("only \(taken.count) of the 6 trace events arrived: \(taken.map(\.body))")
+            return
+        }
         // The guest's environment leads, with its coverage, under the guest's own name and kind.
         guard case .environment(let reported) = taken[0].body else {
             Issue.record("the first event is not the environment: \(taken[0].body)")
@@ -131,6 +137,11 @@ struct HydrangeaLeaseGateTapTests {
         _ = try await borrower.offer(F.offer(leaseID), to: F.grantorID)
         _ = tap.ingest(gateEvents: [Self.gate(.exec, "/bin/true", seq: 1)])
         #expect(await leaseEventually { sink.taken.count == 2 })
+        // h3-sdk-linux-2 (class T): the wait only records its failure; an index past the end ends the test process.
+        guard sink.taken.count >= 2 else {
+            Issue.record("only \(sink.taken.count) of the 2 trace events arrived: \(sink.taken.map(\.body))")
+            return
+        }
         guard case .environment = sink.taken[0].body, case .processExec = sink.taken[1].body else {
             Issue.record("the environment must lead: \(sink.taken.map(\.body))")
             return
@@ -138,6 +149,10 @@ struct HydrangeaLeaseGateTapTests {
         // Accepted once: the next batch carries events alone.
         _ = tap.ingest(gateEvents: [Self.gate(.exec, "/bin/false", seq: 2)])
         #expect(await leaseEventually { sink.taken.count == 3 })
+        guard sink.taken.count >= 3 else {
+            Issue.record("only \(sink.taken.count) of the 3 trace events arrived: \(sink.taken.map(\.body))")
+            return
+        }
         guard case .processExec(let second) = sink.taken[2].body else {
             Issue.record("expected a bare exec: \(sink.taken[2].body)")
             return

@@ -504,7 +504,9 @@ struct NucleicApp: App {
         MenuBarExtra(isInserted: backgroundMode.menuBarItemInserted) {
             BackgroundMenuBarContent().environment(store)
         } label: {
-            Image(systemName: "point.3.filled.connected.trianglepath.dotted")
+            // The icon, and the observer that opens the main window for a pairing request that
+            // arrives while no window exists (it needs a request to be answered in time).
+            PairingRequestMenuBarLabel().environment(store)
         }
         .menuBarExtraStyle(.menu)
     }

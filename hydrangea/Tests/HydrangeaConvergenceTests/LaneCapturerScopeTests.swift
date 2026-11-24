@@ -449,4 +449,39 @@ struct LaneCapturerScopeTests {
         #expect(values == Array(0..<6))
         #expect(await probe.widest == 1)
     }
+
+    /// h3-sdk-fix-4-p1 (review 10, S3-3): a scope entry's ancestors are cut at 0x2F bytes. A scope `a\u{600}` (a folder
+    /// whose name ends with a Prepend code point) contains `a\u{600}/x`, and a scope `d/\u{301}e/f` has `d` and
+    /// `d/\u{301}e` as ancestors, as the kernel and the full listing cut them. Protects the byte walk of
+    /// `LaneScopeMatcher.forEachPrefix`. Fails before this round: the `Character` walk never stopped at a merged slash.
+    @Test func aScopeCutsAtBytes() {
+        let matcher = LaneScopeMatcher(["a\u{600}", "d/\u{301}e/f"])
+        #expect(matcher.contains("a\u{600}/x"))
+        #expect(matcher.contains("d/\u{301}e/f/g"))
+        #expect(matcher.isAncestor("d"))
+        #expect(matcher.isAncestor("d/\u{301}e"))
+        #expect(!matcher.contains("a\u{600}x"))
+        #expect(!matcher.contains("d/\u{301}e"))
+    }
+
+    /// h3-sdk-fix-4-p1 (review 10 S2-10; lane review 2 S2-A): git's `-z` output is cut at NUL BYTES (a name that
+    /// starts with a combining mark is not merged into the NUL before it), and two names that are the same characters
+    /// in other bytes (two files on ext4) both stay out, visibly, rather than one of them travelling at random.
+    /// Protects `LaneCapturer.listedNames` and `byteDistinct`. Fails before this round: `split(separator: "\0")`
+    /// merged `\u{301}b` with the NUL before it and both names left the listing.
+    @Test func aZListingIsCutAtNulBytesAndKeepsNoMergedSpelling() throws {
+        let root = try Self.tempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        let output = "a\u{0}\u{301}b\u{0}caf\u{E9}\u{0}cafe\u{301}\u{0}ok\u{0}"
+        let names = LaneCapturer.listedNames(output, root: root)
+        #expect(names.contains("a"))
+        #expect(names.contains { $0.utf8.elementsEqual("\u{301}b".utf8) })
+        #expect(names.contains("ok"))
+        #expect(!names.contains { $0.hasPrefix("caf") })
+        #expect(names.count == 3)
+        // A repaired name (U+FFFD) that names nothing on disk is left out; one that is a real file's name travels.
+        try Self.touch(root, "real\u{FFFD}")
+        let repaired = LaneCapturer.listedNames("gone\u{FFFD}\u{0}real\u{FFFD}\u{0}", root: root)
+        #expect(repaired == ["real\u{FFFD}"])
+    }
 }

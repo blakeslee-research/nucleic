@@ -158,7 +158,7 @@ final class SeedServices: @unchecked Sendable {
 /// files its own git holds before asking for the rest. Anything else is the full reset it always
 /// was. Chunk references between a device's lanes put a standby before mirrors and never reach a
 /// lease's lanes. Last, the bytes a 30-lane cold start puts on the wire, before and after.
-@Suite(.serialized) struct HydrangeaLaneSeededResetTests {
+@Suite(.serialized, .localGitTransport) struct HydrangeaLaneSeededResetTests {
     static let ownerID = "owner-mac-0123456789abcdef"
     static let mirrorID = "mirror-mac"
     static let session = SessionID(rawValue: "seed-chat")
@@ -204,7 +204,7 @@ final class SeedServices: @unchecked Sendable {
             if committed {
                 try await git.checked(["add", "-A"], in: worktree)
                 try await git.checked(
-                    ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "base"],
+                    ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-q", "-m", "base"],
                     in: worktree)
                 try await git.checked(["clone", "-q", worktree, mirrorRepo], in: container)
                 try await git.checked(["checkout", "-q", "-b", "local-main"], in: mirrorRepo)
@@ -648,7 +648,7 @@ final class SeedServices: @unchecked Sendable {
         let git = GitRunner()
         try await git.checked(["add", "-A"], in: mesh.worktree)
         try await git.checked(
-            ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "next"],
+            ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-q", "-m", "next"],
             in: mesh.worktree)
         #expect(await mesh.untilConverged())
         let frames = await mesh.framesToMirror()
@@ -1203,7 +1203,7 @@ final class SeedServices: @unchecked Sendable {
         try Mesh.write(Self.base, in: root)
         try await git.checked(["add", "-A"], in: root)
         try await git.checked(
-            ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "base"], in: root)
+            ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-q", "-m", "base"], in: root)
         var publisher = await Self.publisher(root, epoch: 31)
         let commit = try #require(publisher.capturer.base)
         let lane = URL(fileURLWithPath: container).appendingPathComponent("mirror")

@@ -496,3 +496,51 @@ public final class ControlStreamSocket: @unchecked Sendable {
         #endif
     }
 }
+
+// MARK: - Mesh view (node tenancy T4)
+
+extension HydrangeadControlClient {
+    /// The hosts the daemon's node dials. Needs the client right `mesh.view` (else
+    /// `clientNotApproved`); check `welcome.verbs` for `meshPeers` first. `query` narrows by
+    /// `hosts` and bounds the answer by `maxBytes`; without one the whole view is read.
+    public func meshPeers(_ query: ControlMeshQuery? = nil) async throws -> ControlMeshPeers {
+        try await expect(query.map(ControlRequest.meshPeersQuery) ?? ControlRequest.meshPeers) {
+            if case .meshPeers(let v) = $0 { return v } else { return nil }
+        }
+    }
+
+    /// Every dialed host's projects and sessions, one page at a time (`nextPage` of a truncated
+    /// answer goes in the next query's `page`). With `after` (an earlier answer's cursor) and
+    /// `waitSeconds` the read parks until the view changed or the wait ran out; a parked read past
+    /// the daemon's long-poll caps throws `busy`.
+    public func meshSessions(_ query: ControlMeshQuery? = nil) async throws -> ControlMeshSessions {
+        try await expect(query.map(ControlRequest.meshSessionsQuery) ?? ControlRequest.meshSessions) {
+            if case .meshSessions(let v) = $0 { return v } else { return nil }
+        }
+    }
+
+    /// A page of one remote session's transcript. `after: nil` reads the tail; pass the answer's
+    /// `next` to read on, with `waitSeconds` to follow it live. A session the node may not see, or
+    /// does not know, throws `unknownSession`; a host that is not connected, `nodeUnavailable`.
+    public func meshTranscript(_ request: ControlMeshTranscriptRequest) async throws
+        -> ControlMeshTranscript
+    {
+        try await expect(.meshTranscript(request)) {
+            if case .meshTranscript(let v) = $0 { return v } else { return nil }
+        }
+    }
+
+    /// The runner cards the mesh publishes, by host.
+    public func meshPresence(_ query: ControlMeshQuery? = nil) async throws -> ControlMeshPresence {
+        try await expect(query.map(ControlRequest.meshPresenceQuery) ?? ControlRequest.meshPresence) {
+            if case .meshPresence(let v) = $0 { return v } else { return nil }
+        }
+    }
+
+    /// One remote session's diff, its patch cut at `maxBytes`.
+    public func meshDiff(_ request: ControlMeshDiffRequest) async throws -> ControlMeshDiff {
+        try await expect(.meshDiff(request)) {
+            if case .meshDiff(let v) = $0 { return v } else { return nil }
+        }
+    }
+}

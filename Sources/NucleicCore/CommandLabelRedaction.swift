@@ -22,14 +22,24 @@ public enum CommandLabelRedaction {
     /// Substrings that make a variable or flag name secret (matched case-insensitively).
     static let secretNameMarkers = [
         "TOKEN", "SECRET", "KEY", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH", "COOKIE",
+        // The variable that carries the proxy lease key (`X-Hydrangea-Proxy-Lease: hpl1_…`) to a
+        // spawned agent CLI, next to whatever other header lines the user set.
+        "ANTHROPIC_CUSTOM_HEADERS",
     ]
+
+    /// The prefix of a model-proxy lease key (`hpl1_` + base64url). Redacted wherever it appears,
+    /// not only at the start of a token, and whatever name it sits under.
+    static let leaseKeyPrefix = "hpl1_"
+
+    /// The request header a lease key travels in; its value is redacted whatever it looks like.
+    static let leaseKeyHeaderName = "x-hydrangea-proxy-lease:"
 
     /// Credential prefixes that are redacted wherever they start a token.
     static let credentialPrefixes = ["github_pat_", "ghp_", "gho_", "sk-", "xoxb-", "AKIA"]
 
     /// `text` with secret assignment values and credential-shaped tokens replaced by ``placeholder``.
     public static func redact(_ text: String) -> String {
-        redactCredentialTokens(in: redactSecretAssignments(in: text))
+        redactLeaseKeys(in: redactCredentialTokens(in: redactSecretAssignments(in: text)))
     }
 
     /// ``redact(_:)`` over an argv, joined with spaces the way the log lines join it.
@@ -118,6 +128,51 @@ public enum CommandLabelRedaction {
             let end = i + prefix.count
             return end <= chars.count && String(chars[i..<end]) == prefix
         }
+    }
+
+    // MARK: - Lease keys
+
+    /// Two rules, so a lease key cannot survive in any spelling a log line carries:
+    ///   * the value after an `X-Hydrangea-Proxy-Lease:` header name (case-insensitive) is replaced,
+    ///     up to whitespace, a quote or a backslash (a literal `\n` between header lines);
+    ///   * an `hpl1_` followed by key characters is replaced wherever it starts, even inside a word.
+    private static func redactLeaseKeys(in text: String) -> String {
+        let chars = Array(text)
+        let header = Array(leaseKeyHeaderName)
+        let prefix = Array(leaseKeyPrefix)
+        var out = ""
+        var i = 0
+        while i < chars.count {
+            if i + header.count <= chars.count,
+                String(chars[i..<(i + header.count)]).lowercased() == leaseKeyHeaderName
+            {
+                var valueStart = i + header.count
+                out += String(chars[i..<valueStart])
+                while valueStart < chars.count, chars[valueStart] == " " || chars[valueStart] == "\t" {
+                    out.append(chars[valueStart])
+                    valueStart += 1
+                }
+                var end = valueStart
+                while end < chars.count, !chars[end].isWhitespace, !"\"'\\".contains(chars[end]) {
+                    end += 1
+                }
+                if end > valueStart { out += placeholder }
+                i = end
+                continue
+            }
+            if i + prefix.count <= chars.count, Array(chars[i..<(i + prefix.count)]) == prefix {
+                var end = i + prefix.count
+                while end < chars.count, isWordCharacter(chars[end]) { end += 1 }
+                if end > i + prefix.count {
+                    out += placeholder
+                    i = end
+                    continue
+                }
+            }
+            out.append(chars[i])
+            i += 1
+        }
+        return out
     }
 
     // MARK: - Character classes

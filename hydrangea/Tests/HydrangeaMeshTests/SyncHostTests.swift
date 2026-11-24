@@ -4,6 +4,9 @@ import HydrangeaProtocol
 import HydrangeaTestSupport
 
 @testable import HydrangeaMesh
+#if canImport(NIOCore)
+import NIOCore
+#endif
 
 @Suite struct SyncHostTests {
     private func summary(
@@ -520,13 +523,28 @@ import HydrangeaTestSupport
         await host.stop()
     }
 
-    @Test func phonePairingSkipsTheMacConfirm() async throws {
+    /// T3-7 (owner decision u): a phone meets the pairing sheet like every other kind. A `Hello`
+    /// with no `deviceKind` reads as `iphone` and reaches the bridge's ask; declined, the phone is
+    /// refused and nothing is pinned. (It was trust on first use before T3.)
+    @Test func phonePairingAsksLikeAnyDevice() async throws {
         let bridge = FakeSyncBridge()
-        await bridge.setApproveMacPairing(false)  // would fail a Mac; phones must not care
-        let (host, _, _, recorder, _) = try await makePaired(bridge: bridge)
-        _ = await recorder.waitFor { if case .ready = $0 { return true } else { return false } }
-        #expect(await bridge.macPairingRequests.isEmpty)
-        #expect(await host.pairedDevices().count == 1)
+        await bridge.setApproveMacPairing(false)
+        let (host, _, _, recorder, phone) = try await makePaired(bridge: bridge)
+        let outcome = await recorder.waitFor {
+            if case .ready = $0 { return true }
+            if case .wireError = $0 { return true }
+            return false
+        }
+        guard case .wireError(let wire) = outcome else {
+            Issue.record("a declined phone was welcomed"); await host.stop(); return
+        }
+        #expect(wire.code == .unauthorized)
+        #expect(wire.message == MeshPairing.declinedMessage)
+        let ask = try #require(await bridge.inboundPairingAsks.first)
+        #expect(await bridge.inboundPairingAsks.count == 1)
+        #expect(ask.kind == .iphone)
+        #expect(ask.staticPublicKey == phone.staticPublicKey)
+        #expect(await host.pairedDevices().isEmpty)
         await host.stop()
     }
 
@@ -587,7 +605,7 @@ import HydrangeaTestSupport
         let listener = ManualListener()
         try await host.start(listener: listener)
 
-        // Pair as a plain phone (no confirm, granted control).
+        // Pair as a plain phone: asked like every device (T3-7), approved as a member at control.
         let (c1, s1) = MemoryChannel.pair()
         listener.push(s1)
         let payload = await host.beginPairing()
@@ -597,7 +615,11 @@ import HydrangeaTestSupport
         let rec1 = EventRecorder()
         await rec1.consume(phone.start())
         _ = await rec1.waitFor { if case .ready = $0 { return true } else { return false } }
-        #expect(await bridge.macPairingRequests.isEmpty)
+        #expect(await bridge.inboundPairingAsks.count == 1)
+        #expect(await bridge.inboundPairingAsks.first?.kind == .iphone)
+        // The fake's default decision goes through `approveMacPairing`, once, for the pairing.
+        let pairingAsks = await bridge.macPairingRequests.count
+        #expect(pairingAsks == 1)
 
         // Reconnect over IK claiming to be a mac; the accepting side declines the promotion.
         await bridge.setApproveMacPairing(false)
@@ -616,11 +638,149 @@ import HydrangeaTestSupport
             return false
         }
         guard case .wireError = outcome else { Issue.record("expected promotion to be declined"); return }
-        #expect(await bridge.macPairingRequests.first?.deviceID == "dev")
+        #expect(await bridge.macPairingRequests.count == pairingAsks + 1)
+        #expect(await bridge.macPairingRequests.last?.deviceID == "dev")
         // The record stays a phone with no host capabilities.
         let record = await store.device("dev")
         #expect(record?.kind == .iphone)
         #expect(record?.capabilities == PeerCapabilities.none)
+        await host.stop()
+    }
+
+    /// T3 finding 3: a member runner (pinned `cloud`) that reconnects declaring `mac` is asked about, although both
+    /// kinds own sessions, because a member Mac introduces members and signs grants. Declined: refused, and the pin
+    /// stays `cloud`, so the runner still introduces only holds and ends none. Approved: the pin becomes `mac`.
+    @Test func runnerReconnectingAsMacIsAskedAndStaysARunnerWhenDeclined() async throws {
+        let bridge = FakeSyncBridge()
+        let hostIdentity = DeviceIdentity()
+        let runner = DeviceIdentity()
+        let store = InMemoryPairedDeviceStore()
+        await store.upsert(PairedDevice(
+            deviceID: runner.hostID, label: "Runner", staticPublicKey: runner.staticPublicKey,
+            signingPublicKey: runner.signingPublicKey, scope: .control,
+            pairedAt: Date(timeIntervalSince1970: 1_000), kind: .cloud, capabilities: .hostAndAgents))
+        let host = SyncHost(identity: hostIdentity, bridge: bridge, store: store)
+        let listener = ManualListener()
+        try await host.start(listener: listener)
+
+        func reconnectAsMac() async -> SyncClient.Event {
+            let (client, server) = MemoryChannel.pair()
+            listener.push(server)
+            let asMac = SyncClient(
+                channel: client, identity: runner, hostStaticKey: hostIdentity.staticPublicKey,
+                mode: .reconnect, deviceID: runner.hostID, deviceLabel: "Runner",
+                deviceKind: PeerKind.mac.rawValue,
+                clientCaps: WireClientCapabilities(mesh: 1, canHost: true, canRunAgents: true))
+            let recorder = EventRecorder()
+            await recorder.consume(asMac.start())
+            let outcome = await recorder.waitFor {
+                if case .wireError = $0 { return true }
+                if case .ready = $0 { return true }
+                return false
+            }
+            await asMac.disconnect()
+            return outcome
+        }
+
+        await bridge.setApproveMacPairing(false)
+        guard case .wireError(let wire) = await reconnectAsMac() else {
+            Issue.record("expected the promotion to be declined"); await host.stop(); return
+        }
+        #expect(wire.code == .unauthorized)
+        #expect(await bridge.macPairingRequests.map(\.deviceID) == [runner.hostID])
+        #expect(await store.device(runner.hostID)?.kind == .cloud)
+
+        // Still a runner to the roster merge: an unknown Mac it names is held, not introduced.
+        let introduced = DeviceIdentity()
+        _ = await MeshRosterMerge.apply(
+            MeshRosterPush(members: [MeshMember(
+                deviceID: introduced.hostID, label: "Mac C", kind: .mac, capabilities: .hostAndAgents,
+                staticPublicKey: introduced.staticPublicKey,
+                pairedAt: Date(timeIntervalSince1970: 2_000))]),
+            into: store, selfDeviceID: hostIdentity.hostID, sender: runner.hostID)
+        let held = try #require(await store.device(introduced.hostID))
+        #expect(held.isGuest && held.grant == nil)
+        // …and naming it again as a member does not end the hold.
+        _ = await MeshRosterMerge.apply(
+            MeshRosterPush(members: [MeshMember(
+                deviceID: introduced.hostID, label: "Mac C", kind: .mac, capabilities: .hostAndAgents,
+                staticPublicKey: introduced.staticPublicKey,
+                pairedAt: Date(timeIntervalSince1970: 2_000))]),
+            into: store, selfDeviceID: hostIdentity.hostID, sender: runner.hostID)
+        #expect(await store.device(introduced.hostID)?.isGuest == true)
+
+        // Approved by the user, the runner's pin becomes a Mac.
+        await bridge.setApproveMacPairing(true)
+        guard case .ready = await reconnectAsMac() else {
+            Issue.record("expected the approved promotion to be welcomed"); await host.stop(); return
+        }
+        #expect(await bridge.macPairingRequests.count == 2)
+        #expect(await store.device(runner.hostID)?.kind == .mac)
+        await host.stop()
+    }
+
+    /// T3-13: a hold (a grantless guest pinned from a runner's roster) is not a decision by the user. A reconnect from
+    /// the held device is still refused, but a pairing with this host's code is asked about like a new device, and
+    /// Member replaces the hold with a member pin. A pairing that presents another key under the held ID is refused.
+    @Test func heldDevicePairingWithTheCodeIsAskedAndBecomesAMember() async throws {
+        let bridge = FakeSyncBridge()
+        let hostIdentity = DeviceIdentity()
+        let held = DeviceIdentity()
+        let store = InMemoryPairedDeviceStore()
+        await store.upsert(PairedDevice(
+            deviceID: held.hostID, label: "Mac M", staticPublicKey: held.staticPublicKey,
+            scope: .view, pairedAt: Date(timeIntervalSince1970: 1_000), kind: .mac,
+            capabilities: .hostAndAgents, trust: .guest, grant: nil))
+        let host = SyncHost(identity: hostIdentity, bridge: bridge, store: store)
+        let listener = ManualListener()
+        try await host.start(listener: listener)
+
+        func attempt(
+            _ identity: DeviceIdentity, mode: SyncClient.Mode
+        ) async -> SyncClient.Event {
+            let (client, server) = MemoryChannel.pair()
+            listener.push(server)
+            let sync = SyncClient(
+                channel: client, identity: identity, hostStaticKey: hostIdentity.staticPublicKey,
+                mode: mode, deviceID: held.hostID, deviceLabel: "Mac M",
+                deviceKind: PeerKind.mac.rawValue,
+                clientCaps: WireClientCapabilities(mesh: 1, canHost: true, canRunAgents: true))
+            let recorder = EventRecorder()
+            await recorder.consume(sync.start())
+            let outcome = await recorder.waitFor {
+                switch $0 {
+                case .ready, .wireError, .failed, .closed: return true
+                default: return false
+                }
+            }
+            await sync.disconnect()
+            return outcome
+        }
+
+        guard case .wireError(let refused) = await attempt(held, mode: .reconnect) else {
+            Issue.record("a reconnect from the held device was not refused"); await host.stop(); return
+        }
+        #expect(refused.message == MeshPairing.guestAwaitingConfirmationMessage)
+        #expect(await bridge.inboundPairingAsks.isEmpty)
+
+        // Another key under the held ID, with the code: refused, the hold untouched.
+        let payload = await host.beginPairing()
+        let impostor = await attempt(DeviceIdentity(), mode: .pair(secret: payload.pairingSecret))
+        if case .ready = impostor { Issue.record("an impostor was welcomed") }
+        #expect(await store.device(held.hostID)?.isGuest == true)
+
+        // The held device itself, with the code: asked, answered Member (the fake's default).
+        let again = await host.beginPairing()
+        guard case .ready = await attempt(held, mode: .pair(secret: again.pairingSecret)) else {
+            Issue.record("the held device's pairing was not welcomed"); await host.stop(); return
+        }
+        #expect(await bridge.inboundPairingAsks.map(\.deviceID) == [held.hostID])
+        #expect(await bridge.inboundPairingAsks.first?.kind == .mac)
+        let pinned = try #require(await store.device(held.hostID))
+        #expect(pinned.isGuest == false)
+        #expect(pinned.grant == nil)
+        #expect(pinned.kind == .mac)
+        #expect(pinned.pairedAt > Date(timeIntervalSince1970: 1_000))
         await host.stop()
     }
 
@@ -1215,6 +1375,660 @@ import HydrangeaTestSupport
         let ready = await rec2.waitFor { if case .ready = $0 { return true } else { return false } }
         guard case .ready(let welcome) = ready else { Issue.record("no reconnect welcome"); return }
         #expect(welcome.grantedScope == .control)
+        await host.stop()
+    }
+}
+
+/// Owner decision z (tenancy plan §7.1.8, Q6): the host's own local renderer pairs without a sheet. A first pairing made
+/// with the secret `beginPairing(localRenderer: true)` minted, over a loopback connection, is pinned as a member and never
+/// reaches `decideInboundPairing`; every other first pairing still asks, and a marked code never gives a grant.
+@Suite struct LocalRendererPairingTests {
+    /// The server end of a `MemoryChannel` pair that reports the peer address a real transport would: the host reads it
+    /// from `peerDescription` and the transport tag.
+    private final class PeerAddressChannel: FrameChannel, @unchecked Sendable {
+        private let inner: MemoryChannel
+        let peerDescription: String
+        let transport: SyncTransportHint?
+
+        init(_ inner: MemoryChannel, peer: String, transport: SyncTransportHint?) {
+            self.inner = inner
+            self.peerDescription = peer
+            self.transport = transport
+        }
+
+        func frames() -> AsyncStream<Data> { inner.frames() }
+        func send(_ frame: Data) { inner.send(frame) }
+        func close() { inner.close() }
+    }
+
+    private struct Rig {
+        let host: SyncHost
+        let hostIdentity: DeviceIdentity
+        let bridge: FakeSyncBridge
+        let store: InMemoryPairedDeviceStore
+        let listener: ManualListener
+    }
+
+    private func makeRig(
+        bridge: FakeSyncBridge = FakeSyncBridge(), seed: [PairedDevice] = [],
+        hostIdentity: DeviceIdentity = DeviceIdentity()
+    ) async throws -> Rig {
+        let store = InMemoryPairedDeviceStore(seed: seed)
+        let host = SyncHost(identity: hostIdentity, bridge: bridge, store: store)
+        let listener = ManualListener()
+        try await host.start(listener: listener)
+        return Rig(
+            host: host, hostIdentity: hostIdentity, bridge: bridge, store: store,
+            listener: listener)
+    }
+
+    private func isOutcome(_ event: SyncClient.Event) -> Bool {
+        switch event {
+        case .ready, .wireError, .failed, .closed: true
+        default: false
+        }
+    }
+
+    /// A renderer-like first pairing with `payload`'s code: it declares kind `windows`, as `nucleic-hostd`'s WinUI front
+    /// end does, over a connection that reports `peer`.
+    private func join(
+        _ rig: Rig, _ payload: PairingPayload, identity: DeviceIdentity = DeviceIdentity(),
+        peer: String = "127.0.0.1:50321", transport: SyncTransportHint? = .lan,
+        requestedGrants: [DeviceGrant]? = nil, kind: String = "windows"
+    ) async -> SyncClient.Event {
+        let (clientChannel, serverChannel) = MemoryChannel.pair()
+        rig.listener.push(PeerAddressChannel(serverChannel, peer: peer, transport: transport))
+        let client = SyncClient(
+            channel: clientChannel, identity: identity, hostStaticKey: payload.hostStaticKey,
+            mode: .pair(secret: payload.pairingSecret), deviceID: identity.hostID,
+            deviceLabel: "Local renderer", scopeClaim: .control, deviceKind: kind,
+            clientCaps: WireClientCapabilities(mesh: 1, canSyncRoster: true),
+            requestedGrants: requestedGrants)
+        let recorder = EventRecorder()
+        await recorder.consume(client.start())
+        return await recorder.waitFor { self.isOutcome($0) }
+    }
+
+    @Test func markedCodeOverLoopbackPinsAMemberWithoutAsking() async throws {
+        let rig = try await makeRig()
+        let payload = await rig.host.beginPairing(localRenderer: true)
+        let renderer = DeviceIdentity()
+
+        let outcome = await join(rig, payload, identity: renderer)
+        guard case .ready(let welcome) = outcome else {
+            Issue.record("the local renderer was not welcomed: \(outcome)")
+            await rig.host.stop(); return
+        }
+        #expect(welcome.grant == nil)
+        #expect(welcome.grantedScope == .control)
+        // Never asked: the bridge's pairing path was not reached, whichever of its two entries applies.
+        #expect(await rig.bridge.inboundPairingAsks.isEmpty)
+        #expect(await rig.bridge.macPairingRequests.isEmpty)
+        let pinned = try #require(await rig.store.device(renderer.hostID))
+        #expect(!pinned.isGuest)
+        #expect(pinned.trust == nil)
+        #expect(pinned.grant == nil)
+        #expect(pinned.scope == .control)
+        // The kind it declared is recorded as declared.
+        #expect(pinned.kind.rawValue == "windows")
+        #expect(pinned.staticPublicKey == renderer.staticPublicKey)
+        // One use: the code and its mark are gone.
+        #expect(await rig.host.activePairingSecret() == nil)
+        #expect(await rig.host.isLocalRendererSecret(payload.pairingSecret) == false)
+        await rig.host.stop()
+    }
+
+    @Test func markedCodeNeverCarriesAGrant() async throws {
+        let rig = try await makeRig()
+        let payload = await rig.host.beginPairing(localRenderer: true)
+        let renderer = DeviceIdentity()
+
+        let outcome = await join(
+            rig, payload, identity: renderer, requestedGrants: [.meshView, .meshDispatch])
+        guard case .wireError(let wire) = outcome else {
+            Issue.record("a hello that requested grants over the local renderer code was not refused: \(outcome)")
+            await rig.host.stop(); return
+        }
+        #expect(wire.code == .unauthorized)
+        #expect(await rig.store.all().isEmpty)
+        #expect(await rig.bridge.inboundPairingAsks.isEmpty)
+        // A refusal consumes nothing: the code is still the live, marked one, and the same renderer
+        // pairing again without grants is welcomed as a member.
+        #expect(await rig.host.isLocalRendererSecret(payload.pairingSecret))
+        let retry = await join(rig, payload, identity: renderer)
+        guard case .ready(let welcome) = retry else {
+            Issue.record("a grantless retry was not welcomed: \(retry)")
+            await rig.host.stop(); return
+        }
+        #expect(welcome.grant == nil)
+        #expect(await rig.store.device(renderer.hostID)?.isGuest == false)
+        #expect(await rig.bridge.inboundPairingAsks.isEmpty)
+        await rig.host.stop()
+    }
+
+    @Test func unmarkedCodeStillAsks() async throws {
+        let rig = try await makeRig()
+        await rig.bridge.setApproveMacPairing(false)
+        let payload = await rig.host.beginPairing()
+        #expect(await rig.host.isLocalRendererSecret(payload.pairingSecret) == false)
+
+        // Over the loopback, as the renderer's would be: the address alone grants nothing.
+        let outcome = await join(rig, payload)
+        guard case .wireError(let wire) = outcome else {
+            Issue.record("a declined pairing was welcomed: \(outcome)")
+            await rig.host.stop(); return
+        }
+        #expect(wire.message == MeshPairing.declinedMessage)
+        #expect(await rig.bridge.inboundPairingAsks.count == 1)
+        #expect(await rig.store.all().isEmpty)
+        await rig.host.stop()
+    }
+
+    @Test func markedCodeFromAnythingButALoopbackPeerAsks() async throws {
+        let rig = try await makeRig()
+        await rig.bridge.setApproveMacPairing(false)
+        let cases: [(String, SyncTransportHint?)] = [
+            ("192.168.1.20:50321", .lan), ("lan", .lan),
+            ("127.0.0.1:50321", .relay), ("127.0.0.1:50321", .tailnet),
+        ]
+        for (peer, transport) in cases {
+            let payload = await rig.host.beginPairing(localRenderer: true)
+            let before = await rig.bridge.inboundPairingAsks.count
+            let outcome = await join(rig, payload, peer: peer, transport: transport)
+            guard case .wireError(let wire) = outcome else {
+                Issue.record("\(peer) over \(String(describing: transport)) was welcomed: \(outcome)")
+                continue
+            }
+            #expect(wire.message == MeshPairing.declinedMessage)
+            #expect(await rig.bridge.inboundPairingAsks.count == before + 1)
+            #expect(await rig.store.all().isEmpty)
+        }
+        await rig.host.stop()
+    }
+
+    @Test func loopbackPeerAddressesAreRecognisedStrictly() {
+        let loopback = [
+            "127.0.0.1:51900", "127.255.0.3:1", "[::1]:51900", "::1:51900", "[0:0:0:0:0:0:0:1]:9",
+            "[::ffff:127.0.0.1]:51900", "::ffff:127.0.0.1:51900", "[::1%lo0]:51900",
+            // SwiftNIO's rendering of an accepted socket's address (the Windows host daemon's loopback listener).
+            "[IPv4]127.0.0.1:51900", "[IPv4]127.5.5.5:1", "[IPv4]127.0.0.1:65535", "[IPv6]::1:51900",
+            "[IPv6]0:0:0:0:0:0:0:1:9", "[IPv6]::ffff:127.0.0.1:51900", "[IPv6]::FFFF:127.0.0.1:51900",
+        ]
+        for text in loopback {
+            #expect(ConnectionHandler.isLoopbackPeer(text, transport: .lan), "\(text)")
+            #expect(ConnectionHandler.isLoopbackPeer(text, transport: nil), "\(text)")
+            #expect(!ConnectionHandler.isLoopbackPeer(text, transport: .relay), "\(text)")
+            #expect(!ConnectionHandler.isLoopbackPeer(text, transport: .tailnet), "\(text)")
+        }
+        let other = [
+            "", "lan", "relay", "localhost:51900", "127.0.0.1", "128.0.0.1:1", "10.0.0.1:1",
+            "192.168.1.5:51900", "127.0.0:1", "127.0.0.1.5:1", "127.0.0.256:1", "1270.0.0.1:1",
+            "[::2]:1", "[::1", "[fe80::1%en0]:1", "[::ffff:10.0.0.1]:1", "100.64.0.1:1",
+            // NIO's tagged forms, strictly: a LAN or public address, a host-named form, a Unix socket, an unknown tag,
+            // a missing, empty, non-numeric or out-of-range port, a scope, and trailing text.
+            "[IPv4]192.168.1.5:51900", "[IPv4]8.8.8.8:53", "[IPv4]128.0.0.1:1", "[IPv6]::2:1",
+            "[IPv6]::ffff:10.0.0.1:1", "[IPv6]fe80::1:1", "[IPv4]localhost/127.0.0.1:51900",
+            "[IPv6]localhost/::1:51900", "[UDS]/tmp/nucleic.sock", "[UDS]", "[IPv5]127.0.0.1:1",
+            "[ipv4]127.0.0.1:1", "[IPv4]127.0.0.1", "[IPv4]127.0.0.1:", "[IPv4]127.0.0.1:port",
+            "[IPv4]127.0.0.1:65536", "[IPv4]127.0.0.1:123456", "[IPv4]127.0.0.1:-1", "[IPv4]127.0.0.1:51900 ",
+            "[IPv4]127.0.0.1:51900x", "[IPv4]127.0.0.1:51900/extra", "[IPv4]:51900", "[IPv6]::1%lo0:51900",
+            "[IPv4]127.0.0.1:1:2", "[IPv4] 127.0.0.1:1", "[IPv4][IPv4]127.0.0.1:1", "[IPv6][::1]:51900",
+        ]
+        for text in other {
+            #expect(!ConnectionHandler.isLoopbackPeer(text, transport: .lan), "\(text)")
+        }
+        // NIO's forms are never loopback off the LAN transport either.
+        for text in ["[IPv4]127.0.0.1:51900", "[IPv6]::1:51900"] {
+            #expect(!ConnectionHandler.isLoopbackPeer(text, transport: .relay), "\(text)")
+            #expect(!ConnectionHandler.isLoopbackPeer(text, transport: .tailnet), "\(text)")
+        }
+    }
+
+    #if canImport(NIOCore)
+    /// The form the Windows host daemon's listener actually reports: `String(describing: channel.remoteAddress)` of an
+    /// accepted socket, which is NIO's `[IPv4]…`/`[IPv6]…` description. Built here from real `SocketAddress` values, so a
+    /// change in NIO's rendering fails this test rather than the renderer's pairing.
+    @Test func nioDescribedSocketAddressesAreRecognised() throws {
+        let loopback: [(String, Int)] = [("127.0.0.1", 51900), ("127.5.5.5", 1), ("::1", 51900), ("::ffff:127.0.0.1", 9)]
+        for (ip, port) in loopback {
+            let described = String(describing: try SocketAddress(ipAddress: ip, port: port))
+            #expect(described.hasPrefix("[IPv"), "\(described)")
+            #expect(ConnectionHandler.isLoopbackPeer(described, transport: .lan), "\(described)")
+            #expect(ConnectionHandler.isLoopbackPeer(described, transport: nil), "\(described)")
+            #expect(!ConnectionHandler.isLoopbackPeer(described, transport: .relay), "\(described)")
+        }
+        let other: [(String, Int)] = [("192.168.1.5", 51900), ("10.0.0.1", 1), ("8.8.8.8", 53), ("2001:db8::1", 1)]
+        for (ip, port) in other {
+            let described = String(describing: try SocketAddress(ipAddress: ip, port: port))
+            #expect(!ConnectionHandler.isLoopbackPeer(described, transport: .lan), "\(described)")
+        }
+        #if !os(Windows)
+        let unix = String(describing: try SocketAddress(unixDomainSocketPath: "/tmp/nucleic-renderer.sock"))
+        #expect(!ConnectionHandler.isLoopbackPeer(unix, transport: .lan), "\(unix)")
+        #endif
+    }
+    #endif
+
+    /// The listener's real form end to end: a first pairing with the marked code from a peer NIO describes as loopback is
+    /// pinned as a member without asking.
+    @Test func markedCodeFromANIODescribedLoopbackPeerPinsAMember() async throws {
+        for peer in ["[IPv4]127.0.0.1:51900", "[IPv6]::1:51900", "[IPv6]::ffff:127.0.0.1:51900"] {
+            let rig = try await makeRig()
+            let payload = await rig.host.beginPairing(localRenderer: true)
+            let renderer = DeviceIdentity()
+            let outcome = await join(rig, payload, identity: renderer, peer: peer)
+            guard case .ready(let welcome) = outcome else {
+                Issue.record("\(peer): the local renderer was not welcomed: \(outcome)")
+                await rig.host.stop(); continue
+            }
+            #expect(welcome.grant == nil, "\(peer)")
+            #expect(await rig.bridge.inboundPairingAsks.isEmpty, "\(peer)")
+            #expect(await rig.store.device(renderer.hostID)?.isGuest == false, "\(peer)")
+            #expect(await rig.host.activePairingSecret() == nil, "\(peer)")
+            await rig.host.stop()
+        }
+    }
+
+    /// A joiner declaring a kind that owns sessions (`mac`, `cloud`) or a `headless` node is not a renderer: over the
+    /// marked code and the loopback it is asked about like any other first pairing, never pinned without a sheet, and the
+    /// code is not consumed by a declined ask. Approved, it is what the user chose.
+    @Test func aSessionOwningKindOverTheMarkedCodeIsAsked() async throws {
+        let rig = try await makeRig()
+        await rig.bridge.setApproveMacPairing(false)
+        let payload = await rig.host.beginPairing(localRenderer: true)
+        for kind in ["mac", "cloud", "headless"] {
+            let before = await rig.bridge.inboundPairingAsks.count
+            let outcome = await join(rig, payload, peer: "[IPv4]127.0.0.1:51900", kind: kind)
+            guard case .wireError(let wire) = outcome else {
+                Issue.record("\(kind) over the local renderer code was welcomed without asking: \(outcome)")
+                continue
+            }
+            #expect(wire.message == MeshPairing.declinedMessage, "\(kind)")
+            #expect(await rig.bridge.inboundPairingAsks.count == before + 1, "\(kind)")
+            #expect(await rig.bridge.inboundPairingAsks.last?.kind.rawValue == kind, "\(kind)")
+            #expect(await rig.store.all().isEmpty, "\(kind)")
+            #expect(await rig.host.isLocalRendererSecret(payload.pairingSecret), "\(kind)")
+        }
+
+        await rig.bridge.setApproveMacPairing(true)
+        let mac = DeviceIdentity()
+        let approved = await join(rig, payload, identity: mac, kind: "mac")
+        guard case .ready = approved else {
+            Issue.record("an approved mac was not welcomed: \(approved)"); await rig.host.stop(); return
+        }
+        #expect(await rig.bridge.inboundPairingAsks.count == 4)
+        #expect(await rig.store.device(mac.hostID)?.kind == .mac)
+
+        // The renderer's own kind is still pinned without a sheet.
+        let renderer = DeviceIdentity()
+        let rendererPayload = await rig.host.beginPairing(localRenderer: true)
+        guard case .ready = await join(rig, rendererPayload, identity: renderer) else {
+            Issue.record("the renderer was not welcomed after the refusals"); await rig.host.stop(); return
+        }
+        #expect(await rig.bridge.inboundPairingAsks.count == 4)
+        await rig.host.stop()
+    }
+
+    @Test func theMarkDoesNotSurviveConsumptionOfTheCode() async throws {
+        let rig = try await makeRig()
+        let payload = await rig.host.beginPairing(localRenderer: true)
+        let first = DeviceIdentity()
+        guard case .ready = await join(rig, payload, identity: first) else {
+            Issue.record("the first renderer was not welcomed"); await rig.host.stop(); return
+        }
+
+        // A second device presenting the same code is not admitted by it: the code is spent, so its
+        // handshake finds no pairing in progress, and nothing is pinned for it or asked.
+        let second = DeviceIdentity()
+        let outcome = await join(rig, payload, identity: second)
+        if case .ready = outcome { Issue.record("a spent local renderer code admitted a second device") }
+        #expect(await rig.store.device(second.hostID) == nil)
+        #expect(await rig.store.all().map(\.deviceID) == [first.hostID])
+        #expect(await rig.bridge.inboundPairingAsks.isEmpty)
+        await rig.host.stop()
+    }
+
+    @Test func theMarkDoesNotSurviveCancellation() async throws {
+        let rig = try await makeRig()
+        let payload = await rig.host.beginPairing(localRenderer: true)
+        #expect(await rig.host.isLocalRendererSecret(payload.pairingSecret))
+        await rig.host.cancelPairing()
+        #expect(await rig.host.isLocalRendererSecret(payload.pairingSecret) == false)
+        #expect(await rig.host.activePairingSecret() == nil)
+
+        // Nor does it come back with the next, unmarked window.
+        let next = await rig.host.beginPairing()
+        #expect(await rig.host.isLocalRendererSecret(payload.pairingSecret) == false)
+        #expect(await rig.host.isLocalRendererSecret(next.pairingSecret) == false)
+        await rig.host.stop()
+    }
+
+    @Test func theMarkDoesNotSurviveStop() async throws {
+        let rig = try await makeRig()
+        let payload = await rig.host.beginPairing(localRenderer: true)
+        await rig.host.stop()
+        #expect(await rig.host.isLocalRendererSecret(payload.pairingSecret) == false)
+        #expect(await rig.host.activePairingSecret() == nil)
+    }
+
+    @Test func aLaterBeginPairingWithoutTheFlagReplacesTheMark() async throws {
+        let rig = try await makeRig()
+        await rig.bridge.setApproveMacPairing(false)
+        let marked = await rig.host.beginPairing(localRenderer: true)
+        let replacement = await rig.host.beginPairing()
+        #expect(replacement.pairingSecret != marked.pairingSecret)
+        #expect(await rig.host.isLocalRendererSecret(marked.pairingSecret) == false)
+        #expect(await rig.host.isLocalRendererSecret(replacement.pairingSecret) == false)
+
+        // A joiner holding the new code, over the loopback, is asked like anyone else.
+        let outcome = await join(rig, replacement)
+        guard case .wireError(let wire) = outcome else {
+            Issue.record("an unmarked code over loopback was welcomed: \(outcome)"); await rig.host.stop(); return
+        }
+        #expect(wire.message == MeshPairing.declinedMessage)
+        #expect(await rig.bridge.inboundPairingAsks.count == 1)
+        #expect(await rig.store.all().isEmpty)
+
+        // And the other way round: a marked window replaces an unmarked one and is the only marked secret.
+        let unmarked = await rig.host.beginPairing()
+        let remarked = await rig.host.beginPairing(localRenderer: true)
+        #expect(await rig.host.isLocalRendererSecret(unmarked.pairingSecret) == false)
+        #expect(await rig.host.isLocalRendererSecret(remarked.pairingSecret))
+        await rig.host.stop()
+    }
+
+    /// A held device (a grantless guest, pinned from a roster) pairing again is asked about like a new device (T3-13): the
+    /// marked code does not skip that. Declined, it stays held and the code is not consumed; approved, it becomes what
+    /// the user chose.
+    @Test func aHeldDeviceUsingTheMarkedCodeIsStillAsked() async throws {
+        let hostIdentity = DeviceIdentity()
+        let held = DeviceIdentity()
+        let seed = PairedDevice(
+            deviceID: held.hostID, label: "Held", staticPublicKey: held.staticPublicKey,
+            scope: .view, pairedAt: Date(timeIntervalSince1970: 1_000), kind: .headless,
+            trust: .guest, grant: nil)
+        let rig = try await makeRig(seed: [seed], hostIdentity: hostIdentity)
+        await rig.bridge.setApproveMacPairing(false)
+        let payload = await rig.host.beginPairing(localRenderer: true)
+
+        let declined = await join(rig, payload, identity: held)
+        guard case .wireError(let wire) = declined else {
+            Issue.record("a held device was welcomed over the marked code: \(declined)")
+            await rig.host.stop(); return
+        }
+        #expect(wire.message == MeshPairing.declinedMessage)
+        #expect(await rig.bridge.inboundPairingAsks.count == 1)
+        let stillHeld = try #require(await rig.store.device(held.hostID))
+        #expect(stillHeld.isGuest)
+        #expect(stillHeld.grant == nil)
+        #expect(await rig.host.isLocalRendererSecret(payload.pairingSecret))
+
+        // Approved by the user, it is a member by the user's answer, with the ask recorded.
+        await rig.bridge.setApproveMacPairing(true)
+        let approved = await join(rig, payload, identity: held)
+        guard case .ready = approved else {
+            Issue.record("an approved held device was not welcomed: \(approved)")
+            await rig.host.stop(); return
+        }
+        #expect(await rig.bridge.inboundPairingAsks.count == 2)
+        #expect(await rig.store.device(held.hostID)?.isGuest == false)
+        await rig.host.stop()
+    }
+
+    /// A guest pinned with a grant that presents the marked code is served as the guest it is, under the grant its pin
+    /// carries (the reconnect rules of `helloWelcome`: its key must be the pinned one, its declared kind counts for
+    /// nothing). It is never made a member, never asked about, and the code is not consumed.
+    @Test func aGuestUsingTheMarkedCodeStaysAGuest() async throws {
+        let hostIdentity = DeviceIdentity()
+        let guest = DeviceIdentity()
+        let grant = try GuestGrant.issue(
+            to: guest.hostID, terms: GuestGrantTerms(grants: [.meshView], projects: ["all"]),
+            revision: 1, grantedAtMilliseconds: 1_000, by: hostIdentity)
+        let seed = PairedDevice(
+            deviceID: guest.hostID, label: "Guest", staticPublicKey: guest.staticPublicKey,
+            scope: .view, pairedAt: Date(timeIntervalSince1970: 1_000), kind: .headless,
+            trust: .guest, grant: grant)
+        let rig = try await makeRig(seed: [seed], hostIdentity: hostIdentity)
+        let payload = await rig.host.beginPairing(localRenderer: true)
+
+        let outcome = await join(rig, payload, identity: guest)
+        guard case .ready(let welcome) = outcome else {
+            Issue.record("a pinned guest was not welcomed under its grant: \(outcome)")
+            await rig.host.stop(); return
+        }
+        #expect(welcome.grant == grant)
+        #expect(welcome.grantedScope == .view)
+        #expect(await rig.bridge.inboundPairingAsks.isEmpty)
+        let pinned = try #require(await rig.store.device(guest.hostID))
+        #expect(pinned.isGuest)
+        #expect(pinned.grant == grant)
+        #expect(pinned.kind == .headless)
+        #expect(await rig.host.isLocalRendererSecret(payload.pairingSecret))
+
+        // A different key claiming the guest's device ID is refused, marked code or not.
+        let impostor = DeviceIdentity()
+        let (clientChannel, serverChannel) = MemoryChannel.pair()
+        rig.listener.push(PeerAddressChannel(serverChannel, peer: "127.0.0.1:50400", transport: .lan))
+        let client = SyncClient(
+            channel: clientChannel, identity: impostor, hostStaticKey: payload.hostStaticKey,
+            mode: .pair(secret: payload.pairingSecret), deviceID: guest.hostID,
+            deviceLabel: "Evil", scopeClaim: .control, deviceKind: "windows")
+        let recorder = EventRecorder()
+        await recorder.consume(client.start())
+        let refused = await recorder.waitFor { self.isOutcome($0) }
+        guard case .wireError(let wire) = refused else {
+            Issue.record("an impostor of a pinned guest was not refused: \(refused)")
+            await rig.host.stop(); return
+        }
+        #expect(wire.code == .unauthorized)
+        #expect(await rig.store.device(guest.hostID)?.staticPublicKey == guest.staticPublicKey)
+        await rig.host.stop()
+    }
+}
+
+/// A punch token is the peer's own, stamped on every probe and RUDP datagram, and must be `PunchWire.tokenLength` (16)
+/// bytes. Any connected device can send a `directOffer`, a guest included; before the check, an offer with another
+/// length reached `PunchWire.encode`'s precondition through the host's punch engine and killed the process. Now the offer
+/// is declined before anything is punched, the connection stays up, and a `directSelect` that follows finds no attempt
+/// (a select carries no token: it names one of the host's own candidates).
+@Suite struct DirectOfferTokenTests {
+    static let badLengths = [0, 15, 17, 4096]
+
+    private struct Connected {
+        let host: SyncHost
+        let client: SyncClient
+        let recorder: EventRecorder
+    }
+
+    /// A paired device reconnecting over a relay-tagged channel (so the host wraps it in its multipath mux), both ends
+    /// advertising `canDirectConnect` and the host's direct path on: everything the offer path checks before the token.
+    private func connect(guest: Bool) async throws -> Connected {
+        let hostIdentity = DeviceIdentity()
+        let device = DeviceIdentity()
+        var grant: GuestGrant?
+        if guest {
+            grant = try GuestGrant.issue(
+                to: device.hostID, terms: GuestGrantTerms(grants: [.meshView], projects: ["all"]),
+                revision: 1, grantedAtMilliseconds: 1_000, by: hostIdentity)
+        }
+        let pin = PairedDevice(
+            deviceID: device.hostID, label: guest ? "Guest" : "Member", staticPublicKey: device.staticPublicKey,
+            scope: guest ? .view : .control, pairedAt: Date(timeIntervalSince1970: 1_000),
+            kind: guest ? .headless : .mac, trust: guest ? .guest : nil, grant: grant)
+        let bridge = FakeSyncBridge(capabilities: WireCapabilities(
+            canModifyToolInput: true, allowAlwaysScopes: [.session, .toolName], canDirectConnect: true))
+        let host = SyncHost(
+            identity: hostIdentity, bridge: bridge, store: InMemoryPairedDeviceStore(seed: [pin]),
+            directPathEnabled: true)
+        let listener = ManualListener()
+        try await host.start(listener: listener)
+        let (clientChannel, serverChannel) = MemoryChannel.pair(transport: .relay)
+        listener.push(serverChannel)
+        let client = SyncClient(
+            channel: clientChannel, identity: device, hostStaticKey: hostIdentity.staticPublicKey,
+            mode: .reconnect, deviceID: device.hostID, deviceLabel: guest ? "Guest" : "Member",
+            clientCaps: WireClientCapabilities(mesh: 1, canDirectConnect: true))
+        let recorder = EventRecorder()
+        await recorder.consume(client.start())
+        let ready = await recorder.waitFor {
+            switch $0 {
+            case .ready, .wireError, .failed, .closed: true
+            default: false
+            }
+        }
+        guard case .ready(let welcome) = ready else {
+            Issue.record("the \(guest ? "guest" : "member") was not welcomed: \(ready)")
+            throw CancellationError()
+        }
+        #expect(welcome.capabilities.canDirectConnect)
+        #expect((welcome.grant != nil) == guest)
+        return Connected(host: host, client: client, recorder: recorder)
+    }
+
+    private func decline(_ recorder: EventRecorder) async -> String? {
+        let event = await recorder.waitFor {
+            switch $0 {
+            case .directDecline, .directAnswer, .closed, .failed: true
+            default: false
+            }
+        }
+        if case .directDecline(let reason) = event { return reason }
+        Issue.record("expected a decline, got \(event)")
+        return nil
+    }
+
+    @Test(arguments: [false, true])
+    func anOfferWithATokenOfTheWrongLengthIsDeclinedAndTheConnectionLives(guest: Bool) async throws {
+        let connected = try await connect(guest: guest)
+        for length in Self.badLengths {
+            let offer = DirectPunchOffer(
+                candidates: [DirectCandidate(kind: .local, ip: "127.0.0.1", port: 9)], natClass: .cone,
+                token: Data(repeating: 0xA5, count: length))
+            await connected.client.send(.directOffer(offer))
+            #expect(await decline(connected.recorder) == "malformed direct offer", "token of \(length) bytes")
+
+            // No attempt was registered, so a select is declined too, and nothing is punched.
+            await connected.client.send(.directSelect(DirectSelect(ip: "127.0.0.1", port: 9)))
+            #expect(await decline(connected.recorder) == "no direct attempt in flight", "select after \(length)")
+
+            // The connection is still served.
+            await connected.client.send(.listSessions)
+            let list = await connected.recorder.waitFor {
+                switch $0 {
+                case .sessionList, .closed, .failed: true
+                default: false
+                }
+            }
+            guard case .sessionList = list else {
+                Issue.record("the connection did not survive a \(length)-byte token: \(list)"); break
+            }
+        }
+        #expect(await connected.host.connectedDeviceIDs().count == 1)
+        await connected.host.stop()
+    }
+
+    @Test func theEncodersRefuseATokenOfTheWrongLengthWithoutTrapping() {
+        for length in Self.badLengths {
+            let token = Data(repeating: 0x5A, count: length)
+            #expect(PunchWire.datagram(.punch, token: token) == nil, "\(length)")
+            #expect(PunchWire.encode(.punch, token: token).isEmpty, "\(length)")
+            #expect(PunchWire.decode(PunchWire.encode(.ack, token: token)) == nil, "\(length)")
+            // A session holding such a token sends nothing, where its first tick trapped.
+            var session = PunchSession(
+                localToken: PunchWire.makeToken(), remoteToken: token,
+                remoteCandidates: [DirectCandidate(kind: .local, ip: "127.0.0.1", port: 9)])
+            #expect(session.handle(.tick).isEmpty, "\(length)")
+        }
+        let good = PunchWire.makeToken()
+        #expect(PunchWire.datagram(.punch, token: good)?.count == PunchWire.datagramLength)
+        #expect(PunchWire.encode(.punch, token: good) == PunchWire.datagram(.punch, token: good))
+    }
+
+    @Test func aPeersCandidateListIsBounded() {
+        let many = (0..<1_000).map { DirectCandidate(kind: .local, ip: "10.0.\($0 / 256).\($0 % 256)", port: 9) }
+        let remoteToken = PunchWire.makeToken()
+        var session = PunchSession(
+            localToken: PunchWire.makeToken(), remoteToken: remoteToken, remoteCandidates: many)
+        let probes = session.handle(.tick)
+        #expect(probes.count == PunchSession.maximumRemoteCandidates)
+        // The offer's priority order is kept: the first candidates are the ones probed.
+        let probe = PunchWire.encode(.punch, token: remoteToken)
+        let expected = many.prefix(PunchSession.maximumRemoteCandidates).map {
+            PunchSession.Output.send(probe, to: $0.endpoint)
+        }
+        #expect(probes == expected)
+        // Duplicates do not use up the bound.
+        var deduped = PunchSession(
+            localToken: PunchWire.makeToken(), remoteToken: PunchWire.makeToken(),
+            remoteCandidates: Array(repeating: many[0], count: 100) + [many[1]])
+        #expect(deduped.handle(.tick).count == 2)
+    }
+}
+
+/// The plaintext preamble is decoded before any authentication, so its frame is capped
+/// (`ConnectionHandler.maximumPreambleBytes`) before the parser sees it. A real preamble is about 108 bytes; one exactly at
+/// the cap still connects, one byte over is refused without decoding.
+@Suite struct HandshakePreambleCapTests {
+    struct NoDeviceID: Error {}
+
+    /// A device ID whose `reconnect` preamble (as `SyncClient` sends it) encodes to exactly `bytes`.
+    static func deviceID(preambleBytes bytes: Int) throws -> String {
+        for length in max(1, bytes - 64)...bytes {
+            let id = String(repeating: "d", count: length)
+            if try CBOREncoder().encode(HandshakePreamble(mode: .reconnect, deviceID: id)).count == bytes { return id }
+        }
+        throw NoDeviceID()
+    }
+
+    private func reconnect(preambleBytes bytes: Int) async throws -> (SyncClient.Event, SyncHost) {
+        let hostIdentity = DeviceIdentity()
+        let device = DeviceIdentity()
+        let id = try Self.deviceID(preambleBytes: bytes)
+        let pin = PairedDevice(
+            deviceID: id, label: "Long", staticPublicKey: device.staticPublicKey,
+            pairedAt: Date(timeIntervalSince1970: 1_000))
+        let host = SyncHost(
+            identity: hostIdentity, bridge: FakeSyncBridge(), store: InMemoryPairedDeviceStore(seed: [pin]))
+        let listener = ManualListener()
+        try await host.start(listener: listener)
+        let (clientChannel, serverChannel) = MemoryChannel.pair()
+        listener.push(serverChannel)
+        let client = SyncClient(
+            channel: clientChannel, identity: device, hostStaticKey: hostIdentity.staticPublicKey,
+            mode: .reconnect, deviceID: id, deviceLabel: "Long")
+        let recorder = EventRecorder()
+        await recorder.consume(client.start())
+        let outcome = await recorder.waitFor {
+            switch $0 {
+            case .ready, .wireError, .failed, .closed: true
+            default: false
+            }
+        }
+        return (outcome, host)
+    }
+
+    @Test func aRealPreambleIsFarBelowTheCap() throws {
+        let hostID = DeviceIdentity().hostID
+        for mode in [HandshakeMode.pair, .reconnect] {
+            for version in [SyncProtocol.legacyVersion, SyncProtocol.version] {
+                let size = try CBOREncoder().encode(
+                    HandshakePreamble(protocolVersion: version, mode: mode, deviceID: hostID)).count
+                #expect(size <= 108, "\(mode) v\(version): \(size)")
+                #expect(size * 32 < ConnectionHandler.maximumPreambleBytes)
+            }
+        }
+    }
+
+    @Test func aPreambleAtTheCapConnects() async throws {
+        let (outcome, host) = try await reconnect(preambleBytes: ConnectionHandler.maximumPreambleBytes)
+        if case .ready = outcome {} else { Issue.record("a preamble at the cap was refused: \(outcome)") }
+        await host.stop()
+    }
+
+    @Test func aPreambleOneByteOverTheCapIsRefused() async throws {
+        let (outcome, host) = try await reconnect(preambleBytes: ConnectionHandler.maximumPreambleBytes + 1)
+        if case .ready = outcome { Issue.record("a preamble over the cap was decoded and welcomed") }
+        #expect(await host.connectedDeviceIDs().isEmpty)
         await host.stop()
     }
 }

@@ -146,10 +146,12 @@ public final class RUDPFrameChannel: FrameChannel, @unchecked Sendable {
         while window.count < Self.windowSize, outOffset < outBuffer.count {
             let take = min(Self.maxPayload, outBuffer.count - outOffset)
             let chunk = outBuffer.subdata(in: outOffset ..< outOffset + take)
+            // A send token of the wrong length (the peer's, from its offer) sends nothing: the path never verifies
+            // and the mux stays on the relay.
+            guard let datagram = Self.datagram(.data, token: sendToken, seq: nextSeq, payload: chunk) else { break }
             outOffset += take
             let seq = nextSeq
             nextSeq += 1
-            let datagram = Self.encode(.data, token: sendToken, seq: seq, payload: chunk)
             window.append((seq, datagram))
             out.append(datagram)
         }
@@ -194,7 +196,7 @@ public final class RUDPFrameChannel: FrameChannel, @unchecked Sendable {
             return (false, window.map(\.datagram), nil, remote)
         }
         if idle > Self.keepaliveInterval {
-            return (false, [], Self.encode(.ping, token: sendToken, seq: nextSeq, payload: Data()), remote)
+            return (false, [], Self.datagram(.ping, token: sendToken, seq: nextSeq, payload: Data()), remote)
         }
         return (false, [], nil, remote)
     }
@@ -283,13 +285,21 @@ public final class RUDPFrameChannel: FrameChannel, @unchecked Sendable {
         let token = sendToken
         let dest = remote
         lock.unlock()
-        try? socket.send(Self.encode(.ack, token: token, seq: next, payload: Data()), to: dest)
+        guard let ack = Self.datagram(.ack, token: token, seq: next, payload: Data()) else { return }
+        try? socket.send(ack, to: dest)
     }
 
     // MARK: Wire
 
+    /// `datagram(_:token:seq:payload:)`, or an empty `Data` (which `decode` refuses) for a token that is not 16 bytes.
+    /// Never traps: the token is the peer's. The channel itself sends only through `datagram`.
     static func encode(_ kind: Kind, token: Data, seq: UInt64, payload: Data) -> Data {
-        precondition(token.count == 16, "rudp token must be 16 bytes")
+        datagram(kind, token: token, seq: seq, payload: payload) ?? Data()
+    }
+
+    /// One datagram, or nil when `token` is not exactly `PunchWire.tokenLength` (16) bytes.
+    static func datagram(_ kind: Kind, token: Data, seq: UInt64, payload: Data) -> Data? {
+        guard token.count == PunchWire.tokenLength else { return nil }
         var out = Data(capacity: headerLength + payload.count)
         out.append(magic)
         out.append(token)

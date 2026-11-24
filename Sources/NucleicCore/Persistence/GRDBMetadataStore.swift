@@ -3,7 +3,9 @@ import GRDB
 import HydrangeaCore
 import HydrangeaTransfer
 import HydrangeaNode
+#if canImport(os)
 import os
+#endif
 
 // MARK: - Read bookkeeping, the instrumented writer, the dedicated launch reader and the reserved lane
 
@@ -1346,6 +1348,69 @@ public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPer
         }
     }
 
+    /// H3 round 6d (delta review 9 F5): one conditional `UPDATE` of the sandbox column alone, only where it is still NULL,
+    /// so a settings save that stored a value (or changed any other column) between the caller's read and this write is
+    /// never overwritten. The value is encoded by `ProjectRow` itself (the row's own encoding of `sandbox_config`).
+    public func storeProjectSandboxIfUnset(id: ProjectID, sandbox: ProjectSandbox) async throws -> Bool {
+        try await writer.write { db in
+            guard var project = try ProjectRow.fetchOne(db, key: id.rawValue)?.toProject() else { return false }
+            project.sandbox = sandbox
+            guard let encoded = ProjectRow(project).sandbox_config else { return false }
+            try db.execute(
+                sql: "UPDATE project SET sandbox_config = ? WHERE id = ? AND sandbox_config IS NULL",
+                arguments: [encoded, id.rawValue])
+            return db.changesCount > 0
+        }
+    }
+
+    /// H3 round 6e (review C-3): the project upsert in one write transaction, with the sandbox column written as the new
+    /// value when one is given and otherwise the value the row already holds: a save never writes NULL over a stored
+    /// sandbox value (a peer's, the conditional marking's, another window's), whatever copy the caller started from.
+    /// The column is encoded by `ProjectRow` itself. Returns the project as stored.
+    public func saveProjectKeepingSandbox(_ project: Project) async throws -> Project {
+        try await writer.write { db in
+            var row = ProjectRow(project)
+            var stored = project
+            if row.sandbox_config == nil,
+               let existing = try ProjectRow.fetchOne(db, key: project.id.rawValue),
+               let kept = existing.sandbox_config
+            {
+                row.sandbox_config = kept
+                stored.sandbox = existing.toProject().sandbox
+            }
+            try row.upsert(db)
+            return stored
+        }
+    }
+
+    /// Round 6g (review RD, RD6f-5; H3-D144): one `UPDATE` of the two location columns alone, so whatever else a
+    /// concurrent save wrote to the row (its name, sandbox value, settings) is kept.
+    /// Round 6h (review Z, Z6g-16; H3-D165): ONE conditional statement: the row is written only while its `root_path` is
+    /// one of `expectedRoots` (the old place), and its `worktree_base` only while it IS `previousWorktreeBase` (SQL `IS`:
+    /// NULL matches only NULL); both comparisons by bytes (the columns have SQLite's default BINARY collation: `v1`'s
+    /// `CREATE TABLE project`, never altered). A row that names a third place, or a base changed meanwhile, is never
+    /// overwritten. When nothing was written, the row's place is read in the same write transaction: `.rowMissing`
+    /// or `.rowElsewhere(<root_path>)`.
+    public func setProjectLocation(
+        id: ProjectID, expectedRoots: [String], rootPath: String, worktreeBase: String?, previousWorktreeBase: String?
+    ) async throws -> ProjectLocationUpdate {
+        let expectedMarks = Array(repeating: "?", count: expectedRoots.count).joined(separator: ", ")
+        let statement = "UPDATE project SET root_path = ?, "
+            + "worktree_base = CASE WHEN worktree_base IS ? THEN ? ELSE worktree_base END "
+            + "WHERE id = ? AND root_path IN (\(expectedMarks))"
+        return try await writer.write { db in
+            // Built inside the closure, which then captures only strings.
+            var values: [(any DatabaseValueConvertible)?] = [rootPath, previousWorktreeBase, worktreeBase, id.rawValue]
+            values += expectedRoots.map { $0 as (any DatabaseValueConvertible)? }
+            try db.execute(sql: statement, arguments: StatementArguments(values))
+            if db.changesCount > 0 { return .changed }
+            guard let place = try String.fetchOne(
+                db, sql: "SELECT root_path FROM project WHERE id = ?", arguments: [id.rawValue])
+            else { return .rowMissing }
+            return .rowElsewhere(place)
+        }
+    }
+
     public func loadProjects() async throws -> [Project] {
         try await writer.read { db in
             try ProjectRow.order(Column("name")).fetchAll(db).map { $0.toProject() }
@@ -1510,6 +1575,75 @@ public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPer
                     id: SessionID(rawValue: row["id"]),
                     projectID: ProjectID(rawValue: row["project_id"]),
                     title: row["title"], backend: backend)
+            }
+        }
+    }
+
+    /// One transaction; each row is a compare-and-set on both stored paths (`IS` so a NULL native
+    /// path compares too), so a row saved by anyone since it was planned is left alone, and
+    /// `updated_at` is untouched: the chat did not change, only where its files are found.
+    public func rebaseSessionTranscriptPaths(
+        _ rebases: [SessionTranscriptPathRepair.Rebase]
+    ) async throws -> Int {
+        guard !rebases.isEmpty else { return 0 }
+        return try await writer.write { db in
+            var changed = 0
+            for rebase in rebases {
+                try db.execute(
+                    sql: """
+                        UPDATE session
+                        SET transcript_path = ?, native_transcript_path = ?
+                        WHERE id = ? AND transcript_path = ? AND native_transcript_path IS ?
+                        """,
+                    arguments: [
+                        rebase.transcriptPath, rebase.nativeTranscriptPath,
+                        rebase.sessionID.rawValue, rebase.storedTranscriptPath,
+                        rebase.storedNativeTranscriptPath,
+                    ])
+                changed += db.changesCount
+            }
+            return changed
+        }
+    }
+
+    /// The path repair's candidates, by byte range on the stored path (the column's BINARY
+    /// collation, so case counts, unlike `LIKE`): `p + "/" < path < p + "0"` is exactly "starts
+    /// with `p/`". Always two exclusion ranges (the root's spelling and its `/private` twin; the
+    /// first repeated when there is no twin) so the statement has one shape. Reads four columns
+    /// and decodes nothing else; a row naming an unknown backend is skipped as the loaders skip it
+    /// (A2 P10: such a row is kept byte for byte until a build that knows it reads it).
+    public func loadSessionTranscriptPathRepairCandidates(
+        outside sessionsRoot: URL
+    ) async throws -> [SessionTranscriptPathRepair.Row] {
+        let ranges = SessionTranscriptPathRepair.candidateExclusionRanges(for: sessionsRoot)
+        let bounds: [String] = ranges.isEmpty
+            ? []
+            : [ranges[0].lower, ranges[0].upper,
+               ranges[ranges.count > 1 ? 1 : 0].lower, ranges[ranges.count > 1 ? 1 : 0].upper]
+        return try await writer.read { db in
+            let base = """
+                SELECT id, backend, transcript_path, native_transcript_path FROM session
+                WHERE transcript_path != '' AND moved_to_device_id IS NULL
+                """
+            let rows: [Row]
+            if bounds.count == 4 {
+                rows = try Row.fetchAll(
+                    db,
+                    sql: base + """
+
+                        AND NOT (transcript_path > ? AND transcript_path < ?)
+                        AND NOT (transcript_path > ? AND transcript_path < ?)
+                        """,
+                    arguments: [bounds[0], bounds[1], bounds[2], bounds[3]])
+            } else {
+                rows = try Row.fetchAll(db, sql: base)
+            }
+            return rows.compactMap { row -> SessionTranscriptPathRepair.Row? in
+                let backend: String = row["backend"]
+                guard BackendID(rawValue: backend) != nil else { return nil }
+                return SessionTranscriptPathRepair.Row(
+                    id: SessionID(rawValue: row["id"]), transcriptPath: row["transcript_path"],
+                    nativeTranscriptPath: row["native_transcript_path"], isTombstone: false)
             }
         }
     }

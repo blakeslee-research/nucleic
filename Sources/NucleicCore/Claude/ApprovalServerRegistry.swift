@@ -26,6 +26,20 @@ private let approvalProxyLog: LifecycleLog = {
 /// Host (non-containerized) runs and per-session sandbox containers do **not** use this; they keep a
 /// per-backend server (loopback for host, the per-session container gateway otherwise).
 public actor ApprovalServerRegistry {
+    /// Whether this build can listen for a container's token proxy: true exactly where `Network`
+    /// exists (the same condition as the listener below). Elsewhere (Linux `nucleicd`, Windows)
+    /// ``acquireTokenProxyKeyed(for:socketPath:target:credentialPort:session:tokenProvider:)``
+    /// answers `listening: false`, so the model proxy is given no container leases and the plugin
+    /// reports "no container credential proxy" instead of "proxy unavailable" (table ES, ES4).
+    /// A nonisolated constant.
+    static let hostsContainerTokenProxy: Bool = {
+        #if canImport(Network)
+        return true
+        #else
+        return false
+        #endif
+    }()
+
     private var servers: [String: MCPApprovalServer] = [:]
     #if canImport(Network)
     private enum TokenProxyRoute: Hashable {
@@ -54,6 +68,9 @@ public actor ApprovalServerRegistry {
             // The listener is shared, so its serves are attributed by lease, not by its first
             // lessee; the observer is in place before the first request can arrive.
             await proxy.setCredentialServedObserver(lessees.observer())
+            // A request that presents a lease key is attributed to that lease's session only; one
+            // without a key still reports through the observer above.
+            await proxy.setLeasedCredentialServedObserver(lessees.leasedObserver())
             let state = try await proxy.start(unixSocketPath: path)
             guard let bound = state.boundIdentity else {
                 throw ClaudeTokenProxy.ProxyError.listenerFailed("no bound socket identity at \(path)")
@@ -78,6 +95,42 @@ public actor ApprovalServerRegistry {
     }
     private let tokenProxies = TokenProxyLifecycle<TokenProxyEntry, TokenProxyRoute, SessionID>(
         onEvent: ApprovalServerRegistry.logTokenProxyEvent)
+
+    /// The listeners this registry built that may still hold lease keys, weakly: ``stopAll()``
+    /// needs them after the lifecycle has dropped its slots (the lifecycle lists none), and a
+    /// listener that was never leased (a failed start) must not be kept alive for its sake.
+    private final class TokenProxyEntryLedger: @unchecked Sendable {
+        private struct Weak { weak var entry: TokenProxyEntry? }
+        private let lock = NSLock()
+        private var entries: [Weak] = []
+
+        func add(_ entry: TokenProxyEntry) {
+            lock.withLock {
+                entries.removeAll { $0.entry == nil }
+                entries.append(Weak(entry: entry))
+            }
+        }
+
+        var live: [TokenProxyEntry] { lock.withLock { entries.compactMap(\.entry) } }
+    }
+    private let tokenProxyLedger = TokenProxyEntryLedger()
+
+    /// A value one lifecycle callback hands back to the acquire or release that ran it. The
+    /// lifecycle runs its callbacks synchronously on its own actor, so the lock is uncontended.
+    private final class CallbackResult<Value: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: Value?
+        func set(_ value: Value) { lock.withLock { stored = value } }
+        var value: Value? { lock.withLock { stored } }
+    }
+
+    /// The lessee string a lease's key is issued for: the route plus the session, so two sessions
+    /// in one container never share a key. A lease without a session is `none`, shared per route
+    /// by every sessionless lease of that route (the key table's documented rule). Never parsed:
+    /// the entry's ``TokenProxyLessees`` maps it back to the session.
+    private static func lessee(route: TokenProxyRoute, session: SessionID?) -> String {
+        "\(describe(route))|" + (session.map { "session:\($0.rawValue)" } ?? "none")
+    }
 
     private static func describe(_ route: TokenProxyRoute) -> String {
         switch route {
@@ -219,7 +272,22 @@ public actor ApprovalServerRegistry {
     }
     #endif
 
-    public init() {}
+    /// How long an acquisition waits before its one retry after a transient failure (see
+    /// ``acquireTokenProxyKeyed(for:socketPath:target:credentialPort:session:tokenProvider:)``).
+    private let acquireRetryDelayNanos: UInt64
+
+    public init() { acquireRetryDelayNanos = 250_000_000 }
+
+    /// A registry with another retry delay, for tests.
+    init(acquireRetryDelayNanos: UInt64) { self.acquireRetryDelayNanos = acquireRetryDelayNanos }
+
+    /// The retry condition of ``acquireTokenProxyKeyed(for:socketPath:target:credentialPort:session:tokenProvider:)``:
+    /// only a start that failed. An invalidated acquisition (a teardown ran meanwhile), a conflict
+    /// and a lease are final.
+    static func retriesAcquisition(after outcome: TokenProxyAcquireOutcome) -> Bool {
+        if case .failed = outcome { return true }
+        return false
+    }
 
     /// Register app tools with the generic MCP dispatcher. Their schemas and policies stay here.
     static func registerHostTools(
@@ -263,8 +331,37 @@ public actor ApprovalServerRegistry {
         session: SessionID? = nil,
         tokenProvider: @escaping ClaudeTokenProxy.TokenProvider
     ) async -> Bool {
+        await acquireTokenProxyKeyed(
+            for: containerName, socketPath: socketPath, target: target,
+            credentialPort: credentialPort, session: session, tokenProvider: tokenProvider
+        ).listening
+    }
+
+    /// ``acquireTokenProxy(for:socketPath:target:credentialPort:session:tokenProvider:)`` that also
+    /// returns the lease's key (``ClaudeProxyLeaseKeys``) for the session's agent to present.
+    ///
+    /// A new lease issues exactly one holder of the key for its lessee (route plus session). A
+    /// lifecycle retry (a holder re-acquiring a lease it still holds after the listener was found
+    /// down) records no lease, so it issues nothing and returns the key that lease already holds.
+    /// A listener repair keeps the same ``ClaudeTokenProxy`` and its key table, so keys survive it.
+    public func acquireTokenProxyKeyed(
+        for containerName: String,
+        socketPath: String,
+        target: TranslationTarget? = nil,
+        credentialPort: (any HydrangeaCredentialPort)? = nil,
+        session: SessionID? = nil,
+        tokenProvider: @escaping ClaudeTokenProxy.TokenProvider
+    ) async -> ClaudeContainerModelProxyGrant {
         #if canImport(Network)
         let route = target.map(TokenProxyRoute.translated) ?? .anthropic
+        let lessee = Self.lessee(route: route, session: session)
+        // Read here, on the caller's task: the setting's store is task-local in tests.
+        let leaseKeyMode: ClaudeTokenProxy.LeaseKeyMode =
+            ContainerServiceSettings.claudeTokenProxyRequireLeaseKey
+            ? .required : .legacyAllowsAbsent
+        // Read the same way: table EP's path rule for the Anthropic-bound requests of this listener.
+        let pathPolicy = ContainerServiceSettings.claudeTokenProxyPathPolicy
+        let ledger = tokenProxyLedger
         // Swift closures have no comparable identity, so the incoming tokenProvider cannot be
         // asserted equal to the provider captured by the physical proxy. Log every lease at debug
         // level instead; today all production callers use the same process-wide broker.
@@ -284,17 +381,67 @@ public actor ApprovalServerRegistry {
                     },
                     credentials: {
                         await TranslationCredentials.resolve(provider: $0, sources: credentialSources)
-                    }))
-            return TokenProxyEntry(proxy: proxy, lessees: TokenProxyLessees())
+                    },
+                    // Table EP: only the Anthropic-bound requests (the ones that would carry the
+                    // user's bearer) pass the guard; a translated lane keeps its local answers.
+                    anthropicUpstream: ClaudeTokenProxy.guardedUpstream(
+                        ClaudeTokenProxy.liveUpstream, policy: pathPolicy,
+                        log: NucleicLogSink.claudeAuth)))
+            // Legacy mode admits a request without a key (and logs it); required refuses it.
+            proxy.leaseKeyMode = leaseKeyMode
+            let entry = TokenProxyEntry(proxy: proxy, lessees: TokenProxyLessees())
+            ledger.add(entry)
+            return entry
         }
-        return await tokenProxies.acquire(
-            container: containerName, path: socketPath, route: route, session: session,
-            makeListener: makeEntry,
-            onLease: { entry in entry.lessees.add(session) }
-        ).isLeased
+        let issued = CallbackResult<String>()
+        let acquireOnce: () async -> TokenProxyAcquireOutcome = {
+            await self.tokenProxies.acquire(
+                container: containerName, path: socketPath, route: route, session: session,
+                makeListener: makeEntry,
+                onLease: { entry in
+                    entry.lessees.add(session)
+                    entry.lessees.addKeyed(lessee: lessee, session: session)
+                    // Runs only for a new lease, so the key's holder count matches the lease count.
+                    issued.set(entry.proxy.leaseKeys.issue(lessee: lessee))
+                })
+        }
+        var outcome = await acquireOnce()
+        // One retry (companion item E1, ES6): a start that failed is often transient (a socket still
+        // being cleaned up), and the plugin refuses the turn on a failed grant. Retried once after
+        // a short bounded wait; a second failure is reported as before. Only `.failed` is retried:
+        // `.invalidated` means a teardown ran during the acquisition, and a retry would build a
+        // listener for a container that is being removed. A path conflict is not transient and is
+        // not retried either. A cancelled caller does not wait for a retry.
+        if Self.retriesAcquisition(after: outcome),
+            (try? await Task.sleep(nanoseconds: acquireRetryDelayNanos)) != nil
+        {
+            outcome = await acquireOnce()
+        }
+        guard outcome.isLeased else { return ClaudeContainerModelProxyGrant(listening: false) }
+        if let key = issued.value {
+            return ClaudeContainerModelProxyGrant(listening: true, leaseKey: key)
+        }
+        // A retry of a lease still held: its key is in the table already, with no new holder.
+        guard let entry = await tokenProxies.listener(for: containerName) else {
+            return ClaudeContainerModelProxyGrant(listening: true, leaseKey: nil)
+        }
+        if let held = entry.proxy.leaseKeys.key(for: lessee) {
+            return ClaudeContainerModelProxyGrant(listening: true, leaseKey: held)
+        }
+        // The lease is live but its lessee holds no key: something revoked it while the lease
+        // stayed (a release the lifecycle matched to a different lease than the one whose lessee
+        // `onRelease` was told about can do that: the lifecycle falls back from an exact match to a
+        // sessionless or same-route lease). Without a key the agent would present nothing the table
+        // accepts. Issuing here is balanced, and is the only case where the retry path may issue:
+        // the table holds zero for this lessee, so the one holder added stands for the one live
+        // lease and a later release revokes it exactly once. When the table does hold the key
+        // (every ordinary retry) nothing is added, because the lease's holder is already counted.
+        entry.lessees.ensureKeyed(lessee: lessee, session: session)
+        let reissued = entry.proxy.leaseKeys.issue(lessee: lessee)
+        return ClaudeContainerModelProxyGrant(listening: true, leaseKey: reissued)
         #else
-        _ = (containerName, socketPath, target, session, tokenProvider)
-        return false
+        _ = (containerName, socketPath, target, credentialPort, session, tokenProvider)
+        return ClaudeContainerModelProxyGrant(listening: false)
         #endif
     }
 
@@ -306,10 +453,26 @@ public actor ApprovalServerRegistry {
     ) async {
         #if canImport(Network)
         let route = target.map(TokenProxyRoute.translated) ?? .anthropic
+        let lessee = Self.lessee(route: route, session: session)
+        let released = CallbackResult<TokenProxyEntry>()
         // The last release waits for the listener's stop and its socket cleanup.
         await tokenProxies.release(
             container: containerName, route: route, session: session,
-            onRelease: { entry in entry.lessees.remove(session) })
+            onRelease: { entry in
+                entry.lessees.remove(session)
+                entry.lessees.removeKeyed(lessee: lessee)
+                // One holder of this lease's key is gone; the key stops resolving at zero.
+                entry.proxy.leaseKeys.revoke(lessee: lessee)
+                released.set(entry)
+            })
+        // The release that emptied the slot retired its listener for good: nothing can lease it
+        // again, so any key a mismatched release left behind goes with it. A listener still in the
+        // slot (other leases held) is left alone.
+        if let entry = released.value,
+            await tokenProxies.listener(for: containerName) !== entry
+        {
+            entry.proxy.leaseKeys.revokeAll()
+        }
         #else
         _ = (containerName, target, session)
         #endif
@@ -322,6 +485,32 @@ public actor ApprovalServerRegistry {
         #else
         _ = containerName
         return []
+        #endif
+    }
+
+    /// The physical proxy behind `containerName`'s shared listener, for tests that read its key
+    /// table or drive its served-credential attribution.
+    func tokenProxy(for containerName: String) async -> ClaudeTokenProxy? {
+        #if canImport(Network)
+        return await tokenProxies.listener(for: containerName)?.proxy
+        #else
+        _ = containerName
+        return nil
+        #endif
+    }
+
+    /// The observer a keyed request's served credential reaches on `containerName`'s listener: the
+    /// session the request's key was issued for, nothing else, reported to `emit` (a test's
+    /// recorder, so no test installs the process-wide tap). For tests.
+    func leasedCredentialObserver(
+        for containerName: String,
+        emit: @escaping @Sendable (SessionID, String, String) -> Void
+    ) async -> ClaudeTokenProxy.LeasedCredentialServedObserver? {
+        #if canImport(Network)
+        return await tokenProxies.listener(for: containerName)?.lessees.leasedObserver(emit: emit)
+        #else
+        _ = (containerName, emit)
+        return nil
         #endif
     }
 
@@ -374,9 +563,12 @@ public actor ApprovalServerRegistry {
             await server.stop()
         }
         #if canImport(Network)
+        // The listener goes for good, so its keys go with it (a repair never comes through here).
+        let retiring = await tokenProxies.listener(for: containerName)
         // Invalidates acquisitions still waiting (a late bind cannot re-create the entry) and
         // returns once the listener, including a bind in flight, has stopped and cleaned up.
         await tokenProxies.teardown(container: containerName)
+        retiring?.proxy.leaseKeys.revokeAll()
         #endif
     }
 
@@ -386,7 +578,10 @@ public actor ApprovalServerRegistry {
         servers.removeAll()
         for server in all { await server.stop() }
         #if canImport(Network)
+        // Taken before the stop: the lifecycle drops its slots, and the ledger holds listeners weakly.
+        let retiring = tokenProxyLedger.live
         await tokenProxies.stopAll()
+        for entry in retiring { entry.proxy.leaseKeys.revokeAll() }
         #endif
     }
 
@@ -445,6 +640,61 @@ final class TokenProxyLessees: @unchecked Sendable {
         return Set(counts.keys)
     }
 
+    /// Lessee strings the key table was issued for, with the session each names and how many
+    /// leases hold it (mirrors the key table's holder count). Keyed by the whole string, never
+    /// parsed, so a lessee maps back to its session unambiguously.
+    private var keyed: [String: (session: SessionID?, holders: Int)] = [:]
+
+    /// One more lease holding the key issued for `lessee`.
+    func addKeyed(lessee: String, session: SessionID?) {
+        lock.lock()
+        defer { lock.unlock() }
+        keyed[lessee, default: (session, 0)].holders += 1
+    }
+
+    /// `lessee`'s key is about to be issued again for a lease that is still live: record one holder
+    /// when none is recorded, and change nothing when one already is (so this never double counts).
+    func ensureKeyed(lessee: String, session: SessionID?) {
+        lock.lock()
+        defer { lock.unlock() }
+        if keyed[lessee] == nil { keyed[lessee] = (session, 1) }
+    }
+
+    /// One lease holding `lessee`'s key ended.
+    func removeKeyed(lessee: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let entry = keyed[lessee] else { return }
+        if entry.holders > 1 { keyed[lessee]?.holders = entry.holders - 1 } else {
+            keyed.removeValue(forKey: lessee)
+        }
+    }
+
+    /// The session a lessee string was issued for; nil for a sessionless lease or an unknown lessee.
+    func session(forLessee lessee: String) -> SessionID? {
+        lock.lock()
+        defer { lock.unlock() }
+        return keyed[lessee]?.session
+    }
+
+    /// The observer for a request that presented a lease key: the credential read reaches the
+    /// session that key was issued for, and no other lessee. A sessionless lessee is never
+    /// attributed, as a sessionless lease never is.
+    ///
+    /// `emit` is where an attribution goes (session, label, consumer): the process-wide
+    /// ``BrokerCredentialTap`` in production, a recorder in tests, which must not install the tap
+    /// (other suites do).
+    func leasedObserver(
+        emit: @escaping @Sendable (SessionID, String, String) -> Void = {
+            BrokerCredentialTap.emit($0, label: $1, consumer: $2)
+        }
+    ) -> ClaudeTokenProxy.LeasedCredentialServedObserver {
+        { [self] consumer, lessee in
+            guard let session = session(forLessee: lessee) else { return }
+            emit(session, ClaudeCodeBackend.brokerCredentialLabel, consumer)
+        }
+    }
+
     /// The listener's served-credential observer: the label and consumer reach each lessee's trace,
     /// never the token.
     func observer() -> ClaudeTokenProxy.CredentialServedObserver {
@@ -454,5 +704,17 @@ final class TokenProxyLessees: @unchecked Sendable {
                     session, label: ClaudeCodeBackend.brokerCredentialLabel, consumer: consumer)
             }
         }
+    }
+}
+
+extension ContainerServiceSettings {
+    /// What a container's token proxy does with a request to a path other than `POST /v1/messages`
+    /// and `HEAD /api/hello` on its Anthropic-bound upstream (companion item E1, table EP): the stored
+    /// value `observe` selects the log-only mode, anything else, absent included, enforces. Read when
+    /// a listener is created (``ApprovalServerRegistry``), like ``claudeTokenProxyRequireLeaseKey``,
+    /// so a change applies from the next listener creation. Declared here, not beside the key in
+    /// `Project.swift`, because it names a plugin type that file does not import.
+    public static var claudeTokenProxyPathPolicy: ClaudeTokenProxy.UpstreamPathPolicy {
+        defaults.string(forKey: claudeTokenProxyPathPolicyKey) == "observe" ? .observe : .enforce
     }
 }

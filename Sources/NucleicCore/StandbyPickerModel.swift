@@ -49,13 +49,17 @@ public struct StandbyPeerFacts: Sendable, Equatable, Identifiable {
     public var strained: Bool
     /// The local projects the peer holds (matched by repo identity).
     public var heldProjectIDs: Set<ProjectID>
+    /// The peer is pinned here as a guest (tenancy plan §7.1): never a standby, whatever kind it
+    /// declares, so the picker does not list it.
+    public var isGuest: Bool
 
     public init(
         deviceID: String, label: String, directPath: Bool, relayOnly: Bool = false,
         canOwnSessions: Bool = true, hasStatus: Bool = true, departing: Bool = false,
         alwaysOn: Bool = false, onAC: Bool = false, strained: Bool = false,
-        heldProjectIDs: Set<ProjectID> = []
+        heldProjectIDs: Set<ProjectID> = [], isGuest: Bool = false
     ) {
+        self.isGuest = isGuest
         self.deviceID = deviceID
         self.label = label
         self.directPath = directPath
@@ -74,13 +78,14 @@ public struct StandbyPeerFacts: Sendable, Equatable, Identifiable {
     /// A peer from its connection and its last presence card (nil until the card arrives).
     public static func make(
         deviceID: String, label: String, kind: PeerKind, connected: Bool,
-        transport: SyncTransportHint?, presence: RunnerPresence?, projects: [StandbyPickerProject]
+        transport: SyncTransportHint?, presence: RunnerPresence?, projects: [StandbyPickerProject],
+        isGuest: Bool = false
     ) -> StandbyPeerFacts {
         let relay = connected && transport == .relay
         guard let presence else {
             return StandbyPeerFacts(
                 deviceID: deviceID, label: label, directPath: connected && !relay, relayOnly: relay,
-                canOwnSessions: kind.canOwnSessions, hasStatus: false)
+                canOwnSessions: kind.canOwnSessions, hasStatus: false, isGuest: isGuest)
         }
         let held = Set(projects.filter { project in
             presence.projects.contains { project.descriptor.matches($0) }
@@ -90,7 +95,7 @@ public struct StandbyPeerFacts: Sendable, Equatable, Identifiable {
             canOwnSessions: presence.canRunAgents && presence.kind.canOwnSessions,
             hasStatus: true, departing: presence.departing != nil,
             alwaysOn: presence.alwaysOn, onAC: presence.powerSource == .ac,
-            strained: presence.isStrained, heldProjectIDs: held)
+            strained: presence.isStrained, heldProjectIDs: held, isGuest: isGuest)
     }
 }
 
@@ -283,7 +288,9 @@ public struct StandbyPickerModel: Sendable, Equatable {
         let covered = projects.filter { !$0.optedOut }
         let optedOut = projects.filter(\.optedOut)
         let pin = pin.flatMap { $0.isEmpty ? nil : $0 }
-        var rows = peers.filter { $0.canOwnSessions || $0.deviceID == pin }.map { peer -> Row in
+        // T3 (tenancy plan §7.1.2 table F, G11): a guest is never listed, whatever kind it
+        // declares. A pin that names one falls to the "absent" row below, so it can still be cleared.
+        var rows = peers.filter { !$0.isGuest && ($0.canOwnSessions || $0.deviceID == pin) }.map { peer -> Row in
             var misses: [StandbyPickerMiss] = []
             if !peer.canOwnSessions { misses.append(.cannotOwnSessions) }
             if peer.relayOnly { misses.append(.relayOnly)

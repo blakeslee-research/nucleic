@@ -695,8 +695,24 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         didSet {
             meshNamingGeneration &+= 1
             hydrangeaWorktreeFactsGeneration.bump()
+            // Host-git plan 3.2 (part J): the trust snapshot learns every change of the list synchronously with it.
+            publishHostGitTrust()
         }
     }
+    /// H3 round 6d (delta review 9 F2, F3): the remembered agent-writable roots (deleted projects' roots, lane bases),
+    /// loaded from the data root by the first trust merge and cached here; see `hostGitRememberedRoots()`.
+    @ObservationIgnored var hostGitRememberedRootsCache: [String]?
+    /// H3 round 6e (review C-11, C-9): the damaged state of the remembered-roots file as this store's first load found
+    /// it (nil: not damaged), held for the store's life (the run) and gone with the store; see `hostGitRememberedRoots()`.
+    /// Observed (round 6e wiring, interface worker E5): the standing strip follows it; it changes at most three times
+    /// a run (the load and two banner posts), each time with `lastError`, which is observed anyway.
+    var hostGitRememberedRootsDamage: HostGitRememberedRootsDamage?
+    /// H3 round 6e (review C-6): the cached remembered roots hold entries a write failed to save; the next remember
+    /// writes them again.
+    @ObservationIgnored var hostGitRememberedRootsUnsaved = false
+    /// H3 round 6e (review C-3): sandbox values a save of this store is writing right now, by project, so a concurrent
+    /// save that carries nil keeps them (`updateProject`).
+    @ObservationIgnored var projectSandboxWritesInFlight: [ProjectID: ProjectSandbox] = [:]
     /// Moves whenever anything `sessionWorktree(_:)` reads may have changed — the project list
     /// (here), the session rows (`summaries`) and the live controllers (`controllers`) — so the
     /// lane service can cache its per-tick worktree lookups and refresh them only on a change
@@ -1119,6 +1135,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// version cannot collide.
     public private(set) var openTranscriptVersion: Int = 0
     public private(set) var openApprovals: [ApprovalRequest] = []
+    /// Test-only: put `approval` in the open strip, as a peer's mirrored chat would.
+    func appendOpenApprovalForTesting(_ approval: ApprovalRequest) { openApprovals.append(approval) }
+    /// Test-only: the approvals answered here whose `approvalResolved` has not come back.
+    var answeredApprovalIDsForTesting: Set<ApprovalID> { answeredApprovalIDs }
     /// Live "host command looks hung" alerts for the open chat — the composer's stall popup, the
     /// hang-alert sibling of `openApprovals`. Mirrored from the controller snapshot, so it holds
     /// only alerts whose command is genuinely in flight here; a resumed session's replayed history
@@ -1142,6 +1162,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// removal), which reads as a dead button. `visibleApprovals` filters these out; the matching
     /// `approvalResolved` — or the request simply leaving the pending set — clears them.
     private var answeredApprovalIDs: Set<ApprovalID> = []
+    /// Approvals whose answer is being sent to the owning peer right now. A second click on the
+    /// same card in that window is ignored (`respondToOpenApproval`, `respondToApproval`).
+    private var approvalAnswersInFlight: Set<ApprovalID> = []
     /// Full state of the open session (title, model, effort, status…) for the detail view.
     public private(set) var openSession: Session?
     /// Newly-created local chats whose opening prompt is parked while automatic routing finishes.
@@ -1252,6 +1275,151 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 }
             }
         }
+    }
+
+    #if DEBUG
+    /// Round 6h (6h-W5): test seams of the set-up and move paths, task-locals of a nested type (not stored state of the
+    /// store; a nested type does not take the class's main-actor isolation, as `RetireCatchUpScope`). Release: compiled
+    /// out.
+    enum SetUpTestHooks {
+        /// X6g-5: called by `removeSetupLeftover(_:expected:)` with `Thread.isMainThread`. A detached task inherits no
+        /// task-local, so `removeSetupLeftoverOffMainActor` re-binds it inside its detached task.
+        @TaskLocal static var leftoverThread: (@Sendable (_ onMainThread: Bool) -> Void)? = nil
+        /// Z6g-15: called by `runMove` with the destination right before `ProjectRelocator.reserveDestination`; what a
+        /// test makes at the destination here is in place when the reservation runs.
+        @TaskLocal static var beforeMoveReservation: (@Sendable (_ newRoot: String) -> Void)? = nil
+        /// Z6g-20 d: called by `runMove` after the repair of the copy returned and before its verify; a throw here is a
+        /// failed verify (the copy removed, the original kept).
+        @TaskLocal static var beforeMoveVerify: (@Sendable () throws -> Void)? = nil
+    }
+    #endif
+
+    /// Round 6h (review X, X6g-5): `removeSetupLeftover(_:expected:)` in a detached task (a descriptor walk over a whole
+    /// clone must not hold the main thread), its Bool awaited. DEBUG: the task-local `SetUpTestHooks.leftoverThread` is read
+    /// here and bound again inside the detached task.
+    nonisolated static func removeSetupLeftoverOffMainActor(
+        _ destination: String, expected: SessionFileOpen.Identity
+    ) async -> Bool {
+        #if DEBUG
+        let hook = SetUpTestHooks.leftoverThread
+        return await Task.detached(priority: .utility) {
+            await SetUpTestHooks.$leftoverThread.withValue(hook) {
+                AppStore.removeSetupLeftover(destination, expected: expected)
+            }
+        }.value
+        #else
+        return await Task.detached(priority: .utility) {
+            AppStore.removeSetupLeftover(destination, expected: expected)
+        }.value
+        #endif
+    }
+
+    /// Round 6f (RA S2-6, H3-D141): removes the folder a set-up made, through descriptors (never by path); keeps it on any
+    /// doubt. The parent is opened and held by `WorktreeFolders.open(_:creating: false)` (no link below an agent-writable
+    /// root; the user's own links above one replaced by their targets; then a walk from `/` that follows no link), the
+    /// entry `<name>` must be a real folder there now (`childFolderIdentity`), and the tree below it is removed through
+    /// the held parent while `<name>` is still that folder (`HostGitDescriptorFiles.removeTree(named:in:expected:)`). A
+    /// link at `<name>` or anywhere in the parent's path, a parent that cannot be opened, or a folder replaced meanwhile
+    /// keeps everything, with one log line (no path). Inside agent-writable roots the runner leaves nothing at the
+    /// destination after a failed clone (S1-1), so this matters mostly outside them and after a later failure (a failed
+    /// save). Windows: by path, as before. Internal (not private) so tests can call it directly.
+    /// Round 6g (review RA, RA6f-1; review RD, RD6f-9 c; H3-D141 revised): removes only the folder the caller's OWN set-up
+    /// made: `<name>` must still be the folder `expected` names (the identity its own creation, or the set-up's return,
+    /// gave: `setupFolderIdentity`), checked on the folder itself by `removeTree(named:in:expected:)`; any other folder at
+    /// the name (another set-up's that won the name, one swapped in meanwhile), a link or a file is kept. Never called
+    /// after a thrown set-up (the callers). Returns true when nothing of the set-up's folder remains (removed, or nothing
+    /// was there: a missing parent or name); false when something was kept, and the caller then appends
+    /// `HostGitRefusal.setupLeftoverKeptText(path:)` (M47) to its text, so a kept folder is never a silent leftover.
+    @discardableResult
+    nonisolated static func removeSetupLeftover(_ destination: String, expected: SessionFileOpen.Identity) -> Bool {
+        #if DEBUG
+        SetUpTestHooks.leftoverThread?(Thread.isMainThread)
+        #endif
+        #if os(Windows)
+        try? FileManager.default.removeItem(atPath: destination)
+        return !FileManager.default.fileExists(atPath: destination)
+        #else
+        let name = HostPathBytes.lastComponent(destination)
+        guard HostPathBytes.isComponent(name), let parent = HostPathBytes.parent(destination) else {
+            HostGitNotices.log("hostgit.setup.leftover kept=yes reason=path", dedupeKey: nil)
+            return false
+        }
+        let base: HostGitHeldDirectory
+        do {
+            base = try WorktreeFolders.open(parent, creating: false)
+        } catch let failure as SessionFileOpen.Failure where failure.isMissing {
+            return true  // no parent (`open` throws this only for a missing folder), so nothing was left there
+        } catch {
+            HostGitNotices.log("hostgit.setup.leftover kept=yes reason=parent", dedupeKey: nil)
+            return false
+        }
+        do {
+            // False (nothing at the name) needs nothing more; `ESTALE` (another folder), `ENOTDIR` (a link or a file) and
+            // any failure of the removal itself throw, and keep what is there.
+            _ = try HostGitDescriptorFiles.removeTree(named: name, in: base.descriptor, expected: expected)
+            return true
+        } catch {
+            let reason = base.childFolderIdentity(name) == expected ? "remove" : "not-the-folder"
+            HostGitNotices.log("hostgit.setup.leftover kept=yes reason=\(reason)", dedupeKey: nil)
+            return false
+        }
+        #endif
+    }
+
+    /// Round 6g (review RA, RA6f-1; H3-D141 revised): the identity of the folder at `destination` now, its parent opened
+    /// link-free (`WorktreeFolders.open(_:creating: false)`: no link below an agent-writable root, a walk from `/` that
+    /// follows no link) and the entry taken without following a link (`childFolderIdentity`); nil when it is not a real
+    /// folder (missing, a link, a file) or the parent cannot be opened so. A set-up takes it right after its own step
+    /// returned (the clone), and later removes by it (`removeSetupLeftover(_:expected:)`). Windows (no descriptor walk; its
+    /// removal stays by path): a placeholder identity when something exists there.
+    nonisolated static func setupFolderIdentity(_ destination: String) -> SessionFileOpen.Identity? {
+        #if os(Windows)
+        return FileManager.default.fileExists(atPath: destination) ? SessionFileOpen.Identity(device: 0, inode: 0) : nil
+        #else
+        let name = HostPathBytes.lastComponent(destination)
+        guard HostPathBytes.isComponent(name), let parent = HostPathBytes.parent(destination),
+              let base = try? WorktreeFolders.open(parent, creating: false)
+        else { return nil }
+        return base.childFolderIdentity(name)
+        #endif
+    }
+
+    /// The resuscitator's git fallback (`HydrangeaResuscitationEnvironment.restoreFromRemote`, built in
+    /// `makeHydrangeaResuscitator`): fetch the pushed `branch` from `origin` and add a worktree on it at `worktree`.
+    /// Decision 3's fallback: committed and pushed work only. `-b` refuses rather than resets a local branch of the same
+    /// name. Nil when the branch name is refused or the fetch fails (no such remote branch).
+    ///
+    /// H3 round 6d (delta review 8 F7, round 6b's list): `branch` comes from a peer and is pasted into a refspec (`:`,
+    /// `+`, `*` would change it) and handed to `worktree add -b`, so it must pass git's branch-name rules and start with
+    /// no `-`; the default branch is a record's value. Every operand follows `--end-of-options`.
+    /// Round 6f (review RC-6): the worktree is added through descriptors (`WorktreeFolders.addWorktree`: its base opened
+    /// and held, the folder made by the app, git run in it by descriptor), never by path, so a link swapped in at
+    /// `.nucleic/worktrees` (or any folder above the worktree) no longer takes the checkout elsewhere; git's own failure
+    /// is thrown as `GitError.commandFailed`, as `checked` threw it. Moved out of the closure unchanged otherwise, so tests
+    /// can call it (the closure captured only the project's default branches, passed here as `defaultBranch`).
+    nonisolated static func restoreBranchFromRemote(
+        root: URL, branch: String, worktree: URL, defaultBranch: String
+    ) async throws -> TransferStagedWorktree? {
+        guard GitRemoteManager.validateName(branch) == nil,
+            (try? AppStore.hostGitOperand(branch)) != nil
+        else { return nil }
+        let git = GitRunner()
+        let remote = "refs/remotes/origin/\(branch)"
+        guard (try? await git.checked(
+            ["fetch", "--end-of-options", "origin", "+refs/heads/\(branch):\(remote)"],
+            in: root.path)) != nil
+        else { return nil }
+        let added = try await WorktreeFolders.addWorktree(
+            git: git, root: root.path, path: worktree.path, options: ["-b", branch], commitish: [remote])
+        guard added.ok else {
+            throw GitError.commandFailed(command: "git worktree add", status: added.status, stderr: added.stderr)
+        }
+        let base = try? await git.checked(
+            ["merge-base", "--end-of-options", remote, try AppStore.hostGitOperand(defaultBranch)],
+            in: root.path)
+        let tip = try await git.checked(
+            ["rev-parse", "--verify", "--end-of-options", remote], in: root.path)
+        return TransferStagedWorktree(path: worktree, branch: branch, baseSHA: base ?? tip)
     }
 
     /// A clone-and-register (Add Project from a git URL) is in flight — drives the add
@@ -2629,9 +2797,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// events and the open key must be reconciled from `snapshot()`.
     @ObservationIgnored var projectionContentSequence: UInt64 = 0
     /// Test seam: when set, the owner router sends peer traffic here instead of the node lease.
-    @ObservationIgnored var projectionPeerCommandSender: ((ClientMsg, String) async -> Bool)?
+    @ObservationIgnored var projectionPeerCommandSender:
+        ((ClientMsg, String) async -> SyncClient.SendResult)?
     /// Test seam: the same, for destination-addressed app requests (§10.11).
-    @ObservationIgnored var projectionAppRequestSender: ((NucleicAppRequest, String) async -> Bool)?
+    @ObservationIgnored var projectionAppRequestSender:
+        ((NucleicAppRequest, String) async -> SyncClient.SendResult)?
     @ObservationIgnored let projectionAppRequestCorrelator = NucleicAppRequestCorrelator()
     @ObservationIgnored var projectionAppRequestTimeout: Duration = .seconds(30)
     /// Client generation last bound into each peer's projection connection.
@@ -3145,6 +3315,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// underlying state to `.closed`; a missing node closes locally because no callback can arrive.
     public internal(set) var pendingMacPairRequest: MacPairRequest?
     @ObservationIgnored var macPairApprovalState: MacPairApprovalState = .closed
+    /// How long an answered request may wait for the node's `inboundPairingClosed` before the store
+    /// closes it itself (`answerPendingPairing`): the node's own 120-second pairing deadline plus a
+    /// margin. While a request is submitting, every later request is dropped, so a lost close
+    /// event must not hold that state forever. A test shortens it.
+    @ObservationIgnored var macPairSubmittingTimeout: Duration = .seconds(150)
     /// A close can overtake the detached host-delegate request projection. Remembering closed IDs
     /// prevents that late request callback from resurrecting an already retired trust prompt. The
     /// bounded FIFO covers plausible callback reordering without growing for the lifetime of the app.
@@ -4253,6 +4428,17 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             ["rev-parse", "--abbrev-ref", "HEAD"], in: root, timeout: 30))?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let branchName = (branch?.isEmpty == false ? branch! : nil) ?? "main"
+        // H3 round 6d (delta review 8 F7, round 6b's list): the URL comes from GitHub's answer and the branch from
+        // `rev-parse` of a repository agents may write, so both are checked before git sees them (no empty value, none
+        // starting with `-`, the branch by git's own name rules) and passed after `--end-of-options`.
+        if let problem = GitRemoteManager.validateURL(cloneURL) {
+            lastError = "GitHub returned a repository with no usable clone URL (\(problem))"
+            return nil
+        }
+        if let problem = GitRemoteManager.validateName(branchName) {
+            lastError = "Push failed: the checked-out branch's name can't be passed to git (\(problem))"
+            return nil
+        }
 
         let (env, cleanup) = GitHubCredentialProvisioner.provisionHost()
         defer { cleanup() }
@@ -4260,12 +4446,17 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             let hasOrigin = (try? await git.checked(
                 ["remote", "get-url", "origin"], in: root, timeout: 30)) != nil
             if hasOrigin {
-                try await git.checked(["remote", "set-url", "origin", cloneURL], in: root, env: env, timeout: 30)
+                try await git.checked(
+                    ["remote", "set-url", "--end-of-options", "origin", try Self.hostGitOperand(cloneURL)],
+                    in: root, env: env, timeout: 30)
             } else {
-                try await git.checked(["remote", "add", "origin", cloneURL], in: root, env: env, timeout: 30)
+                try await git.checked(
+                    ["remote", "add", "--end-of-options", "origin", try Self.hostGitOperand(cloneURL)],
+                    in: root, env: env, timeout: 30)
             }
             try await git.checked(
-                ["push", "-u", "origin", branchName], in: root, env: env, timeout: 600)
+                ["push", "-u", "--end-of-options", "origin", try Self.hostGitOperand(branchName)],
+                in: root, env: env, timeout: 600)
         } catch {
             githubRecordInterceptorEvent(root: root, argv: ["repo", "create", name], exitCode: 1)
             lastError = "Push failed: \(error)"
@@ -4430,7 +4621,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     ) {
         // SDK git (snapshots, transfer, materialization) finds `git` the way the app's own runner
         // does — through the login-shell PATH — so both run the same binary on a GUI launch.
-        HydrangeaCore.GitRunner.searchEnvironmentAugmenter = { LoginShellPATH.augment($0) }
+        // Host-git plan 3.12.7 (part J): the same output hands the SDK the root of its app-owned git
+        // profiles, `<data root>/host-git/sdk`, decided at every call (the SDK reads the key only here);
+        // empty, so the SDK refuses its profiled calls, while that root lies inside an agent-writable root.
+        HydrangeaCore.GitRunner.searchEnvironmentAugmenter = { environment in
+            var augmented = LoginShellPATH.augment(environment)
+            augmented[AppStore.hostGitSDKProfileRootKey] = AppStore.hostGitSDKProfileRoot(
+                dataRoot: NucleicPaths.dataRoot, trust: HostGitTrust.current)
+            return augmented
+        }
         self.meshDiagnostics = MeshDiagnosticsLog(debugLogRoot: NucleicPaths.logsDirectory)
         self.networkActivity = HydrangeaNetworkActivity()
         #if DEBUG
@@ -4858,7 +5057,36 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     // MARK: - Projects
 
     public func loadProjects() async {
-        let loaded = (try? await database.loadProjects()) ?? []
+        var loaded = (try? await database.loadProjects()) ?? []
+        // Host-git plan, slice H3: a project that is Nucleic Control NOW and has no stored sandbox value
+        // gets the default one (`ProjectSandbox()`, which reads and runs exactly as `nil` does for a
+        // Control project), so the trust snapshot never has to judge it by its path alone: that path
+        // could stop lying under the control base later (a changed home folder, a moved base) while
+        // agents wrote the folder. Runs on every load, BEFORE `projects` is assigned (the first publish of
+        // the trust snapshot is that assignment), so no publish sees an unmarked Control project; it also
+        // covers the routes that never set a value (a folder added inside the base, a materialised
+        // project) and the archived projects (`loaded` holds both). Idempotent: with nothing to mark
+        // there is no write. One local `saveProject` per changed project (no ledger write, no peer or
+        // shared-settings publish: the wire form of the default value equals nil's); a failed write is
+        // logged and the in-memory value still holds for this run.
+        // H3 round 6d (delta review 9 F5): the write is a conditional update of the sandbox column alone, only where it
+        // is still empty, so a settings save of the same project during the awaits is never overwritten by this copy.
+        // When it reports no change (another save stored a value meanwhile), the row is read back instead, so the list
+        // shows what is stored; a failed write is logged and the default value holds in memory for this run.
+        for index in loaded.indices where loaded[index].sandbox == nil && loaded[index].isNucleicControlled {
+            let id = loaded[index].id
+            do {
+                if try await database.storeProjectSandboxIfUnset(id: id, sandbox: ProjectSandbox()) {
+                    loaded[index].sandbox = ProjectSandbox()
+                } else if let stored = try await database.loadProjects().first(where: { $0.id == id }) {
+                    loaded[index] = stored
+                }
+            } catch {
+                loaded[index].sandbox = ProjectSandbox()
+                Logger(subsystem: "com.nucleic", category: "projects").error(
+                    "Could not store the default sandbox value of a Nucleic Control project: \(String(describing: error), privacy: .public)")
+            }
+        }
         // Active projects drive the sidebar/pickers; archived ones are kept aside but still
         // resolvable by id (so a lingering session/todo lookup never comes back empty).
         projects = loaded.filter { !$0.isArchived }.sorted { $0.name < $1.name }
@@ -4911,6 +5139,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // Match the original scope: only sessions of *active* (non-archived) projects feed
         // the sidebar and remain locally addressable.
         let activeProjectIDs = Set(projects.map(\.id))
+        // Rows naming a moved-away Chat Storage root are rebased first, so hydration reads them.
+        await repairRelocatedSessionTranscriptPaths()
         let allSessions = await restoringSupersededTombstones(
             (try? await database.loadAllSessions()) ?? [])
         // A row naming a backend this build does not know is kept as stored, never retargeted
@@ -5425,6 +5655,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         /// Set when the transcript was not clean: anomalies the tolerant read kept or skipped, or
         /// a header that does not decode (then `events` is empty and the chat gets no writer).
         var storageFault: TranscriptStorageFault? = nil
+        /// Set when the session exists only as an archive and the archive could not be restored
+        /// (`SessionStorageArchiver.restoreForHydrationReporting`): the user-facing reason. Then
+        /// `events` is empty because nothing could be read, not because the chat has no history.
+        var storageUnavailableReason: String? = nil
     }
 
     /// Bounded cold-launch work queue. Three utility decodes keep SSD throughput high without the
@@ -5595,7 +5829,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // `ensureController`, the dashboard's stale-cache repair — passes through here, so
         // this is the one place restore has to happen; when no archive exists it costs a stat.
         let sessionDir = transcriptURL.deletingLastPathComponent()
-        SessionStorageArchiver.restoreForHydration(sessionDir: sessionDir)
+        let restore = SessionStorageArchiver.restoreForHydrationReporting(sessionDir: sessionDir)
+        if case .failed(let reason) = restore {
+            // Only an archive, and it could not be restored (a root with no usable work
+            // directory, say): there is nothing to read and nothing to index. Reported as such,
+            // never as an empty history.
+            return PreparedSession(
+                id: item.id, events: [], lastReply: nil, messageCount: 0, activityByDay: [:],
+                tokenCount: 0, tokensByDay: [:], storageUnavailableReason: reason)
+        }
         // A root a newer build advanced is never unpacked into: an archived chat is read out of a
         // validated staging extraction instead, so its full history still hydrates.
         let readOnlyRoot = DataRootFormatVersion.verdict(forSessionDirectory: sessionDir).isReadOnly
@@ -5663,6 +5905,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             messageCount: contribution.messages, activityByDay: contribution.messagesByDay,
             tokenCount: contribution.tokens, tokensByDay: contribution.tokensByDay,
             storageFault: storageFault)
+    }
+
+    /// Whether hydration may install a controller for `prepared`. Not when it carries
+    /// `storageUnavailableReason` (the session exists only as an archive that could not be
+    /// restored): the controller's transcript writer and its turns are what would create
+    /// `<root>/<id>/`, and a directory there wins over the archive for every later read. Every
+    /// other prepared session (no archive, or one whose restore succeeded) may, as before.
+    nonisolated static func mayInstallController(for prepared: PreparedSession) -> Bool {
+        prepared.storageUnavailableReason == nil
     }
 
     /// Bounded batch helper for non-interactive callers such as a stale dashboard-cache repair.
@@ -5897,6 +6148,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         pendingApprovals approvals: [ApprovalRequest]
     ) async -> SessionController? {
         if let controller = controllers[prepared.id] { return controller }
+        guard Self.mayInstallController(for: prepared) else {
+            // An archive that could not be restored: the row stays and the reason is surfaced
+            // for this session, like an unavailable backend below. No controller is installed,
+            // so the send path (which needs one) refuses by construction and nothing creates a
+            // `<root>/<id>/` directory that would hide the archive.
+            lastError = prepared.storageUnavailableReason ?? SessionStorageArchiver.restoreFailedReason
+            lastErrorSessionID = prepared.id
+            return nil
+        }
         var session = storedSession
         // `resolvedProject` (not `projectsByID`) keeps saved ephemeral chats resumable.
         guard let project = resolvedProject(session.projectID) else {
@@ -6371,7 +6631,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             }
             destination = (parent as NSString).appendingPathComponent(folder)
             if FileManager.default.fileExists(atPath: destination) {
-                lastError = "Can't clone: “\(destination)” already exists."
+                // Round 6h (review X, X6g-6 c): the text says what an empty leftover of an unfinished clone is (M53).
+                lastError = Self.cloneDestinationExistsText(destination: destination)
                 return nil
             }
         }
@@ -6389,16 +6650,37 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         do {
             try await cloner.clone(from: url, into: destination, branch: branch)
         } catch {
-            try? FileManager.default.removeItem(atPath: destination)
-            lastError = "Clone failed: \(error)"
+            // Round 6g (review RA, RA6f-1; H3-D141 revised): a thrown clone removes NOTHING. Staged (inside an
+            // agent-writable root) the runner left nothing of its own at the destination; outside every root git removes
+            // what it made; and a refusal names a folder that is someone else's (another set-up's that won the name, one
+            // planted there). Something left there after a failure that is not a refusal (a clone killed outside every
+            // root) is kept and said (M47).
+            // A refusal of the clone by the host-git location rule reads as the notice the runner posts for it.
+            var text = Self.hostGitSetupRefusalText(error, verb: "clone") ?? "Clone failed: \(error)"
+            if !(error is HostGitRefusal), (try? FileManager.default.attributesOfItem(atPath: destination)) != nil {
+                text += " " + HostGitRefusal.setupLeftoverKeptText(path: destination)
+            }
+            lastError = text
             return nil
         }
+        // Round 6g (RA6f-1): the clone's own folder, identified right after the clone returned; a later failure removes
+        // only that folder (`removeSetupLeftover(_:expected:)`).
+        let made = Self.setupFolderIdentity(destination)
 
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let projectName = trimmedName.isEmpty ? folder : trimmedName
-        let branch = await cloner.detectDefaultBranch(at: destination)
+        // Host-git plan 3.2 (part J): the clone is not recorded until `loadProjects()` below, so its probe runs in a
+        // pending scope for the new folder (inside the control base it would be refused, and `main` registered). The
+        // scope counts only inside an agent-writable root, so it is set for every destination.
+        let branch = await HostGitTrust.$pending.withValue(GitWorktreeManager.canonical(destination)) {
+            await cloner.detectDefaultBranch(at: destination)
+        }
         var project = Project(name: projectName, rootPath: destination, defaultBranch: branch, createdAt: now())
         if ContainerServiceSettings.sandboxByDefault { project.sandbox = ProjectSandbox(enabled: true) }
+        // Host-git plan 3.6.6 (part J-2): a Control project always carries a stored sandbox value, so it stays
+        // non-exempt for good: "controlled" is derived from the path, which stops showing it once the control base moves.
+        // The default value (off, host builds as for none) reads and runs exactly as no value does.
+        if nucleicControl || project.isNucleicControlled, project.sandbox == nil { project.sandbox = ProjectSandbox() }
         // Seed nvrsion on a new Control clone when it's the app-wide default (NVRSION §10).
         if ContainerServiceSettings.nvrsionByDefault, nucleicControl {
             project.nvrsion = ProjectNvrsion(enabled: true)
@@ -6409,8 +6691,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             await noteHydrangeaProjectActivity(root: project.rootPath)
             return project
         } catch {
-            try? FileManager.default.removeItem(atPath: destination)
-            lastError = "Add project failed: \(error)"
+            // Round 6g (RA6f-1, RD6f-9 c): only the folder the clone made, by its identity; a kept folder is said (M47).
+            // Round 6h (X6g-5): off the main actor.
+            var text = "Add project failed: \(error)"
+            var removed = false
+            if let made { removed = await Self.removeSetupLeftoverOffMainActor(destination, expected: made) }
+            if !removed {
+                text += " " + HostGitRefusal.setupLeftoverKeptText(path: destination)
+            }
+            lastError = text
             return nil
         }
     }
@@ -6472,28 +6761,78 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             return nil
         }
 
+        // Round 6g (review RA, RA6f-1; H3-D141 revised): the folder is made EXCLUSIVELY (the reservation of the name): the
+        // parent opened and held link-free (its missing folders made through descriptors), then one `mkdirat` that throws
+        // `EEXIST` for an entry of any kind already there (another set-up's folder that took the name since the check
+        // above, a planted link). Its identity is what a later failure removes by. Not `makeChild`: its release removes an
+        // EMPTY folder, which a plain project without git is. Windows: by path, as before.
+        #if os(Windows)
         do {
             try FileManager.default.createDirectory(atPath: destination, withIntermediateDirectories: true)
         } catch {
             lastError = "Couldn't create the project folder: \(error)"
             return nil
         }
+        let made = SessionFileOpen.Identity(device: 0, inode: 0)  // unused by the Windows removal (by path)
+        #else
+        let made: SessionFileOpen.Identity
+        do {
+            guard let parent = HostPathBytes.parent(destination) else {
+                throw SessionFileOpen.Failure(code: EINVAL)
+            }
+            let held = try WorktreeFolders.open(parent, creating: true)
+            let madeFolder = try HostGitDescriptorFiles.makeDirectory(
+                named: HostPathBytes.lastComponent(destination), in: held.descriptor, mode: 0o755)
+            HostGitDescriptorFiles.close(madeFolder.descriptor)
+            made = madeFolder.identity
+        } catch let failure as SessionFileOpen.Failure where failure.code == EEXIST {
+            lastError = "Can't create: “\(destination)” already exists."
+            return nil
+        } catch {
+            lastError = "Couldn't create the project folder: \(error)"
+            return nil
+        }
+        #endif
 
         // A Control project must be a real git repo to function (worktrees, autoship, nvrsion);
         // a plain project is initialized only when the user asked for it.
         let branch = GitRef("main")
         if nucleicControl || initGitRepo {
             do {
-                try await ProjectCloner().initRepo(at: destination, branch: branch)
+                // Host-git plan 3.2 (part J): the folder is recorded only by `loadProjects()` below, so the seed
+                // commit's calls run in a pending scope for it (`init` itself needs no location). The scope counts
+                // only inside an agent-writable root (the control base, a sandboxed project's folder), so it is set for
+                // every destination.
+                try await HostGitTrust.$pending.withValue(GitWorktreeManager.canonical(destination)) {
+                    try await ProjectCloner().initRepo(at: destination, branch: branch)
+                }
             } catch {
-                try? FileManager.default.removeItem(atPath: destination)
-                lastError = "Couldn't initialize a git repo: \(error)"
+                // A refusal of the `init` by the host-git location rule reads as the notice the runner posts for it.
+                var text = Self.hostGitSetupRefusalText(error, verb: "init") ?? "Couldn't initialize a git repo: \(error)"
+                // Round 6g (RA6f-1, RD6f-9 c): the folder this call made, removed only while it is still that folder (by
+                // the identity of its creation); kept and said (M47) otherwise. Round 6h (X6g-5): off the main actor.
+                #if os(Windows)
+                // Round 6h (review X, X6g-7): Windows removes by path, so a thrown `init` that is a refusal of the host-git
+                // rules (something in the folder changed while git ran) removes nothing, as a refused clone (rule G-1).
+                var removed = false
+                if !(error is HostGitRefusal) {
+                    removed = await Self.removeSetupLeftoverOffMainActor(destination, expected: made)
+                }
+                #else
+                let removed = await Self.removeSetupLeftoverOffMainActor(destination, expected: made)
+                #endif
+                if !removed {
+                    text += " " + HostGitRefusal.setupLeftoverKeptText(path: destination)
+                }
+                lastError = text
                 return nil
             }
         }
 
         var project = Project(name: trimmedName, rootPath: destination, defaultBranch: branch, createdAt: now())
         if ContainerServiceSettings.sandboxByDefault { project.sandbox = ProjectSandbox(enabled: true) }
+        // Host-git plan 3.6.6 (part J-2): a Control project always carries a stored sandbox value (see `addClonedProject`).
+        if nucleicControl || project.isNucleicControlled, project.sandbox == nil { project.sandbox = ProjectSandbox() }
         // Seed nvrsion on a new Control project when it's the app-wide default (NVRSION §10).
         if ContainerServiceSettings.nvrsionByDefault, project.isNucleicControlled {
             project.nvrsion = ProjectNvrsion(enabled: true)
@@ -6504,8 +6843,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             await noteHydrangeaProjectActivity(root: project.rootPath)
             return project
         } catch {
-            try? FileManager.default.removeItem(atPath: destination)
-            lastError = "Add project failed: \(error)"
+            // Round 6g (RA6f-1, RD6f-9 c): by the identity of the folder's creation; a kept folder is said (M47).
+            // Round 6h (X6g-5): off the main actor.
+            var text = "Add project failed: \(error)"
+            if !(await Self.removeSetupLeftoverOffMainActor(destination, expected: made)) {
+                text += " " + HostGitRefusal.setupLeftoverKeptText(path: destination)
+            }
+            lastError = text
             return nil
         }
     }
@@ -6972,8 +7316,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let registeredCommonGitDirectory: String
         if adopted == nil {
             do {
-                let probe = try await GitRunner().run(
-                    ["rev-parse", "--path-format=absolute", "--git-common-dir"], in: finalPath)
+                // Host-git plan 3.2 (part J): `finalPath` lies in the control base and is recorded only once the row
+                // below is saved, so the probe runs in a pending scope for it.
+                let probe = try await HostGitTrust.$pending.withValue(GitWorktreeManager.canonical(finalPath)) {
+                    try await GitRunner().run(
+                        ["rev-parse", "--path-format=absolute", "--git-common-dir"], in: finalPath)
+                }
                 let path = probe.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard probe.status == 0, !path.isEmpty else {
                     throw HydrangeaMaterializationError.repositoryUnavailable(
@@ -7400,14 +7748,35 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     public func updateProject(_ project: Project, publishShared: Bool = true) async {
         let wasSandboxed = projectsByID[project.id]?.sandbox?.enabled == true
         let preSaveProject = projectsByID[project.id]
+        // H3 round 6e (review C-3): a stored sandbox value is never replaced by nil by a save (it would make the
+        // project's repository exempt after a relaunch, with whatever its agents wrote there). In memory: a nil here
+        // keeps the current value, or one another save of this store has in flight; in the database:
+        // `saveProjectKeepingSandbox` keeps the column's value when this row has none, in one write transaction (so a
+        // conditional marking or a peer's value that landed after this copy was read survives too). The project then
+        // reads as stored.
+        var project = project
+        if project.sandbox == nil,
+           let kept = preSaveProject?.sandbox ?? projectSandboxWritesInFlight[project.id]
+        {
+            project.sandbox = kept
+        }
+        let inFlight = project.sandbox
+        if let inFlight { projectSandboxWritesInFlight[project.id] = inFlight }
         // Toggling nvrsion is always safe: a session's versioning mode is fixed at creation (its
         // working dir is either the shared trunk or a per-session worktree, see `isNvrsionSession`),
         // so flipping the project only affects *new* chats — existing chats keep their mode and never
         // mix. No guard needed.
         do {
-            try await database.saveProject(project)
+            let stored = try await database.saveProjectKeepingSandbox(project)
+            project.sandbox = stored.sandbox
+            if let inFlight, projectSandboxWritesInFlight[project.id] == inFlight {
+                projectSandboxWritesInFlight[project.id] = nil
+            }
             await loadProjects()
         } catch {
+            if let inFlight, projectSandboxWritesInFlight[project.id] == inFlight {
+                projectSandboxWritesInFlight[project.id] = nil
+            }
             lastError = "Update project failed: \(error)"
             return
         }
@@ -8081,7 +8450,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         guard !trimmed.isEmpty, var project = projectsByID[id] else { return }
         project.name = trimmed
         do {
-            try await database.saveProject(project)
+            _ = try await database.saveProjectKeepingSandbox(project)  // H3 6e (C-3): never NULL over a stored sandbox value
             // The descriptor cache includes the user-facing name carried by runner presence.
             // Drop it before loadProjects schedules that publication, or peers can receive the
             // old name again even though the dashboard below is already current.
@@ -8122,7 +8491,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         }
         project.archivedAt = archived ? now() : nil
         do {
-            try await database.saveProject(project)
+            _ = try await database.saveProjectKeepingSandbox(project)  // H3 6e (C-3): never NULL over a stored sandbox value
             await loadProjects()
             if archived { autoshipPRSuggestions.removeAll(projectID: id) }
             githubRecomputeNeedsAttentionBadgeCount()
@@ -8145,6 +8514,16 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// it is removed from disk along with the records.
     public func deleteProject(_ id: ProjectID) async {
         guard let project = projectsByID[id] else { return }
+        // H3 round 6e (review C-6): a project that contributes agent-writable roots has them remembered for good (the
+        // trust snapshot now, `<dataRoot>/host-git/remembered-roots.json`, `fsync`ed, for every later launch) BEFORE
+        // anything of it is torn down; when that cannot be made durable the deletion is refused and nothing is touched,
+        // so its folders are never forgotten after a relaunch with what its agents wrote there.
+        if project.sandbox != nil || project.isNucleicControlled {
+            guard rememberHostGitAgentWritableRoots(Self.hostGitRootsToRemember(of: project)) else {
+                lastError = Self.hostGitRememberRefusedText(projectName: project.name, moving: false)
+                return
+            }
+        }
         await noteHydrangeaProjectActivity(root: project.rootPath)
         let sessions = (try? await database.loadSessions(projectID: id)) ?? []
         let closesOpenSession = sessions.contains { openSessionID == $0.id }
@@ -8224,6 +8603,43 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             todo.updatedAt = now()
             await persistTodo(todo)
         }
+        // Host-git plan 3.2 and 3.6.6 (part J): a project inside the folders of a removed project that contributed
+        // agent-writable roots stays one an agent could have written. Before the row goes, each such project with no
+        // stored sandbox gets the disabled one the shared-settings sync stores (sandbox off, host builds off), so the
+        // trust snapshot of this launch and of every later one keeps it non-exempt. Its settings read as before.
+        if project.sandbox != nil || project.isNucleicControlled {
+            // H3 round 6d (delta review 9 F2): the removed project's roots are remembered for good, so the same folder, or
+            // one inside it, added again after a relaunch is never exempt with what its agents wrote there. Round 6e: done
+            // (and made durable, or the deletion refused) at the top of this function, before anything is torn down.
+            let controlBase = ProjectCloner.controlBase
+            let sessionsRoot = NucleicPaths.storageLocations.sessions.path
+            let base = HostGitTrustSnapshot.initial(controlBase: controlBase, sessionsRoot: sessionsRoot)
+            let removedRoots = HostGitTrustSnapshot(
+                recordedCommonDirectories: [],
+                agentWritableRoots: HostGitTrustSnapshot.make(
+                    projects: [project], controlBase: controlBase, sessionsRoot: sessionsRoot
+                ).agentWritableRoots.filter { !base.isInsideAgentWritableRoot($0) },
+                exemptCommonDirectories: [])
+            for nested in projectsByID.values
+            where nested.id != id && nested.sandbox == nil && !nested.isNucleicControlled {
+                // The root as given, fully resolved, and as the snapshot resolves it (links above every root followed).
+                let resolved = HostGitTrustSnapshot.make(
+                    projects: [nested], controlBase: controlBase, sessionsRoot: sessionsRoot
+                ).recordedCommonDirectories.map { ($0 as NSString).deletingLastPathComponent }
+                let spellings = [nested.rootPath, GitWorktreeManager.canonical(nested.rootPath)] + resolved
+                guard spellings.contains(where: { removedRoots.isInsideAgentWritableRoot($0) }) else { continue }
+                // H3 round 6d (delta review 9 F5): only the sandbox column, only where it is still empty (a settings
+                // save of this project since `projectsByID` was read is kept), and a failure is logged, not dropped.
+                // The `loadProjects()` below re-reads every row, so the in-memory list shows what was stored.
+                do {
+                    _ = try await database.storeProjectSandboxIfUnset(
+                        id: nested.id, sandbox: ProjectSandbox(allowHostExec: false))
+                } catch {
+                    Logger(subsystem: "com.nucleic", category: "projects").error(
+                        "Could not mark a project inside a removed sandboxed project: \(String(describing: error), privacy: .public)")
+                }
+            }
+        }
         do {
             try await database.deleteProject(id: id)
             // Drop any chats parked in the durable mesh-dispatch queue for this project (mesh
@@ -8278,6 +8694,14 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         try? FileManager.default.createDirectory(
             atPath: ProjectCloner.controlBase, withIntermediateDirectories: true)
         await moveProject(id, toParent: URL(fileURLWithPath: ProjectCloner.controlBase))
+        // Host-git plan 3.6.6 (part J-2): a project that is now Control (the move committed) carries a stored sandbox
+        // value, so it stays non-exempt for good (see `createProject`); a failed move leaves the project as it was. Local
+        // only (`saveProject`: no ledger write, nothing shared); the default value reads and runs as no value does.
+        if var moved = projectsByID[id], moved.isNucleicControlled, moved.sandbox == nil {
+            moved.sandbox = ProjectSandbox()
+            try? await database.saveProject(moved)
+            await loadProjects()
+        }
     }
 
     /// Non-destructively convert an existing project into Nucleic Control: *clone* its repo
@@ -8347,38 +8771,89 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         }
         if Task.isCancelled { log.line("cancelled before clone"); lastError = "Convert canceled — the original is unchanged."; return nil }
 
+        // Host-git plan 3.7 (part J): the app's one local clone is made only of a source that passes the location rule.
+        // A pointer at the source's root (the project folder a linked worktree or a submodule checkout) refuses the
+        // convert with M8's text; nothing is cloned.
+        if case .failure(let refusal) = HostGitLocationResolver.checkWorkTree(source, trust: HostGitTrust.current) {
+            log.line("source refused by the host-git location rule: \(refusal.rawValue)")
+            lastError = "Convert to Nucleic Control failed; the original was left untouched. "
+                + (refusal == .noRepository
+                    ? "Its folder holds no git repository."
+                    : HostGitRefusal.location(refusal, repositoryHash: nil).description)
+            return nil
+        }
+
         // Clone the source repo into the control area (off the main actor — a large repo's clone
         // is slow). A heartbeat watches the destination grow for real progress + liveness. A
         // failure (or cancel) cleans up the partial checkout and leaves the original be.
         reportMove(id, 0.45, "Cloning into Nucleic Control…")
         log.line("phase: Cloning into \(destination)")
-        let heartbeat = startCopyHeartbeat(id, dest: destination, band: 0.45...0.82, log: log)
+        // Round 6f (H3-D124): a clone inside an agent-writable root (the control base is one) is made in the app's staging
+        // folder and moved into place when git has finished, so the heartbeat watches that folder grow (an honest loss:
+        // it holds every clone staged at the time, so it measures liveness rather than this clone's size).
+        let watched = HostGitTrust.current.isInsideAgentWritableRoot(destination)
+            ? NucleicPaths.dataRoot.appendingPathComponent("host-git", isDirectory: true)
+                .appendingPathComponent("staging", isDirectory: true).path
+            : destination
+        let heartbeat = startCopyHeartbeat(id, dest: watched, band: 0.45...0.82, log: log)
         do {
-            try await Task.detached { try await cloner.clone(from: source, into: destination) }.value
+            // Host-git plan 3.7 (part J): the local-clone policy is a task-local, which a detached task does not
+            // inherit, so it is set inside the detached closure.
+            try await Task.detached {
+                try await HostGitSpawnPolicy.$current.withValue(.allowingLocalClone) {
+                    try await cloner.clone(from: source, into: destination)
+                }
+            }.value
         } catch {
             heartbeat.cancel()
-            try? FileManager.default.removeItem(atPath: destination)
+            // Round 6g (review RA, RA6f-1; H3-D141 revised): a thrown clone removes NOTHING (see `addClonedProject`): the
+            // control base is an agent-writable root, so the clone was staged and the runner left nothing of its own at
+            // the destination, and a refusal there (another set-up's folder that won the name, one planted there) names
+            // someone else's folder. Something there after a failure that is not a refusal is kept and said (M47).
             log.line("clone failed: \(error)")
-            lastError = "Convert to Nucleic Control failed cloning the repo; the original was "
-                + "left untouched. \(error)"
+            // A refusal of the clone by the host-git location rule reads as the notice the runner posts for it.
+            var text = "Convert to Nucleic Control failed cloning the repo; the original was "
+                + "left untouched. \(Self.hostGitSetupRefusalText(error, verb: "clone") ?? "\(error)")"
+            if !(error is HostGitRefusal), (try? FileManager.default.attributesOfItem(atPath: destination)) != nil {
+                text += " " + HostGitRefusal.setupLeftoverKeptText(path: destination)
+            }
+            lastError = text
             return nil
         }
         heartbeat.cancel()
+        // Round 6g (RA6f-1): the clone's own folder, identified right after the clone returned; the later failures below
+        // (a cancel, the registration) remove only that folder, and say so (M47) when it was kept.
+        let made = Self.setupFolderIdentity(destination)
         if Task.isCancelled {
-            try? FileManager.default.removeItem(atPath: destination)
-            log.line("cancelled after clone; removed partial checkout")
-            lastError = "Convert canceled — the original is unchanged."
+            var text = "Convert canceled — the original is unchanged."
+            // Round 6h (review X, X6g-5): off the main actor (a whole clone's walk froze the interface).
+            var removed = false
+            if let made { removed = await Self.removeSetupLeftoverOffMainActor(destination, expected: made) }
+            if removed {
+                log.line("cancelled after clone; removed partial checkout")
+            } else {
+                log.line("cancelled after clone; kept the checkout (not confirmed as this clone's)")
+                text += " " + HostGitRefusal.setupLeftoverKeptText(path: destination)
+            }
+            lastError = text
             return nil
         }
         log.line("clone complete; adopting upstream remote")
-        await cloner.adoptUpstreamRemote(fromLocalSource: source, into: destination)
+        // Host-git plan 3.2 (part J): the clone is recorded only by `loadProjects()` below, so the two calls into it run
+        // in a pending scope for it (without it `remote set-url` is refused and `origin` stays the local folder).
+        let pendingRoot = GitWorktreeManager.canonical(destination)
+        await HostGitTrust.$pending.withValue(pendingRoot) {
+            await cloner.adoptUpstreamRemote(fromLocalSource: source, into: destination)
+        }
 
         // Register the clone as a new project, carrying over the user's project-level config
         // that still applies. The new repo's path puts it under Nucleic Control, so its
         // `effectiveSandbox` switches the managed-container behavior on automatically.
         reportMove(id, 0.85, "Registering with Nucleic…")
         log.line("phase: Registering with Nucleic")
-        let branch = await cloner.detectDefaultBranch(at: destination)
+        let branch = await HostGitTrust.$pending.withValue(pendingRoot) {
+            await cloner.detectDefaultBranch(at: destination)
+        }
         var control = Project(
             name: project.name, rootPath: destination, defaultBranch: branch, createdAt: now())
         control.autoShipBranch = project.autoShipBranch
@@ -8386,17 +8861,26 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         control.worktreeBase = nil  // managed repo uses the default `.nucleic/worktrees` base
         control.setupScript = project.setupScript
         control.setupPolicy = project.setupPolicy
-        control.sandbox = project.sandbox
+        // Host-git plan 3.6.6 (part J-2): a Control project always carries a stored sandbox value (see `createProject`);
+        // the source's own value is kept when it has one.
+        control.sandbox = project.sandbox ?? ProjectSandbox()
         do {
             try await database.saveProject(control)
             await loadProjects()
             log.line("registered control project at \(destination)")
             return control
         } catch {
-            try? FileManager.default.removeItem(atPath: destination)
             log.line("register failed: \(error)")
-            lastError = "Convert to Nucleic Control failed registering the project; the "
+            // Round 6g (RA6f-1, RD6f-9 c): only the clone's own folder, by its identity; a kept folder is said (M47).
+            var text = "Convert to Nucleic Control failed registering the project; the "
                 + "original was left untouched. \(error)"
+            // Round 6h (X6g-5): off the main actor.
+            var removed = false
+            if let made { removed = await Self.removeSetupLeftoverOffMainActor(destination, expected: made) }
+            if !removed {
+                text += " " + HostGitRefusal.setupLeftoverKeptText(path: destination)
+            }
+            lastError = text
             return nil
         }
     }
@@ -8430,9 +8914,38 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             lastError = "Can't move: “\(newRoot)” already exists."
             return
         }
-        if canonNew == oldRoot || canonNew.hasPrefix(oldRoot + "/") {
+        // The destination does not exist yet, so `canonNew` (Foundation's resolution stops at the first missing component
+        // and keeps `/private` or a link's spelling there) is not in the spelling of `oldRoot`, which exists; both go
+        // through the control cache's resolver instead (deepest existing ancestor resolved, the rest appended), and a
+        // path it cannot resolve (a `..` below the deepest existing folder) is refused rather than let through.
+        if ProjectControlCache.resolveDeepestExisting(newRoot) == ProjectControlCache.unresolvable
+            || ProjectControlCache.evaluate(
+                path: newRoot, controlBase: oldRoot, resolve: ProjectControlCache.defaultResolver)
+        {
             lastError = "Can't move a project inside its own folder."
             return
+        }
+        // Round 6h (audit AU-5, H3-D165): the copy is made by PATH, so a destination inside a folder agents can change
+        // could be swapped for a link while it runs and the project's files written into a folder of the user's. Such a
+        // destination is refused before anything is stopped or copied (M55). Honest loss: no move into another
+        // sandboxed project's folder.
+        // The one exception (supervisor's decision, 6h): a destination whose PARENT is exactly the Nucleic Control base
+        // (`convertProjectToControl` moves into it), compared link-free (`linkFreePath`: no link below a root followed) in
+        // the fold the trust snapshot compares roots in, never by a prefix: a destination deeper inside the control base
+        // (in another Control project's folder) is refused. Residual, stated: the copy of a convert is still made by path
+        // into a folder that the agents of Control chats can write, so such an agent could redirect it while it runs (the
+        // same class of race as git's own writes; closed by the next landing's confinement or a descriptor-based copy).
+        let moveTrust = HostGitTrust.current
+        if moveTrust.isInsideAgentWritableRoot(ProjectControlCache.resolveDeepestExisting(newRoot)) {
+            let parentKey = HostPathBytes.parent(newRoot)
+                .flatMap { HostGitLocationResolver.linkFreePath($0, trust: moveTrust) }
+                .map(HostPathBytes.apfsFoldKey)
+            let controlBaseKey = HostGitLocationResolver.linkFreePath(ProjectCloner.controlBase, trust: moveTrust)
+                .map(HostPathBytes.apfsFoldKey)
+            guard let parentKey, parentKey == controlBaseKey else {
+                lastError = Self.moveIntoAgentFolderText(projectName: project.name)
+                return
+            }
         }
         if let existing = projects.first(where: {
             $0.id != id && GitWorktreeManager.canonical($0.rootPath) == canonNew
@@ -8468,11 +8981,74 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let sessions = (try? await database.loadSessions(projectID: id)) ?? []
         log.line("phase: Pausing \(sessions.count) chat(s)")
         await stopSessions(sessions)
-        let oldWorktrees = (try? await relocator.linkedWorktrees(in: oldRoot)) ?? []
+        // Round 6f (review RB-5, H3-D137): only worktrees git lists (`-z`, `linkedWorktrees`) AND Nucleic records (a
+        // session's worktree path) are repaired: a registration an agent planted in the admin folder can name any folder
+        // of the user's, and the repair writes a `.git` file there. Not limited to the old root: a recorded worktree under
+        // a custom base outside the project needs its link repaired too.
+        // Round 6g (review RD, RD6f-2, RD6f-3; H3-D137 revised), decided before anything is copied, and no link an agent
+        // made decides it:
+        // - every recorded worktree folder that exists must open as a plain folder (`WorktreeFolders.open`: no link below
+        //   an agent-writable root, a walk from `/` that follows no link); one that does not (a chat folder swapped for a
+        //   link to a folder of the user's) stops the move (M46b);
+        // - git's list must be read (`-z`); a list that cannot be read stops the move (M46a), where round 6f went on with
+        //   nothing to repair and then deleted the original under worktrees still linked to it;
+        // - the recorded paths git lists are compared after resolving only the links ABOVE every root, in the APFS fold
+        //   (`ProjectRelocator.recordedAndListed`), and the repair is driven from those recorded paths.
+        // The chat folders are checked first, so a link is named as such even where git's list would also fail.
+        // Round 6h (review Z, Z6g-17; H3-D165): git's list is no longer a gate. The repair finds each recorded worktree's
+        // admin entry itself (its `gitdir`, else the pointer's last component among the LISTED names of `<C>/worktrees`)
+        // and writes only into the recorded folder and that entry, so the list only filtered. It is read for the log line
+        // only; a list that cannot be read (a stale non-UTF-8 entry, an attribute line the parser does not know) no longer
+        // stops every move. What is repaired: each distinct recorded folder that opened link-free, is not the project's
+        // main checkout (a chat without a worktree records the project folder), and holds a `.git` FILE (a linked
+        // worktree's pointer; a scratch folder or a separate repository is not one, as git's list did not name them
+        // either). One whose entry cannot be found, or whose repair throws, is skipped and said after the move (M46c).
+        var recordedWorktrees: [String] = []
+        var seenRecorded: Set<HostPathBytes.PathKey> = []
+        let mainCheckout = HostPathBytes.PathKey(GitWorktreeManager.canonical(oldRoot))
+        for path in sessions.compactMap(\.worktreePath) where !path.isEmpty {
+            guard seenRecorded.insert(HostPathBytes.PathKey(path)).inserted else { continue }
+            guard HostPathBytes.PathKey(GitWorktreeManager.canonical(path)) != mainCheckout else { continue }
+            #if !os(Windows)
+            let held: HostGitHeldDirectory
+            do {
+                held = try WorktreeFolders.open(path, creating: false)
+            } catch let failure as SessionFileOpen.Failure where failure.isMissing {
+                continue  // no folder there: nothing to repair
+            } catch {
+                log.line("move stopped before the copy: a chat's worktree folder is not a plain folder (\(error))")
+                await loadSessions()
+                lastError = Self.moveWorktreeNotPlainText(projectName: project.name)
+                return
+            }
+            var gitEntry = stat()
+            let found = withExtendedLifetime(held) {
+                fstatat(held.descriptor, ".git", &gitEntry, AT_SYMLINK_NOFOLLOW) == 0
+            }
+            guard found, (gitEntry.st_mode & S_IFMT) == S_IFREG else { continue }  // not a linked worktree
+            #endif
+            recordedWorktrees.append(path)
+        }
+        let listedWorktrees = (try? await relocator.linkedWorktrees(in: oldRoot)) ?? []
+        // Round 6g (RD6f-6): the original's identity, taken before the copy; step 7 removes the original only while its
+        // folder is still this one. A project folder that cannot be identified link-free stops the move here.
+        // Round 6h (Z6g-17): with its own text (M46d), not the chat folders' (M46b).
+        guard let oldIdentity = ProjectRelocator.folderIdentity(oldRoot) else {
+            log.line("move stopped before the copy: the project's folder could not be opened as a plain folder")
+            await loadSessions()
+            lastError = Self.moveFolderNotPlainText(projectName: project.name)
+            return
+        }
+        let oldWorktrees = recordedWorktrees
         let newWorktrees = oldWorktrees.map {
             ProjectRelocator.rewrite(path: $0, oldRoot: oldRoot, newRoot: newRoot)
         }
-        log.line("linked worktrees: \(oldWorktrees.count)")
+        // Round 6h (review Z, Z6g-20 d): the recorded worktrees the move leaves where they are (a custom base outside the
+        // project: `rewrite` returns them unchanged). The repair points them at the copy in place, so a move that fails
+        // after the repair points them back at the original before the copy is removed (`relinkOutsideWorktrees`).
+        let outsideWorktrees = zip(oldWorktrees, newWorktrees).filter { HostPathBytes.same($0.0, $0.1) }.map { $0.0 }
+        log.line("linked worktrees: recorded \(oldWorktrees.count), outside the project \(outsideWorktrees.count), "
+            + "listed by git \(listedWorktrees.count)")
 
         // 2. Make the iCloud source safe to copy (download placeholders, drop conflicts).
         //    Materializing placeholders is the long pole on an iCloud tree, so thread its
@@ -8495,36 +9071,102 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         //    destination grow so the bar advances on real bytes (and goes quiet if it wedges).
         reportMove(id, 0.45, "Copying files…")
         log.line("phase: Copying files → \(newRoot)")
-        let heartbeat = startCopyHeartbeat(id, dest: newRoot, band: 0.45...0.72, log: log)
+        // Round 6h (review Z, Z6g-15; H3-D165): the destination is created by this move FIRST, exclusively (one `mkdirat`
+        // in its parent opened link-free; `EEXIST` for anything already there), and its identity is taken at creation.
+        // A destination that cannot be reserved (made meanwhile by someone else, the user or a sync client during the
+        // iCloud step; no permission) stops the move and removes NOTHING. The copy then goes INTO the reserved folder, and
+        // every removal of the copy below is by that identity (`removeNewCopy`): a folder this move did not make is never
+        // removed. Round 6g took the identity after the copy, which named the other folder when the copy failed because
+        // something was already there.
+        #if DEBUG
+        SetUpTestHooks.beforeMoveReservation?(newRoot)
+        #endif
+        let newIdentity: SessionFileOpen.Identity
         do {
-            try await Task.detached { try relocator.copyTree(from: oldRoot, to: newRoot) }.value
+            newIdentity = try ProjectRelocator.reserveDestination(newRoot)
         } catch {
-            heartbeat.cancel()
-            try? await Task.detached { try relocator.remove(newRoot) }.value  // clean up the partial copy
-            await loadSessions()            // rebuild controllers at the untouched source
-            log.line("copy failed: \(error)")
+            log.line("move stopped before the copy: the destination could not be created (\(error))")
+            await loadSessions()
             lastError = "Move failed; the original was left untouched. \(error)"
             return
         }
+        // Round 6g (review RD, RD6f-6; H3-D137 revised): every removal of the copy goes through descriptors, its parent
+        // opened link-free, and only while the folder is still this one (`ProjectRelocator.remove(_:expected:)`); never by
+        // path. A copy that was replaced, or whose removal failed, is kept and said (M47). Off the main actor, as before.
+        func removeNewCopy(_ text: String) async -> String {
+            do {
+                try await Task.detached { try relocator.remove(newRoot, expected: newIdentity) }.value
+                return text
+            } catch {
+                log.line("kept the new copy at \(newRoot): \(error)")
+            }
+            return text + " " + HostGitRefusal.setupLeftoverKeptText(path: newRoot)
+        }
+        // Round 6h (review Z, Z6g-20 d): after the repair returned, a failed move points the recorded worktrees outside the
+        // project back at the original (the repair over the OLD root, in its pending scope as the forward repair), before
+        // the copy their `.git` files name is removed. Best effort: a failure is logged.
+        func relinkOutsideWorktrees() async {
+            guard !outsideWorktrees.isEmpty else { return }
+            do {
+                let notRelinked = try await HostGitTrust.$pending.withValue(GitWorktreeManager.canonical(oldRoot)) {
+                    try await relocator.repairGitSkipping(newRoot: oldRoot, worktreePaths: outsideWorktrees)
+                }
+                log.line("relinked \(outsideWorktrees.count - notRelinked.count) worktree(s) outside the project to the "
+                    + "original; not relinked: \(notRelinked.count)")
+            } catch {
+                log.line("could not relink the worktrees outside the project to the original: \(error)")
+            }
+        }
+        let heartbeat = startCopyHeartbeat(id, dest: newRoot, band: 0.45...0.72, log: log)
+        var copyFailure: (any Error)?
+        do {
+            try await Task.detached { try relocator.copyContents(from: oldRoot, into: newRoot) }.value
+        } catch {
+            copyFailure = error
+        }
         heartbeat.cancel()
+        if let copyFailure {
+            let text = await removeNewCopy("Move failed; the original was left untouched. \(copyFailure)")  // the partial copy
+            await loadSessions()            // rebuild controllers at the untouched source
+            log.line("copy failed: \(copyFailure)")
+            lastError = text
+            return
+        }
         if Task.isCancelled {
-            try? await Task.detached { try relocator.remove(newRoot) }.value
+            let text = await removeNewCopy("Move canceled — the original is unchanged.")
             await loadSessions()
-            log.line("cancelled after copy; removed partial copy at \(newRoot)")
-            lastError = "Move canceled — the original is unchanged."
+            log.line("cancelled after copy; the partial copy at \(newRoot) was removed unless a line above says it was kept")
+            lastError = text
             return
         }
         log.line("copy complete")
+        // Round 6h (Z6g-17): the recorded worktrees the repair skipped (their entry gone or unreadable); said after the move
+        // (M46c). `repaired`: the repair returned, so a failure from here on relinks the outside worktrees (Z6g-20 d).
+        var skipped: [String] = []
+        var repaired = false
         do {
             reportMove(id, 0.75, "Repairing git worktrees…")
             log.line("phase: Repairing + verifying git worktrees")
-            try await relocator.repairGit(newRoot: newRoot, worktreePaths: newWorktrees)
-            try await relocator.verify(newRoot: newRoot, worktreePaths: newWorktrees)
+            // Host-git plan 3.2 (part J): the copy is recorded only when the projects are reloaded below, so the repair
+            // and the verify (which enters the copy's linked worktrees) run in one pending scope for the new root.
+            try await HostGitTrust.$pending.withValue(GitWorktreeManager.canonical(newRoot)) {
+                skipped = try await relocator.repairGitSkipping(newRoot: newRoot, worktreePaths: newWorktrees)
+                repaired = true
+                #if DEBUG
+                try SetUpTestHooks.beforeMoveVerify?()
+                #endif
+                let skippedKeys = Set(skipped.map { HostPathBytes.PathKey($0) })
+                try await relocator.verify(
+                    newRoot: newRoot,
+                    worktreePaths: newWorktrees.filter { !skippedKeys.contains(HostPathBytes.PathKey($0)) })
+            }
+            if !skipped.isEmpty { log.line("worktrees not relinked (entry not found or unreadable): \(skipped.count)") }
         } catch {
-            try? await Task.detached { try relocator.remove(newRoot) }.value
+            if repaired { await relinkOutsideWorktrees() }
+            let text = await removeNewCopy("Move failed; the original was left untouched. \(error)")
             await loadSessions()
             log.line("repair/verify failed: \(error)")
-            lastError = "Move failed; the original was left untouched. \(error)"
+            lastError = text
             return
         }
 
@@ -8536,15 +9178,40 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         if let base = moved.worktreeBase {
             moved.worktreeBase = ProjectRelocator.rewrite(path: base, oldRoot: oldRoot, newRoot: newRoot)
         }
-        do {
-            try await database.saveProject(moved)
-        } catch {
-            try? await Task.detached { try relocator.remove(newRoot) }.value
+        // H3 round 6e (review C-13): a project that contributes agent-writable roots leaves its OLD location as a
+        // remembered root (as a deleted project's), before the new paths are saved: the old folder may stay behind (its
+        // removal below can fail) and must never be exempt with what its agents wrote there, after a relaunch too.
+        // When that cannot be made durable the move stops here, the source untouched (as a failed save would).
+        // Round 6f (review RC-7 (a)): the OLD and the NEW location both, before the save, and also for a project the move
+        // makes Nucleic Control: the new folder is a root from the save on, before any reload has recorded it.
+        if project.sandbox != nil || project.isNucleicControlled || moved.isNucleicControlled,
+           !rememberHostGitAgentWritableRoots(
+               Self.hostGitRootsToRemember(of: project) + Self.hostGitRootsToRemember(of: moved))
+        {
+            await relinkOutsideWorktrees()  // Round 6h (Z6g-20 d)
+            let text = await removeNewCopy(Self.hostGitRememberRefusedText(projectName: project.name, moving: true))
             await loadSessions()
-            log.line("save failed: \(error)")
-            lastError = "Move failed saving the project; the original was left untouched. \(error)"
+            log.line("move stopped: the old location's agent-writable roots could not be saved")
+            lastError = text
             return
         }
+        let stored: Project
+        do {
+            // H3 round 6e (C-3): the copy taken when the move started may be stale; a stored sandbox value is kept.
+            stored = try await database.saveProjectKeepingSandbox(moved)
+        } catch {
+            await relinkOutsideWorktrees()  // Round 6h (Z6g-20 d)
+            let text = await removeNewCopy("Move failed saving the project; the original was left untouched. \(error)")
+            await loadSessions()
+            log.line("save failed: \(error)")
+            lastError = text
+            return
+        }
+        // Round 6f (review RC-7 (b)): the store's own copies follow the save at once (the `projects` element's
+        // replacement publishes the trust snapshot), so an edit built from them meanwhile (the settings sheet's save)
+        // carries the new location instead of saving the old one back over the row.
+        projectsByID[id] = stored
+        if let index = projects.firstIndex(where: { $0.id == id }) { projects[index] = stored }
         for var session in sessions {
             if let path = session.worktreePath {
                 session.worktreePath = ProjectRelocator.rewrite(path: path, oldRoot: oldRoot, newRoot: newRoot)
@@ -8568,14 +9235,65 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // 7. The new copy is live — remove the iCloud source. If this fails the move still
         //    succeeded (Nucleic points at the new copy); just tell the user to clean up.
         reportMove(id, 0.97, "Cleaning up the original…")
+        // Round 6f (review RC-7 (c)): the row is read again first; the original goes only while the record names the new
+        // location (by bytes). A whole-row save that landed during the move (one already in flight when the move's save
+        // landed, or a peer's) may have put the old place back: then the original stays, and the user is told (M44).
+        // Round 6g (review RD, RD6f-5; H3-D144): the move ends coherent. The sessions already name the new copy (rewritten
+        // above, never rolled back: the copy is complete and verified), so a row that names anything else is set to the
+        // new location again, writing ONLY its two location columns (`setProjectLocation`; whatever else the racing save
+        // wrote is kept), the projects are reloaded, and the row is read once more. M44 only when that cannot be
+        // confirmed: M44a when the record cannot be read, M44b when it still names another place.
+        guard let reloadedRows = try? await database.loadProjects() else {
+            log.line("kept the original: the project's record could not be read")
+            lastError = Self.moveNotConfirmedText(newRoot: newRoot, oldRoot: oldRoot, reverted: false)
+            return
+        }
+        if !HostPathBytes.same(reloadedRows.first(where: { $0.id == id })?.rootPath, newRoot) {
+            // Round 6h (review Z, Z6g-16; H3-D165): the location is set again only where the row still names the OLD place
+            // (its own spelling when the move began, or the canonical one), and the worktree base only where it is still
+            // the old value; a row that is gone, or that names a third place now, is left as it is and said (M44c, M44d),
+            // both folders kept. A row that already names the new place (another writer set it) goes on. A thrown update
+            // goes on to the read below, which decides (M44b when the row does not name the new place).
+            let update = try? await database.setProjectLocation(
+                id: id, expectedRoots: [project.rootPath, oldRoot], rootPath: newRoot,
+                worktreeBase: moved.worktreeBase, previousWorktreeBase: project.worktreeBase)
+            if case .rowMissing? = update {
+                log.line("kept the original: the project was removed from Nucleic while it moved")
+                await loadProjects()
+                lastError = Self.moveRecordGoneText(newRoot: newRoot, oldRoot: oldRoot)
+                return
+            }
+            if case .rowElsewhere(let place)? = update, !HostPathBytes.same(place, newRoot) {
+                log.line("kept the original: the project's record names a third place now; left as it is")
+                await loadProjects()
+                lastError = Self.moveRecordElsewhereText(newRoot: newRoot, oldRoot: oldRoot)
+                return
+            }
+            await loadProjects()
+            let again = (try? await database.loadProjects())?.first(where: { $0.id == id })
+            guard HostPathBytes.same(again?.rootPath, newRoot) else {
+                log.line("kept the original: the project's record names another place and could not be set to the new one")
+                lastError = Self.moveNotConfirmedText(newRoot: newRoot, oldRoot: oldRoot, reverted: true)
+                return
+            }
+            log.line("move: the record named the old place again; set to the new place")
+        }
         log.line("phase: Cleaning up the original at \(oldRoot)")
         do {
-            try await Task.detached { try relocator.remove(oldRoot) }.value
+            // Round 6g (review RD, RD6f-6): through descriptors, its parent opened link-free, and only while the folder is
+            // still the one identified before the copy (`oldIdentity`); never by path.
+            try await Task.detached { try relocator.remove(oldRoot, expected: oldIdentity) }.value
             log.line("removed original source")
         } catch {
             log.line("could not remove original: \(error)")
             lastError = "Moved to \(newRoot), but the original at \(oldRoot) couldn't be "
                 + "removed: \(error.localizedDescription). Delete it manually."
+            return
+        }
+        // Round 6h (review Z, Z6g-17): the move is complete; the chats whose worktree the repair could not relink are said
+        // (M46c) when no other text was set above.
+        if !skipped.isEmpty {
+            lastError = Self.moveWorktreesNotRelinkedText(newRoot: newRoot, count: skipped.count)
         }
     }
 
@@ -9131,8 +9849,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         guard branch != project.defaultBranch.value else {
             return .failed("“\(branch)” is this project's default branch.")
         }
+        // H3 round 6d (F7): a listed branch is a value the repository holds; checked, and passed after
+        // `--end-of-options`.
+        guard (try? Self.hostGitOperand(branch)) != nil else {
+            return .failed("“\(branch)” can't be passed to git: a name that starts with “-” would be read as an option.")
+        }
         guard let result = try? await GitRunner().run(
-            ["branch", force ? "-D" : "-d", branch], in: project.rootPath)
+            ["branch", force ? "-D" : "-d", "--end-of-options", branch], in: project.rootPath)
         else { return .failed("Couldn't run git in \(project.rootPath).") }
         if result.ok { return .deleted }
         let stderr = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -9644,6 +10367,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// autoship merge queue (integrator + status observer). Called once at app startup
     /// (the coordinator holds the arbiter weakly).
     public func activateConflictArbitration() async {
+        // Host-git plan 3.10 (part J): first, so a notice of the launch's earliest git calls reaches the banner (a
+        // notice posted with no sink installed is dropped, and its repeats are held back for ten minutes).
+        activateHostGitNotices()
         await conflictCoordinator?.setArbiter(self)
         await activateMergeQueue()
         await activateHydrangeaGate()
@@ -9921,8 +10647,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     }
 
     private func localBranchTip(_ branch: String, in repoPath: String) async -> String? {
+        // H3 round 6d (F7): the operand starts with `refs/`, so the marker is hygiene only.
         guard let result = try? await GitRunner().run(
-            ["rev-parse", "--verify", "-q", "refs/heads/\(branch)"], in: repoPath),
+            ["rev-parse", "--verify", "-q", "--end-of-options", "refs/heads/\(branch)"], in: repoPath),
             result.ok
         else { return nil }
         let sha = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -10096,6 +10823,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         }
         guard await hasShippableChanges(controller, session) else { return .skipped("nothing to ship") }
 
+        // Round 6h (review Z, Z6g-11 (2); H3-D162): the outcome is kept so that, after the integration returned or threw,
+        // the repository's kept or unrestored set-aside changes are listed in the recovery list at once (read-only), not
+        // at the next launch.
+        let shipped: ShipStatus
         do {
             // Reuses the manual-merge path: finalize (commit the worktree) then merge into
             // the live default-branch tip under the worktree manager's per-repo lock. The
@@ -10138,17 +10869,21 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             }
             switch result {
             case .clean(_, let commit):
-                return .merged(commit: commit)
+                shipped = .merged(commit: commit)
             case .conflicted(let paths):
-                return .conflicted(paths.map(\.path))
+                shipped = .conflicted(paths.map(\.path))
             }
         } catch let moving as IntegrationSessionMoving {
             // Not a failure of the work: the chat is leaving this Mac, and its next settled turn
             // wherever it lands ships it as usual.
-            return .skipped("\(moving)")
+            shipped = .skipped("\(moving)")
         } catch {
-            return .failed("\(error)")
+            shipped = .failed("\(error)")
         }
+        if let repositoryRoot = projectsByID[session.projectID]?.rootPath {
+            await refreshGitRecoveryItems(repositoryRoot: repositoryRoot)  // Round 6h (Z6g-11 (2))
+        }
+        return shipped
     }
 
     /// The single write path for `shipWaitReasons`. Only an in-flight ship can be waiting, so a
@@ -12069,9 +12804,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // trunk files, so skip them rather than surfacing a spurious "could not land" note.
             guard let rel = trunkRelativePath(change.path, in: trunkPath) else { return }
             let message = session.title.isEmpty ? "nvrsion edit" : session.title
+            // H3 round 6e (review B1): the branch the landing may move, from the project's own record.
             let result = await nvrsionTrunk.land(
                 trunkPath: trunkPath, session: sessionID, paths: [rel], message: message,
-                prelandHook: project.nvrsion?.resolvedPrelandHook)
+                prelandHook: project.nvrsion?.resolvedPrelandHook, trunkBranch: project.nvrsion?.trunkBranch)
             switch result {
             case .landed, .noop:
                 // A real commit advanced the trunk past base, so there's now work to integrate —
@@ -13109,9 +13845,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             await lockManager.rawState().holds
                 .filter { $0.session != sessionID }
                 .map(\.path))
+        // H3 round 6e (review B1): the branch the landing may move, from the project's own record.
         let landed = await nvrsionTrunk.landResidue(
             trunkPath: trunkPath, session: sessionID, excluding: ownedByOthers,
-            message: "nvrsion: captured shell edit")
+            message: "nvrsion: captured shell edit",
+            trunkBranch: projectsByID[session.projectID]?.nvrsion?.trunkBranch)
         guard !landed.isEmpty else { return }
         nvrsionPendingByID[session.projectID] = true
         for rel in landed { nvrsionTurnLanded[sessionID, default: []].insert(rel) }
@@ -14051,10 +14789,51 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// (symlink-resolved) container path, not the raw host path.
     private func stripWorktreePrefix(_ path: String, _ worktree: String?) -> String {
         guard let worktree, !worktree.isEmpty else { return path }
-        for prefix in [worktree, GitWorktreeManager.canonical(worktree)] where path.hasPrefix(prefix) {
-            return String(path.dropFirst(prefix.count))
+        // H3 round 6e (review C-12): whole components by bytes, in one spelling on both sides (`worktreeRelative`); a
+        // `Character` prefix took a sibling `wt2` for `wt` and missed `wt/\u{301}x` and the `/private` spelling.
+        return Self.worktreeRelative(path, worktree: worktree) ?? path
+    }
+
+    /// H3 round 6e (review C-12): `path` (an agent's absolute path, as its container or the host spells it) relative to
+    /// `worktree` (the session's record), or nil when it does not lie at or below it. Both sides are made lexical by
+    /// bytes and compared by whole components by bytes (`HostPathBytes.components(of:below:)`); the worktree is tried as
+    /// recorded and as `GitWorktreeManager.canonical` spells it (the spelling a chat container's paths use: its project
+    /// mount is placed at that path inside the container), the path as given and, on macOS, without the `/private` that
+    /// `realpath` puts before `/var`, `/tmp` and `/etc` (the spelling the host-side mount sources and a scratch
+    /// container's mounts carry). Pure; touches nothing on disk but `canonical`'s resolution of the record.
+    nonisolated static func worktreeRelative(_ path: String, worktree: String) -> String? {
+        guard !worktree.isEmpty, path.utf8.first == HostPathBytes.slash else { return nil }
+        var paths = [path]
+        if let unprivate = withoutPrivatePrefix(path) { paths.append(unprivate) }
+        var bases = [worktree, GitWorktreeManager.canonical(worktree)]
+        if let unprivate = withoutPrivatePrefix(worktree) { bases.append(unprivate) }
+        for base in bases {
+            guard let lexicalBase = HostPathBytes.lexical(base) else { continue }
+            for candidate in paths {
+                guard let lexicalPath = HostPathBytes.lexical(candidate),
+                      let below = HostPathBytes.components(of: lexicalPath, below: lexicalBase)
+                else { continue }
+                return below.joined(separator: "/")
+            }
         }
-        return path
+        return nil
+    }
+
+    /// On macOS, `path` without the leading `/private` when what follows is `/var`, `/tmp` or `/etc` (or below them):
+    /// the links at `/` that only an administrator can change. Nil otherwise, and on every other platform.
+    nonisolated static func withoutPrivatePrefix(_ path: String) -> String? {
+        #if canImport(Darwin)
+        let bytes = Array(path.utf8)
+        let prefix = Array("/private".utf8)
+        guard bytes.starts(with: prefix) else { return nil }
+        let rest = String(decoding: bytes.dropFirst(prefix.count), as: UTF8.self)
+        for top in ["/var", "/tmp", "/etc"] where HostPathBytes.isInside(rest, root: top) {
+            return rest
+        }
+        return nil
+        #else
+        return nil
+        #endif
     }
 
     /// The trunk-relative path for an agent-reported edit, or `nil` when the edit lands *outside* the
@@ -14072,10 +14851,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             let rel = ConflictDetector.normalize(path)  // already worktree-relative
             return rel.isEmpty ? nil : rel
         }
-        for base in [worktree, GitWorktreeManager.canonical(worktree)] {
-            let prefix = base.hasSuffix("/") ? base : base + "/"
-            guard path.hasPrefix(prefix) else { continue }
-            let rel = ConflictDetector.normalize(String(path.dropFirst(prefix.count)))
+        // H3 round 6e (review C-12): whole components by bytes, in one spelling on both sides (`worktreeRelative`).
+        if let below = Self.worktreeRelative(path, worktree: worktree) {
+            let rel = ConflictDetector.normalize(below)
             return rel.isEmpty ? nil : rel
         }
         return nil  // absolute, but not under the trunk worktree — not a trunk file
@@ -15467,9 +16245,30 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// `arbitrate`: a lock taken under a worker's own id is one its supervisor, and so the worker's
     /// own next gated edit, contends with.
     func orchestraLockOwner(of sessionID: SessionID) -> SessionID? {
-        guard let root = summaries.first(where: { $0.id == sessionID })?.rootSpawnedBySessionID,
+        resolveOrchestraLockOwner(of: sessionID) { id in summaries.first(where: { $0.id == id }) }
+    }
+
+    /// `orchestraLockOwner(of:)` over a caller-built id → summary table, for a caller resolving MANY
+    /// sessions in one pass (the lock-context batch resolves every live controller): the table is
+    /// built once and each resolution is two hash lookups instead of two linear scans of
+    /// `summaries`. Resolves ONLY through `summaryByID` — never `summaries` — so the table is the
+    /// whole input; the table must be built first-wins (`uniquingKeysWith: { first, _ in first }`)
+    /// to agree with the scan's first-match semantics.
+    func orchestraLockOwner(
+        of sessionID: SessionID, in summaryByID: [SessionID: SessionSummary]
+    ) -> SessionID? {
+        resolveOrchestraLockOwner(of: sessionID) { id in summaryByID[id] }
+    }
+
+    /// The one resolution both `orchestraLockOwner` forms share, so the table form cannot drift from
+    /// the scan form: the session's summary, then its Orchestra root's, then the root-still-active
+    /// and root-still-live checks. `summary(for:)` is the only thing that differs between callers.
+    private func resolveOrchestraLockOwner(
+        of sessionID: SessionID, summary: (SessionID) -> SessionSummary?
+    ) -> SessionID? {
+        guard let root = summary(sessionID)?.rootSpawnedBySessionID,
             root != sessionID,
-            let rootSummary = summaries.first(where: { $0.id == root }),
+            let rootSummary = summary(root),
             orchestraActive(rootSummary), controllers[root] != nil
         else { return nil }
         return root
@@ -16692,16 +17491,26 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
 
     public func respondToOpenApproval(_ id: ApprovalID, _ decision: Decision) async {
         // A remote (peer Mac) session's approval (mesh session sync): answer it on the owner
-        // over the mesh, optimistically dropping it from the open strip (the owner confirms
-        // via its approvalResolved broadcast). Mirrors `respondToApproval`'s remote branch —
-        // without this the approval bar silently no-ops for a remote session.
+        // over the mesh (the owner confirms via its approvalResolved broadcast). Mirrors
+        // `respondToApproval`'s remote branch — without this the approval bar silently no-ops for
+        // a remote session.
         if let hostID = openHostID {
-            markApprovalAnswered(id)
+            // One answer at a time per approval: the card stays clickable while the send is in
+            // flight, and a second click would send a second `approvalRespond` (the owner answers
+            // `alreadyResolved`; Allow then Deny would send both).
+            guard approvalAnswersInFlight.insert(id).inserted else { return }
+            defer { approvalAnswersInFlight.remove(id) }
             // Through the owner router (design §10.11): the same `approvalRespond` verb, except an
-            // unreachable owner now says so rather than swallowing the answer.
-            await ownerRouter.send(
+            // answer that was not sent says why (`lastError`). The card is retired only once the
+            // answer went out, so a refused or unsent one stays pending beside its reason. Marked
+            // only if the approval is still open: the owner's `approvalResolved` may have arrived
+            // during the send and cleared it, and marking then would keep the id for ever.
+            let outcome = await ownerRouter.send(
                 .approvalRespond(id, decision), to: hostID,
                 about: openSession?.title, converge: false)
+            if outcome.delivered, openApprovals.contains(where: { $0.id == id }) {
+                markApprovalAnswered(id)
+            }
             return
         }
         guard let sessionID = openSessionID else { return }
@@ -16722,30 +17531,42 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         }
     }
 
-    public func sendToOpenSession(_ text: String, attachments: [PendingAttachment] = []) async {
+    /// Send `text` to the open chat. Answers `false` only when a message to a chat on another Mac
+    /// was not sent (this Mac isn't connected to it, or the message could not be sent as it is):
+    /// `lastError` then says why, and the caller, which has already cleared its composer, must
+    /// put `text` back. Every other outcome answers `true`, as before.
+    @discardableResult
+    public func sendToOpenSession(_ text: String, attachments: [PendingAttachment] = []) async -> Bool {
         // A remote (peer Mac) session (mesh session sync): route the message to its owner over the
         // mesh — it runs there. Attachments aren't carried over the mesh viewer yet.
         if let hostID = openHostID, let sessionID = openSessionID {
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return }
-            await hydrangeaNodeClientLease?.sendRemoteInput(
-                AgentInput(text: trimmed), to: sessionID, on: hostID)
-            return
+            guard !trimmed.isEmpty else { return true }
+            let result = await hydrangeaNodeClientLease?.sendRemoteInput(
+                AgentInput(text: trimmed), to: sessionID, on: hostID) ?? .noSession
+            if let reason = PeerSendFailureMessage.message(
+                for: result, subject: .typedMessage, host: peerSendFailureHostLabel(hostID),
+                device: .mac)
+            {
+                lastError = reason
+                return false
+            }
+            return true
         }
         // Read-only data root: refuse before the context-switch stash or the attachment drop
         // below touches the worktree. The remote-peer branch above is exempt — that turn runs on
         // (and writes to) the owning Mac's root, not this one.
         do { try dataRootVerdict.requireWritable() } catch {
             lastError = error.localizedDescription
-            return
+            return true
         }
         guard let sessionID = openSessionID, let controller = controllers[sessionID],
-              !sessionsAwaitingModelSelection.contains(sessionID) else { return }
+              !sessionsAwaitingModelSelection.contains(sessionID) else { return true }
         if contextSwitchPreparationTokens[sessionID] != nil {
             let (augmented, _) = await augmentWithAttachments(
                 text, attachments, worktree: openSession?.worktreePath)
             stashContextSwitchDraft(augmented, for: sessionID)
-            return
+            return true
         }
         // Gate on the launch lock/nvrsion reconciliation (plan item 6): a locally-run turn must
         // never start against not-yet-rebuilt lock state. Free once the gate completes; the
@@ -16779,6 +17600,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         } catch {
             lastError = "Send failed: \(error)"
         }
+        return true
     }
 
     /// Write `attachments` into `worktree` (off the main actor — they may be large media) and
@@ -17291,10 +18113,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // A peer from before the direct verb: the legacy arm starts the chat and reports
             // nothing back, so there's no id to reveal and no failure to report either. Take the
             // stand-in down rather than leaving it up forever waiting for a session it can't name.
-            guard await hydrangeaNodeClientLease?
-                .sendCommand(.startChat(request(correlated: false)), to: hostID) == true
-            else {
-                failRemoteStart("\(hostLabel) isn’t reachable right now — the chat wasn’t started.")
+            let legacyStart = await hydrangeaNodeClientLease?
+                .sendCommand(.startChat(request(correlated: false)), to: hostID) ?? .noSession
+            if let reason = PeerSendFailureMessage.message(
+                for: legacyStart, subject: .command, host: hostLabel, device: .mac)
+            {
+                failRemoteStart(reason)
                 return nil
             }
             _ = await hydrangeaNodeClientLease?.sendCommand(.listSessions, to: hostID)
@@ -17926,12 +18750,16 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     public func integrateOpenSession(strategy: IntegrationStrategy) async -> IntegrationResult? {
         guard let sessionID = openSessionID,
               let controller = await ensureController(for: sessionID, prioritizing: true) else { return nil }
+        // Round 6h (review Z, Z6g-11 (2); H3-D162): after the integration returned or threw, the repository's kept or
+        // unrestored set-aside changes are listed in the recovery list at once (read-only).
+        let projectID = await controller.snapshot.session.projectID
+        var integrated: IntegrationResult?
         do {
             // The writer covers the release-head calculation too: `landedRequiredHeads` reads
             // the head this merge just moved, so a capture admitted between the two would fence
             // against a head no longer current.
             let result = try await withProjectWriterLease(
-                forProject: await controller.snapshot.session.projectID,
+                forProject: projectID,
                 session: sessionID,
                 reason: "integrate-open-session"
             ) { () -> IntegrationResult in
@@ -17943,8 +18771,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 }
                 return result
             }
-            return result
-        } catch { lastError = "Integrate failed: \(error)"; return nil }
+            integrated = result
+        } catch { lastError = "Integrate failed: \(error)" }
+        if let repositoryRoot = projectsByID[projectID]?.rootPath {
+            await refreshGitRecoveryItems(repositoryRoot: repositoryRoot)
+        }
+        return integrated
     }
 
     /// Full Markdown export of the open session (metadata, backend/debug fields,
@@ -19425,14 +20257,45 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // this sweep exists to shrink (same sourcing rationale as `sweepArchivedWorktrees`).
         let allSessions = (try? await database.loadAllSessions()) ?? []
         var started = 0
+        // Whether each sessions root can be archived now, probed at most once per root per pass
+        // and only for a root with an eligible session: a root with no usable work directory
+        // refuses every archive operation, so its sessions are skipped for the rest of this pass
+        // instead of each starting a compression that fails (and the next pass probes again).
+        var rootUsable: [String: Bool] = [:]
         for session in allSessions {
             guard started < limit else { break }
             guard session.updatedAt <= cutoff else { continue }
+            guard let dir = eligibleSessionStorageDirectory(for: session, transferring: transferring)
+            else { continue }
+            let root = dir.deletingLastPathComponent()
+            if rootUsable[root.path] == nil {
+                rootUsable[root.path] = await Task.detached(priority: .background) {
+                    Self.sessionsRootCanBeArchived(root)
+                }.value
+            }
+            guard rootUsable[root.path] == true else { continue }
+            // Re-checks eligibility: the probe above was an await.
             if beginSessionStorageCompression(session, transferring: transferring) {
                 started += 1
             }
         }
         return .init(started: started)
+    }
+
+    /// False only when `root` has no usable work directory now
+    /// (`SessionStorageArchiver.ArchiveError.workDirectoryUnavailable`, which the work directory
+    /// logs once per root and reason); found out by beginning and ending one operation. Any other
+    /// failure answers true and is left to the compression to report.
+    nonisolated static func sessionsRootCanBeArchived(_ root: URL) -> Bool {
+        do {
+            let operation = try SessionStorageWorkDirectory.beginOperation(sessionsRoot: root)
+            SessionStorageWorkDirectory.endOperation(operation)
+            return true
+        } catch SessionStorageArchiver.ArchiveError.workDirectoryUnavailable {
+            return false
+        } catch {
+            return true
+        }
     }
 
     /// Start one session's storage compression if every safety guard passes; returns whether a
@@ -19473,6 +20336,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 } catch SessionStorageArchiver.ArchiveError.quarantined {
                     // Reconcile just quarantined a copy: stop retrying it every pass.
                     return true
+                } catch SessionStorageArchiver.ArchiveError.workDirectoryUnavailable {
+                    // The root cannot be archived now (the work directory logs that once per root
+                    // and reason): no line per session, and nothing to remember for it.
                 } catch {
                     NSLog("%@", "Session storage compression failed for \(id.rawValue): \(error)")
                 }
@@ -22402,13 +23268,49 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // 1. Capture the diff while the old worktree still exists. `add -N` is what makes new,
         // untracked files show up in `diff` — without it the carry would silently drop exactly the
         // files the agent had just created.
+        // Host-git plan 3.14 (part J; the fourth review, SF3): both run on the app's checked copy of the chat's index
+        // (`GIT_INDEX_FILE`), never on the index the agent writes, where an entry naming `../<path>` makes `diff`
+        // print a file from outside the work tree into the patch the next chat's agent reads. The intent-to-add names
+        // the untracked files one by one, literally, in batches bounded by bytes and by count: a whole-tree `add -N .`
+        // runs `git status` inside every populated submodule, under that submodule's own settings. An untracked nested
+        // repository (listed as `<dir>/`) is left out; `add -N` would add it as a submodule. Any failed step, or a
+        // refusal of the checked copy (which posts its own notice), carries nothing, never part of the changes.
         var patch: String?
         if carryChanges, let source = persistedSessionRecords[alert.sessionID]?.worktreePath {
-            let git = GitRunner()
-            _ = try? await git.run(["add", "-N", "."], in: source)
-            if let result = try? await git.run(["diff", "HEAD", "--binary"], in: source),
-               result.ok, !result.stdout.isEmpty {
-                patch = result.stdout
+            let carryTrust = HostGitTrust.current   // the runner's inert probe under the repository's lock (S-B)
+            patch = try? await HostGitStaging.withCheckedIndex(
+                workTree: source, trust: carryTrust, dataRoot: NucleicPaths.dataRoot,
+                probe: await GitRunner().inertProbe(trust: carryTrust)
+            ) { (indexPath, _) -> String? in
+                let git = GitRunner()
+                let index = ["GIT_INDEX_FILE": indexPath]
+                let listed = try await git.run(["ls-files", "-z", "-o", "--exclude-standard"], in: source, env: index)
+                guard listed.ok else { return nil }
+                let untracked = listed.stdout.split(separator: "\0", omittingEmptySubsequences: true)
+                    .map(String.init).filter { !$0.hasSuffix("/") }
+                var batches: [[String]] = []
+                var batch: [String] = []
+                var bytes = 0
+                for path in untracked {
+                    let size = path.utf8.count + 1
+                    if !batch.isEmpty && (bytes + size > 256 * 1024 || batch.count >= GitRunner.maxArguments) {
+                        batches.append(batch)
+                        batch = []
+                        bytes = 0
+                    }
+                    batch.append(path)
+                    bytes += size
+                }
+                if !batch.isEmpty { batches.append(batch) }
+                for paths in batches {
+                    let added = try await git.runPathspecFile(
+                        ["add", "-N"], paths: paths, in: source,
+                        env: index.merging(["GIT_LITERAL_PATHSPECS": "1"]) { current, _ in current })
+                    guard added.ok else { return nil }
+                }
+                let result = try await git.run(["diff", "HEAD", "--binary"], in: source, env: index)
+                guard result.ok, !result.stdout.isEmpty else { return nil }
+                return result.stdout
             }
         }
 
@@ -22446,23 +23348,59 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// The name the carried diff is written under when it can't be applied cleanly.
     static let carriedPatchName = ".nucleic/carried-changes.patch"
 
-    private func applyCarriedPatch(
+    /// Round 6h (6h-wiring-D): `carriedPatchName`'s two components, as the descriptor calls take them (one name each).
+    nonisolated private static let carriedPatchFolderName = ".nucleic"
+    nonisolated private static let carriedPatchFileName = "carried-changes.patch"
+
+    /// Internal (not private) since round 6h so that `HostGitWiringRoundSixHTests` can call it; its only caller is
+    /// `restartInCorrectProject`.
+    ///
+    /// Round 6h (6h-wiring-D): the new worktree is a folder its chat's agent can write, so nothing of the patch's life
+    /// below it goes by path. The patch is written through held descriptors (`writeCarriedPatch`: the worktree opened
+    /// link-free, `.nucleic` only as a real folder, the file created exclusively with `O_NOFOLLOW`), git reads the
+    /// patch on its standard input from the bytes held here (`apply --3way` with no file named), and a clean apply
+    /// removes the file relative to the held `.nucleic` (`CarriedPatchFile.remove`). A failed apply keeps the file, as
+    /// before, for the user and the agent to read. One form for every repository, whatever its trust state.
+    func applyCarriedPatch(
         _ patch: String, to worktree: String, session: SessionID
     ) async {
-        let patchURL = URL(fileURLWithPath: worktree)
-            .appendingPathComponent(Self.carriedPatchName)
-        try? FileManager.default.createDirectory(
-            at: patchURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        guard (try? patch.write(to: patchURL, atomically: true, encoding: .utf8)) != nil else {
+        // The same bytes `String.write(…, encoding: .utf8)` wrote before; git is fed the same bytes.
+        let bytes = Data(patch.utf8)
+        guard let written = await Self.writeCarriedPatch(bytes, into: worktree) else {
             await controllers[session]?.note(
                 "Couldn't carry the changes from the previous chat into this worktree.",
                 icon: "exclamationmark.triangle")
             return
         }
-        let result = try? await GitRunner().run(
-            ["apply", "--3way", patchURL.path], in: worktree)
+        // Round 6h (wiring A; W2's S8-12): `apply --3way` reads and writes the index (it implies `--index`), so it runs on
+        // the app's checked copy of the new worktree's index (`GIT_INDEX_FILE`), never on the index an agent writes, as
+        // the carry's `diff` above and every other staging site do. The wrapper writes the copy back into the real index
+        // when the body returns, also for a failed apply (a conflict's stages and the files it staged), as the merge
+        // sites' failed merges are. A refusal (the checked index, the location, or the runner's `stagingUnavailable`
+        // refusal, M11b/M27) posts its own notice and throws: reported here as any other failure, the patch kept on disk.
+        let carryTrust = HostGitTrust.current   // the runner's inert probe under the repository's lock (S-B)
+        // Round 6h (6h-wiring-D): standard input, never the file's path: what git applies is exactly the bytes held here,
+        // whatever an agent puts at `.nucleic/carried-changes.patch` meanwhile. `runStreamingInput` goes through the same
+        // host-git rule as `run` (`prepareSpawn`, the staging refusal, the after-call check); the same default capture
+        // limit (`outputLimit` nil: 256 MiB per stream) and the same 600 s default bound (an idle bound there, re-armed by
+        // each chunk git takes; after the last chunk it bounds git's own exit, as `run`'s did the whole call).
+        let result = try? await HostGitStaging.withCheckedIndex(
+            workTree: worktree, trust: carryTrust, dataRoot: NucleicPaths.dataRoot,
+            probe: await GitRunner().inertProbe(trust: carryTrust)
+        ) { (indexPath, _) -> GitCommandResult in
+            try await GitRunner().runStreamingInput(
+                ["apply", "--3way"], in: worktree, env: ["GIT_INDEX_FILE": indexPath]
+            ) { sink in
+                var offset = bytes.startIndex
+                while offset < bytes.endIndex {
+                    let end = bytes.index(offset, offsetBy: 64 * 1024, limitedBy: bytes.endIndex) ?? bytes.endIndex
+                    try await sink.write(bytes.subdata(in: offset..<end))
+                    offset = end
+                }
+            }
+        }
         if let result, result.ok {
-            try? FileManager.default.removeItem(at: patchURL)
+            written.remove()
             await controllers[session]?.note(
                 "Brought your uncommitted changes over from the previous chat.",
                 icon: "arrow.turn.down.right")
@@ -22473,6 +23411,125 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 icon: "exclamationmark.triangle")
         }
     }
+
+    /// Round 6h (6h-wiring-D): the carried patch `writeCarriedPatch` wrote, for its removal after a clean apply. POSIX:
+    /// the held `.nucleic` folder of the new worktree; the file is removed relative to it. Windows: the path, as before.
+    private struct CarriedPatchFile: Sendable {
+        #if os(Windows)
+        let url: URL
+        #else
+        let folder: HostGitHeldDirectory
+        #endif
+
+        /// Removes the patch. POSIX: `unlinkat` relative to the held folder, which removes whatever entry holds the name
+        /// as an entry and never follows a link; a missing one is fine, any other failure is one log line (best effort,
+        /// as the removal by path was).
+        func remove() {
+            #if os(Windows)
+            try? FileManager.default.removeItem(at: url)
+            #else
+            let code: Int32 = withExtendedLifetime(folder) { () -> Int32 in
+                unlinkat(folder.descriptor, AppStore.carriedPatchFileName, 0) == 0 ? 0 : errno
+            }
+            if code != 0, code != ENOENT {
+                HostGitNotices.log("hostgit.carry.patch removed=no errno=\(code)", dedupeKey: nil)
+            }
+            #endif
+        }
+    }
+
+    /// Round 6h (6h-wiring-D): writes `bytes` as `<worktree>/.nucleic/carried-changes.patch` with nothing below the
+    /// worktree reached by path, off the main actor (nonisolated and async; task-local values such as the trust snapshot
+    /// are kept: no new task). POSIX:
+    /// 1. The worktree is opened and held by `WorktreeFolders.open(_, creating: false)`: no link below an agent-writable
+    ///    root at any component, a walk from `/` that follows no link. (`HostGitStaging.withCheckedIndex` holds only the
+    ///    git folder, and only inside its body, after the patch must already be on disk, so there is no held worktree to
+    ///    reuse.)
+    /// 2. `.nucleic` in it is made with `mkdirat` when missing (0777 under the umask, as `createDirectory` made it; an
+    ///    existing entry of any kind is left as it is), then opened with `O_DIRECTORY | O_NOFOLLOW`: a link, a file or a
+    ///    FIFO there fails the open, and nothing is written.
+    /// 3. In it, whatever entry holds `carried-changes.patch` is removed as an entry (`unlinkat`: a planted link goes, its
+    ///    target untouched; a FIFO goes, never opened; a folder stays), then the file is created with
+    ///    `O_CREAT | O_EXCL | O_NOFOLLOW` (an entry planted in between fails the create) and mode 0666 under the umask, the
+    ///    mode the Foundation write gave it, and the bytes are written to that descriptor. A failed write removes the
+    ///    entry again (the atomic write before left nothing either).
+    /// Nil, after one log line (`hostgit.carry.refused reason=worktree|folder|file`, no path), when any step fails; the
+    /// caller then posts the existing "Couldn't carry the changes" note. Windows: the Foundation write by path, as before.
+    nonisolated private static func writeCarriedPatch(_ bytes: Data, into worktree: String) async -> CarriedPatchFile? {
+        #if os(Windows)
+        let url = URL(fileURLWithPath: worktree)
+            .appendingPathComponent(carriedPatchFolderName).appendingPathComponent(carriedPatchFileName)
+        try? FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        guard (try? bytes.write(to: url, options: .atomic)) != nil else { return nil }
+        return CarriedPatchFile(url: url)
+        #else
+        let worktreeFolder: HostGitHeldDirectory
+        do {
+            worktreeFolder = try WorktreeFolders.open(worktree, creating: false)
+        } catch {
+            HostGitNotices.log("hostgit.carry.refused reason=worktree", dedupeKey: nil)
+            return nil
+        }
+        let opened = withExtendedLifetime(worktreeFolder) { () -> (descriptor: Int32, code: Int32) in
+            if mkdirat(worktreeFolder.descriptor, carriedPatchFolderName, 0o777) != 0 {
+                let code = errno
+                guard code == EEXIST else { return (descriptor: -1, code: code) }
+            }
+            let descriptor = openat(
+                worktreeFolder.descriptor, carriedPatchFolderName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            return descriptor >= 0 ? (descriptor: descriptor, code: 0) : (descriptor: -1, code: errno)
+        }
+        guard opened.descriptor >= 0 else {
+            HostGitNotices.log("hostgit.carry.refused reason=folder errno=\(opened.code)", dedupeKey: nil)
+            return nil
+        }
+        guard let identity = SessionFileOpen.identity(ofDescriptor: opened.descriptor) else {
+            HostGitDescriptorFiles.close(opened.descriptor)
+            HostGitNotices.log("hostgit.carry.refused reason=folder errno=\(EIO)", dedupeKey: nil)
+            return nil
+        }
+        // From here on the held folder owns the descriptor and closes it once (`HostGitHeldDirectory`).
+        let folder = HostGitHeldDirectory(
+            adopting: opened.descriptor, path: worktreeFolder.path + "/" + carriedPatchFolderName, identity: identity)
+        let code = withExtendedLifetime(folder) { () -> Int32 in
+            _ = unlinkat(folder.descriptor, carriedPatchFileName, 0)
+            let file = openat(
+                folder.descriptor, carriedPatchFileName,
+                O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY, mode_t(0o666))
+            guard file >= 0 else { return errno }
+            let written = writeAllCarriedPatchBytes(bytes, to: file)
+            HostGitDescriptorFiles.close(file)
+            if written != 0 { _ = unlinkat(folder.descriptor, carriedPatchFileName, 0) }
+            return written
+        }
+        guard code == 0 else {
+            HostGitNotices.log("hostgit.carry.refused reason=file errno=\(code)", dedupeKey: nil)
+            return nil
+        }
+        return CarriedPatchFile(folder: folder)
+        #endif
+    }
+
+    #if !os(Windows)
+    /// Round 6h (6h-wiring-D): writes all of `bytes` to `descriptor` (retrying `EINTR`); 0, or the failing `errno`.
+    nonisolated private static func writeAllCarriedPatchBytes(_ bytes: Data, to descriptor: Int32) -> Int32 {
+        bytes.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) -> Int32 in
+            guard var cursor = buffer.baseAddress else { return 0 }
+            var remaining = buffer.count
+            while remaining > 0 {
+                let count = write(descriptor, cursor, remaining)
+                if count < 0 {
+                    if errno == EINTR { continue }
+                    return errno
+                }
+                cursor += count
+                remaining -= count
+            }
+            return 0
+        }
+    }
+    #endif
 
     /// Refresh a same-identity offer in place so ongoing edits update the captured draft without
     /// re-animating the card. A genuinely different purpose/model gets a fresh identity and id.
@@ -23354,7 +24411,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// `.cloud` peer). Drives "is a runner already up?" decisions in the auto-provision paths.
     public var hasLiveCloudRunnerPeer: Bool {
         runnerPresenceByHost.contains { hostID, presence in
-            guard hostID != castOriginID, presence.kind == .cloud else { return false }
+            // T3: a guest that declares `cloud` is not a runner.
+            guard hostID != castOriginID, presence.kind == .cloud, !isGuestPin(hostID)
+            else { return false }
             return meshPeers.first(where: { $0.deviceID == hostID })?.connected ?? false
         }
     }
@@ -23364,6 +24423,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// that lands on a peer Mac keeps that Mac's own project section.
     func isCloudRunnerHost(_ hostID: String) -> Bool {
         hostID != castOriginID && runnerPresenceByHost[hostID]?.kind == .cloud
+            && !isGuestPin(hostID)  // T3: a guest that declares `cloud` is not a runner.
     }
 
     /// How many Hydrangea Cloud runner peers are presence-live right now. Each runner is its own
@@ -23372,7 +24432,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     public var liveCloudRunnerCount: Int {
         runnerPresenceByHost.reduce(into: 0) { count, entry in
             let (hostID, presence) = entry
-            guard hostID != castOriginID, presence.kind == .cloud else { return }
+            // T3: a guest that declares `cloud` is not a runner.
+            guard hostID != castOriginID, presence.kind == .cloud, !isGuestPin(hostID)
+            else { return }
             if meshPeers.first(where: { $0.deviceID == hostID })?.connected ?? false { count += 1 }
         }
     }
@@ -23440,11 +24502,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// status fetch fails, or the Worker predates the roomId field.
     private func unjoinedReadyRunner(_ client: RunnerPoolClient) async -> String? {
         guard let status = try? await client.status() else { return nil }
-        let known = Set(pairedDevices.map(\.deviceID))
+        // T3: a runner held as a grantless guest (T3-10) is not joined (`runnerIdentityIsJoined`).
         return status.instances.first { instance in
             guard instance.state == "ready", !instance.stale,
                   let room = instance.roomId else { return false }
-            return room != syncHostID && !known.contains(room)
+            return room != syncHostID && !runnerIdentityIsJoined(room)
         }?.instanceId
     }
 
@@ -23514,7 +24576,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let connected = inboundConnectedDeviceIDs
             .union(Set(meshPeers.filter(\.connected).map(\.deviceID)))
         let cutoff = now().addingTimeInterval(-Self.cloudRunnerRevokeGrace)
-        for device in pairedDevices where device.kind == .cloud {
+        // T3: a guest that declares `cloud` is not a runner, so it is never pruned as a rotated
+        // runner identity either (its pin is the user's grant; Revoke removes it).
+        for device in pairedDevices where device.kind == .cloud && !device.isGuest {
             guard !connected.contains(device.deviceID),
                   device.pairedAt < cutoff,
                   let since = cloudPeerDisconnectedSince[device.deviceID], since < cutoff
@@ -23532,7 +24596,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// while any stamp is outstanding. Called from the peer-presence stream.
     func trackCloudRunnerDisconnects(_ peers: [PeerClient.PeerPresence]) {
         var outstanding = false
-        for peer in peers where peer.kind == .cloud {
+        // T3: a guest that declares `cloud` is not a runner.
+        for peer in peers where peer.kind == .cloud && !isGuestPin(peer.deviceID) {
             if peer.connected {
                 cloudPeerDisconnectedSince.removeValue(forKey: peer.deviceID)
             } else {
@@ -23635,6 +24700,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         deviceID: String, connectionID: String, profile: IntelligenceWorkerProfile,
         send: @escaping @Sendable (WireIntelligenceRequest) async -> Void
     ) async {
+        // T3 (N1) backstop: a guest is never enrolled; a worker receives digests of the user's
+        // sessions.
+        if await refusesGuestSender(deviceID, verb: "intelligenceWorker") { return }
         await meshIntelligence.registerWorker(
             deviceID: deviceID, connectionID: connectionID, profile: profile, send: send)
     }
@@ -23650,6 +24718,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     public func receiveIntelligenceResult(
         _ result: WireIntelligenceResult, from deviceID: String
     ) async {
+        // T3 backstop: a guest is never enrolled, so it has no result to give; nor has a sender
+        // with no pin.
+        if await refusesGuestSender(deviceID, verb: "intelligenceResult") { return }
         await meshIntelligence.receiveResult(result, from: deviceID)
     }
 
@@ -23659,6 +24730,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     public func receiveCredentialProvision(
         _ envelope: SealedCredentialEnvelope, from deviceID: String
     ) async {
+        // T3 backstop (Track S): a credential from a guest sender is dropped, whatever it declares.
+        // Resolved from the authoritative store (`isGuestSender`), not the lagging projection.
+        if await isGuestSender(deviceID) {
+            noteGuestCredentialsDropped(envelope.records.count, from: deviceID)
+            return
+        }
         let containsProjectKeys = envelope.records.contains {
             $0.kind == .hydrangeaProjectKeyBundle
         }
@@ -23776,6 +24853,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         }
         guard pairedDevices.first(where: { $0.deviceID == deviceID })?.kind == .mac else {
             print("nucleicd: project-key bundle refused: device \(deviceID.prefix(8)) is not a paired Mac")
+            return
+        }
+        // T3: producer authority is a member Mac's; a guest declaring `mac` produces nothing.
+        guard !isGuestPin(deviceID) else {
+            meshDiag(.peer, level: .warning,
+                "credentials: dropped 1 record(s) from guest \(deviceID.prefix(8))")
             return
         }
         // A whole-kind deletion outranks producer authority: the sender can be a still-paired Mac
@@ -25052,9 +26135,14 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         guard let paired = pairedDevices.first(where: { $0.deviceID == deviceID }),
               paired.kind == kind
         else { return nil }
+        // T3: a guest is a recipient that `ProjectKeyRecipient` refuses (G8).
+        if paired.isGuest {
+            meshDiag(.peer, "credentials: no seal to guest \(deviceID.prefix(8))")
+        }
         return CredentialProvider.ProjectKeyRecipient(
             deviceID: deviceID, kind: paired.kind,
-            learnedSealingPublicKey: learnedCredentialSealingKey(for: deviceID))
+            learnedSealingPublicKey: learnedCredentialSealingKey(for: deviceID),
+            isGuest: paired.isGuest)
     }
 
     /// A device told the runner what it holds + its sealing key (`ClientMsg.credentialManifest`).
@@ -25065,6 +26153,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     public func receiveCredentialManifest(
         _ manifest: CredentialManifest, from deviceID: String
     ) async {
+        // T3 backstop (Track S): a guest's manifest is dropped whole — its tombstones must not
+        // delete the user's credentials and its sealing key must not become a seal target.
+        // Resolved from the authoritative store (`isGuestSender`), not the lagging projection.
+        if await isGuestSender(deviceID) {
+            noteGuestCredentialsDropped(manifest.records.count, from: deviceID)
+            return
+        }
         // Recorded on EVERY host, not just a runner: a cockpit Mac needs the peer's sealing key too,
         // to push its Managed Git identity back the other way (`syncManagedCredentialsToPeers`).
         // The runner paths that read this still guard on `runnerCredentialVault`, so a Mac holding
@@ -25270,6 +26365,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     public func receiveCredentialRevocation(
         _ tombstones: [CredentialTombstone], from deviceID: String
     ) async {
+        // T3 backstop (Track S): a guest cannot delete the user's credentials mesh-wide.
+        if await isGuestSender(deviceID) {
+            noteGuestCredentialsDropped(tombstones.count, from: deviceID)
+            return
+        }
         await applyCredentialRevocation(tombstones, excludingDevice: deviceID)
     }
 
@@ -25286,6 +26386,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 + "project keys are revoked per project")
             return
         }
+        // Vault plan §6.1: a vault deletion originates only through the node's replicator, never
+        // from the app (a tombstone sent from here would skip the replicator and be honoured by
+        // every member holding the vault capability as authored by this Mac). A malformed
+        // `vault-entry/` kind counts too.
+        guard !kind.isVaultEntry else {
+            print("nucleic: refusing whole-kind revoke of a vault entry — "
+                + "vault deletions are the replicator's")
+            return
+        }
         let stone = CredentialTombstone(
             kind: kind, deletedAt: Date(), originDeviceID: syncHostID ?? syncHostName)
         await applyCredentialRevocation([stone], excludingDevice: nil)
@@ -25299,8 +26408,17 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     }
 
     private func applyCredentialRevocation(
-        _ incoming: [CredentialTombstone], excludingDevice: String?
+        _ proposed: [CredentialTombstone], excludingDevice: String?
     ) async {
+        // Vault plan §6.1: this path neither records nor broadcasts a vault tombstone. Whatever
+        // reaches it with a `vault-entry/` kind (well formed or not) is dropped before anything
+        // else, and a batch with nothing left does nothing.
+        let incoming = proposed.filter { !$0.kind.isVaultEntry }
+        if incoming.count != proposed.count {
+            print("nucleic: credential revocation dropped \(proposed.count - incoming.count) "
+                + "vault-entry tombstone(s); vault deletions are the replicator's")
+        }
+        guard !incoming.isEmpty else { return }
         let hostDeviceID = syncHostID ?? syncHostName
         let includesProjectKeys = incoming.contains {
             $0.kind == .hydrangeaProjectKeyBundle
@@ -25643,6 +26761,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         guard !changed.isEmpty else { return }
         let connected = await host.connectedDeviceIDs()
         for deviceID in connected {
+            // T3 backstop: never mirror a credential to a guest, including one whose manifest was
+            // recorded while it was still a member (T3-9 can turn a member pin into a guest). Read
+            // from the authoritative store, which learns that turn a fold before `pairedDevices`.
+            if await isGuestSender(deviceID) {
+                meshDiag(.peer, "credentials: no seal to guest \(deviceID.prefix(8))")
+                continue
+            }
             guard let key = deviceCredentialManifests[deviceID]?.sealingKey,
                   let envelope = vault.mirrorBackEnvelope(for: changed, toSealingKey: key)
             else { continue }
@@ -25937,13 +27062,38 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         }
     }
 
+    /// The proactive push's recipients among `connectedIDs` (restricted to `only` when set), each
+    /// with the kind this Mac pinned for it. T3 (N6): a guest pin is dropped before
+    /// `managedCredentialKinds` is asked, whatever kind it declares, so a guest declaring `mac` is
+    /// never sealed this Mac's logins (G8 is logged for each connected guest). Guests are read from
+    /// the authoritative store as well as the projection, so a member just made a guest by gossip
+    /// (T3-9) is left out before the fold reaches `pairedDevices`.
+    func managedCredentialRecipients(
+        connectedIDs: Set<String>, only deviceID: String?
+    ) async -> [String: PeerKind] {
+        var guestIDs = Set(pairedDevices.filter(\.isGuest).map(\.deviceID))
+        if let store = syncPairedStore {
+            guestIDs.formUnion(await store.all().filter(\.isGuest).map(\.deviceID))
+        }
+        let kindByDevice = Dictionary(
+            pairedDevices
+                .filter { $0.kind.canOwnSessions && !guestIDs.contains($0.deviceID) }
+                .map { ($0.deviceID, $0.kind) },
+            uniquingKeysWith: { first, _ in first })
+        var targets = connectedIDs.intersection(Set(kindByDevice.keys))
+        if let deviceID { targets.formIntersection([deviceID]) }
+        for guestID in guestIDs.intersection(connectedIDs).sorted()
+        where deviceID == nil || deviceID == guestID {
+            meshDiag(.peer, "credentials: no seal to guest \(guestID.prefix(8))")
+        }
+        return kindByDevice.filter { targets.contains($0.key) }
+    }
+
     func syncManagedCredentialsToPeers(only deviceID: String? = nil) async {
         guard let host = syncHost else { return }
-        let kindByDevice = Dictionary(
-            pairedDevices.filter { $0.kind.canOwnSessions }.map { ($0.deviceID, $0.kind) },
-            uniquingKeysWith: { first, _ in first })
-        var targets = await host.connectedDeviceIDs().intersection(Set(kindByDevice.keys))
-        if let deviceID { targets.formIntersection([deviceID]) }
+        let kindByDevice = await managedCredentialRecipients(
+            connectedIDs: await host.connectedDeviceIDs(), only: deviceID)
+        let targets = Set(kindByDevice.keys)
         // A Mac that is itself a runner produces nothing; nil here also covers "no node yet".
         let distributionEpoch = captureProjectKeyDistributionEpoch()
         let projectKeyBundle = await hydrangeaProducerProjectKeyBundle(
@@ -26433,6 +27583,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         var sessionsByProject: [ProjectID: [HydrangeaLockSessionContext]] = [:]
         var unattached: [HydrangeaLockSessionContext] = []
         var emitted: Set<SessionID> = []
+        // ONE id → summary table for every owner resolution below. `orchestraLockOwner(of:)` scans
+        // `summaries` twice per call, which made this pass O(controllers × summaries) on the main
+        // actor for every lock-ledger append. Read from the non-observed storage: a one-shot
+        // snapshot here must not register `\.summaries` observation for a caller in a tracking
+        // context. First-wins, matching `first(where:)`.
+        let summaryByID = Dictionary(
+            summariesStorage.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         for id in controllers.keys.sorted(by: { $0.rawValue < $1.rawValue }) {
             guard let controller = controllers[id] else { continue }
             emitted.insert(id)
@@ -26466,7 +27623,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 domainRef: domain?.ref,
                 domainOrigin: domain.map { hydrangeaLockDomainOrigin(for: session, resolved: $0.ref) },
                 isNvrsionTrunkSession: project.map { isNvrsionSession(session, in: $0) } ?? false,
-                lockOwnerSessionID: orchestraLockOwner(of: id)?.rawValue)
+                lockOwnerSessionID: orchestraLockOwner(of: id, in: summaryByID)?.rawValue)
             if projectContexts[session.projectID] != nil {
                 sessionsByProject[session.projectID, default: []].append(context)
             } else {
@@ -26590,6 +27747,31 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// main actor before the response task can suspend, so a second button or presentation callback
     /// cannot submit a competing decision.
     public func answerPendingMacPairing(_ approved: Bool, requestID: UUID) {
+        // Kept for existing callers: `.member` when approved, `.decline` otherwise. Approval is
+        // Member only for a request the sheet would preselect Member for (`preselectsMember`: a
+        // device declaring `mac` or `iphone` that asks for no rights); any other request must be
+        // answered through `answerPendingPairing`, where the user chose member or guest. Such an
+        // approval is ignored, and the request stays pending.
+        if approved {
+            guard case .awaiting(let request) = macPairApprovalState,
+                  request.requestID == requestID
+            else { return }
+            guard request.preselectsMember else {
+                meshDiag(.peer, level: .warning,
+                    "pairing: member approval for \(request.deviceID.prefix(8)) ignored: "
+                        + "declares \(request.kind.rawValue)"
+                        + (request.requestedGrants.isEmpty ? "" : " and requests grants"))
+                return
+            }
+        }
+        answerPendingPairing(requestID: requestID, decision: approved ? .member : .decline)
+    }
+
+    /// Claim and answer exactly the node request rendered by the local pairing sheet, with the
+    /// user's choice of member, guest (with its terms) or decline (tenancy plan §4). Synchronous,
+    /// like the method it generalizes: claims the request, then answers the node in a task. A
+    /// stale `requestID` is ignored.
+    public func answerPendingPairing(requestID: UUID, decision: PairingDecision) {
         guard case .awaiting(let request) = macPairApprovalState,
               request.requestID == requestID
         else { return }
@@ -26602,14 +27784,49 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             return
         }
 
-        macPairApprovalState = .submitting(request, approved: approved)
+        let response: HydrangeaInboundPairingResponse
+        switch decision {
+        case .decline:
+            response = HydrangeaInboundPairingResponse(
+                requestID: request.requestID, approved: false)
+        case .member:
+            response = HydrangeaInboundPairingResponse(
+                requestID: request.requestID, approved: true, trust: nil)
+        case .guest(let terms):
+            response = HydrangeaInboundPairingResponse(
+                requestID: request.requestID, approved: true, trust: .guest,
+                guestTerms: terms)
+        }
+        // The node logs the answer (G6, `HydrangeaNode.respondToInboundPairing(_:)`).
+
+        macPairApprovalState = .submitting(request, approved: response.approved)
         pendingMacPairRequest = nil
         Task {
-            await hydrangeaNode.respondToInboundPairing(
-                HydrangeaInboundPairingResponse(
-                    requestID: request.requestID,
-                    approved: approved))
+            await hydrangeaNode.respondToInboundPairing(response)
         }
+        // Bounded: the node's `inboundPairingClosed` normally ends `.submitting`. Should it be
+        // lost, every later request (a phone's included) would be dropped by the fold's
+        // `.closed` guard, so after the node's own deadline plus a margin this request is closed
+        // here, retired, and logged.
+        let timeout = macPairSubmittingTimeout
+        Task { [weak self] in
+            try? await Task.sleep(for: timeout)
+            self?.expireSubmittingMacPairRequest(request.requestID)
+        }
+    }
+
+    /// Ends `.submitting` for `requestID` when the node's close never arrived (see
+    /// `macPairSubmittingTimeout`). A no-op once the close has landed or another request is held.
+    func expireSubmittingMacPairRequest(_ requestID: UUID) {
+        guard case .submitting(let request, _) = macPairApprovalState,
+              request.requestID == requestID
+        else { return }
+        retireMacPairRequestID(requestID)
+        macPairApprovalState = .closed
+        pendingMacPairRequest = nil
+        meshDiag(.peer, level: .warning,
+            "pairing: answer for \(request.deviceID.prefix(8)) never closed by the node; "
+                + "closed here after \(macPairSubmittingTimeout)")
     }
 
     func retireMacPairRequestID(_ requestID: UUID) {
@@ -26663,7 +27880,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     public func beginLocalRendererPairing(port: UInt16) async -> Data? {
         guard let syncHost else { return nil }
         let payload = await syncHost.beginPairing(
-            lanHost: "127.0.0.1", lanPort: port, transport: .lan)
+            lanHost: "127.0.0.1", lanPort: port, transport: .lan, localRenderer: true)
         return payload.pairingSecret
     }
 
@@ -26690,6 +27907,57 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         await meshPeersChanged()  // refresh + gossip the tombstone to connected members
     }
 
+    /// Signs the next revision of a guest's grant on this Mac (tenancy plan §4, decision 6); also
+    /// Confirm for a grantless guest (it gets revision 1). The node closes the guest's live
+    /// connections so it learns the new grant from its next `Welcome`, and gossips the roster.
+    /// Rethrows `HydrangeaGuestGrantError`; throws `PeerPairError.meshOffline` without a node.
+    public func updateGuestGrant(deviceID: String, terms: GuestGrantTerms) async throws {
+        guard let hydrangeaNode else { throw PeerPairError.meshOffline }
+        try await hydrangeaNode.updateGuestGrant(deviceID: deviceID, terms: terms)
+    }
+
+    /// The guests paired here (`pairedDevices.filter(\.isGuest)`), sorted by label: the Peers
+    /// settings' Guests group, the Mesh Viewer's guests section and the Leave mesh message.
+    public var guestPins: [PairedDevice] {
+        pairedDevices.filter(\.isGuest).sorted {
+            switch $0.label.localizedStandardCompare($1.label) {
+            case .orderedAscending: return true
+            case .orderedDescending: return false
+            case .orderedSame: return $0.deviceID < $1.deviceID
+            }
+        }
+    }
+
+    /// Whether `deviceID` is pinned here as a guest in the app's projection (`pairedDevices`),
+    /// which trails the node by one fold. For the synchronous candidate and recipient lists only
+    /// (runners, dispatch hosts, transfer targets), which are rebuilt on every fold. A
+    /// sender-attributed call asks `refusesGuestSender` (`senderPinStanding`) instead, which
+    /// reads the authoritative store; never the declared or pinned kind alone.
+    func isGuestPin(_ deviceID: String) -> Bool {
+        pairedDevices.contains { $0.deviceID == deviceID && $0.isGuest }
+    }
+
+    /// The app's backstop for a sender-attributed bridge call (table F): true, logged, unless the
+    /// sender resolves to a member pin (`senderPinStanding`, the authoritative store while the
+    /// server runs). A guest is refused with G2; a sender with no pin is refused too, and logged as
+    /// unknown, not as a guest, since every sender-attributed call arrives on a pinned connection.
+    /// `ConnectionHandler` refuses first; this guards a later change to that gate. Logged on every
+    /// refusal: the app has no per-connection state to count in.
+    func refusesGuestSender(_ deviceID: String, verb: String) async -> Bool {
+        switch await senderPinStanding(deviceID) {
+        case .member:
+            return false
+        case .guest:
+            meshDiag(.peer, level: .warning,
+                "mesh: guest \(deviceID.prefix(8)) refused \(verb): not available to guests on this build")
+            return true
+        case .unknown:
+            meshDiag(.peer, level: .warning,
+                "mesh: unknown sender \(deviceID.prefix(8)) refused \(verb): no pin for the sender")
+            return true
+        }
+    }
+
     /// Leave the mesh: forget every paired Mac in one action. Each is tombstoned (mesh "join"), so
     /// the group-wide revocation propagates to still-connected members before their links drop —
     /// this Mac's sessions vanish from the others (their connection to us fails its pin check) and
@@ -26697,9 +27965,16 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     public func leaveMesh() async {
         // Same shape as `revokeDevice`: the node owns the paired-device store and the tombstone
         // path, so the revocation must go through it rather than reaching around it to `syncHost`.
+        // A guest is never in the member set, whatever kind it declares: it leaves below.
         let departingDeviceIDs = pairedDevices
-            .filter { $0.kind.canOwnSessions }
+            .filter { $0.kind.canOwnSessions && !$0.isGuest }
             .map(\.deviceID)
+        // T3-11: every guest goes too (its grant came from the mesh this Mac is leaving). Revoked
+        // through the node, not `syncHost.tombstone`: only the node's route reaches its
+        // `refreshPairedDevices`, which closes the guest's live connections. A guest tombstoned
+        // first by the member loop would be gone from the node's store, and the node's revoke
+        // would then do nothing, so guests are kept out of that loop.
+        let departingGuestIDs = pairedDevices.filter(\.isGuest).map(\.deviceID)
         var lifecycleOwner: ProjectKeyLifecycleGateOwner? =
             beginProjectKeyLifecycleTransaction()
         defer {
@@ -26734,6 +28009,23 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             else { return }
         }
         await projectKeyLifecycleDidPurgeForTesting?()
+        // T3-11: the guests first, through the path Revoke in the Guests group takes (tombstone,
+        // refresh and reauthorize, reconcile, gossip, relay revocation). Before the member loop,
+        // and it must stay before it: with the members still pinned and dialed, the node's gossip
+        // carries the guests' revocation to the other Macs over links that are all still up, and
+        // owner decision y needs them to hear it (they revoke this Mac's guests too). A guest
+        // tombstoned first by the member loop would also leave the node's revoke nothing to do.
+        // The refresh closes only the guests' connections: `reauthorize()` never closes a member's
+        // connection merely because its pin is gone, so the final gossip below still reaches them.
+        for deviceID in departingGuestIDs {
+            await hydrangeaNode?.revokePairedDevice(id: deviceID)
+            projectKeySharingGrants[deviceID] = nil
+        }
+        if !departingGuestIDs.isEmpty {
+            meshDiag(.peer, "mesh: leaving the mesh tombstoned \(departingGuestIDs.count) guest(s)")
+        }
+        // The members, as before T3: `syncHost.tombstone` leaves their connections open, so the
+        // final `meshPeersChanged()` below gossips the leave to them.
         for deviceID in departingDeviceIDs {
             await syncHost?.tombstone(deviceID: deviceID)
             projectKeySharingGrants[deviceID] = nil
@@ -26746,9 +28038,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // server is stopped (and therefore has no SyncHost callback to refresh it). Retire exactly
         // the peers captured above only after admission has drained and the node has tombstoned
         // them; a peer paired during an intervening suspension is not part of this leave.
-        let departingDeviceIDSet = Set(departingDeviceIDs)
+        let departingDeviceIDSet = Set(departingDeviceIDs + departingGuestIDs)
         pairedDevices.removeAll { departingDeviceIDSet.contains($0.deviceID) }
-        for deviceID in departingDeviceIDs {
+        for deviceID in departingDeviceIDs + departingGuestIDs {
             await mirrorStore.removeSource(deviceID)
             try? await castStore?.removeCasts(origin: deviceID)
         }
@@ -26779,10 +28071,17 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         guard old != new else { return }
         let byID = Dictionary(
             pairedDevices.map { ($0.deviceID, $0) }, uniquingKeysWith: { a, _ in a })
-        func isPhone(_ id: String) -> Bool { byID[id]?.kind.canOwnSessions == false }
+        // T3: a guest only ever connects inbound (Macs never dial guests), so it is logged here
+        // whatever kind it declares, and labelled a guest, not a phone or a Mac.
+        func isPhone(_ id: String) -> Bool {
+            byID[id]?.isGuest == true || byID[id]?.kind.canOwnSessions == false
+        }
         func label(_ id: String) -> String {
             let device = byID[id]
             let name = device?.label.isEmpty == false ? device!.label : String(id.prefix(8))
+            if device?.isGuest == true {
+                return "\(name) (guest, declares \(device!.kind.displayName))"
+            }
             return "\(name) (\(device?.kind.displayName ?? "device"))"
         }
         for id in new.subtracting(old) where isPhone(id) {
@@ -27364,16 +28663,34 @@ public struct MacPairRequest: Sendable, Equatable, Identifiable {
     /// Grouped, upper-case SHA-256 prefix of the Noise-authenticated static key. The device ID is
     /// deliberately not a fallback: on an initial XX handshake it is only a plaintext claim.
     public let fingerprint: String
+    /// The kind the asking device declares (tenancy plan §4): a claim to show as one, never a
+    /// right. The node fold always passes it; a construction that leaves it out gets `.headless`,
+    /// which preselects Guest, so a forgotten kind can never preselect Member.
+    public let kind: PeerKind
+    /// The rights the device asked for in its pairing `Hello`; empty when it asked for none. The
+    /// user may grant fewer.
+    public let requestedGrants: [DeviceGrant]
+
+    /// Whether the pairing sheet preselects Member for this request: only a device that declares
+    /// `mac` or `iphone` and asks for no rights (tenancy plan §4). Everything else preselects
+    /// Guest. `answerPendingMacPairing` answers Member only for these.
+    public var preselectsMember: Bool {
+        requestedGrants.isEmpty && (kind == .mac || kind == .iphone)
+    }
 
     public init(
         requestID: UUID,
         deviceID: String,
         label: String,
-        staticPublicKey: Data?
+        staticPublicKey: Data?,
+        kind: PeerKind = .headless,
+        requestedGrants: [DeviceGrant] = []
     ) {
         self.requestID = requestID
         self.deviceID = deviceID
         self.label = label
+        self.kind = kind
+        self.requestedGrants = requestedGrants
         if let staticPublicKey {
             fingerprint = Self.formatFingerprint(
                 DeviceIdentity.fingerprint(ofStaticKey: staticPublicKey))
@@ -27388,6 +28705,13 @@ public struct MacPairRequest: Sendable, Equatable, Identifiable {
             String(characters[start..<min(start + 4, characters.count)])
         }.joined(separator: " ")
     }
+}
+
+/// The user's answer to one inbound pairing request (tenancy plan §4).
+public enum PairingDecision: Sendable, Equatable {
+    case decline
+    case member
+    case guest(GuestGrantTerms)
 }
 
 enum MacPairApprovalState: Sendable, Equatable {
@@ -27713,6 +29037,12 @@ extension AppStore: SyncHostBridge {
         _ request: WireAgentLoginBegin, from deviceID: String,
         send: @escaping @Sendable (HostMsg) async -> Void
     ) async {
+        // T3 backstop: a guest brokers no agent login on this host.
+        if await refusesGuestSender(deviceID, verb: "agentLoginBegin") {
+            await send(.error(WireError(
+                code: .unauthorized, message: "not available to guests on this build")))
+            return
+        }
         let coordinator = agentLoginCoordinator
         Task { [weak self] in
             guard await coordinator.run(request, send: send) else { return }
@@ -27948,7 +29278,9 @@ extension AppStore: SyncHostBridge {
         func normalizedName(_ label: String) -> String {
             label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         }
-        let macs = pairedDevices.filter { $0.kind.canOwnSessions }
+        // T3 (N5): guests neither supersede nor are superseded. A guest that declares `mac` and
+        // names itself after one of the user's Macs must not get that Mac revoked while offline.
+        let macs = pairedDevices.filter { $0.kind.canOwnSessions && !$0.isGuest }
         var superseded: Set<String> = []
         for live in macs where connected.contains(live.deviceID) {
             let liveName = normalizedName(live.label)
@@ -28267,6 +29599,7 @@ extension AppStore: SyncHostBridge {
     /// persisted by the importer's atomic activate.
     func activateTransferredSession(_ session: Session) async {
         guard controllers[session.id] == nil, let project = projectsByID[session.projectID] else { return }
+        CodexStandbyRollouts.shared.forget(session: session.id)  // Round 6h (Z6g-18): the standby copy is live now
         // Persistence already won the generation CAS. B7 still chooses whether to send input.
         let warmedBackend = await promotedStandbyBackend(for: session)
         // Tolerant, like the hydrate path: an undecodable header must reach reconstruction as a
@@ -28336,6 +29669,11 @@ extension AppStore: SyncHostBridge {
     }
 
     public func receiveTransferOffer(_ offer: TransferOffer, from deviceID: String) async -> [HostMsg] {
+        // T3 backstop: a guest is never a transfer source (refused for every grant).
+        if await refusesGuestSender(deviceID, verb: "transferOffer") {
+            return [.error(WireError(
+                code: .unauthorized, message: "not available to guests on this build"))]
+        }
         noteNetworkActivity(kind: .transfer, peerID: deviceID, direction: .inbound, summary: "Transfer offer received")
         meshDiag(.transfer, "transfer in: offer from \(meshHostLabel(deviceID))",
             detail: "id \(offer.transferID.prefix(8))")
@@ -28370,8 +29708,10 @@ extension AppStore: SyncHostBridge {
     /// hard-blocking behind an "Update Nucleic" prompt is not somewhere to move a chat *to* —
     /// it would vanish from the sidebar the moment it arrived.
     public func transferDestinations() -> [PeerClient.PeerPresence] {
+        // T3: a guest is never a transfer target, whatever kind it declares.
         meshPeers.filter {
             $0.connected && $0.canReceiveSessionTransfer && $0.kind.canOwnSessions
+                && !isGuestPin($0.deviceID)
                 && projectionTransferReady($0)
         }
     }
@@ -28408,8 +29748,12 @@ extension AppStore: SyncHostBridge {
         var items = [TransferDestination(
             deviceID: me, label: syncHostName.isEmpty ? "This Mac" : "\(syncHostName) (this Mac)",
             isThisMac: true)]
+        // T3: a `PeerSummary` carries no trust, so a remote peer is offered only when this Mac
+        // pins that same device as a member; an unknown or guest device ID is left out.
+        let memberPins = Set(pairedDevices.filter { !$0.isGuest }.map(\.deviceID))
         for peer in owner.remotePeers
         where peer.online && peer.kind.canOwnSessions && peer.deviceID != me && peer.deviceID != hostID
+            && memberPins.contains(peer.deviceID)
             && projectionHostIsReady(peer.deviceID) {
             items.append(TransferDestination(
                 deviceID: peer.deviceID, label: peer.label, isThisMac: false))
@@ -28515,8 +29859,33 @@ extension AppStore: SyncHostBridge {
             sessionID: session.id, path: path, branch: branch, baseSHA: baseSHA,
             createdAt: session.createdAt)
         // Owner decision: snapshot best-effort, commit only, and never merge upward.
-        try? await worktrees.finalize(
-            worktree, commit: .auto(message: "nucleic: transfer snapshot"), onCommit: nil)
+        // H3 6d: an unfinished merge, cherry-pick, revert or rebase refuses this commit with a banner (M17) worded by
+        // occasion: bind `.snapshot`. H3 6e (review B6): that refusal STOPS the transfer (the chat would move without
+        // its uncommitted work, and nothing could bring it back after); the chat is restored here and told why, and
+        // the requester gets the rejection's message. Any other failure is swallowed as before (best effort: the
+        // transfer goes ahead with `HEAD` as it is).
+        do {
+            try await GitWorktreeManager.$commitOccasion.withValue(.snapshot) {
+                try await worktrees.finalize(
+                    worktree, commit: .auto(message: "nucleic: transfer snapshot"), onCommit: nil)
+            }
+        } catch {
+            // H3 6e (review B1, B6; the wiring step): every commit refusal stops it (`HostGitPlumbingCommit.isRefusal`):
+            // an unfinished operation (M17) and a worktree not on the branch the app expects (M17b) alike.
+            if HostGitPlumbingCommit.isRefusal(error) {
+                let message = error is HostGitUnexpectedHead
+                    ? "This chat was not moved: its worktree is not on the branch Nucleic expects for it, so its "
+                        + "uncommitted changes could not be committed first, and moving it now would leave them behind. "
+                        + "Switch the worktree back to its branch, then move the chat again."
+                    : "This chat was not moved: its worktree holds an unfinished git operation (a merge, "
+                        + "cherry-pick, revert or rebase), and moving it now would leave its uncommitted changes behind. "
+                        + "Finish or abort that operation, then move the chat again."
+                let acquisition = await rejected(
+                    TransferRejectReason(rawValue: "unfinishedGitOperation"), message: message)
+                await controller.note(message, icon: "exclamationmark.triangle")
+                return acquisition
+            }
+        }
         let committedAt = now()
         let tip = (try? await GitRunner().checked(["rev-parse", "HEAD"], in: path)) ?? baseSHA
         let identity = try? await probe.repoIdentity(rootPath: project.rootPath)
@@ -28724,7 +30093,7 @@ extension AppStore: SyncHostBridge {
         if project.resuscitationOptOut != optedOut {
             project.resuscitationOptOut = optedOut
             do {
-                try await database.saveProject(project)
+                _ = try await database.saveProjectKeepingSandbox(project)  // H3 6e (C-3): never NULL over a stored sandbox value
                 await loadProjects()
             } catch {
                 lastError = "Update project failed: \(error)"
@@ -28830,6 +30199,7 @@ extension AppStore: SyncHostBridge {
         meshDiag(.transfer,
             "resuscitate: \"\(candidate.summary.title)\" from \(meshHostLabel(candidate.ownerDeviceID))")
         _ = try await resuscitator.resuscitate(candidate)
+        CodexStandbyRollouts.shared.forget(session: id)  // Round 6h (Z6g-18): this Mac's rollout of it is live now
         // It runs here now, so it is no longer a peer session this Mac could rebuild.
         var removal = HydrangeaResuscitationLedger.Changes()
         removal.removals = [id]
@@ -28874,20 +30244,11 @@ extension AppStore: SyncHostBridge {
                         worktree: worktree)
                 },
                 restoreFromRemote: { root, branch, worktree in
-                    // Decision 3's fallback: committed and pushed work only. `-b` refuses rather
-                    // than resets a local branch of the same name.
-                    let git = GitRunner()
-                    let remote = "refs/remotes/origin/\(branch)"
-                    guard (try? await git.checked(
-                        ["fetch", "origin", "+refs/heads/\(branch):\(remote)"], in: root.path)) != nil
-                    else { return nil }
-                    _ = try await git.checked(
-                        ["worktree", "add", "-b", branch, worktree.path, remote], in: root.path)
-                    let defaultBranch = defaultBranches[root.path] ?? "main"
-                    let base = try? await git.checked(
-                        ["merge-base", remote, defaultBranch], in: root.path)
-                    let tip = try await git.checked(["rev-parse", remote], in: root.path)
-                    return TransferStagedWorktree(path: worktree, branch: branch, baseSHA: base ?? tip)
+                    // Decision 3's fallback: committed and pushed work only. Round 6f (review RC-6): the body is
+                    // `restoreBranchFromRemote` (the worktree added through descriptors, never by path).
+                    try await AppStore.restoreBranchFromRemote(
+                        root: root, branch: branch, worktree: worktree,
+                        defaultBranch: defaultBranches[root.path] ?? "main")
                 },
                 restoreNativeTranscript: { projectUUID, sessionID, file in
                     try await node.restoreDurabilityNativeTranscript(
@@ -28927,9 +30288,18 @@ extension AppStore: SyncHostBridge {
     func prepareStandbyBackend(_ identity: AgentPrewarmIdentity) async throws
         -> (any AgentBackendPrewarm, AgentPrewarmRequest)?
     {
+        // H2-G0: a read-only data root prepares no standby. The prewarm's transcript is a
+        // temporary file outside the registered sessions root, so the controller's own check
+        // would see a writable folder; the store's verdict is the one that counts here.
+        guard !dataRootVerdict.isReadOnly else { return nil }
         guard let candidate = resuscitationCandidates?[identity.sessionID],
               let project = projectsByID[ProjectID(rawValue: candidate.summary.projectID)],
               let mirror = await mirrorStore.url(identity.sessionID) else { return nil }
+        // H3 (trust inputs, P1; part J): a standby is prepared only for a host run. `standbyStaging` stages no native
+        // file for a sandboxed project, but the container service or the project's sandbox can come on between staging
+        // and this call; a container spec built below would take its sessions mount from the temporary transcript and
+        // mount the temporary folder's parent (the per-user folder under /var/folders) read-write.
+        guard !(ContainerServiceSettings.serviceEnabled && project.effectiveSandbox != nil) else { return nil }
         var session = Self.remoteSession(from: candidate.summary)
         session.backendSessionID = identity.backendSessionID
         session.worktreePath = identity.worktree
@@ -28954,7 +30324,8 @@ extension AppStore: SyncHostBridge {
         guard let controller = try reconstructController(
             for: session, in: project, events: events, warmedBackend: backend,
             sidecarsPrepared: sidecarsPrepared) else { return nil }
-        let run = await controller.preparedPrewarmRunSpec()
+        // Nil after a refused session home: no standby, so no `claude` starts for this session.
+        guard let run = await controller.preparedPrewarmRunSpec() else { return nil }
         return (backend, AgentPrewarmRequest(identity: identity, run: run))
     }
 
@@ -29484,6 +30855,11 @@ extension AppStore: SyncHostBridge {
     public func startChatDirect(
         _ request: StartChatRequest, requestID: String, from requestingDeviceID: String
     ) async -> WireChatStarted {
+        // T3-1 backstop: guest starts wait for T5's start gate and taint.
+        if await refusesGuestSender(requestingDeviceID, verb: "startChatDirect") {
+            return WireChatStarted(
+                requestID: requestID, error: "guest starts are not accepted on this build")
+        }
         if request.startOnRequestingDevice {
             return await startChatOnRequestingDevice(
                 request, requestID: requestID, deviceID: requestingDeviceID)
@@ -29833,7 +31209,13 @@ extension AppStore: SyncHostBridge {
         // Compared against the *persisted* flag, not the effective one, so the write is idempotent
         // even for a project with no sandbox row of its own — otherwise every dispatch would
         // rewrite a value the effective sandbox can't reflect.
+        // H3 round 6d (honest-use review H1-5, delta review 9 F4): a stored sandbox value makes the project's folders
+        // agent-writable for Nucleic's git for good, so none is created here for a project that has none and runs no
+        // sandbox on this Mac (`effectiveSandbox` nil): the flag is read only through `effectiveSandbox`
+        // (`SessionController.cloudflaredSSHHost`), so it would never be used here. A project with a stored value, or a
+        // Nucleic Control project (whose sandbox is in effect without one), adopts it as before.
         if let want = request.sshOverCloudflared,
+           project.sandbox != nil || project.effectiveSandbox != nil,
            (project.sandbox?.sshOverCloudflared ?? false) != want {
             var sandbox = project.sandbox ?? ProjectSandbox(enabled: project.effectiveSandbox != nil)
             sandbox.sshOverCloudflared = want
@@ -29883,6 +31265,13 @@ extension AppStore: SyncHostBridge {
             return WireChatStarted(
                 requestID: requestID,
                 error: "A dispatched start needs an authenticated sender and an intent ID.")
+        }
+        // T3-1 backstop: guest starts wait for T5's start gate and taint. Checked before the
+        // receipt is reserved, so a guest's request leaves no trace. In production this is also
+        // the only route to the sender-less `startChatAcknowledged(_:requestID:)`.
+        if await refusesGuestSender(sourceDeviceID, verb: "startChat") {
+            return WireChatStarted(
+                requestID: requestID, error: "guest starts are not accepted on this build")
         }
         let digest = HydrangeaMaterializationNaming.startRequestDigest(
             sourceDeviceID: sourceDeviceID, dispatchIntentID: requestID,
@@ -30355,11 +31744,15 @@ extension AppStore: SyncHostBridge {
         case .squash: strategy = .squash
         case .rebase: strategy = .rebase
         }
+        // Round 6h (review Z, Z6g-11 (2); H3-D162): after the integration returned or threw, the repository's kept or
+        // unrestored set-aside changes are listed in the recovery list at once (read-only), then the failure is thrown.
+        let projectID = await controller.snapshot.session.projectID
+        var failure: (any Error)?
         do {
             // Same writer window as the local path — a phone-driven merge mutates the project
             // checkout exactly as the sidebar's does, release-head read included.
             try await withProjectWriterLease(
-                forProject: await controller.snapshot.session.projectID,
+                forProject: projectID,
                 session: id,
                 reason: "integrate-remote"
             ) {
@@ -30369,7 +31762,11 @@ extension AppStore: SyncHostBridge {
                         id, paths: nil, requiredHeads: await landedRequiredHeads(for: id))
                 }
             }
-        } catch { throw WireError(code: .backpressure, message: "integrate failed: \(error)", sessionID: id) }
+        } catch { failure = error }
+        if let repositoryRoot = projectsByID[projectID]?.rootPath {
+            await refreshGitRecoveryItems(repositoryRoot: repositoryRoot)
+        }
+        if let failure { throw WireError(code: .backpressure, message: "integrate failed: \(failure)", sessionID: id) }
         await pushDashboard()
     }
     public func discard(_ id: SessionID) async throws {
@@ -30380,6 +31777,19 @@ extension AppStore: SyncHostBridge {
     /// Re-broadcast the dashboard so subscribed phones refresh Home/Projects/To-Dos.
     private func pushDashboard() async {
         broadcast(.dashboard(await dashboardSnapshot()))
+    }
+
+    /// The sender-attributed form of `createProject(_:)` (the node adapter forwards a URL clone
+    /// here with the authenticated sender). T3 backstop: a guest creates no project; otherwise it
+    /// is exactly `createProject(_:)`, as the protocol's default was.
+    public func createProject(
+        _ request: WireCreateProjectRequest, from sourceDeviceID: String
+    ) async throws -> WireProjectCreated {
+        if await refusesGuestSender(sourceDeviceID, verb: "createProject") {
+            return WireProjectCreated(
+                requestID: request.requestID, error: "not available to guests on this build")
+        }
+        return try await createProject(request)
     }
 
     /// Remote project creation (`ClientMsg.createProject`, CLOUD_RUNTIME §4.3): clone the URL
@@ -30453,10 +31863,24 @@ extension AppStore: SyncHostBridge {
 
     public func respondToApproval(_ id: ApprovalID, _ decision: Decision, by responder: String) async throws {
         // A remote (peer Mac) session's approval (mesh session sync): answer it on the owner over the
-        // mesh, and optimistically drop it from the open strip (the owner confirms via broadcast).
+        // mesh (the owner confirms via broadcast).
         if let hostID = openHostID {
-            markApprovalAnswered(id)
-            await hydrangeaNodeClientLease?.respondRemoteApproval(id, decision, on: hostID)
+            // One answer at a time per approval (see `respondToOpenApproval`).
+            guard approvalAnswersInFlight.insert(id).inserted else { return }
+            defer { approvalAnswersInFlight.remove(id) }
+            // Retire the card only once the answer went out; one that was not sent stays pending
+            // beside the reason.
+            let result = await hydrangeaNodeClientLease?
+                .respondRemoteApproval(id, decision, on: hostID) ?? .noSession
+            if let reason = PeerSendFailureMessage.message(
+                for: result, subject: .approvalAnswer, host: peerSendFailureHostLabel(hostID),
+                device: .mac)
+            {
+                lastError = reason
+                return
+            }
+            // Only if still open: an `approvalResolved` during the send already cleared it.
+            if openApprovals.contains(where: { $0.id == id }) { markApprovalAnswered(id) }
             return
         }
         // Route by finding the controller whose pending set holds this approval. If none
@@ -30653,8 +32077,23 @@ extension AppStore: SyncHostBridge {
     public func handleAppRequest(
         _ message: SyncAppMessage, from peer: SyncAppMessagePeer
     ) async throws {
+        // T3 backstop: app commands are member-only.
+        if await refusesGuestSender(peer.deviceID, verb: "appRequest") {
+            throw WireError(code: .unauthorized, message: "not available to guests on this build")
+        }
         try nucleicAppCommandDispatcher(
             deviceID: peer.deviceID, deviceName: peer.deviceName, grantedScope: peer.grantedScope
+        ).handle(namespace: message.namespace, body: message.body)
+    }
+
+    /// This Mac's own command, routed in process by `NucleicOwnerRouter` to the same verb table a
+    /// peer's request reaches. Not sender-attributed: no connection carried it, and this Mac never
+    /// pins itself, so the T3 sender backstop in `handleAppRequest(_:from:)` (which refuses a
+    /// sender with no pin) does not apply. Runs as this Mac, at `control`.
+    func handleLocalAppRequest(_ message: SyncAppMessage) throws {
+        try nucleicAppCommandDispatcher(
+            deviceID: projectionLocalHostID, deviceName: projectionLocalHostLabel,
+            grantedScope: .control
         ).handle(namespace: message.namespace, body: message.body)
     }
 
@@ -30859,17 +32298,28 @@ extension AppStore: SyncHostBridge {
         channel: String, typeID: String, key: String? = nil,
         payload: Data, deleted: Bool = false
     ) async {
-        guard let castStore else { return }
-        guard !castOriginID.isEmpty else { return }
+        _ = await publishCastReportingOutcome(
+            channel: channel, typeID: typeID, key: key, payload: payload, deleted: deleted)
+    }
+
+    /// `publishCast`, answering whether the cast was stored: true exactly when the cast table
+    /// accepted it, false for every drop (no cast table, no origin id, oversize, a state channel
+    /// without a key) and for a store failure.
+    func publishCastReportingOutcome(
+        channel: String, typeID: String, key: String? = nil,
+        payload: Data, deleted: Bool = false
+    ) async -> Bool {
+        guard let castStore else { return false }
+        guard !castOriginID.isEmpty else { return false }
         let policy = CastChannelRegistry.policy(for: channel)
         guard payload.count <= policy.maxPayloadBytes else {
             logCastError("cast dropped: payload \(payload.count)B over cap on \(channel)")
-            return
+            return false
         }
         let mode = policy.mode ?? .stream
         if mode == .state, key == nil {
             logCastError("cast dropped: state channel \(channel) requires a key")
-            return
+            return false
         }
         do {
             let cast = try await castStore.publishCast(
@@ -30886,10 +32336,12 @@ extension AppStore: SyncHostBridge {
                 noteNetworkCastPublished(kind: channel == MeshCastChannel.runnerPresence ? .presence : .cast, bytes: Int64(payload.count))
                 meshDiag(.cast, "cast → \(channel) #\(cast.castSeq)")
             }
+            return true
         } catch {
             logCastError("cast publish failed on \(channel): \(error)")
             noteNetworkActivity(kind: channel == MeshCastChannel.runnerPresence ? .presence : .cast, direction: .outbound, bytes: Int64(payload.count), summary: "Publish failed on \(channel)", level: .error, state: .failed)
             meshDiag(.cast, level: .error, "cast publish failed on \(channel)", detail: "\(error)")
+            return false
         }
     }
 
@@ -31348,6 +32800,16 @@ extension AppStore: SyncHostBridge {
     func meshDispatchCandidateIsEligible(
         _ candidate: MeshDispatchScorer.Candidate
     ) -> Bool {
+        // T3 backstop: a guest is never a dispatch target here, whatever its card or kind says
+        // (outbound presence holds no guest once guests are never dialed; this checks anyway).
+        if let guest = pairedDevices.first(where: {
+            $0.deviceID == candidate.hostID && $0.isGuest
+        }) {
+            let why = guest.grant?.holds(.meshRunner) == true
+                ? "runner guests wait for T7" : "no mesh.runner"
+            meshDiag(.dispatch, "dispatch: guest \(candidate.hostID.prefix(8)) excluded (\(why))")
+            return false
+        }
         guard candidate.hostID != castOriginID, candidate.live,
               candidate.canAcknowledgeDispatch,
               candidate.presence.acceptsMeshDispatch,
@@ -31389,7 +32851,8 @@ extension AppStore: SyncHostBridge {
     /// paired device that can own sessions (`canOwnSessions` — a Mac or a runner, never an iPhone).
     /// Deliberately indifferent to whether that host is connected *right now*.
     public var hasMeshDispatchHosts: Bool {
-        pairedDevices.contains { $0.kind.canOwnSessions }
+        // T3: a guest is never a dispatch host, whatever kind it declares.
+        pairedDevices.contains { $0.kind.canOwnSessions && !$0.isGuest }
     }
 
     /// Whether the composer should *offer* the Here/Hydrangea destination control for `project` —
@@ -31613,6 +33076,8 @@ extension AppStore: SyncHostBridge {
     /// cast, and can't forge who is typing). The idle settle is armed here too, so a phone that
     /// vanishes mid-word still settles its draft for the whole mesh.
     public func receiveComposerTyping(_ typing: WireComposerTyping, from deviceID: String) async {
+        // T3 backstop: composer typing is member-only session control.
+        if await refusesGuestSender(deviceID, verb: "composerTyping") { return }
         let label = pairedDevices.first { $0.deviceID == deviceID }?.label
         let name = label.flatMap { $0.isEmpty ? nil : $0 } ?? "another device"
         guard typing.active, !typing.text.isEmpty else {
@@ -31800,10 +33265,15 @@ extension AppStore: SyncHostBridge {
     /// origin` — the real URL (creds intact for the runner to clone with), not the normalized
     /// identity. Nil for a repo with no origin remote (a purely local repo can't be cloned onto
     /// a runner — that host is simply not a cloner candidate).
+    ///
+    /// H3 round 6e (finding D, wiring step): the read runs under the app-owned profile (a repository's `include.path`
+    /// no longer reaches it), and a value `GitRemoteManager.validateURL` refuses (an option-like `-…`, a control
+    /// character) is treated as no origin. Nothing here logs the value.
     func projectCloneURL(_ project: Project) async -> String? {
         let url = try? await GitRunner().checked(["remote", "get-url", "origin"], in: project.rootPath)
         let trimmed = url?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (trimmed?.isEmpty == false) ? trimmed : nil
+        guard let trimmed, !trimmed.isEmpty, GitRemoteManager.validateURL(trimmed) == nil else { return nil }
+        return trimmed
     }
 
     /// The origin URL as it is safe to *publish* on a presence card: password, token, URL user-info,
@@ -32911,7 +34381,9 @@ extension AppStore: SyncHostBridge {
         var toHostID: String?
         if let to = request.to?.trimmingCharacters(in: .whitespacesAndNewlines), !to.isEmpty {
             guard let resolved = resolveMeshHost(named: to) else {
-                let known = ([syncHostName] + pairedDevices.filter(\.kind.canOwnSessions).map(\.label))
+                // T3: guests are neither mesh-message hosts nor named as known hosts.
+                let known = ([syncHostName] + pairedDevices
+                    .filter { $0.kind.canOwnSessions && !$0.isGuest }.map(\.label))
                     .joined(separator: ", ")
                 return "No mesh host matches \"\(to)\". Known hosts: \(known)."
             }
@@ -32958,7 +34430,8 @@ extension AppStore: SyncHostBridge {
         if needle == syncHostName.lowercased() || needle == castOriginID.lowercased() {
             return castOriginID
         }
-        let hosts = pairedDevices.filter { $0.kind.canOwnSessions }
+        // T3: never resolve to a guest, whatever kind it declares.
+        let hosts = pairedDevices.filter { $0.kind.canOwnSessions && !$0.isGuest }
         if let byLabel = hosts.first(where: { $0.label.lowercased() == needle }) {
             return byLabel.deviceID
         }
@@ -33077,29 +34550,45 @@ extension AppStore: SyncHostBridge {
         guard let castStore else { return }
         do {
             switch event {
+            // Peer runner cards are not folded into `runnerPresenceByHost` here: the node folded
+            // this event before handing it over (its cast port is this function's only caller),
+            // and its change events are that view's one writer for peer cards
+            // (`foldHydrangeaRunnerPresence`), so the composer's outlook reads what placement reads.
             case .live(let casts):
                 let fresh = try await castStore.ingestCasts(casts)
                 if !fresh.isEmpty {
                     broadcast(.casts(fresh))
                     appendToActivityFeed(fresh)
                     deliverMeshMessages(fresh)
-                    await updateRunnerPresence(fresh)
-                    updateComposerTyping(fresh)
+                    let typing = await composerTypingRowsKept(fresh)
+                    updateComposerTyping(typing)
                     recordCastIngest(fresh, from: deviceID, catchUp: false)
                 }
             case .catchUp(let batch):
-                if batch.reset {
-                    // Baseline replace for this (origin, channel): a state snapshot from a
-                    // fresher holder, or a stream re-baseline past a retention gap. Later
-                    // batches of the same catch-up arrive with reset == false and append.
+                if batch.reset,
+                   (CastChannelRegistry.policy(for: batch.channel).mode ?? batch.mode) == .state {
+                    // A state snapshot from a fresher holder, merged per key against what this
+                    // device has seen by any route, never lowering it (`mergePeerStateReset`); a
+                    // key it lacks is removed only in the origin's own complete answer.
+                    // Later batches of the same catch-up arrive with reset == false and append.
+                    let kept = try await mergePeerStateReset(batch, from: deviceID)
+                    if !kept.isEmpty {
+                        broadcast(.casts(kept))
+                        appendToActivityFeed(kept)
+                        deliverMeshMessages(kept)
+                        updateComposerTyping(kept)
+                        recordCastIngest(kept, from: deviceID, catchUp: true)
+                    }
+                } else if batch.reset {
+                    // Baseline replace for this (origin, channel): a stream re-baseline past a
+                    // retention gap. Later batches of the same catch-up arrive with
+                    // reset == false and append.
                     try await castStore.replaceCasts(
                         origin: batch.originHostID, channel: batch.channel, with: batch.casts)
                     if !batch.casts.isEmpty {
                         broadcast(.casts(batch.casts))
                         appendToActivityFeed(batch.casts)
                         deliverMeshMessages(batch.casts)
-                        await updateRunnerPresence(batch.casts)
-                        updateComposerTyping(batch.casts)
                         recordCastIngest(batch.casts, from: deviceID, catchUp: true)
                     }
                 } else {
@@ -33108,8 +34597,8 @@ extension AppStore: SyncHostBridge {
                         broadcast(.casts(fresh))
                         appendToActivityFeed(fresh)
                         deliverMeshMessages(fresh)
-                        await updateRunnerPresence(fresh)
-                        updateComposerTyping(fresh)
+                        let typing = await composerTypingRowsKept(fresh)
+                        updateComposerTyping(typing)
                         recordCastIngest(fresh, from: deviceID, catchUp: true)
                     }
                 }
@@ -33119,6 +34608,68 @@ extension AppStore: SyncHostBridge {
             noteNetworkActivity(kind: .cast, peerID: deviceID, direction: .inbound, summary: "Cast ingest failed", level: .error, state: .failed)
             meshDiag(.cast, level: .error,
                 "peer cast ingest failed from \(meshHostLabel(deviceID))", detail: "\(error)")
+        }
+    }
+
+    /// A state-channel catch-up RESET for one (origin, channel), merged per key into the stored
+    /// rows instead of replacing them. The stored rows are this device's record of the highest
+    /// cast seen for each key by any route: live and incremental rows only ever add
+    /// (`ingestCasts` keeps the newest row per key), and this merge keeps that true for a reset —
+    /// a batch row lands only above the stored row for its key, and a stored key the batch lacks
+    /// is removed (marked a tombstone in place) only when it is at or below the batch's tip AND
+    /// the batch is the origin's own complete answer (`deviceID`, the delivering link, is the
+    /// origin; the node's `resetAbsenceRemoves`); a mirror's reset or one chunk of a larger
+    /// answer leaves it (`GRDBMetadataStore.mergeStateCastReset`, one write transaction, so a live
+    /// cast stored meanwhile is never deleted). The same rule as the node's for runner presence
+    /// (`HydrangeaNode.applyRunnerPresenceReset`). Forgetting an origin (`removeCasts`) drops the
+    /// record with the rows. Returns the batch rows it stored and the rows it marked removed.
+    private func mergePeerStateReset(
+        _ batch: CastCatchUp, from deviceID: String
+    ) async throws -> [WireCast] {
+        guard let store = database as? GRDBMetadataStore else {
+            // GRDBMetadataStore is the only cast store; a plain replace can lower a row this
+            // device already holds (the stale-card defect), so say so loudly.
+            assertionFailure("peer cast reset: the cast store has no mergeStateCastReset")
+            logCastError(
+                "peer cast reset on \(batch.channel) applied as a plain replace: the cast store has "
+                    + "no mergeStateCastReset, so a newer row held here can be lowered")
+            guard let castStore else { return [] }
+            try await castStore.replaceCasts(
+                origin: batch.originHostID, channel: batch.channel, with: batch.casts)
+            return batch.casts
+        }
+        return try await store.mergeStateCastReset(
+            origin: batch.originHostID, channel: batch.channel, rows: batch.casts,
+            tipSeq: batch.tipSeq,
+            // The node's `resetAbsenceRemoves`, which is internal to the hydrangea package.
+            absenceRemoves: batch.reset && batch.complete && deviceID == batch.originHostID)
+    }
+
+    /// Of `fresh` (what `ingestCasts` just inserted), the composer-typing rows the store still
+    /// holds as the newest for their key. `ingestCasts` also returns a row its own compaction
+    /// deleted at once (a mirror's late, lower copy; `CastPersisting.ingestCasts`), and that must
+    /// not move the typing view back. One keyed read per origin of just the batch's keys
+    /// (`GRDBMetadataStore.newestStateCastSeqs`), only when typing rows came. If the store has
+    /// no such read, all rows pass unfiltered; if the read fails for one origin, only that
+    /// origin's rows pass unfiltered (the other origins are still filtered): the typing view
+    /// then moves as those rows say, and the next cast of the session corrects it.
+    private func composerTypingRowsKept(_ fresh: [WireCast]) async -> [WireCast] {
+        let typing = fresh.filter { $0.channel == MeshCastChannel.composerTyping }
+        guard !typing.isEmpty else { return [] }
+        guard let store = database as? GRDBMetadataStore else { return typing }
+        var newestByOrigin: [String: [String: UInt64]] = [:]
+        for origin in Set(typing.map(\.originHostID)).sorted() {
+            let keys = Set(typing.filter { $0.originHostID == origin }.compactMap(\.key))
+            guard let newest = try? await store.newestStateCastSeqs(
+                origin: origin, channel: MeshCastChannel.composerTyping, keys: keys)
+            else { continue }
+            newestByOrigin[origin] = newest
+        }
+        return typing.filter { cast in
+            guard let newest = newestByOrigin[cast.originHostID], let key = cast.key else {
+                return true
+            }
+            return newest[key] == cast.castSeq
         }
     }
 
@@ -33195,6 +34746,10 @@ extension AppStore: HydrangeaAppMessageDelegate {
         _ message: HydrangeaAppMessage,
         from peer: HydrangeaAppMessagePeer
     ) async throws {
+        // T3 backstop: app commands are member-only.
+        if await refusesGuestSender(peer.deviceID, verb: "appRequest") {
+            throw WireError(code: .unauthorized, message: "not available to guests on this build")
+        }
         try nucleicAppCommandDispatcher(
             deviceID: peer.deviceID, deviceName: peer.deviceName, grantedScope: peer.grantedScope
         ).handle(namespace: message.namespace, body: message.body)
@@ -33342,9 +34897,11 @@ extension AppStore {
     /// local branch from `origin/<name>` when the bare name doesn't resolve.
     private func gitRefResolves(_ ref: String, in root: String) async -> Bool {
         let git = GitRunner()
+        // H3 round 6d (F7): `ref` comes from the UI or a pull request; checked, and passed after `--end-of-options`.
+        guard (try? Self.hostGitOperand(ref)) != nil else { return false }
         for candidate in [ref, "origin/\(ref)"] {
             let result = try? await git.run(
-                ["rev-parse", "--verify", "--quiet", "\(candidate)^{commit}"], in: root)
+                ["rev-parse", "--verify", "--quiet", "--end-of-options", "\(candidate)^{commit}"], in: root)
             if result?.ok == true { return true }
         }
         return false
@@ -33428,8 +34985,9 @@ extension AppStore {
         let (pushEnv, cleanup) = GitHubCredentialProvisioner.provisionHost()
         defer { cleanup() }
         do {
+            // H3 round 6d (F7): the refspec starts with a commit id, so no injection; the marker for uniformity.
             try await GitRunner().checked(
-                ["push", "-u", "origin", "\(sha):refs/heads/\(branchName)"],
+                ["push", "-u", "--end-of-options", "origin", "\(sha):refs/heads/\(branchName)"],
                 in: project.rootPath, env: pushEnv, timeout: 600)
         } catch {
             lastError = "Push failed: \(error)"

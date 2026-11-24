@@ -423,6 +423,19 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// that did not set it, and `hydrangead pair` with requested grants refuses a host without it.
     /// The same bit rides `Hello` as `WireClientCapabilities.canHoldGuests`. Omitted ⇒ `false`.
     public let canHoldGuests: Bool
+    /// T3 (tenancy plan §7.1): this node enforces the guest rules at every serving site. It gates traffic: a node never sends a
+    /// guest roster entry to a peer that did not set it. Implies `canHoldGuests`. Encoded only when true; omitted means false.
+    public let canEnforceGuests: Bool
+    /// V2 (credential vault plan §6.1): this node holds, replicates and audits `vault-entry/<uuid>` records. It gates traffic:
+    /// a node never sends a vault kind (record, need, descriptor or tombstone) or a `vault.audit` cast to a peer that did not
+    /// set it. The same bit rides `Hello` as `WireClientCapabilities.canHoldVaultEntries`. Encoded only when true; omitted
+    /// means false.
+    public let canHoldVaultEntries: Bool
+    /// V3 (credential vault plan §6.2): this node serves the SDK live view `org.hydrangea.vault.fill` for the executors it
+    /// hosts, so a broker on another device opens the view only to a host that set it. A host fact: it rides `Welcome`
+    /// only, never `Hello` (`WireClientCapabilities` does not carry it). It gates only what ships in the same build.
+    /// Encoded only when true; omitted means false.
+    public let canHostVaultExecutors: Bool
 
     public init(
         canModifyToolInput: Bool, allowAlwaysScopes: [AlwaysScope],
@@ -464,7 +477,10 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         canServeLaneMirrors: Bool = false,
         canShareState: Bool = false,
         canSwitchLaneRoles: Bool = false,
-        canHoldGuests: Bool = false
+        canHoldGuests: Bool = false,
+        canEnforceGuests: Bool = false,
+        canHoldVaultEntries: Bool = false,
+        canHostVaultExecutors: Bool = false
     ) {
         self.canModifyToolInput = canModifyToolInput
         self.allowAlwaysScopes = allowAlwaysScopes
@@ -514,6 +530,9 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canShareState = canShareState
         self.canSwitchLaneRoles = canSwitchLaneRoles
         self.canHoldGuests = canHoldGuests
+        self.canEnforceGuests = canEnforceGuests
+        self.canHoldVaultEntries = canHoldVaultEntries
+        self.canHostVaultExecutors = canHostVaultExecutors
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -550,6 +569,9 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         case canShareState
         case canSwitchLaneRoles
         case canHoldGuests
+        case canEnforceGuests
+        case canHoldVaultEntries
+        case canHostVaultExecutors
     }
 
     public init(from decoder: Decoder) throws {
@@ -641,6 +663,10 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canSwitchLaneRoles =
             try c.decodeIfPresent(Bool.self, forKey: .canSwitchLaneRoles) ?? false
         self.canHoldGuests = try c.decodeIfPresent(Bool.self, forKey: .canHoldGuests) ?? false
+        self.canEnforceGuests = try c.decodeIfPresent(Bool.self, forKey: .canEnforceGuests) ?? false
+        self.canHoldVaultEntries = try c.decodeIfPresent(Bool.self, forKey: .canHoldVaultEntries) ?? false
+        self.canHostVaultExecutors =
+            try c.decodeIfPresent(Bool.self, forKey: .canHostVaultExecutors) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -714,6 +740,15 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         }
         if canHoldGuests {
             try c.encode(true, forKey: .canHoldGuests)
+        }
+        if canEnforceGuests {
+            try c.encode(true, forKey: .canEnforceGuests)
+        }
+        if canHoldVaultEntries {
+            try c.encode(true, forKey: .canHoldVaultEntries)
+        }
+        if canHostVaultExecutors {
+            try c.encode(true, forKey: .canHostVaultExecutors)
         }
     }
 }

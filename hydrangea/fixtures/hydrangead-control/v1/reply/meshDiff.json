@@ -1,0 +1,1 @@
+{"body":{"diff":{"files":[{"added":2,"path":"Sources/a.swift","removed":1,"status":"modified"}],"patch":"--- a/Sources/a.swift\n+++ b/Sources/a.swift\n@@ -1 +1,2 @@\n-old\n+new\n+more\n","sessionID":"6F0D1C2B-0000-4000-8000-0000000000D1","stat":{"added":2,"filesChanged":1,"removed":1},"truncated":true},"host":"host-a"},"id":27,"t":"meshDiff"}

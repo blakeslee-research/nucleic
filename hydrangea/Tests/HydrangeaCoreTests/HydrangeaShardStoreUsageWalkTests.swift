@@ -924,7 +924,7 @@ struct HydrangeaShardStoreUsageWalkTests {
         let data = Data("a shard written after the restore".utf8)
         try await store.putShard(
             ciphertext: data, expectedID: HydrangeaCrypto.blobID(data), projectUUID: project)
-        await store.flushUsageAccounts()
+        await store.flushUsageAccounts(atQuit: false)  // the debounced flush (1043: only a clean quit writes a restored account)
         #expect(!FileManager.default.fileExists(atPath: accountFile(projectDir).path))
     }
 
@@ -946,7 +946,7 @@ struct HydrangeaShardStoreUsageWalkTests {
             let data = Data("written by the session that never verified".utf8)
             try await session.putShard(
                 ciphertext: data, expectedID: HydrangeaCrypto.blobID(data), projectUUID: project)
-            await session.flushUsageAccounts()
+            await session.flushUsageAccounts(atQuit: false)  // the debounced flush, then the process dies: no clean quit
         }
         let expected = try referenceTotals(projectDir)
         let next = await restoringStore(root: root)
@@ -2083,5 +2083,402 @@ struct HydrangeaShardStoreUsageWalkTests {
         #expect(try await next.strictTotalUsage().bytesTotal == expected.bytes)
         #expect(await next.usageRestoreCount == 1)
         #expect(await next.usageMeasurementCount == 0)
+    }
+
+    // MARK: - 1043: what a clean quit keeps, and the order of the paced walk
+
+    private func putBlob(_ text: String, into store: HydrangeaShardStore) async throws {
+        let data = Data(text.utf8)
+        try await store.putShard(
+            ciphertext: data, expectedID: HydrangeaCrypto.blobID(data), projectUUID: project)
+    }
+
+    /// 1042: octopus restored nine accounts and had two files ten minutes later, because every
+    /// mutation removes the restored file and only a landed walk wrote it back. A restored account
+    /// that the session kept exact by tracked deltas is now written by the clean-quit flush, one
+    /// unverified generation deeper, and the next launch restores it with the right totals.
+    @Test func aRestoredAccountMovedByDeltasIsCarriedOverAByCleanQuit() async throws {
+        let (root, projectDir) = try await persistedProject()
+        defer { try? FileManager.default.removeItem(at: root) }
+        do {
+            let session = await restoringStore(root: root)
+            _ = await session.usage(project: project)
+            #expect(await session.usageRestoreCount == 1)
+            try await putBlob("first change after the restore", into: session)
+            #expect(!FileManager.default.fileExists(atPath: accountFile(projectDir).path),
+                    "the first mutation still removes the file before it happens")
+            try await putBlob("second change after the restore", into: session)
+            // The debounced flush leaves a restored account alone; only the quit writes it.
+            await session.flushUsageAccounts(atQuit: false)
+            #expect(!FileManager.default.fileExists(atPath: accountFile(projectDir).path))
+            await session.flushUsageAccounts()
+            let persisted = try readPersisted(projectDir)
+            #expect(persisted.unverifiedGenerations == 1)
+            let expected = try referenceTotals(projectDir)
+            #expect(persisted.totalBytes == expected.bytes)
+            #expect(persisted.files == expected.files)
+            let lines = await session.usageLoggedLines
+            #expect(lines.filter { $0 == "usage account: project=6F2A91C4 restored file removed before first mutation" }.count == 1,
+                    "once per project per launch: \(lines)")
+            #expect(lines.last == "usage flush: wrote 0 verified, 1 unverified (generation 1), skipped 0",
+                    "\(lines)")
+        }
+        let expected = try referenceTotals(projectDir)
+        let next = await restoringStore(root: root)
+        #expect(try await next.strictTotalUsage().bytesTotal == expected.bytes)
+        #expect(await next.usageRestoreCount == 1)
+        #expect(await next.usageMeasurementCount == 0, "the next launch restored, it did not walk")
+    }
+
+    /// The chain is bounded, and no launch is made to try a file it will decline. Each launch below
+    /// changes the project and quits before the walk lands:
+    ///
+    /// 1. (`persistedProject`) measures, and writes a verified file;
+    /// 2. restores it, and the quit writes generation 1;
+    /// 3. restores generation 1, and the quit writes *nothing* (the file went at the first change,
+    ///    and a generation 2 would only be declined);
+    /// 4. finds no file, and walks the project without a restored figure to wait on.
+    @Test func anAccountCrossesOnlyAsManyRelaunchesAsTheGenerationLimitAllowsWithoutAWalk() async throws {
+        let (root, projectDir) = try await persistedProject()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // Launch 2.
+        do {
+            let session = await restoringStore(root: root)
+            _ = await session.usage(project: project)
+            #expect(await session.usageRestoreCount == 1, "launch 2 restored the verified file")
+            try await putBlob("a change in launch 2", into: session)
+            await session.flushUsageAccounts()
+            #expect(try readPersisted(projectDir).unverifiedGenerations == 1)
+        }
+        // Launch 3.
+        do {
+            let session = await restoringStore(root: root)
+            _ = await session.usage(project: project)
+            #expect(await session.usageRestoreCount == 1, "launch 3 restored generation 1")
+            try await putBlob("a change in launch 3", into: session)
+            #expect(!FileManager.default.fileExists(atPath: accountFile(projectDir).path))
+            await session.flushUsageAccounts()
+            #expect(!FileManager.default.fileExists(atPath: accountFile(projectDir).path),
+                    "a generation-1 account that changed is not written: the next launch would decline it")
+            let lines = await session.usageLoggedLines
+            #expect(lines.last == "usage flush: wrote 0 verified, 0 unverified, skipped 1", "\(lines)")
+        }
+        // Launch 4.
+        let expected = try referenceTotals(projectDir)
+        let fourth = await restoringStore(root: root)
+        #expect(try await fourth.strictTotalUsage().bytesTotal == expected.bytes)
+        #expect(await fourth.usageRestoreCount == 0)
+        #expect(await fourth.usageMeasurementCount == 1, "no file: walked, at once")
+        let line = try #require(await fourth.usageRestoreOutcomes[project])
+        #expect(line.contains("reason=missing"), "\(line)")
+        #expect(try readPersisted(projectDir).unverifiedGenerations == nil,
+                "the walk wrote a verified file")
+    }
+
+    /// A generation-1 account that changed nothing keeps the file it restored from: the quit has
+    /// nothing to write for it, and the next launch restores it again.
+    @Test func aGenerationOneAccountThatChangedNothingKeepsItsFile() async throws {
+        let (root, projectDir) = try await persistedProject()
+        defer { try? FileManager.default.removeItem(at: root) }
+        do {
+            let session = await restoringStore(root: root)
+            _ = await session.usage(project: project)
+            try await putBlob("a change in launch 2", into: session)
+            await session.flushUsageAccounts()
+            #expect(try readPersisted(projectDir).unverifiedGenerations == 1)
+        }
+        do {
+            let session = await restoringStore(root: root)
+            _ = await session.usage(project: project)
+            #expect(await session.usageRestoreCount == 1)
+            await session.flushUsageAccounts()
+            #expect(try readPersisted(projectDir).unverifiedGenerations == 1)
+        }
+        let again = await restoringStore(root: root)
+        _ = try await again.strictTotalUsage()
+        #expect(await again.usageRestoreCount == 1)
+        #expect(await again.usageMeasurementCount == 0)
+    }
+
+    /// A file at the generation limit — which this build never writes, but another build or a
+    /// hand-edit may — is declined, and the project walked.
+    @Test func aFileAtGenerationTwoIsDeclinedOnRestore() async throws {
+        let (root, projectDir) = try await persistedProject()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let original = try Data(contentsOf: accountFile(projectDir))
+        var object = try #require(
+            try JSONSerialization.jsonObject(with: original) as? [String: Any])
+        object["unverifiedGenerations"] = 2
+        try JSONSerialization.data(withJSONObject: object).write(to: accountFile(projectDir))
+        let expected = try referenceTotals(projectDir)
+        let store = await restoringStore(root: root)
+        #expect(try await store.strictTotalUsage().bytesTotal == expected.bytes)
+        #expect(await store.usageRestoreCount == 0)
+        #expect(await store.usageMeasurementCount == 1, "a file at the limit is declined, and walked")
+        let line = try #require(await store.usageRestoreOutcomes[project])
+        #expect(line.contains("reason=unverified chain"), "\(line)")
+        #expect(try readPersisted(projectDir).unverifiedGenerations == nil)
+    }
+
+    /// A walk that lands is a measure: the file it writes is a verified one, so the chain starts again.
+    @Test func aLandedWalkResetsTheUnverifiedGeneration() async throws {
+        let (root, projectDir) = try await persistedProject()
+        defer { try? FileManager.default.removeItem(at: root) }
+        do {
+            let session = await restoringStore(root: root)
+            _ = await session.usage(project: project)
+            try await putBlob("a change before the quit", into: session)
+            await session.flushUsageAccounts()
+            #expect(try readPersisted(projectDir).unverifiedGenerations == 1)
+        }
+        let next = await restoringStore(root: root)
+        _ = await next.usage(project: project)
+        #expect(await next.usageRestoreCount == 1)
+        #expect(await next.verifyRestoredUsage() == [project])
+        let persisted = try readPersisted(projectDir)
+        #expect((persisted.unverifiedGenerations ?? 0) == 0)
+        let expected = try referenceTotals(projectDir)
+        #expect(persisted.totalBytes == expected.bytes)
+        // And it is a verified account again: a later change under it is written at the quit as such.
+        try await putBlob("a change after the walk landed", into: next)
+        await next.flushUsageAccounts()
+        #expect((try readPersisted(projectDir).unverifiedGenerations ?? 0) == 0)
+        #expect(await next.usageLoggedLines.last
+            == "usage flush: wrote 1 verified, 0 unverified, skipped 0",
+            "the generation is printed only when an unverified file was written")
+    }
+
+    /// The file a clean quit wrote is as stale as a restored one the moment anything moves again:
+    /// the usage fingerprint does not cover the fan-out subdirectories, so a crash after a change
+    /// that follows the quit flush must not leave it for the next launch to accept. Verified or not,
+    /// the next change under the project removes it first. (The debounced flush does not re-arm
+    /// this: it is followed by more work, not by the process's exit.)
+    @Test func aChangeAfterTheQuitFlushRemovesTheFileItWrote() async throws {
+        // A verified account: a walk landed, then the quit wrote it.
+        do {
+            let (root, projectDir) = try await persistedProject()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let session = await restoringStore(root: root)
+            _ = await session.usage(project: project)
+            #expect(await session.verifyRestoredUsage() == [project])
+            try await putBlob("a change after the walk landed", into: session)
+            await session.flushUsageAccounts()
+            #expect(try readPersisted(projectDir).unverifiedGenerations == nil,
+                    "the quit wrote a verified file")
+            try await putBlob("a change between the quit flush and the process exit", into: session)
+            #expect(!FileManager.default.fileExists(atPath: accountFile(projectDir).path),
+                    "a crash here must not leave a file that describes a disk it no longer matches")
+            let expected = try referenceTotals(projectDir)
+            let next = await restoringStore(root: root)
+            #expect(try await next.strictTotalUsage().bytesTotal == expected.bytes)
+            #expect(await next.usageRestoreCount == 0)
+        }
+        // The debounced flush leaves the file in place for a later change (the decision above).
+        do {
+            let (root, projectDir) = try await persistedProject()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let session = await restoringStore(root: root)
+            _ = await session.usage(project: project)
+            #expect(await session.verifyRestoredUsage() == [project])
+            try await putBlob("a change after the walk landed", into: session)
+            await session.flushUsageAccounts(atQuit: false)
+            #expect(FileManager.default.fileExists(atPath: accountFile(projectDir).path))
+            try await putBlob("a change after the debounced flush", into: session)
+            #expect(FileManager.default.fileExists(atPath: accountFile(projectDir).path))
+        }
+    }
+
+    /// 1042: an unmeasured placeholder with a large hint (the file count of a declined file) was
+    /// held for the large-project window, so its project's usage — and, for a replica, the whole
+    /// node's budget — stayed unknown for ten minutes. The hint orders the queue; it holds nothing.
+    /// A restored account with a figure, which is what the hold is for, is still held.
+    @Test func anUnmeasuredProjectWithALargeHintIsWalkedWithoutWaitingForTheWindow() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let hinted = UUID(uuidString: "00000000-0000-0000-0000-0000000000C1")!
+        let restored = UUID(uuidString: "00000000-0000-0000-0000-0000000000C2")!
+        func dir(_ id: UUID) -> URL { root.appendingPathComponent(id.uuidString, isDirectory: true) }
+        try populateSyntheticStore(dir(hinted))
+        try populateSyntheticStore(dir(restored))
+        let first = makeStore(root: root)
+        for id in [hinted, restored] { _ = await first.usage(project: id) }
+        // Something added behind the store's back: its file is declined, and it is a placeholder.
+        try write(1, to: "objects/zz/added", in: dir(hinted))
+
+        let store = makeStore(root: root)
+        store.setUsageMeasurementDeferred(true)
+        await store.setUsageVerificationDelay(.milliseconds(20))
+        await store.setUsageVerificationQuietPoll(.milliseconds(20))
+        await store.setUsageVerificationQuietGate { true }
+        await store.setUsageLargeProjectThresholds(files: 20, walkMs: 20_000)
+        // The launch is 45 s old: the large-project window (10 minutes) is closed.
+        let age = Box<Duration>(.seconds(45))
+        await store.setUsageVerificationLaunchAge { age.value }
+        let landed = Counter()
+        await store.setUsageVerificationHandler { landed.bump() }
+        await #expect(throws: HydrangeaUsageNotYetMeasured.self) {
+            _ = try await store.strictTotalUsage()
+        }
+        #expect(await store.usageRestoreCount == 1, "only the unchanged project restored")
+        let outcome = try #require(await store.usageRestoreOutcomes[hinted])
+        #expect(outcome.contains("reason=fingerprint mismatch"), "\(outcome)")
+
+        // The placeholder walks at once, window closed; the restored large account waits for it.
+        try await waitUntil { landed.count >= 1 }
+        #expect(landed.count == 1, "the placeholder landed without waiting for the window")
+        #expect(await store.usageMeasurementCount == 1)
+        #expect(await store.usageWalkCompletedLines[hinted] != nil)
+        #expect(await store.projectsAwaitingStrictUsage() == [restored])
+        let restoredFiles = try referenceTotals(dir(restored)).files
+        let heldLine = "usage walk: project=\(restored.uuidString.prefix(8)) large files=\(restoredFiles)"
+            + " held for large-project-window"
+        let lines = await store.usageLoggedLines
+        #expect(lines.filter { $0.contains("held for") } == [heldLine],
+                "only the account with a figure is held: \(lines)")
+
+        // Its window opens: it walks too.
+        age.value = .seconds(600)
+        try await waitUntil { landed.count >= 2 }
+        #expect(await store.usageMeasurementCount == 2)
+        #expect(await store.projectsAwaitingStrictUsage().isEmpty)
+    }
+
+    /// The crash rule: the file is rewritten only by the quit flush or a landed walk, and a change
+    /// after the quit flush removes it again before it happens, so a crash anywhere leaves no file.
+    @Test func aCrashAfterAMutationLeavesNoFileEvenAfterAQuitFlush() async throws {
+        // Mutation, then the process dies: no file (the first mutation removed it).
+        do {
+            let (root, projectDir) = try await persistedProject()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let session = await restoringStore(root: root)
+            _ = await session.usage(project: project)
+            try await putBlob("written, then the process dies", into: session)
+            #expect(!FileManager.default.fileExists(atPath: accountFile(projectDir).path))
+            let next = await restoringStore(root: root)
+            _ = try await next.strictTotalUsage()
+            #expect(await next.usageRestoreCount == 0)
+            #expect(await next.usageRestoreOutcomes[project]?.contains("reason=missing") == true)
+        }
+        // Quit flush, then another change lands before the process is gone, then it dies.
+        do {
+            let (root, projectDir) = try await persistedProject()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let session = await restoringStore(root: root)
+            _ = await session.usage(project: project)
+            try await putBlob("before the quit flush", into: session)
+            await session.flushUsageAccounts()
+            #expect(FileManager.default.fileExists(atPath: accountFile(projectDir).path))
+            try await putBlob("after the quit flush, before the process is gone", into: session)
+            #expect(!FileManager.default.fileExists(atPath: accountFile(projectDir).path),
+                    "the file a quit flush wrote is as stale as a restored one after the next change")
+            let expected = try referenceTotals(projectDir)
+            let next = await restoringStore(root: root)
+            #expect(try await next.strictTotalUsage().bytesTotal == expected.bytes)
+            #expect(await next.usageRestoreCount == 0)
+        }
+    }
+
+    /// A file without the field — every file a build before this one wrote — restores as a verified
+    /// one, and a file with a key this build does not know is read as well, so an older build can
+    /// read what this one writes (unknown keys ignored) and the reverse.
+    @Test func aFileWithoutTheFieldRestoresAndOneWithUnknownKeysToo() async throws {
+        let (root, projectDir) = try await persistedProject()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let original = try Data(contentsOf: accountFile(projectDir))
+        let text = try #require(String(data: original, encoding: .utf8))
+        #expect(!text.contains("unverifiedGenerations"), "a measured account writes no generation")
+        let plain = await restoringStore(root: root)
+        _ = try await plain.strictTotalUsage()
+        #expect(await plain.usageRestoreCount == 1)
+        #expect(await plain.usageMeasurementCount == 0)
+
+        var object = try #require(
+            try JSONSerialization.jsonObject(with: original) as? [String: Any])
+        object["aKeyFromTheFuture"] = "ignored"
+        object["unverifiedGenerations"] = 1
+        try JSONSerialization.data(withJSONObject: object).write(to: accountFile(projectDir))
+        let carried = await restoringStore(root: root)
+        _ = try await carried.strictTotalUsage()
+        #expect(await carried.usageRestoreCount == 1, "a generation-1 file restores")
+    }
+
+    /// The order the paced pass walks in: projects not known to be large first (by file count), then
+    /// those of unknown size, then the large ones — and a declined file's count still says "large".
+    @Test func theVerificationQueueIsSmallFirstThenUnknownThenLarge() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        // UUID order is the reverse of the order wanted.
+        let large = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
+        let unknown = UUID(uuidString: "00000000-0000-0000-0000-000000000002")!
+        let small = UUID(uuidString: "00000000-0000-0000-0000-000000000003")!
+        let smaller = UUID(uuidString: "00000000-0000-0000-0000-000000000004")!
+        func dir(_ id: UUID) -> URL { root.appendingPathComponent(id.uuidString, isDirectory: true) }
+        try populateSyntheticStore(dir(large))
+        for index in 0..<8 { try write(10, to: "objects/00/s\(index)", in: dir(small)) }
+        for index in 0..<3 { try write(10, to: "objects/00/t\(index)", in: dir(smaller)) }
+        try write(10, to: "objects/00/u0", in: dir(unknown))
+        let first = makeStore(root: root)
+        for id in [large, small, smaller] { _ = await first.usage(project: id) }
+        // The large project's file no longer matches its directories (something was added behind
+        // the store's back): declined, so it is a placeholder — whose size the file still says.
+        try write(1, to: "objects/zz/added", in: dir(large))
+
+        let store = await deferredStore(root: root)
+        await store.setUsageLargeProjectThresholds(files: 20, walkMs: 20_000)
+        await #expect(throws: HydrangeaUsageNotYetMeasured.self) {
+            _ = try await store.strictTotalUsage()
+        }
+        let line = try #require(await store.usageRestoreOutcomes[large])
+        #expect(line.contains("reason=fingerprint mismatch"), "\(line)")
+        #expect(await store.usageRestoreOutcomes[unknown]?.contains("reason=missing") == true)
+        #expect(await store.projectsAwaitingStrictUsage() == [smaller, small, unknown, large])
+    }
+
+    /// 1042: a large project held for the ten-minute window kept every project queued behind it
+    /// waiting (six on octopus). It now yields its turn: the small ones are walked while it is
+    /// held, the hold's start is logged, and it walks when its window opens.
+    @Test func aHeldLargeProjectDoesNotBlockTheSmallProjectsBehindIt() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let large = UUID(uuidString: "00000000-0000-0000-0000-0000000000A1")!
+        let smallA = UUID(uuidString: "00000000-0000-0000-0000-0000000000B1")!
+        let smallB = UUID(uuidString: "00000000-0000-0000-0000-0000000000B2")!
+        func dir(_ id: UUID) -> URL { root.appendingPathComponent(id.uuidString, isDirectory: true) }
+        try populateSyntheticStore(dir(large))
+        for index in 0..<3 { try write(10, to: "objects/00/a\(index)", in: dir(smallA)) }
+        for index in 0..<5 { try write(10, to: "objects/00/b\(index)", in: dir(smallB)) }
+        let first = makeStore(root: root)
+        for id in [large, smallA, smallB] { _ = await first.usage(project: id) }
+
+        let store = await gatedStore(root: root, gate: QuietGate(quiet: true))
+        await store.setUsageLargeProjectThresholds(files: 20, walkMs: 20_000)
+        let age = Box<Duration>(.seconds(45))
+        await store.setUsageVerificationLaunchAge { age.value }
+        let landed = Counter()
+        await store.setUsageVerificationHandler { landed.bump() }
+        _ = try await store.strictTotalUsage()
+        #expect(await store.usageRestoreCount == 3)
+
+        // Each small project lands, and the handler hears of it, while the large one is held.
+        try await waitUntil { landed.count >= 2 }
+        #expect(landed.count == 2, "the budget heard of the small ones without waiting for the pass")
+        #expect(await store.usageMeasurementCount == 2, "the small projects walked behind a held one")
+        #expect(await store.projectsAwaitingStrictUsage() == [large])
+        #expect(await store.usageVerificationScheduled, "the pass is still waiting for the large one")
+        let largeFiles = try referenceTotals(dir(large)).files
+        let held = "usage walk: project=00000000 large files=\(largeFiles) held for large-project-window"
+        let heldLines = await store.usageLoggedLines
+        #expect(heldLines.filter { $0 == held }.count == 1, "\(heldLines)")
+
+        try await Task.sleep(for: .milliseconds(300))
+        age.value = .seconds(600)
+        try await waitUntil { landed.count >= 3 }
+        #expect(await store.usageMeasurementCount == 3)
+        #expect(await store.projectsAwaitingStrictUsage().isEmpty)
+        let walk = try #require(await store.usageWalkCompletedLines[large])
+        #expect(try #require(lineValue(walk, "deferredMs")) >= 250, "\(walk)")
+        let afterLines = await store.usageLoggedLines
+        #expect(afterLines.filter { $0 == held }.count == 1, "logged once: \(afterLines)")
     }
 }

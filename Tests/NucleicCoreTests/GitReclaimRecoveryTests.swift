@@ -114,7 +114,7 @@ struct GitReclaimRecoveryTests {
     @Test func reclaimDeletingAnAlreadyMergedBranchReleasesItsPins() async throws {
         let f = try await fixture(uncommitted: false)
         defer { f.repo.cleanup() }
-        try await f.repo.run(["merge", "--no-ff", "-m", "land", f.worktree.branch])
+        try await f.repo.plain(["merge", "--no-ff", "-m", "land", f.worktree.branch])
         try await f.manager.reclaim(f.worktree, in: f.project, deletingBranch: true)
         #expect(try await branchTip(f) == nil)
         try await expectSettled(f)
@@ -206,7 +206,7 @@ struct GitReclaimRecoveryTests {
 
         // Land the work on main (merging the pinned commit, not the branch): now it is held
         // elsewhere, and the next launch releases the pins by proof alone.
-        try await f.repo.run(["merge", "--no-ff", "-m", "land", headRef])
+        try await f.repo.plain(["merge", "--no-ff", "-m", "land", headRef])
         let result = await recover(f)
         #expect(result.items.isEmpty)
         #expect(result.recovered == [record.operationID])
@@ -431,8 +431,8 @@ struct GitReclaimRecoveryTests {
         try f.repo.write("conflict.txt", "main\n")
         try await f.repo.run(["add", "-A"])
         try await f.repo.run(["commit", "-m", "main side"])
-        let merge = try await f.repo.run(["merge", "main"], in: f.worktree.path)
-        #expect(!merge.ok)
+        let mergeStatus = try await f.repo.plain(["merge", "main"], in: f.worktree.path)
+        #expect(mergeStatus == 1)  // git's conflict exit status (plain git: the agent's own merge)
         let headBefore = try await f.repo.revParse("HEAD", in: f.worktree.path)
 
         await #expect(throws: GitOperationSafety.UnsafeCheckout.self) {

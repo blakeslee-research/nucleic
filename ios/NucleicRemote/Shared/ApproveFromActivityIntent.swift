@@ -70,15 +70,23 @@ struct ApproveFromActivityIntent: LiveActivityIntent {
         // On: resolve inline over the Nucleic Edge. Dial relay-first with a longer budget — a
         // backgrounded/locked intent can't rely on LAN, and the relay handshake (mint token +
         // WebSocket upgrade + Noise) needs more time than a direct dial. `respondToApproval`
-        // queues briefly on a dropped link (§3.1); a lost first-responder race is de-duped
-        // host-side (§3.4), so we never surface an error for it.
+        // queues briefly on a dropped link (§3.1) and that counts as success; a lost
+        // first-responder race is de-duped host-side (§3.4), so we never surface an error for it.
         _ = await store.awaitLiveConnection(timeout: 12, preferRelay: true)
         let decision: Decision = allow ? .allow(updatedInput: nil) : .deny(reason: nil)
-        store.respondToApproval(
+        // Success when a Mac took the answer or it is held for the owning Mac to reconnect. An
+        // answer that was not sent and is not held leaves the approval in the list, and the
+        // button reports why (the plain-words reason) instead of looking like it worked.
+        switch await store.respondToApproval(
             id: ApprovalID(rawValue: approvalID),
             sessionID: SessionID(rawValue: sessionID),
             decision: decision)
-        return .result()
+        {
+        case .sent, .queued:
+            return .result()
+        case .notSent(let reason):
+            throw IntentError.notSent(reason)
+        }
         #else
         // Widget-extension build: never executed — the `LiveActivityIntent` conformance makes the
         // system perform this in the app process. If a button ever silently does nothing again,

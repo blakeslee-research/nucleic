@@ -152,20 +152,24 @@ public actor FakeSyncBridge: SyncHostBridge {
     // Hydrangea replication serving (HYDRANGEA_SHARDING §8.1) — real store when provided, else the
     // protocol defaults' empty answers.
     public func hydrangeaHeads(projectUUID: UUID?) async -> [HydrangeaHead] {
+        hydrangeaReads.append("heads")
         guard let hydrangeaStore, let projectUUID else { return [] }
         return Array(await hydrangeaStore.heads(projectUUID: projectUUID).values)
     }
     public func hydrangeaManifestBlob(id: String, projectUUID: UUID) async -> Data? {
-        await hydrangeaStore?.manifestBlob(id: id, projectUUID: projectUUID)
+        hydrangeaReads.append("manifest \(id)")
+        return await hydrangeaStore?.manifestBlob(id: id, projectUUID: projectUUID)
     }
     public func hydrangeaShardBlob(id: String, projectUUID: UUID) async -> Data? {
-        await hydrangeaStore?.shard(id: id, projectUUID: projectUUID)
+        hydrangeaReads.append("shard \(id)")
+        return await hydrangeaStore?.shard(id: id, projectUUID: projectUUID)
     }
     public func credentialTombstones() async -> [CredentialTombstone]? { [] }
 
     // Hydrangea lock arbitration (§17.5) — the AppStore-conformance mapping, against the
     // injected manager. Absent manager ⇒ the protocol defaults (never-block / cancelled).
     public func hydrangeaLockWouldBlock(_ request: HydrangeaLockRequest, from deviceID: String) async -> Bool {
+        lockCalls.append((verb: "wouldBlock", from: deviceID))
         guard let lockManager else { return false }
         return await lockManager.wouldBlock(
             SessionID(rawValue: request.sessionID), domain: LockDomain(request.domainRef),
@@ -175,6 +179,7 @@ public actor FakeSyncBridge: SyncHostBridge {
     public func hydrangeaLockAcquire(_ request: HydrangeaLockRequest, from deviceID: String) async
         -> HydrangeaLockDecisionMsg.Outcome
     {
+        lockCalls.append((verb: "acquire", from: deviceID))
         guard let lockManager, let paths = request.paths, !paths.isEmpty else { return .cancelled }
         switch await lockManager.acquire(
             SessionID(rawValue: request.sessionID), domain: LockDomain(request.domainRef),
@@ -188,6 +193,7 @@ public actor FakeSyncBridge: SyncHostBridge {
     public func hydrangeaLockRelease(
         _ request: HydrangeaLockRequest, from deviceID: String
     ) async -> Bool {
+        lockCalls.append((verb: "release", from: deviceID))
         guard let lockManager else { return false }
         let sid = SessionID(rawValue: request.sessionID)
         let heads = request.requiredHeads ?? []
@@ -204,7 +210,10 @@ public actor FakeSyncBridge: SyncHostBridge {
         sessionSummariesCalls += 1
         return sessions
     }
-    public func snapshot(_ id: SessionID, sinceSeq: UInt64?) async -> SessionSnapshot? { snapshots[id] }
+    public func snapshot(_ id: SessionID, sinceSeq: UInt64?) async -> SessionSnapshot? {
+        snapshotReads.append(id)
+        return snapshots[id]
+    }
     public func peerSummaries() async -> [PeerSummary] {
         peerSummariesCalls += 1
         return peers
@@ -244,8 +253,14 @@ public actor FakeSyncBridge: SyncHostBridge {
     ) {
         inboundPairingDecider = decider
     }
+    /// How long `decideInboundPairing` waits before it answers (T3-12: a joiner left waiting on the
+    /// user's sheet). Nil, the default, answers at once.
+    private var pairingAnswerDelay: Duration?
+    public func setPairingAnswerDelay(_ delay: Duration?) { pairingAnswerDelay = delay }
+
     public func decideInboundPairing(_ ask: InboundPairingAsk) async -> InboundPairingDecision {
         inboundPairingAsks.append(ask)
+        if let pairingAnswerDelay { try? await Task.sleep(for: pairingAnswerDelay) }
         if let inboundPairingDecider { return inboundPairingDecider(ask) }
         switch await approveMacPairing(
             deviceID: ask.deviceID, label: ask.label, staticPublicKey: ask.staticPublicKey)
@@ -257,6 +272,196 @@ public actor FakeSyncBridge: SyncHostBridge {
     }
 
     public func meshPeersChanged() async { meshPeersChangedCount += 1 }
+
+    /// The project keys `guestProjectKeys()` serves (tenancy plan §7.1, owner decision t). Empty by
+    /// default, the protocol default's answer: a project-scoped guest is served nothing.
+    public private(set) var guestProjectKeysToServe: [GuestProjectKey] = []
+    public func setGuestProjectKeys(_ keys: [GuestProjectKey]) { guestProjectKeysToServe = keys }
+    public func guestProjectKeys() async -> [GuestProjectKey] {
+        guestProjectKeysCalls += 1
+        let servedAtCall = guestProjectKeysToServe
+        if guestProjectKeysHeld {
+            await withCheckedContinuation { guestProjectKeysWaiters.append($0) }
+        }
+        return guestProjectKeysAnswerAtCall ? servedAtCall : guestProjectKeysToServe
+    }
+    public private(set) var guestProjectKeysCalls = 0
+
+    /// A gate on `guestProjectKeys()` (tenancy T4): while held, a call is counted and then waits until
+    /// `releaseGuestProjectKeys()` (all of them, and the gate opens) or `releaseOneGuestProjectKeys()` (the oldest
+    /// only, and the gate stays closed), and answers the keys served at that moment, or, with
+    /// `setGuestProjectKeysAnswerAtCall(true)`, the keys served when it was called (a read that began before a later
+    /// change and ends after it). Lets a test hold the host's re-read behind a broadcast.
+    private var guestProjectKeysHeld = false
+    private var guestProjectKeysAnswerAtCall = false
+    private var guestProjectKeysWaiters: [CheckedContinuation<Void, Never>] = []
+    package func holdGuestProjectKeys() { guestProjectKeysHeld = true }
+    package func setGuestProjectKeysAnswerAtCall(_ atCall: Bool) { guestProjectKeysAnswerAtCall = atCall }
+    package func releaseGuestProjectKeys() {
+        guestProjectKeysHeld = false
+        let waiting = guestProjectKeysWaiters
+        guestProjectKeysWaiters = []
+        for waiter in waiting { waiter.resume() }
+    }
+    package func releaseOneGuestProjectKeys() {
+        guard !guestProjectKeysWaiters.isEmpty else { return }
+        guestProjectKeysWaiters.removeFirst().resume()
+    }
+    /// How many `guestProjectKeys()` calls are waiting at the gate.
+    package var guestProjectKeysWaiting: Int { guestProjectKeysWaiters.count }
+
+    // Entry points a guest must never reach (tenancy plan §7.1.2; T3 review). Each records and then
+    // answers exactly as the `SyncHostBridge` default would, so a test that relied on the default
+    // sees no change.
+    public private(set) var snapshotReads: [SessionID] = []
+    public private(set) var hydrangeaReads: [String] = []
+    public private(set) var lockCalls: [(verb: String, from: String)] = []
+    public private(set) var diffReads: [SessionID] = []
+    public private(set) var transcriptReads: [SessionID] = []
+    public private(set) var transferCalls: [String] = []
+    public private(set) var credentialCalls: [(verb: String, from: String)] = []
+    public private(set) var laneCalls: [(verb: String, from: String)] = []
+    public private(set) var agentLoginCalls: [String] = []
+    public private(set) var settingsUpdates: [SyncedSettings] = []
+    public private(set) var pairingAnswers: [(deviceID: String, approve: Bool)] = []
+    public private(set) var pairingCodeCalls: [String] = []
+    public private(set) var liveViewRequests: [SyncLiveViewRequest] = []
+    public private(set) var createdProjects: [(request: WireCreateProjectRequest, from: String)] = []
+    public private(set) var directStarts: [(requestID: String, from: String)] = []
+    public private(set) var composerTypings: [(typing: WireComposerTyping, from: String)] = []
+    public private(set) var processStallResolutions: [SessionID] = []
+    public private(set) var sessionIntelligenceLevels: [(SessionID, Int)] = []
+
+    /// The diff `sessionDiff(_:)` serves (tenancy T4), for the session it names only: any other session has none, as
+    /// before. Nil, the default, serves none.
+    package private(set) var sessionDiffToServe: WireSessionDiff?
+    package func setSessionDiffToServe(_ diff: WireSessionDiff?) { sessionDiffToServe = diff }
+    /// How long `sessionDiff(_:)` waits before it answers, so a test can see a request that stays unanswered.
+    /// Nil, the default, answers at once.
+    package private(set) var sessionDiffDelay: Duration?
+    package func setSessionDiffDelay(_ delay: Duration?) { sessionDiffDelay = delay }
+
+    public func sessionDiff(_ id: SessionID) async -> WireSessionDiff? {
+        diffReads.append(id)
+        if let sessionDiffDelay { try? await Task.sleep(for: sessionDiffDelay) }
+        guard let sessionDiffToServe, sessionDiffToServe.sessionID == id else { return nil }
+        return sessionDiffToServe
+    }
+    public func transcriptEvents(_ id: SessionID, afterSeq: UInt64) async
+        -> (header: SessionHeader?, revertEpoch: UInt64?, events: [AgentEvent])?
+    {
+        transcriptReads.append(id)
+        return nil
+    }
+    public func receiveTransferOffer(_ offer: TransferOffer, from deviceID: String) async -> [HostMsg] {
+        transferCalls.append("offer from \(deviceID)")
+        return [.transferReject(TransferReject(
+            transferID: offer.transferID, reason: .internalError,
+            message: "This device can't receive session transfers."))]
+    }
+    public func receiveTransferChunk(_ chunk: TransferChunk) async -> [HostMsg] {
+        transferCalls.append("chunk")
+        return []
+    }
+    public func receiveTransferCommit(_ transferID: String) async -> [HostMsg] {
+        transferCalls.append("commit \(transferID)")
+        return [.transferReject(TransferReject(transferID: transferID, reason: .internalError))]
+    }
+    public func receiveTransferCancel(_ transferID: String) async {
+        transferCalls.append("cancel \(transferID)")
+    }
+    public func receiveCredentialManifest(
+        _ manifest: CredentialManifest, from deviceID: String
+    ) async {
+        credentialCalls.append((verb: "manifest", from: deviceID))
+    }
+    public func receiveCredentialProvision(
+        _ envelope: SealedCredentialEnvelope, from deviceID: String
+    ) async {
+        credentialCalls.append((verb: "provision", from: deviceID))
+    }
+    public func receiveCredentialRevocation(
+        _ tombstones: [CredentialTombstone], from deviceID: String
+    ) async {
+        credentialCalls.append((verb: "revoke", from: deviceID))
+    }
+    public func laneFollow(
+        _ request: LaneFollowRequest, from peer: SyncLanePeer,
+        sink: @escaping @Sendable (LaneFrame) async -> Bool
+    ) async {
+        laneCalls.append((verb: "follow", from: peer.deviceID))
+        guard !request.stop else { return }
+        _ = await sink(LaneFrame(
+            subject: request.subject, epoch: 0, frameSeq: 0,
+            end: LaneEnd(reason: .notDesignated)))
+    }
+    public func laneAck(_ ack: LaneAck, from peer: SyncLanePeer) async {
+        laneCalls.append((verb: "ack", from: peer.deviceID))
+    }
+    public func laneRoleSwitch(_ roleSwitch: LaneRoleSwitch, from peer: SyncLanePeer) async {
+        laneCalls.append((verb: "roleSwitch", from: peer.deviceID))
+    }
+    public func beginAgentLogin(
+        _ request: WireAgentLoginBegin, from deviceID: String,
+        send: @escaping @Sendable (HostMsg) async -> Void
+    ) async {
+        agentLoginCalls.append("begin \(request.requestID) from \(deviceID)")
+        await send(.agentLoginResult(WireAgentLoginResult(
+            requestID: request.requestID, error: "This host can't broker agent sign-in.")))
+    }
+    public func deliverAgentLoginCallback(_ callback: WireAgentLoginCallback) async {
+        agentLoginCalls.append("callback \(callback.requestID)")
+    }
+    public func cancelAgentLogin(requestID: String) async {
+        agentLoginCalls.append("cancel \(requestID)")
+    }
+    public func updateSyncedSettings(_ settings: SyncedSettings) async {
+        settingsUpdates.append(settings)
+    }
+    public func respondToMacPairing(deviceID: String, requestID: UUID?, approve: Bool) async {
+        pairingAnswers.append((deviceID: deviceID, approve: approve))
+    }
+    public func mintPairingCode() async -> String? {
+        pairingCodeCalls.append("mint")
+        return nil
+    }
+    public func cancelPairingCode() async {
+        pairingCodeCalls.append("cancel")
+    }
+    public func createProject(
+        _ request: WireCreateProjectRequest, from sourceDeviceID: String
+    ) async throws -> WireProjectCreated {
+        createdProjects.append((request: request, from: sourceDeviceID))
+        return try await createProject(request)
+    }
+    public func startChatDirect(
+        _ request: StartChatRequest, requestID: String, from requestingDeviceID: String
+    ) async -> WireChatStarted {
+        directStarts.append((requestID: requestID, from: requestingDeviceID))
+        do {
+            try await startChat(request)
+            return WireChatStarted(requestID: requestID)
+        } catch let wire as WireError {
+            return WireChatStarted(requestID: requestID, error: wire.message)
+        } catch {
+            return WireChatStarted(requestID: requestID, error: "\(error)")
+        }
+    }
+    public func receiveComposerTyping(_ typing: WireComposerTyping, from deviceID: String) async {
+        composerTypings.append((typing: typing, from: deviceID))
+    }
+    public func resolveProcessStall(_ id: SessionID, stallID: String, kill: Bool) async throws {
+        processStallResolutions.append(id)
+    }
+    public func setSessionIntelligence(_ id: SessionID, level: Int) async throws {
+        sessionIntelligenceLevels.append((id, level))
+    }
+
+    /// What `hostKind` declares in `Welcome.hostKind` (T3-8 tests). Defaults to the protocol
+    /// default, `.mac`.
+    private var hostKindValue: PeerKind = .mac
+    public var hostKind: PeerKind { hostKindValue }
+    public func setHostKind(_ kind: PeerKind) { hostKindValue = kind }
 
     // Mesh "join" roster-gossip instrumentation.
     private var rosterToServe = MeshRosterPush()
@@ -318,6 +523,7 @@ public actor FakeSyncBridge: SyncHostBridge {
     public func openLiveView(
         _ request: SyncLiveViewRequest, sink: SyncLiveViewSink
     ) async throws -> any SyncLiveViewProducer {
+        liveViewRequests.append(request)
         guard let liveViewOpener else { throw LiveViewTerminated(reason: .unsupported) }
         return try await liveViewOpener(request, sink)
     }
@@ -346,7 +552,14 @@ public actor FakeSyncBridge: SyncHostBridge {
     public private(set) var sessionShipBranches: [(SessionID, String?)] = []
     public var dashboard = DashboardSnapshot.empty
 
-    public func dashboardSnapshot() async -> DashboardSnapshot { dashboard }
+    /// How long `dashboardSnapshot()` waits before it answers (tenancy T4), so a test can hold the dashboard reply behind
+    /// the session list's. Nil, the default, answers at once.
+    package private(set) var dashboardDelay: Duration?
+    package func setDashboardDelay(_ delay: Duration?) { dashboardDelay = delay }
+    public func dashboardSnapshot() async -> DashboardSnapshot {
+        if let dashboardDelay { try? await Task.sleep(for: dashboardDelay) }
+        return dashboard
+    }
     /// When set, `startChat` throws it instead of recording — the remote-control failure the
     /// direct-start verb has to render (an unknown project, say).
     private var startChatError: WireError?

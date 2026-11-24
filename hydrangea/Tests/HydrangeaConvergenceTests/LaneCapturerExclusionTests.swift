@@ -128,4 +128,60 @@ import Testing
         }
         #expect(LaneCapturer.walk(root.path, scope: nil) == ["dir/file.txt", "dangling"])
     }
+
+    /// h3-sdk-fix-4-p1 (review 10, S3-3): components are cut at 0x2F bytes. A folder whose name ends with a Prepend
+    /// code point (`x\u{600}`) or a name that starts with a combining mark no longer hides the slash beside it, so a
+    /// `node_modules` below such a folder is excluded. Protects the byte cut in `LaneCapturer.isInExcludedDirectory`.
+    /// Fails before this round: the `Character` split saw `x\u{600}/node_modules` as one component.
+    @Test func anExcludedFolderBesideAMergedSlashIsStillExcluded() {
+        for path in ["x\u{600}/node_modules/a.js", "a/\u{301}b/.build/x", "l\u{D4E}/DerivedData/y"] {
+            #expect(LaneCapturer.isInExcludedDirectory(path), "\(path.debugDescription)")
+        }
+        #expect(!LaneCapturer.isInExcludedDirectory("x\u{600}/node_modules2/a.js"))
+        #expect(LaneCapturer.withoutExcludedDirectories(["x\u{600}/node_modules/a.js", "ok"]) == ["ok"])
+    }
+
+    // MARK: - h3-sdk-fix-6-r1: `.nucleic` at any depth (h3-sdk-linux-1), a rename cycle's leftover (review sdk-3 S5-5)
+
+    /// A component spelling `.nucleic` is left out of every listing at ANY depth, in every spelling a root lane's
+    /// follower refuses (`spellsReserved`: another letter case, a trailing dot), silently, from git's listing
+    /// (`listedNames`) and from the disk walk alike; names that only resemble it stay. Protects the any-depth rule in
+    /// `LaneCapturer.isGitInternal`. Fails on the code before this round: only a FIRST component was left out, so
+    /// `sub/.nucleic/...` was listed and captured, and every root-lane follower then held it for good (h3-sdk-linux-1).
+    @Test func aDotNucleicFolderIsLeftOutAtAnyDepthInEverySpelling() throws {
+        for path in [
+            ".nucleic/x", ".Nucleic/x", "sub/.nucleic/worktrees/.lanes/s/a.txt", "a/b/.Nucleic/c", "src/.NUCLEIC/y",
+            "sub/.nucleic./z", "sub/.nucleic",
+        ] {
+            #expect(LaneCapturer.isGitInternal(path), "\(path)")
+        }
+        for path in ["nucleic/x", "sub/.nucleics/y", "a/.nucleic-old/b", "src/x.nucleic", "sub/nucleic"] {
+            #expect(!LaneCapturer.isGitInternal(path), "\(path)")
+        }
+        #expect(LaneCapturer.listedNames(
+            "keep.txt\u{0}sub/.nucleic/worktrees/w/a.txt\u{0}deep/x/.NUCLEIC/b\u{0}sub/keep.swift\u{0}", root: "/nowhere")
+            == ["keep.txt", "sub/keep.swift"])
+
+        let root = try Self.makeTree([
+            "keep.txt", "sub/keep.swift", "sub/.nucleic/worktrees/w/a.txt", "deep/x/.Nucleic/b",
+        ])
+        defer { try? FileManager.default.removeItem(at: root) }
+        #expect(LaneCapturer.walk(root.path, scope: nil) == ["keep.txt", "sub/keep.swift"])
+    }
+
+    /// A rename cycle's temporary name (`.hydrangea-swap-<digits>`, made only by a follower between two renames of one
+    /// batch) is left out of the listing wherever it stands, so a standby promoted with a batch cut in between never
+    /// sends it on; near names stay. Protects `LaneCapturer.isSwapLeftover`. Fails on the code before this round: the
+    /// name was listed like any file (review sdk-3, S5-5).
+    @Test func aRenameCyclesTemporaryNameIsLeftOut() throws {
+        for path in [".hydrangea-swap-1", "d/.hydrangea-swap-12", "d/.hydrangea-swap-3/x"] {
+            #expect(LaneCapturer.isGitInternal(path), "\(path)")
+        }
+        for path in [".hydrangea-swap-", ".hydrangea-swap-1a", "x.hydrangea-swap-1", "d/hydrangea-swap-1", ".HYDRANGEA-SWAP-1"] {
+            #expect(!LaneCapturer.isGitInternal(path), "\(path)")
+        }
+        let root = try Self.makeTree(["keep.txt", "d/.hydrangea-swap-2", "d/kept.txt"])
+        defer { try? FileManager.default.removeItem(at: root) }
+        #expect(LaneCapturer.walk(root.path, scope: nil) == ["keep.txt", "d/kept.txt"])
+    }
 }

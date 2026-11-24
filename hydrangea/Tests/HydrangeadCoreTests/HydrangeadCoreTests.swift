@@ -42,7 +42,7 @@ import Testing
              "policy":{"gateMode":"enforce","defaultIdleTimeoutSeconds":60,"doneReapGraceSeconds":5,
                        "scratchRetentionSeconds":null,"maxConcurrentVMs":1,"queueTimeoutSeconds":9},
              "toolEndpoint":{"serverName":"lab","tokenEnvVar":"LAB_TOKEN","socketName":"t.sock"},
-             "node":{"kind":"mac","transports":["lan"],"inboundPairingPolicy":"autoApprove",
+             "node":{"kind":"cloud","transports":["lan"],"inboundPairingPolicy":"autoApprove",
                      "traceEnabled":true}}
             """)
         #expect(configuration.hostName == "build-01")

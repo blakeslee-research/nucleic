@@ -267,6 +267,10 @@ extension HydrangeaNode {
             })
         // True in production; the node's test seam stands in for a build that predates guests.
         config.advertisesCanHoldGuests = advertisesCanHoldGuests
+        // Tenancy plan §7.1 (decision s): sent as `WireClientCapabilities.canEnforceGuests`, so a
+        // host this node dials gossips it guest roster entries. The same seam as the line above.
+        config.advertisesCanEnforceGuests = advertisesCanEnforceGuests
+        config.advertisesCanHoldVaultEntries = advertisesCanHoldVaultEntries
 
         let runtime: any HydrangeaPeerClientRuntime
         do {
@@ -805,6 +809,7 @@ extension HydrangeaNode {
             sequence: nextPeerSequence,
             peers: peers)
         peerSnapshot = snapshot
+        viewChanges.bump()
         eventsContinuation.yield(.peersChanged(snapshot))
     }
 
@@ -815,6 +820,7 @@ extension HydrangeaNode {
             sequence: nextPeerSequence,
             peers: [])
         peerSnapshot = snapshot
+        viewChanges.bump()
         await diagnostics.replaceDurabilityPeers([])
         eventsContinuation.yield(.peersChanged(snapshot))
     }
@@ -877,7 +883,11 @@ extension HydrangeaNode {
         guard currentCommittedClient(expectedGenerationID: generationID) != nil,
               peerSnapshot?.generationID == generationID
         else { return [] }
-        return peerSnapshot?.peers ?? []
+        // T3 backstop (tenancy plan §7.1.2 table F, decision 15): a guest pin is never a
+        // durability placement member, whatever kind it declares. Outbound presence holds no
+        // guest (Macs never dial one); this list is checked on its own regardless.
+        let guests = guestPinIDsFromSnapshot()
+        return (peerSnapshot?.peers ?? []).filter { !guests.contains($0.deviceID) }
     }
 
     private func periodicHydrangeaReconcile(generationID: UInt64) async {
@@ -962,6 +972,11 @@ extension MeshPeer {
             canRouteIntelligence: presence.canRouteIntelligence,
             hydrangeaStorage: presence.hydrangeaStorage,
             lastError: presence.lastError,
-            dialFailure: presence.dialFailure)
+            dialFailure: presence.dialFailure,
+            // Canary 1042: dropping this read every peer as "list not received" in the app.
+            sessionListReceived: presence.sessionListReceived)
+        // Tenancy T4: package marks the node view layer reads from the same snapshot.
+        self.dashboardReceived = presence.dashboardReceived
+        self.canSyncTranscripts = presence.canSyncTranscripts
     }
 }

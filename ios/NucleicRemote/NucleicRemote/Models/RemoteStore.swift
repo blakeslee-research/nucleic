@@ -416,7 +416,10 @@ final class RemoteStore: ObservableObject {
     private func awaitChatStarted(
         _ requestID: String, timeout: Duration
     ) async -> WireChatStarted? {
-        await withCheckedContinuation { continuation in
+        // A caller that gave up before this task first ran (the direct start whose send returned
+        // at once) cancels it; register nothing then, or the waiter would sit for `timeout`.
+        guard !Task.isCancelled else { return nil }
+        return await withCheckedContinuation { continuation in
             chatStartedWaiters[requestID] = continuation
             Task { @MainActor in
                 try? await Task.sleep(for: timeout)
@@ -806,25 +809,46 @@ final class RemoteStore: ObservableObject {
         // The approval may belong to any connected Mac (mesh P3) and the notification carries no
         // hostID — broadcast to every live connection; the owning host resolves it, the rest see an
         // unknown/`alreadyResolved` approval and no-op.
-        let live = connections.values.filter { $0.connectivity.isLive }
+        let live = liveConnections
         if !live.isEmpty {
-            for conn in live { conn.send(.approvalRespond(id, decision)) }
+            answerFromNotification(id, decision, on: live)
         } else {
-            pendingNotificationDecision = (id, decision, Date())
+            pendingNotificationDecision = (id, decision, nil, Date())
             reconnect()
         }
     }
 
-    /// At most one decision waits for reconnect, and it expires after 30s.
-    private var pendingNotificationDecision: (ApprovalID, Decision, Date)?
+    /// Send a notification-driven answer to `live`. The approval is not dismissed here (the card
+    /// stays until the host confirms), so a failure only has to say why; the answer can still be
+    /// given in the app.
+    private func answerFromNotification(
+        _ id: ApprovalID, _ decision: Decision, on live: [HostConnection]
+    ) {
+        Task { @MainActor in
+            let result = await deliver(.approvalRespond(id, decision), to: live)
+            if let reason = PeerSendFailureMessage.message(
+                for: result, subject: .approvalAnswer, host: hostLabel(of: live), device: .iPhone)
+            {
+                showError(reason, sessionID: nil)
+            }
+        }
+    }
+
+    /// At most one decision waits for reconnect, and it expires after 30s. The session is the
+    /// approval's, when the asker knew it: the answer then goes to the Mac that owns it (and
+    /// waits for that Mac), not to whichever Mac connects first.
+    private var pendingNotificationDecision: (ApprovalID, Decision, SessionID?, Date)?
 
     private func flushPendingNotificationDecision() {
-        guard let (id, decision, at) = pendingNotificationDecision else { return }
-        let live = connections.values.filter { $0.connectivity.isLive }
-        guard !live.isEmpty else { return }   // wait until something's connected
+        guard let (id, decision, sessionID, at) = pendingNotificationDecision else { return }
+        guard Date().timeIntervalSince(at) < 30 else {  // stale — require the app
+            pendingNotificationDecision = nil
+            return
+        }
+        let targets = approvalTargets(sessionID: sessionID)
+        guard !targets.isEmpty else { return }   // wait until the owner (or, unknown, any Mac) is up
         pendingNotificationDecision = nil
-        guard Date().timeIntervalSince(at) < 30 else { return }  // stale — require the app
-        for conn in live { conn.send(.approvalRespond(id, decision)) }
+        answerFromNotification(id, decision, on: targets)
     }
 
     // MARK: - Optimistic connect window
@@ -1569,15 +1593,67 @@ final class RemoteStore: ObservableObject {
 
     // MARK: - Connections (mesh P3 multiplexer)
 
+    /// Where the current pairing attempt stands once its Mac has been reached: waiting for the user's
+    /// answer there, or ended without pairing (T3: a new device waits on the Mac's pairing sheet).
+    /// Nil while connecting, when nothing is being paired, and after success. Separate from
+    /// `connectivity` on purpose: it is about one attempt, not the aggregate link.
+    @Published private(set) var pairingAttempt: PairingAttemptState?
+    /// The connection the current pairing attempt runs on — events from any other are ignored, and
+    /// `cancelPairingAttempt` knows what to tear down.
+    private var pairingHostID: String?
+
+    /// The pairing connection that must survive a `reconnect()` pass: the one connecting or
+    /// waiting for the Mac's answer, while its host is not in the paired registry yet. Nil once the
+    /// attempt ended, was cancelled or succeeded (the host is then paired like any other).
+    private var pairingAttemptInFlightHostID: String? {
+        guard let id = pairingHostID, let conn = connections[id] else { return nil }
+        if case .awaitingAnswer = pairingAttempt { return id }
+        if case .connecting = conn.connectivity { return id }
+        return nil
+    }
+
     /// Pair a newly-scanned Mac, make it the active host, and start its connection — while any
     /// existing connections keep running.
     func pair(with payload: PairingPayload) {
         let id = payload.hostStaticKey.fingerprintHex
+        // A scan while an earlier attempt still waits on another Mac replaces it: drop its
+        // connection so it can't be answered later and leave a transport open.
+        if let previous = pairingHostID, previous != id, pairingAttempt != nil {
+            connections[previous]?.teardown()
+            connections[previous] = nil
+        }
+        pairingAttempt = nil
+        pairingHostID = id
         connections[id]?.teardown()
         let conn = makeConnection(hostID: id, hostName: payload.hostName)
         connections[id] = conn
         rebuildAggregate()
         conn.pair(with: payload)
+    }
+
+    /// Drop the message of a pairing attempt that ended (declined, unanswered, dropped): the user
+    /// has read it, or left the screen, or is starting another attempt. Leaves a wait in progress
+    /// alone.
+    func clearEndedPairingAttempt() {
+        if case .ended = pairingAttempt { pairingAttempt = nil }
+    }
+
+    /// Cancel the pairing attempt waiting on a Mac's user (the Cancel button): close its connection,
+    /// forget it and return to the intro or Settings. The Mac is not told — its pending ask stays
+    /// until it is answered or times out (no wire message exists for it).
+    func cancelPairingAttempt() {
+        guard let id = pairingHostID else { pairingAttempt = nil; return }
+        connections[id]?.teardown()
+        connections[id] = nil
+        pairingAttempt = nil
+        // A phone already paired with this Mac lost its live link when the attempt started; bring
+        // it back. Idempotent for every other paired Mac.
+        if IdentityStore.pairedHosts().contains(where: { $0.fingerprint == id }) {
+            reconnect()
+        } else {
+            rebuildAggregate()
+            refreshAggregate()
+        }
     }
 
     /// Get or build the connection for a paired Mac.
@@ -1739,6 +1815,12 @@ final class RemoteStore: ObservableObject {
             guard let self else { return }
             IdentityStore.savePairedHost(host)
             self.rebuildAggregate()
+        }
+        cb.pairingStateChanged = { [weak self] state in
+            // Only the connection the current attempt runs on may speak for it — a reconnect, or a
+            // superseded attempt, must not overwrite what the user is looking at.
+            guard let self, self.pairingHostID == hostID else { return }
+            self.pairingAttempt = state
         }
         cb.castCursors = { [weak self] in
             // Mesh casting: subscribe with the MERGED ledger's tips (every origin), so this host
@@ -2223,7 +2305,15 @@ final class RemoteStore: ObservableObject {
         let hosts = IdentityStore.pairedHosts()
         guard !hosts.isEmpty else { connectivity = .unpaired; return }
         let paired = Set(hosts.map(\.fingerprint))
-        for (id, conn) in connections where !paired.contains(id) { conn.teardown(); connections[id] = nil }
+        // A pairing connection is not in the registry until the Mac's user answers, so this pass
+        // would drop it. Leave it alone while it is connecting or waiting for that answer: tearing
+        // it down would end the wait with no message while the Mac's sheet is still up, and a
+        // Member answer would then pin a phone that never saved the host. Foreground, a roster
+        // change and a notification approval all arrive here.
+        let pairingInFlight = pairingAttemptInFlightHostID
+        for (id, conn) in connections where !paired.contains(id) && id != pairingInFlight {
+            conn.teardown(); connections[id] = nil
+        }
         for host in hosts {
             let conn = connection(for: host)
             if !conn.connectivity.isLive { conn.reconnect(to: host, preferRelay: preferRelay) }
@@ -2859,13 +2949,29 @@ final class RemoteStore: ObservableObject {
         // sessionID of its own). Demo resolves locally.
         if demoMode {
             demoHandle(.approvalRespond(approval.id, decision))
-        } else {
-            // Through `send` so an Allow/Deny tapped during the optimistic window is queued and
-            // replayed on connect (a live host resolves it; others no-op on the unknown id), rather
-            // than dropped because the owning Mac's socket is mid-reconnect.
-            send(.approvalRespond(approval.id, decision))
+            openApprovals.removeAll { $0.id == approval.id }
+            return
         }
-        openApprovals.removeAll { $0.id == approval.id }  // optimistic dismiss; host confirms
+        // Through `deliver` so an Allow/Deny tapped during the optimistic window is queued and
+        // replayed on connect (a live host resolves it; others no-op on the unknown id), rather
+        // than dropped because the owning Mac's socket is mid-reconnect. The answer goes to the
+        // owner alone (to nobody when the owner is offline: a different Mac would ignore the id
+        // and the answer would be lost). The card is dismissed (the host confirms) only once the
+        // answer went out or is held for replay; one that was not sent stays pending beside the
+        // reason.
+        Task { @MainActor in
+            if let result = await deliver(
+                .approvalRespond(approval.id, decision),
+                via: approvalTargets(sessionID: approval.sessionID)),
+               let reason = PeerSendFailureMessage.message(
+                   for: result, subject: .approvalAnswer,
+                   host: hostLabel(owningSession: approval.sessionID), device: .iPhone)
+            {
+                showError(reason, sessionID: approval.sessionID)
+                return
+            }
+            openApprovals.removeAll { $0.id == approval.id }
+        }
     }
 
     func sendInput(_ text: String, attachments: [WireAttachment] = [], to sessionID: SessionID) {
@@ -2873,7 +2979,27 @@ final class RemoteStore: ObservableObject {
         // An attachment-only follow-up (files, no typed text) is a valid turn — the host folds the
         // file references in as the message body.
         guard !trimmed.isEmpty || !attachments.isEmpty else { return }
-        send(.sendInput(sessionID, AgentInput(text: trimmed, attachments: attachments)))
+        Task { @MainActor in
+            if let result = await deliverInput(trimmed, attachments: attachments, to: sessionID),
+               let reason = unsentReason(result, subject: .command, session: sessionID)
+            {
+                showError(reason, sessionID: sessionID)
+            }
+        }
+    }
+
+    /// `sendInput`, for a caller that reports the outcome (the Siri / Shortcuts "tell this chat"
+    /// intent). The result is the SDK's: `.sent`, `.noSession` (no live link to the Mac running
+    /// the chat) or `.refused`. Nil means the message needs no report: it was held to replay when
+    /// a link comes up (the optimistic window), which counts as sent, or there was nothing to
+    /// send. Shows no error itself; `unsentReason(_:subject:session:)` has the words.
+    func deliverInput(
+        _ text: String, attachments: [WireAttachment] = [], to sessionID: SessionID
+    ) async -> SyncClient.SendResult? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty || !attachments.isEmpty else { return nil }
+        return await deliver(
+            .sendInput(sessionID, AgentInput(text: trimmed, attachments: attachments)))
     }
 
     func refreshSessions() { send(.listSessions); send(.listDashboard) }
@@ -2906,13 +3032,26 @@ final class RemoteStore: ObservableObject {
            conn.capabilities.canStartChatDirect
         {
             let requestID = UUID().uuidString
-            conn.send(.startChatDirect(request(id: requestID)))
             Task { @MainActor in
                 // Generous, because the host answers only once the session is registered and a
                 // cold worktree can take a while; lapsing just means no render, never a false
-                // failure.
-                guard let outcome = await awaitChatStarted(requestID, timeout: .seconds(45))
-                else { return }
+                // failure. The waiter is started before the send so a reply can't beat it.
+                let waiter = Task { @MainActor in
+                    await awaitChatStarted(requestID, timeout: .seconds(45))
+                }
+                let sent = await conn.deliver(.startChatDirect(request(id: requestID)))
+                if let reason = PeerSendFailureMessage.message(
+                    for: sent, subject: .command, host: conn.hostName, device: .iPhone)
+                {
+                    // Not sent: nothing will answer, so stop waiting and say why. Cancelling first
+                    // covers a waiter task that has not run yet (it then registers nothing);
+                    // removing the entry covers one that already registered.
+                    waiter.cancel()
+                    chatStartedWaiters.removeValue(forKey: requestID)?.resume(returning: nil)
+                    showError(reason, sessionID: nil)
+                    return
+                }
+                guard let outcome = await waiter.value else { return }
                 if let sessionID = outcome.sessionID {
                     conn.send(.listSessions)
                     route(to: sessionID)
@@ -2926,7 +3065,17 @@ final class RemoteStore: ObservableObject {
         // the optimistic replay window): the legacy shared frame, which starts the chat and reports
         // nothing back. Its nil `requestID` is what tells that host this is a remote start rather
         // than a dispatch — the ambiguity §7.2 retires.
-        send(.startChat(request(id: nil)))
+        Task { @MainActor in
+            if let result = await deliver(.startChat(request(id: nil))),
+               let reason = PeerSendFailureMessage.message(
+                   for: result, subject: .command,
+                   host: connection(owningProject: projectID)?.hostName
+                       ?? hostLabel(owningSession: nil),
+                   device: .iPhone)
+            {
+                showError(reason, sessionID: nil)
+            }
+        }
     }
 
     func captureTodo(_ text: String, projectID: ProjectID?) {
@@ -3042,28 +3191,47 @@ final class RemoteStore: ObservableObject {
         return hasLiveConnection
     }
 
-    /// Resolve an approval by id from an App Intent with a full `Decision`. Like
-    /// `respondFromNotification`, it prefers the owning Mac, else broadcasts to every live Mac (the
-    /// owner resolves; the rest see an unknown / `alreadyResolved` id and no-op), and queues briefly
-    /// on a dropped link so a decision made just as the socket blips still lands. `sessionID` (when
-    /// the surface knows it) routes directly. Returns whether it went out over a live channel now.
-    @discardableResult
-    func respondToApproval(id: ApprovalID, sessionID: SessionID?, decision: Decision) -> Bool {
-        if demoMode { demoHandle(.approvalRespond(id, decision)); return true }
-        if let sessionID, let conn = connection(owningSession: sessionID), conn.connectivity.isLive {
-            conn.send(.approvalRespond(id, decision))
-            openApprovals.removeAll { $0.id == id }
-            return true
+    /// What became of an approval answer given by an App Intent.
+    enum ApprovalAnswerOutcome: Equatable {
+        /// A Mac took the answer over a live channel.
+        case sent
+        /// No live channel to the Mac that owns the approval right now. The answer is held and
+        /// goes out when that Mac connects, within 30 s; until then the approval is still
+        /// waiting. For an intent this is a success, as it was before the send result existed:
+        /// the user is not told it failed, because it may still land.
+        case queued
+        /// The answer was not sent, and nothing is held for it. Carries the words to show.
+        case notSent(String)
+    }
+
+    /// Resolve an approval by id from an App Intent with a full `Decision`. The answer goes to
+    /// the Mac that owns the approval's session (`sessionID`, when the surface knows it) and to
+    /// no other: another Mac would ignore the id and the answer would be lost. Only when the
+    /// owner is unknown is it broadcast to every live Mac (the owner resolves; the rest see an
+    /// unknown / `alreadyResolved` id and no-op). With no live channel to the target the answer is
+    /// held briefly (`.queued`) so a decision made just as the socket blips still lands.
+    func respondToApproval(
+        id: ApprovalID, sessionID: SessionID?, decision: Decision
+    ) async -> ApprovalAnswerOutcome {
+        if demoMode { demoHandle(.approvalRespond(id, decision)); return .sent }
+        let targets = approvalTargets(sessionID: sessionID)
+        guard !targets.isEmpty else {
+            pendingNotificationDecision = (id, decision, sessionID, Date())
+            reconnect()
+            return .queued
         }
-        let live = connections.values.filter { $0.connectivity.isLive }
-        if !live.isEmpty {
-            for conn in live { conn.send(.approvalRespond(id, decision)) }
-            openApprovals.removeAll { $0.id == id }
-            return true
+        // Not bounded by a timeout: `SyncClient.send` only seals the message and hands it to the
+        // channel, so the only wait is the hop onto the client's actor.
+        let result = await deliver(.approvalRespond(id, decision), to: targets)
+        if let reason = PeerSendFailureMessage.message(
+            for: result, subject: .approvalAnswer, host: hostLabel(of: targets), device: .iPhone)
+        {
+            // Not sent: the approval stays in the list beside the reason.
+            showError(reason, sessionID: sessionID)
+            return .notSent(reason)
         }
-        pendingNotificationDecision = (id, decision, Date())
-        reconnect()
-        return false
+        openApprovals.removeAll { $0.id == id }
+        return .sent
     }
 
     // MARK: - Account-level synced settings (SyncedSettings)
@@ -3110,19 +3278,100 @@ final class RemoteStore: ObservableObject {
             pendingActions.append((msg, Date()))
             return
         }
+        for conn in targets(for: msg) { conn.send(msg) }
+    }
+
+    /// `send`, for an intent the user is waiting on (an approval answer, a typed message, a chat
+    /// start): reports what became of it so the caller never shows success for a message that was
+    /// not sent. Nil means there is nothing to report — demo mode, or the intent is held for
+    /// replay when a link comes up (the optimistic window) — and the caller keeps its success
+    /// behaviour. A broadcast counts as sent when any Mac took it, and as refused when none did
+    /// but one refused it. `routed` replaces `targets(for:)` for a caller that knows better than
+    /// the message does where it must go (an approval answer carries no session of its own).
+    private func deliver(
+        _ msg: ClientMsg, via routed: [HostConnection]? = nil
+    ) async -> SyncClient.SendResult? {
+        if demoMode { demoHandle(msg); return nil }
+        if !hasLiveConnection, isOptimisticActive, isQueueableIntent(msg) {
+            pendingActions.append((msg, Date()))
+            return nil
+        }
+        return await deliver(msg, to: routed ?? targets(for: msg))
+    }
+
+    /// `msg` to each of `connections`, combined: sent when any Mac took it, else refused when one
+    /// refused it, else no session (including when there is no connection to send to).
+    private func deliver(
+        _ msg: ClientMsg, to connections: [HostConnection]
+    ) async -> SyncClient.SendResult {
+        var results: [SyncClient.SendResult] = []
+        for conn in connections { results.append(await conn.deliver(msg)) }
+        if results.contains(.sent) { return .sent }
+        if results.contains(.refused) { return .refused }
+        return .noSession
+    }
+
+    /// Where an answer to an approval goes. The Mac that owns `sessionID`, when it is known: that
+    /// Mac alone when it is live, and nobody when it is not (an answer sent to a different Mac
+    /// would be ignored there, and the user would be told it was sent). Only when the owner is
+    /// unknown (a notification carries no session) is it every live Mac, and the owner resolves it.
+    private func approvalTargets(sessionID: SessionID?) -> [HostConnection] {
+        if let sessionID, let owner = connection(owningSession: sessionID) {
+            return owner.connectivity.isLive ? [owner] : []
+        }
+        return liveConnections
+    }
+
+    /// The name to give the Mac an unsent message was for: the owner of `sessionID` when known,
+    /// else the only paired Mac, else a plain "your Mac". An empty name reads as "your Mac" too.
+    private func hostLabel(owningSession sessionID: SessionID?) -> String {
+        if let sessionID, let conn = connection(owningSession: sessionID) {
+            return Self.label(for: conn)
+        }
+        let all = orderedConnections
+        return all.count == 1 ? Self.label(for: all[0]) : "your Mac"
+    }
+
+    /// The name for a message sent to `connections`: the Mac's own when it is one, else "your Mac".
+    private func hostLabel(of connections: [HostConnection]) -> String {
+        connections.count == 1 ? Self.label(for: connections[0]) : "your Mac"
+    }
+
+    private static func label(for connection: HostConnection) -> String {
+        let name = connection.hostName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? "your Mac" : name
+    }
+
+    /// The words for a message to `session`'s Mac that was not sent, or nil when it was sent. For a
+    /// caller that got the result from `deliverInput`.
+    func unsentReason(
+        _ result: SyncClient.SendResult, subject: PeerSendFailureMessage.Subject,
+        session: SessionID?
+    ) -> String? {
+        PeerSendFailureMessage.message(
+            for: result, subject: subject, host: hostLabel(owningSession: session), device: .iPhone)
+    }
+
+    /// Every connection that is live right now (what a broadcast reaches).
+    private var liveConnections: [HostConnection] {
+        connections.values.filter { $0.connectivity.isLive }
+    }
+
+    /// Which connections an intent goes to (mesh P3), per the routing rules in `send`'s header.
+    private func targets(for msg: ClientMsg) -> [HostConnection] {
         switch msg {
         // Session-owning intents → the Mac that has this session.
         case .subscribe(let s):
-            connection(owningSession: s.sessionID)?.send(msg)
+            return connection(owningSession: s.sessionID).map { [$0] } ?? []
         case .fetchHydrangeaHeads, .fetchHydrangeaManifests, .fetchHydrangeaShards, .hydrangeaShardAck:
             // Hydrangea shard replication (docs/HYDRANGEA_SHARDING.md §8.6, D13): phones never
             // mirror — no Hydrangea store, no key custody — so these verbs are never issued from
             // iOS. Inert by contract.
-            break
+            return []
         case .hydrangeaLockAcquire, .hydrangeaLockRelease:
             // Hydrangea lock verbs (HYDRANGEA_SHARDING §17.5): phones never acquire (D13) — the
             // lock viewer stays a read-only sync-protocol surface. Inert by contract.
-            break
+            return []
         case .unsubscribe(let id), .interrupt(let id, _), .deleteSession(let id), .discard(let id),
              .integrate(let id, _), .renameSession(let id, _), .setFavorite(let id, _),
              .setArchived(let id, _), .markSessionDone(let id),
@@ -3134,33 +3383,36 @@ final class RemoteStore: ObservableObject {
              // "Transfer…" on a chat this device doesn't own (mesh P5): the owner runs its own
              // `moveSession`, so the ask goes to the Mac holding the worktree.
              .requestSessionTransfer(let id, _):
-            connection(owningSession: id)?.send(msg)
+            return connection(owningSession: id).map { [$0] } ?? []
 
         // Project-owning intents → the Mac that has this project. (`startChat(in:)` sends the
         // direct verb straight to that connection so it can hold the outcome waiter; owner-routing
         // it here too keeps the two verbs interchangeable for any other caller.)
         case .startChat(let req), .startChatDirect(let req):
-            connection(owningProject: req.projectID)?.send(msg)
+            return connection(owningProject: req.projectID).map { [$0] } ?? []
         case .dispatchTodo(_, let projectID):
-            connection(owningProject: projectID)?.send(msg)
+            return connection(owningProject: projectID).map { [$0] } ?? []
 
         // To-do-owning intents → the Mac that has this to-do.
         case .setTodoStatus(let id, _), .deleteTodo(let id):
-            connection(owningTodo: id)?.send(msg)
+            return connection(owningTodo: id).map { [$0] } ?? []
 
         // A capture with a project goes to that Mac; a project-less one has no owner → first live.
         case .captureTodo(let req):
-            if let pid = req.projectID, let conn = connection(owningProject: pid) { conn.send(msg) }
-            else { firstLiveConnection?.send(msg) }
+            if let pid = req.projectID, let conn = connection(owningProject: pid) { return [conn] }
+            return firstLiveConnection.map { [$0] } ?? []
 
-        // Approvals carry no sessionID — `respond(_:_:)` routes by the approval's session directly;
-        // a stray one here (or a notification-driven decision) broadcasts and the owner resolves it.
+        // Approvals carry no sessionID, so a message alone cannot be routed. `respond(_:_:)` and
+        // `respondToApproval` route by the approval's session through `approvalTargets` (the owner
+        // alone, never a different Mac), and do not come here. A stray one here, or a
+        // notification-driven decision (no session known), broadcasts and the owner resolves it.
+        // Also reached when an answer held in the optimistic window is replayed.
         case .approvalRespond:
-            broadcastLive(msg)
+            return liveConnections
 
         // Host-agnostic pulls → every live Mac.
         case .listSessions, .listDashboard:
-            broadcastLive(msg)
+            return liveConnections
 
         // Never originated from here (connection-internal, or handled by dedicated loops).
         // `requestPairingCode`/`cancelPairingCode` are sent straight to the chosen host by
@@ -3198,8 +3450,8 @@ final class RemoteStore: ObservableObject {
              // multiplexes and acks them itself (docs/REMOTE_LIVE_VIEWS.md §4) — never routed here.
              .viewOpen, .viewUpdate, .viewInput, .viewAck, .viewClose,
              // Live lanes are Mac-to-Mac (HYDRANGEA_CONVERGENCE_B5_PLAN.md M1); iOS never sends them.
-             .laneFollow, .laneAck:
-            break
+             .laneFollow, .laneAck, .laneRoleSwitch:
+            return []
         }
     }
 
@@ -3436,7 +3688,7 @@ final class RemoteStore: ObservableObject {
              // Live views — demo has no host to serve them; the panel menu items stay hidden.
              .viewOpen, .viewUpdate, .viewInput, .viewAck, .viewClose,
              // Live lanes are Mac-to-Mac (HYDRANGEA_CONVERGENCE_B5_PLAN.md M1).
-             .laneFollow, .laneAck:
+             .laneFollow, .laneAck, .laneRoleSwitch:
             break  // passive / already handled by the seeded fixtures (demo has no mesh peers)
         }
     }

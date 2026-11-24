@@ -32,7 +32,10 @@ let claudeAuthLog = Logger(subsystem: "com.nucleic", category: "claudeauth")
 /// **Per-turn preparation.** Containerized Claude processes cannot read the Keychain, so before a
 /// turn this broker checks the canonical credential's expiry and, near expiry, refreshes it *itself*
 /// against the token endpoint (again via ``ClaudeOAuth``). The rotating refresh token never leaves
-/// the broker; the session receives only its short-lived access token in `CLAUDE_CODE_OAUTH_TOKEN`.
+/// the broker, and no login file is ever written into a session home or read back from one: the
+/// broker hands the turn only the short-lived access token. Where the host runs the container token
+/// proxy, the plugin's `ClaudeModelProxy` swaps that token for a public stand-in before the
+/// container's Claude starts, and the proxy attaches the real token to each request.
 ///
 /// Calls are actor-isolated and further serialized by an explicit FIFO gate, so two sessions can
 /// never exchange the same rotating refresh token concurrently.
@@ -200,16 +203,17 @@ public actor ClaudeCredentialBroker {
             return .unavailable("Claude container has no credential directory")
         }
         // A configured API key outranks subscription OAuth and needs no broker.
-        // The full credential is staged only for this broker operation. Every return path removes
-        // it before the user-controlled Claude process can start; sessions receive only the access
-        // token carried by `Preparation`.
-        defer { ClaudeLoginKeychain.removeExportedCredential(from: home) }
+        // No login is written into the home: the broker reads the canonical login from its store
+        // only, and sessions receive only the access token carried by `Preparation`. Nothing here
+        // touches the home. A `.credentials.json` an older build or the container left there is
+        // removed unread by the session-home scrub (rule EH1, unconditional) right after the
+        // directory check at turn setup; a removal here would run after awaits that can last
+        // minutes, by path, in a directory a sibling session may have swapped for a link.
         if let key = spec.env["ANTHROPIC_API_KEY"],
            !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return .ready(accessToken: nil)
         }
 
-        ClaudeLoginKeychain.reconcileAndExport(into: home)
         guard let credential = store.read(),
               ClaudeLoginKeychain.isValidLogin(credential),
               let currentAccessToken = ClaudeLoginKeychain.accessToken(credential)
@@ -227,15 +231,13 @@ public actor ClaudeCredentialBroker {
         guard Self.needsRefresh(
             expiresAt: material.expiresAt, now: now(), leeway: refreshLeeway
         ) else {
-            // Another session may have refreshed while this session home was first seeded.
-            ClaudeLoginKeychain.reconcileAndExport(into: home)
             return .ready(accessToken: currentAccessToken)
         }
 
         // This generation's refresh token was already rejected: there is nothing to try until a
         // newer credential lands, so serve the unexpired token or report that sign-in is needed.
         if rejected?.generation == generation {
-            return recoverAfterFailedRefresh(into: home, evaluated: &evaluated)
+            return recoverAfterFailedRefresh(evaluated: &evaluated)
         }
 
         // Near expiry, but another mesh member holds the refresh lease: don't rotate here (a second
@@ -243,17 +245,16 @@ public actor ClaudeCredentialBroker {
         // and let the holder's mirror-back converge us; only sign-in when nothing usable remains.
         if await localRefreshPermitted?() == false {
             claudeAuthLog.notice("Claude refresh deferred to the mesh lease holder; using current token")
-            return recoverAfterFailedRefresh(into: home, evaluated: &evaluated)
+            return recoverAfterFailedRefresh(evaluated: &evaluated)
         }
 
         // Near expiry: rotate the token ourselves against Anthropic's endpoint. No container, no
         // CLI — the same code path a runner or paired device can use to keep the mesh fresh.
-        switch await oauth.refresh(refreshToken: material.refreshToken) {
+        switch await refreshShielded(refreshToken: material.refreshToken) {
         case .refreshed(let refreshedJSON) where ClaudeLoginKeychain.isValidLogin(refreshedJSON):
             persistRefreshed(refreshedJSON)
             rejected = nil
             reportedLoginRequired = nil
-            ClaudeLoginKeychain.reconcileAndExport(into: home)
             // One snapshot decides both the outcome and the generation it is reported against, so
             // a replacement landing between two reads cannot split them.
             let refreshedCredential = store.read()
@@ -270,17 +271,17 @@ public actor ClaudeCredentialBroker {
             return .refreshed(accessToken: refreshedAccessToken)
         case .refreshed:
             // A 2xx that isn't a usable login (should not happen) — treat as transient.
-            return recoverAfterFailedRefresh(into: home, evaluated: &evaluated)
+            return recoverAfterFailedRefresh(evaluated: &evaluated)
         case .invalidGrant:
             // The refresh token was rejected — almost always because another mesh member already
             // rotated it and the newer credential hasn't been mirrored back yet. Latch the rejected
             // generation so it is not retried, then recover from the store rather than blocking a
             // turn that still has a usable access token.
             latchRejection(generation: generation)
-            return recoverAfterFailedRefresh(into: home, evaluated: &evaluated)
+            return recoverAfterFailedRefresh(evaluated: &evaluated)
         case .transientFailure:
             claudeAuthLog.notice("Claude refresh failed transiently preparing a turn — using current token if valid")
-            return recoverAfterFailedRefresh(into: home, evaluated: &evaluated)
+            return recoverAfterFailedRefresh(evaluated: &evaluated)
         }
     }
 
@@ -293,9 +294,8 @@ public actor ClaudeCredentialBroker {
     /// outcome is reported against (stamped into `evaluated`): a mirror landing across the refresh
     /// await is reported for the generation that landed, not the one the refresh started from.
     private func recoverAfterFailedRefresh(
-        into home: String, evaluated: inout EvaluatedGeneration
+        evaluated: inout EvaluatedGeneration
     ) -> Preparation {
-        ClaudeLoginKeychain.reconcileAndExport(into: home)
         let recovered = store.read()
         evaluated = EvaluatedGeneration(
             recovered.flatMap { Self.refreshMaterial(from: $0) }
@@ -320,6 +320,26 @@ public actor ClaudeCredentialBroker {
     /// Returns nil when there is no subscription login (API-key mode or signed out). Serialized with
     /// `prepare`/`loginInteractively` via the same gate, so it never forks the refresh lineage.
     public func freshAccessToken() async -> String? {
+        // Fast path (companion item E1): a stored, valid login that is outside the refresh window
+        // needs no network call and cannot race a rotation, so it is returned without entering the
+        // FIFO gate. A sign-in (which holds the gate for as long as the browser round-trip takes)
+        // or another session's refresh then never blocks a request that has a good token. The gated
+        // path's only other work on every call is the two supersession releases below; they are
+        // plain actor state (no await), so they run here too, against the same store read.
+        // Everything else (near expiry, a latched or deferred refresh, no usable login) goes
+        // through the gate exactly as before.
+        if let credential = store.read(),
+           ClaudeLoginKeychain.isValidLogin(credential),
+           let material = Self.refreshMaterial(from: credential),
+           !Self.needsRefresh(expiresAt: material.expiresAt, now: now(), leeway: refreshLeeway),
+           let accessToken = ClaudeLoginKeychain.accessToken(credential)
+        {
+            let generation = Self.generation(of: material.refreshToken)
+            releaseSupersededRejection(current: generation)
+            releaseSupersededReport(current: generation)
+            return accessToken
+        }
+
         await acquireOperation()
         defer { releaseOperation() }
 
@@ -344,7 +364,7 @@ public actor ClaudeCredentialBroker {
         }
 
         // Near expiry: rotate ourselves.
-        switch await oauth.refresh(refreshToken: material.refreshToken) {
+        switch await refreshShielded(refreshToken: material.refreshToken) {
         case .refreshed(let refreshedJSON) where ClaudeLoginKeychain.isValidLogin(refreshedJSON):
             persistRefreshed(refreshedJSON)
             rejected = nil
@@ -362,6 +382,20 @@ public actor ClaudeCredentialBroker {
             latchRejection(generation: generation)
             return currentAccessTokenIfUnexpired()
         }
+    }
+
+    /// The network refresh, shielded from the calling task's cancellation (companion item E1): a
+    /// caller that is cancelled mid-flight (a request's deadline, a turn's stop) must not abandon a
+    /// refresh the token endpoint may already have rotated, because the rotated refresh token would
+    /// then be lost and the next refresh of the old one answers `invalid_grant` on every device.
+    /// The request runs in a task the caller's cancellation does not reach, its value is awaited,
+    /// and the caller (which does not throw) goes on to store the result. `ClaudeOAuth.liveTransport`
+    /// does not observe cancellation itself (a `dataTask` inside a plain continuation, no
+    /// `onCancel`), so on the live path this changes nothing; an injected transport that does
+    /// observe it is what the shield protects.
+    private func refreshShielded(refreshToken: String) async -> ClaudeOAuth.RefreshOutcome {
+        let oauth = self.oauth
+        return await Task.detached { await oauth.refresh(refreshToken: refreshToken) }.value
     }
 
     /// The current access token, but only while it has not actually expired — the store is re-read

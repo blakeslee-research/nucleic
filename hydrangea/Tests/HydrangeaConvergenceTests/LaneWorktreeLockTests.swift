@@ -99,7 +99,9 @@ struct LaneWorktreeLockTests {
         // deleted, a prune (which skips a locked entry).
         _ = try await repo.run(["worktree", "remove", "--force", lane.path])
         try FileManager.default.removeItem(at: lane)
-        _ = try await repo.run(["worktree", "prune"])
+        // The old remove's repository-wide `git worktree prune`, which the SDK runner now refuses by design (H3): run
+        // as plain git, as that remove ran it, so the locked entry it skips is the one the old code left behind.
+        #expect(Self.gitNow(["worktree", "prune"], in: repo.root) == 0)
         #expect(try await Self.worktreeList(repo).contains("locked nucleic mirror s-3"))
         let refused = try await repo.run(["worktree", "add", "-q", "--detach", lane.path, "HEAD"])
         #expect(!refused.ok)
@@ -186,7 +188,7 @@ struct LaneWorktreeLockTests {
         #expect(await worktree.lock(gone, repo: repo.root, reason: "nucleic mirror s-5"))
         let goneAdmin = try #require(LaneWorktree.adminDirectory(of: gone))
         try FileManager.default.removeItem(at: gone)
-        _ = try await repo.run(["worktree", "prune"])
+        #expect(Self.gitNow(["worktree", "prune"], in: repo.root) == 0)   // plain git: the SDK runner refuses it (H3)
         #expect(FileManager.default.fileExists(atPath: goneAdmin.path))
         #expect(LaneWorktree.entries(naming: gone, repo: repo.root).map(\.lastPathComponent)
             == [goneAdmin.lastPathComponent])
@@ -238,7 +240,7 @@ struct LaneWorktreeLockTests {
         let gitdir = try String(contentsOf: admin.appendingPathComponent("gitdir"), encoding: .utf8)
         #expect(LaneWorktree.canonicalPath(gitdir.trimmingCharacters(in: .whitespacesAndNewlines))
             == LaneWorktree.canonicalPath(moved.appendingPathComponent(".git").path))
-        _ = try await repo.run(["worktree", "prune"])
+        #expect(Self.gitNow(["worktree", "prune"], in: repo.root) == 0)   // plain git: the SDK runner refuses it (H3)
         #expect(FileManager.default.fileExists(atPath: admin.path))
         #expect(try await repo.revParse("HEAD", in: moved.path) == base)
         // Nothing to clear: a mirror's own lock stays as it is.

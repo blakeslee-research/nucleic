@@ -10,7 +10,7 @@ import HydrangeaProtocol
 /// pinned project reproduces into a repository that never saw the origin.
 ///
 /// Everything here is hermetic — one temp root per test, no network, no Keychain.
-@Suite("Hydrangea project materialization", .serialized)
+@Suite("Hydrangea project materialization", .serialized, .localGitTransport)
 struct HydrangeaProjectMaterializationTests {
     private let projectUUID = UUID(uuidString: "0AC0FFEE-1234-4567-89AB-CDEF01234567")!
 
@@ -48,7 +48,7 @@ struct HydrangeaProjectMaterializationTests {
         try await f.sh(["config", "tag.gpgsign", "false"], in: f.repo)
         try f.write("README.md", "hydrangea materialization fixture\n", in: f.repo)
         try await f.sh(["add", "-A"], in: f.repo)
-        try await f.sh(["commit", "-m", "init"], in: f.repo)
+        try await f.sh(["commit", "--allow-empty", "-m", "init"], in: f.repo)
         return f
     }
 
@@ -514,6 +514,42 @@ struct HydrangeaProjectMaterializationTests {
             == "git@forge.example:team/repo.git")
     }
 
+    /// h3-sdk-int-3 (the supervisor's decision: a remote's URL is read under the profile): materialization's check for
+    /// an existing `origin` (`ensureRepository`, `remote get-url origin`) does not take a remote the destination's config
+    /// only INCLUDES (here from a file defining `remote.origin.url` with made-up credentials, planted in a destination
+    /// that already holds a `.git`): it sees no remote and configures the descriptor's, in the repository's own config.
+    /// Fails on the code before (`remote get-url` was inert, so plain git saw the included URL and no origin was added).
+    @MainActor
+    @Test func materializationNeverTakesAnIncludedOriginForItsOwn() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let service = makeService(f)
+        await service.tick(sessions: [], projects: [makeProject(f)])
+        let pin = try await service.captureProjectForDispatch(makeProject(f))
+        try FileManager.default.createDirectory(atPath: f.destination, withIntermediateDirectories: true)
+        try await f.sh(["init", "-b", "main"], in: f.destination)
+        let included = f.root.appendingPathComponent("other-config").path
+        try f.write(
+            "other-config",
+            "[remote \"origin\"]\n\turl = https://made-up-user:made-up-token@forge.included.test/other/repo.git\n",
+            in: f.root.path)
+        let config = f.destination + "/.git/config"
+        let own = try String(contentsOfFile: config, encoding: .utf8)
+        try Data((own + "[include]\n\tpath = \(included)\n").utf8).write(to: URL(fileURLWithPath: config))
+        let descriptor = ProjectDescriptor(
+            projectID: ProjectID(rawValue: projectUUID.uuidString), name: "Test Project",
+            rootCommitSHA: nil, normalizedRemote: nil, defaultBranch: "main",
+            cloneURL: "forge.example:team/repo.git")
+        let request = makeRequest(
+            pin: pin, descriptor: descriptor, requestID: "acq-included-origin", path: f.destination)
+
+        _ = try await service.materializeProject(request)
+
+        #expect(try await f.sh(["remote", "get-url", "origin"], in: f.destination) == "git@forge.example:team/repo.git")
+        let ownOrigin = try await f.sh(["config", "--file", config, "--get-all", "remote.origin.url"], in: f.root.path)
+        #expect(ownOrigin == "git@forge.example:team/repo.git")
+    }
+
     /// The whole point of slice 3: a pinned project reproduces into a repository that was never
     /// cloned from anywhere, the promised refs land, `HEAD` sits on the pinned branch at the
     /// pinned tip, and the applied marker the destination writes verifies against Git afterwards.
@@ -526,7 +562,7 @@ struct HydrangeaProjectMaterializationTests {
         try await f.sh(["switch", "--quiet", "-c", "feature"], in: f.repo)
         try f.write("feature.txt", "work that only exists on feature\n", in: f.repo)
         try await f.sh(["add", "-A"], in: f.repo)
-        try await f.sh(["commit", "-m", "feature work"], in: f.repo)
+        try await f.sh(["commit", "--allow-empty", "-m", "feature work"], in: f.repo)
         // Unstaged and staged changes both: the root checkout is what a redirty replays.
         try f.write("dirty.txt", "uncommitted\n", in: f.repo)
         await service.tick(sessions: [], projects: [project])
@@ -669,7 +705,7 @@ struct HydrangeaProjectMaterializationTests {
 
         try f.write("later.txt", "incoming fast-forward\n", in: f.repo)
         try await f.sh(["add", "-A"], in: f.repo)
-        try await f.sh(["commit", "-m", "later"], in: f.repo)
+        try await f.sh(["commit", "--allow-empty", "-m", "later"], in: f.repo)
         let service = makeService(f)
         let project = makeProject(f)
         await service.tick(sessions: [], projects: [project])

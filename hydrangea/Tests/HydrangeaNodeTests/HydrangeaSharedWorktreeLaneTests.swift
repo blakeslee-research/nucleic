@@ -97,7 +97,7 @@ actor SharedLaneMirrorGate {
 /// project in one worktree share the lane of the session no worker spawned (then the oldest, then
 /// the lowest ID), and are covered by it. These drive two lane services over the fake mesh
 /// (`LaneTestLink`) on a virtual clock, then the owner's election and the resuscitator's join.
-@Suite(.serialized) struct HydrangeaSharedWorktreeLaneTests {
+@Suite(.serialized, .localGitTransport) struct HydrangeaSharedWorktreeLaneTests {
     /// Captured log lines.
     final class Lines: @unchecked Sendable {
         private let lock = NSLock()
@@ -190,7 +190,7 @@ actor SharedLaneMirrorGate {
                 guard committed, standbyRepo == nil else { continue }
                 try await GitRunner().checked(["add", "-A"], in: worktree)
                 try await GitRunner().checked(
-                    ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "base"],
+                    ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-q", "-m", "base"],
                     in: worktree)
                 let clone = (container as NSString).appendingPathComponent("standby-repo")
                 try await GitRunner().checked(["clone", "-q", worktree, clone], in: container)

@@ -220,9 +220,19 @@ extension HydrangeaNode {
         guard let local = serverDependencies.ownerDeviceIDProvider.value() else { return nil }
         let mesh = Dictionary(
             (peerSnapshot?.peers ?? []).map { ($0.deviceID, $0) }, uniquingKeysWith: { a, _ in a })
+        // T3 backstop (tenancy plan §3.5 item 6): a guest pin is never a standby or a mirror,
+        // whatever its card declares. Presence comes only from peers this node dials, which holds
+        // no guest, but a later change to the dial rule must not open the election.
+        let guests = await guestPinIDs()
         var peers: [HydrangeaStandbyElection.Peer] = []
         for (hostID, presence) in runnerPresenceByHost.sorted(by: { $0.key < $1.key })
         where hostID != local {
+            if guests.contains(hostID) {
+                logGuestExclusionOnce(
+                    site: "standby", deviceID: hostID,
+                    "standby: guest \(hostID.prefix(8)) excluded")
+                continue
+            }
             let peer = mesh[hostID]
             let direct = peer.map {
                 $0.connected && $0.transport != nil && $0.transport != .relay

@@ -9,6 +9,7 @@ import Testing
 /// app quit. `executable` is injectable, so the "hung git" is simply `sleep`.
 @Suite("GitRunner — bounded execution")
 struct GitRunnerTimeoutTests {
+    init() { TestProcessGuards.install() }  // round 6f (int-5a item l): the isolated data root and git settings
     @Test func hungCommandIsKilledAtTheDeadline() async {
         let started = ContinuousClock.now
         do {

@@ -132,10 +132,33 @@ extension SessionDiagnosticReport {
             self.contents = contents
         }
 
+        /// The largest transcript a report will carry.
+        public static let maximumBytes = 1 << 30
+
         /// JSONL is required to be UTF-8. Refusing an invalid file keeps replacement characters
         /// from masquerading as exact forensic bytes; the caller records the failure explicitly.
+        ///
+        /// A session's transcript sits in a directory an agent's container can write, so the read
+        /// opens the file without following a link or blocking on a FIFO, accepts only a regular
+        /// file, and refuses one over ``maximumBytes``: a refusal throws a `CocoaError` the caller
+        /// records as an issue, exactly as for a missing file.
         public static func read(from url: URL) throws -> Self {
-            let data = try Data(contentsOf: url, options: .mappedIfSafe)
+            let data: Data
+            do {
+                data = try SessionFileOpen.mapRegularFile(url.path, limit: maximumBytes)
+            } catch let failure as SessionFileOpen.Failure {
+                let code: CocoaError.Code =
+                    failure.isMissing
+                    ? .fileReadNoSuchFile
+                    : failure.isTooLarge ? .fileReadTooLarge : .fileReadUnknown
+                throw CocoaError(
+                    code,
+                    userInfo: [
+                        NSFilePathErrorKey: url.path,
+                        NSUnderlyingErrorKey: NSError(
+                            domain: NSPOSIXErrorDomain, code: Int(failure.code)),
+                    ])
+            }
             guard let contents = String(data: data, encoding: .utf8) else {
                 throw CocoaError(
                     .fileReadInapplicableStringEncoding,

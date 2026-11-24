@@ -14,8 +14,9 @@ import HydrangeaPluginClaude
 /// variable a sandboxed agent receives, whichever backend it runs; `SessionController` asks it for
 /// every container and merges the answer. A container gets the provider keys the user configured in
 /// Nucleic (Codex's and Grok's API-key modes, Control's Anthropic key in a shared container) and the
-/// ambient keys Nucleic forwards; a Claude session also gets the subscription access token, or for a
-/// translated (GPT/Grok) SKU the placeholder key (``translatedAPIKeyPlaceholder``). The Codex and
+/// ambient keys Nucleic forwards; a Claude session also gets the subscription access token (unless
+/// the container's login is proxied, when the plugin takes it from the host's provider and none is
+/// staged), or for a translated (GPT/Grok) SKU the placeholder key (``translatedAPIKeyPlaceholder``). The Codex and
 /// Grok homes are not env: they are seeded as files under the session's `$HOME`.
 public struct NucleicCredentialPort: HydrangeaCredentialPort {
     /// The `ANTHROPIC_API_KEY` a translated Claude session carries. It only satisfies the Claude CLI's
@@ -46,6 +47,28 @@ public struct NucleicCredentialPort: HydrangeaCredentialPort {
         "XAI_API_KEY", "GROK_CODE_XAI_API_KEY",
         "OPENCODE_API_KEY", "CURSOR_API_KEY", "HERMES_API_KEY", "NOUS_API_KEY",
     ]
+
+    /// Every variable the port can put in a container's environment that carries a provider credential
+    /// (companion item E1, E1-D16): the forwarded ambient keys, Codex's and Grok's API-key-mode keys,
+    /// and Claude's key, auth token and OAuth token. `GH_TOKEN` and the Managed Git variables are not
+    /// here: they stay until E3. The control bridge's variables are not here either.
+    public static let credentialVariableNames: Set<String> = Set(forwardedAmbientKeys).union([
+        "OPENAI_API_KEY", "CODEX_API_KEY", "XAI_API_KEY", "GROK_CODE_XAI_API_KEY",
+        "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
+    ])
+
+    /// `env` without ``credentialVariableNames``: what a container is *created* with where the
+    /// create call's configuration outlives the turn (Windows: PID 1's environment and WSL's
+    /// container record). The variables still reach each exec through the exec's own environment.
+    ///
+    /// Also what every host-side exec that takes a session's `ContainerSpec.env` other than the
+    /// agent spawn passes (the monitor tool, the MCP preflight probe): such a process runs as the
+    /// agent's user and can print its own environment, so it never receives a credential variable
+    /// whatever the predicate says (defence in depth beside the port's own rule above). It removes
+    /// exactly ``credentialVariableNames``.
+    public static func withoutCredentialVariables(_ env: [String: String]) -> [String: String] {
+        env.filter { !credentialVariableNames.contains($0.key) }
+    }
 
     /// Where the port reads from. Closures, so a test (or a host without a broker) supplies its own.
     public struct Sources: Sendable {
@@ -99,6 +122,14 @@ public struct NucleicCredentialPort: HydrangeaCredentialPort {
         public var controlAnthropicAPIKey: @Sendable () -> String?
         /// The app's environment, read for ``NucleicCredentialPort/forwardedAmbientKeys``.
         public var ambientEnvironment: @Sendable (_ name: String) -> String?
+        /// Tenancy T5's predicate (``ContainerServiceSettings/claudeContainerLoginProxied``): a
+        /// Claude container started on this host now is proxied or refused, never given the
+        /// subscription access token. The production default reads the setting; a test sets it.
+        /// While true, ``NucleicCredentialPort/agentEnvironment(for:placement:model:sharedContainer:)``
+        /// stages no Claude subscription credential in a Claude container's environment (the plugin
+        /// takes the login through the host's provider) and a per-session Claude container carries no
+        /// other provider's key; while false the port stages exactly what it did before E1.
+        public var claudeContainerLoginProxied: @Sendable () -> Bool
 
         public init(
             claudeAccessToken: @escaping @Sendable () async -> String? = { nil },
@@ -123,6 +154,9 @@ public struct NucleicCredentialPort: HydrangeaCredentialPort {
                 Self.liveControlAnthropicAPIKey,
             ambientEnvironment: @escaping @Sendable (_ name: String) -> String? = {
                 ProcessInfo.processInfo.environment[$0]
+            },
+            claudeContainerLoginProxied: @escaping @Sendable () -> Bool = {
+                ContainerServiceSettings.claudeContainerLoginProxied
             }
         ) {
             self.claudeAccessToken = claudeAccessToken
@@ -138,6 +172,7 @@ public struct NucleicCredentialPort: HydrangeaCredentialPort {
             self.grokModeAPIKey = grokModeAPIKey
             self.controlAnthropicAPIKey = controlAnthropicAPIKey
             self.ambientEnvironment = ambientEnvironment
+            self.claudeContainerLoginProxied = claudeContainerLoginProxied
         }
 
         /// The app's sources: the shared Claude broker (when this build has one) and the host
@@ -248,15 +283,40 @@ public struct NucleicCredentialPort: HydrangeaCredentialPort {
             guard backend == .claudeCode else { return [:] }
             return await claudeEnvironment(placement: placement, model: model)
         }
-        let base = containerCredentialEnvironment(sharedContainer: sharedContainer)
+        // Companion item E1, decided rule (it replaces E1-D17): while the predicate
+        // `claudeContainerLoginProxied` is true, a Claude container's environment carries no Claude
+        // subscription credential at all, shared or per-session. The container's CLI authenticates
+        // through the host's token proxy and the plugin takes the real login from the host's
+        // provider, so the access token is never in a `ContainerSpec.env`, which more than the
+        // agent spawn reads (the monitor tool and the MCP preflight probe exec with it, as the
+        // agent's user). A per-session Claude container also carries no other provider's key
+        // (E1-Q2 (a)), so a hostile process in it finds nothing else to take; a shared control
+        // container keeps the keys it always had. While the predicate is false (the lever off, or
+        // a host with no container proxy) the port stages exactly what it did before E1: the token,
+        // and in a per-session container the other providers' keys too.
+        let proxied = backend == .claudeCode && sources.claudeContainerLoginProxied()
+        let base: [String: String] = proxied && !sharedContainer
+            ? [:] : containerCredentialEnvironment(sharedContainer: sharedContainer)
         guard backend == .claudeCode else { return base }
         // The broker reads a configured `ANTHROPIC_API_KEY` off the spec (it outranks the
         // subscription), so it sees the spec with this env in it, as when the controller built it in.
-        let claude = await claudeEnvironment(
+        // It is consulted either way: it refreshes a due login, reports a needed sign-in and removes
+        // a login file left in the home; only what it hands back is kept out of the environment.
+        var claude = await claudeEnvironment(
             placement: .container(base.isEmpty ? spec : spec.mergingEnvironment(base)),
             model: model)
+        if proxied {
+            for name in Self.claudeSubscriptionVariableNames { claude.removeValue(forKey: name) }
+        }
         return base.merging(claude) { _, new in new }
     }
+
+    /// The variables that carry the Claude *subscription* login (as opposed to an API key or the
+    /// public translated-session stand-in): never staged in a Claude container's environment while
+    /// the login is proxied.
+    public static let claudeSubscriptionVariableNames: Set<String> = [
+        "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN",
+    ]
 
     /// The provider keys every container carries, whatever its backend: the forwarded ambient keys,
     /// then Codex's and Grok's API-key modes (each overrides what forwarding found; `CODEX_API_KEY`

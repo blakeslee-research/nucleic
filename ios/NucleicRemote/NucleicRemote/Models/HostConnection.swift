@@ -129,6 +129,10 @@ final class HostConnection {
         var wireError: (WireError) -> Void = { _ in }
         /// A pairing handshake succeeded — persist the pinned host record.
         var didPair: (PairedHost) -> Void = { _ in }
+        /// A pairing attempt is waiting on the user at the Mac (the handshake completed), or ended
+        /// without pairing and has a message for the user; nil clears it. Fired only by a pairing
+        /// connection, never by a reconnect.
+        var pairingStateChanged: (PairingAttemptState?) -> Void = { _ in }
         /// The mesh roster changed (mesh "join"): a Mac was learned or revoked via gossip — the
         /// registry was updated, so (re)connect to every paired Mac and drop any that left.
         var meshRosterChanged: () -> Void = {}
@@ -234,6 +238,17 @@ final class HostConnection {
         let pairingPayload: PairingPayload?
     }
     private var connectPlan: ConnectPlan?
+
+    /// How long a pairing attempt waits for the user's answer at the Mac once the handshake has
+    /// completed. 10 s above the Mac's 120 s limit on a pending ask, so the Mac's own decline
+    /// normally arrives first; the same figure a joining Mac uses for its pairing handshake.
+    private static let pairingAnswerWait: Duration = .seconds(130)
+    /// Watches a pairing attempt: polls for the completed handshake, then holds the answer wait.
+    /// One task for both phases, so every exit cancels it in one place (`teardownClient`).
+    private var pairingAnswerTask: Task<Void, Never>?
+    /// True from the moment the handshake completed until the attempt is answered, ended or torn
+    /// down — the window in which `RemoteStore.pairingAttempt` reads `.awaitingAnswer`.
+    private var isAwaitingPairingAnswer = false
 
     init(
         hostID: String, hostName: String,
@@ -438,6 +453,9 @@ final class HostConnection {
             startClient(
                 channel: channel, hostStaticKey: plan.hostStaticKey,
                 mode: plan.mode, deviceID: plan.deviceID, pairingPayload: plan.pairingPayload)
+            if let payload = plan.pairingPayload, let client {
+                watchPairingHandshake(client: client, channel: channel, hostName: payload.hostName)
+            }
         case .tailnet(let host, let port):
             activeTransport = .tailnet
             connectTask = Task { [weak self] in
@@ -448,6 +466,10 @@ final class HostConnection {
                     self.startClient(
                         channel: channel, hostStaticKey: plan.hostStaticKey,
                         mode: plan.mode, deviceID: plan.deviceID, pairingPayload: plan.pairingPayload)
+                    if let payload = plan.pairingPayload, let client = self.client {
+                        self.watchPairingHandshake(
+                            client: client, channel: channel, hostName: payload.hostName)
+                    }
                 } catch {
                     guard !Task.isCancelled else { return }
                     self.asyncAttemptFailed(error, isPairing: plan.pairingPayload != nil)
@@ -478,17 +500,86 @@ final class HostConnection {
                     self.lanConnectTimeout = Task { [weak self, weak relayChannel] in
                         try? await Task.sleep(for: .seconds(10))
                         guard !Task.isCancelled, let self, !self.connectivity.isLive else { return }
+                        // A pairing handshake that completed in the last moments is a Mac waiting
+                        // on its user, not a dead room: leave it to `watchPairingHandshake`, which
+                        // sees the same handshake on its next poll.
+                        if plan.pairingPayload != nil, let client = self.client,
+                           await client.handshakeHash() != nil { return }
                         relayChannel?.close()
                     }
                     self.startClient(
                         channel: channel, hostStaticKey: plan.hostStaticKey,
                         mode: plan.mode, deviceID: plan.deviceID, pairingPayload: plan.pairingPayload)
+                    if let payload = plan.pairingPayload, let client = self.client {
+                        self.watchPairingHandshake(
+                            client: client, channel: channel, hostName: payload.hostName)
+                    }
                 } catch {
                     guard !Task.isCancelled else { return }
                     self.asyncAttemptFailed(error, isPairing: plan.pairingPayload != nil)
                 }
             }
         }
+    }
+
+    /// Watch a pairing attempt (never a reconnect) for the point where the Mac is waiting on its user.
+    ///
+    /// The Noise handshake needs the Mac to answer, and the Mac asks the user only after the
+    /// handshake and the `Hello`, so once `handshakeHash()` is non-nil the code was accepted, the
+    /// Mac is live, and what remains is the user's answer. Before that point the transports keep
+    /// their own limits (the relay's 10 s bound for a dead room). From then on:
+    /// - the remaining candidates are dropped, so a decline can't be followed by a second ask on
+    ///   another path;
+    /// - the connect watchdog is cancelled and the store is told the phone is waiting;
+    /// - the attempt may run for `pairingAnswerWait` before it is abandoned and the channel closed.
+    /// A `Welcome`, a sealed refusal, a close, Cancel and teardown all end it from elsewhere
+    /// (`handle`, `teardownClient`).
+    private func watchPairingHandshake(
+        client: SyncClient, channel: any FrameChannel, hostName: String
+    ) {
+        pairingAnswerTask?.cancel()
+        pairingAnswerTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.client === client, !self.connectivity.isLive else { return }
+                if await client.handshakeHash() != nil { break }
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+            guard !Task.isCancelled, let self, self.client === client,
+                  !self.connectivity.isLive else { return }
+            self.connectPlan?.remaining = []
+            self.lanConnectTimeout?.cancel(); self.lanConnectTimeout = nil
+            self.isAwaitingPairingAnswer = true
+            self.callbacks.pairingStateChanged(.awaitingAnswer(hostName: hostName))
+            try? await Task.sleep(for: Self.pairingAnswerWait)
+            guard !Task.isCancelled, self.client === client, !self.connectivity.isLive,
+                  self.isAwaitingPairingAnswer else { return }
+            let text = "No answer from \(hostName). Scan the code again to try again."
+            self.isAwaitingPairingAnswer = false
+            self.pairingAnswerTask = nil
+            self.connectPlan = nil
+            self.connectivity = .failed(text)
+            self.callbacks.pairingStateChanged(.ended(text))
+            self.callbacks.didUpdate()
+            channel.close()
+        }
+    }
+
+    /// The connection ended or failed while the phone waited for the Mac's user, with nothing said
+    /// about why (the socket dropped, the transport failed, or the app was suspended). Say so, with
+    /// a message the user can act on; a failure already recorded keeps its text. A no-op unless the
+    /// phone was waiting, so a reconnect never reports into a pairing attempt.
+    private func endPairingWaitWithoutAnswer() {
+        guard isAwaitingPairingAnswer else { return }
+        let text: String
+        if case .failed(let message) = connectivity {
+            text = message
+        } else {
+            text = "Couldn't connect to your Mac — check that it's reachable, then scan again."
+            connectivity = .failed(text)
+        }
+        pairingAnswerTask?.cancel(); pairingAnswerTask = nil
+        isAwaitingPairingAnswer = false
+        callbacks.pairingStateChanged(.ended(text))
     }
 
     /// Open the relay socket, reusing a cached connection token whenever one is still comfortably
@@ -645,6 +736,11 @@ final class HostConnection {
         case .ready(let welcome):
             reconnectAttempts = 0
             connectPlan = nil
+            // Answered: the Mac welcomed this phone, so the wait is over. Only a pairing attempt
+            // reports the clear — another connection's reconnect must not wipe its state.
+            pairingAnswerTask?.cancel(); pairingAnswerTask = nil
+            isAwaitingPairingAnswer = false
+            if pairingPayload != nil { callbacks.pairingStateChanged(nil) }
             connectivity = .connected(activeTransport)
             hostName = welcome.host.hostName
             hostFacets = welcome.host.appFacets
@@ -991,16 +1087,39 @@ final class HostConnection {
                 break
             }
             guard error.code != .alreadyResolved else { break }
+            // A sealed refusal while pairing is the Mac's answer (a decline, or the Mac's own
+            // 120 s limit running out) or "busy" — not a reason to ask the Mac again on the next
+            // transport. End the attempt with one message; `.closed` then dials nothing more.
+            // Matches the code only, never the message text.
+            if connectPlan?.pairingPayload != nil,
+               error.code == .unauthorized || error.code == .pairingBusy {
+                let text = error.code == .pairingBusy
+                    ? "\(hostName) is answering another pairing request. Try again in a moment."
+                    : "\(hostName) didn't approve this iPhone: it was declined, or not answered within two minutes. Scan the code again to try again."
+                pairingAnswerTask?.cancel(); pairingAnswerTask = nil
+                isAwaitingPairingAnswer = false
+                lanConnectTimeout?.cancel(); lanConnectTimeout = nil
+                connectPlan = nil
+                connectivity = .failed(text)
+                callbacks.pairingStateChanged(.ended(text))
+                callbacks.didUpdate()
+                break
+            }
             guard connectPlan == nil else { break }
             callbacks.wireError(error)
         case .failed(let message):
             if tryNextCandidate() { break }
+            // A failure while the phone waited on the Mac's user ends the wait now, with the same
+            // message a dropped connection gets, instead of leaving "Waiting" up until a close
+            // (or the 130 s bound) follows.
+            endPairingWaitWithoutAnswer()
             connectPlan = nil
             if case .failed = connectivity {} else { connectivity = .failed(message) }
             callbacks.didUpdate()
             scheduleRetry(host: pinnedHost)
         case .closed:
             if !connectivity.isLive, tryNextCandidate() { break }
+            endPairingWaitWithoutAnswer()
             if connectivity.isLive {
                 connectivity = .reconnecting
             } else if connectPlan?.pairingPayload != nil {
@@ -1101,6 +1220,14 @@ final class HostConnection {
     func send(_ msg: ClientMsg) {
         guard let client else { return }
         Task { await client.send(msg) }
+    }
+
+    /// `send`, for an intent the user is waiting on: says whether the message went out. No client
+    /// (never connected, or torn down) is `.noSession`; the SDK adds `.refused` for a message that
+    /// cannot be encoded, and `.noSession` again once the connection has closed.
+    func deliver(_ msg: ClientMsg) async -> SyncClient.SendResult {
+        guard let client else { return .noSession }
+        return await client.send(msg)
     }
 
     /// Whether this host serves `panel` as a live view in a schema this build reads: the Welcome
@@ -1344,6 +1471,13 @@ final class HostConnection {
 
     private func teardownClient() {
         lanConnectTimeout?.cancel(); lanConnectTimeout = nil
+        pairingAnswerTask?.cancel(); pairingAnswerTask = nil
+        // A teardown (Cancel, a new scan, a reconnect pass dropping an unpaired host) while the
+        // phone waited on the Mac: clear the store's waiting state, there is no attempt left.
+        if isAwaitingPairingAnswer {
+            isAwaitingPairingAnswer = false
+            callbacks.pairingStateChanged(nil)
+        }
         eventTask?.cancel(); eventTask = nil
         teardownDirect()
         if let client { Task { await client.disconnect() } }
@@ -1355,6 +1489,16 @@ final class HostConnection {
         // so RemoteStore's queue isn't left waiting on a completion that will never arrive.
         finishPrefetch(delivering: false)
     }
+}
+
+/// Where a pairing attempt stands once the Mac has been reached (T3 tenancy: a new device waits for
+/// the user's answer on the Mac). `RemoteStore.pairingAttempt` carries it to the views; nil means
+/// nothing to show — no attempt, one still connecting, or one that succeeded.
+enum PairingAttemptState: Equatable {
+    /// The handshake completed: the Mac is there and is waiting for its user to answer.
+    case awaitingAnswer(hostName: String)
+    /// The attempt ended without pairing; the associated text tells the user what to do next.
+    case ended(String)
 }
 
 /// A thread-safe "fire once" latch: the `NWConnection` reachability probe resolves its continuation

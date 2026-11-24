@@ -602,4 +602,165 @@ struct GitHubCredentialsTests {
         let missing = GitHubCredentialSettings.managedGitStatus(managedPrivateKeyPresent: false)
         #expect(unknown != missing)
     }
+
+    // MARK: - names the container planted under the home (E1, round 3)
+
+    #if !os(Windows)
+    /// Whether any regular file under `root` holds `needle` (links are not followed).
+    private func someFile(under root: String, contains needle: Data) -> Bool {
+        let names = FileManager.default.enumerator(atPath: root)?.allObjects as? [String] ?? []
+        return names.contains { name in
+            let path = (root as NSString).appendingPathComponent(name)
+            guard ClaudeSessionHomeScrub.entryKind(atPath: path) == .regularFile,
+                  let data = try? Data(contentsOf: URL(fileURLWithPath: path))
+            else { return false }
+            return data.range(of: needle) != nil
+        }
+    }
+
+    /// An SSH-mode config that makes the provisioner write every file it knows: the key, the extra
+    /// ssh config, the passphrase and the askpass script, and the `gh` config directory with its
+    /// file.
+    private var everythingConfig: GitHubCredentialConfig {
+        GitHubCredentialConfig(
+            mode: .ssh, sshPrivateKey: fakeKey, sshPassphrase: "s3 cret", ghForceSSH: true,
+            sshConfig: "Host example\n  Port 2222")
+    }
+
+    private func mode(_ path: String) throws -> Int? {
+        try FileManager.default.attributesOfItem(atPath: path)[.posixPermissions] as? Int
+    }
+
+    @Test("A link planted at a file the provisioner writes is replaced by a fresh file, never written through: its target keeps its bytes and its mode",
+          arguments: [
+              GitHubCredentialProvisioner.sshKeyFile, GitHubCredentialProvisioner.sshConfigFile,
+              GitHubCredentialProvisioner.sshPassphraseFile, GitHubCredentialProvisioner.sshAskpassFile,
+          ])
+    func aLinkAtAWrittenNameIsReplacedNotFollowed(name: String) throws {
+        let home = tempHome()
+        let host = tempHome()
+        defer {
+            try? FileManager.default.removeItem(atPath: home)
+            try? FileManager.default.removeItem(atPath: host)
+        }
+        let bytes = Data("SENT-victim-\(UUID().uuidString)".utf8)
+        let target = (host as NSString).appendingPathComponent("victim")
+        try bytes.write(to: URL(fileURLWithPath: target))
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: target)
+        let path = (home as NSString).appendingPathComponent(name)
+        try FileManager.default.createSymbolicLink(atPath: path, withDestinationPath: target)
+
+        GitHubCredentialProvisioner.provision(
+            everythingConfig, hostHomeDir: home, containerHomeDir: home)
+
+        #expect(try Data(contentsOf: URL(fileURLWithPath: target)) == bytes)
+        #expect(try mode(target) == 0o644)
+        #expect(ClaudeSessionHomeScrub.entryKind(atPath: path) == .regularFile)
+        #expect(try mode(path) == (name == GitHubCredentialProvisioner.sshAskpassFile ? 0o700 : 0o600))
+        #expect(!someFile(under: home, contains: bytes))
+    }
+
+    @Test("A link planted at the token mode's credential file is replaced, never written through")
+    func aLinkAtTheCredentialFileIsReplacedNotFollowed() throws {
+        let home = tempHome()
+        let host = tempHome()
+        defer {
+            try? FileManager.default.removeItem(atPath: home)
+            try? FileManager.default.removeItem(atPath: host)
+        }
+        let bytes = Data("SENT-victim-\(UUID().uuidString)".utf8)
+        let target = (host as NSString).appendingPathComponent("victim")
+        try bytes.write(to: URL(fileURLWithPath: target))
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: target)
+        let path = (home as NSString).appendingPathComponent(GitHubCredentialProvisioner.credentialsFile)
+        try FileManager.default.createSymbolicLink(atPath: path, withDestinationPath: target)
+
+        GitHubCredentialProvisioner.provision(
+            GitHubCredentialConfig(mode: .token, token: "ghp_secret123"),
+            hostHomeDir: home, containerHomeDir: home)
+
+        #expect(try Data(contentsOf: URL(fileURLWithPath: target)) == bytes)
+        #expect(try mode(target) == 0o644)
+        #expect(ClaudeSessionHomeScrub.entryKind(atPath: path) == .regularFile)
+        #expect(try String(contentsOfFile: path, encoding: .utf8)
+            == "https://x-access-token:ghp_secret123@github.com\n")
+        #expect(try mode(path) == 0o600)
+    }
+
+    @Test("A link planted at the gh config directory is replaced by a real directory: nothing is created in the link's target directory, whose own file is untouched")
+    func aLinkAtTheGhConfigDirectoryIsNotFollowed() throws {
+        let home = tempHome()
+        let host = tempHome()
+        defer {
+            try? FileManager.default.removeItem(atPath: home)
+            try? FileManager.default.removeItem(atPath: host)
+        }
+        let bytes = Data("SENT-victim-\(UUID().uuidString)".utf8)
+        let targetDirectory = (host as NSString).appendingPathComponent("gh")
+        try FileManager.default.createDirectory(atPath: targetDirectory, withIntermediateDirectories: true)
+        let targetFile = (targetDirectory as NSString).appendingPathComponent("config.yml")
+        try bytes.write(to: URL(fileURLWithPath: targetFile))
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: targetFile)
+        let directory = (home as NSString).appendingPathComponent(GitHubCredentialProvisioner.ghConfigDir)
+        try FileManager.default.createSymbolicLink(atPath: directory, withDestinationPath: targetDirectory)
+
+        let env = GitHubCredentialProvisioner.provision(
+            everythingConfig, hostHomeDir: home, containerHomeDir: home)
+
+        #expect(try Data(contentsOf: URL(fileURLWithPath: targetFile)) == bytes)
+        #expect(try mode(targetFile) == 0o644)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: targetDirectory) == ["config.yml"])
+        let configPath = (directory as NSString).appendingPathComponent("config.yml")
+        #expect(ClaudeSessionHomeScrub.entryKind(atPath: directory) == .other)
+        #expect(ClaudeSessionHomeScrub.entryKind(atPath: configPath) == .regularFile)
+        #expect(try String(contentsOfFile: configPath, encoding: .utf8) == "git_protocol: ssh\n")
+        #expect(env["GH_CONFIG_DIR"] == directory)
+    }
+
+    @Test("A link planted at the gh config file inside its real directory is replaced, never written through")
+    func aLinkAtTheGhConfigFileIsNotFollowed() throws {
+        let home = tempHome()
+        let host = tempHome()
+        defer {
+            try? FileManager.default.removeItem(atPath: home)
+            try? FileManager.default.removeItem(atPath: host)
+        }
+        let bytes = Data("SENT-victim-\(UUID().uuidString)".utf8)
+        let target = (host as NSString).appendingPathComponent("victim")
+        try bytes.write(to: URL(fileURLWithPath: target))
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: target)
+        let directory = (home as NSString).appendingPathComponent(GitHubCredentialProvisioner.ghConfigDir)
+        try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+        let configPath = (directory as NSString).appendingPathComponent("config.yml")
+        try FileManager.default.createSymbolicLink(atPath: configPath, withDestinationPath: target)
+
+        GitHubCredentialProvisioner.provision(
+            everythingConfig, hostHomeDir: home, containerHomeDir: home)
+
+        #expect(try Data(contentsOf: URL(fileURLWithPath: target)) == bytes)
+        #expect(try mode(target) == 0o644)
+        #expect(ClaudeSessionHomeScrub.entryKind(atPath: configPath) == .regularFile)
+        #expect(try String(contentsOfFile: configPath, encoding: .utf8) == "git_protocol: ssh\n")
+    }
+
+    @Test("A FIFO or a directory at a written name is removed without being opened, and the file is written in its place; the call returns",
+          .timeLimit(.minutes(1)))
+    func aSpecialEntryAtAWrittenNameIsReplaced() throws {
+        let home = tempHome()
+        defer { try? FileManager.default.removeItem(atPath: home) }
+        let fifo = (home as NSString).appendingPathComponent(GitHubCredentialProvisioner.sshKeyFile)
+        #expect(mkfifo(fifo, 0o600) == 0)
+        let directory = (home as NSString).appendingPathComponent(GitHubCredentialProvisioner.sshConfigFile)
+        try FileManager.default.createDirectory(
+            atPath: (directory as NSString).appendingPathComponent("inner"),
+            withIntermediateDirectories: true)
+
+        GitHubCredentialProvisioner.provision(
+            everythingConfig, hostHomeDir: home, containerHomeDir: home)
+
+        #expect(try String(contentsOfFile: fifo, encoding: .utf8) == fakeKey + "\n")
+        #expect(ClaudeSessionHomeScrub.entryKind(atPath: directory) == .regularFile)
+        #expect(try mode(fifo) == 0o600)
+    }
+    #endif
 }

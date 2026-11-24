@@ -8,7 +8,7 @@ import HydrangeaProtocol
 /// member without the landed content keeps seeing the lock held (`releasing — syncing
 /// files`) until manifests + shards are held AND packs applied/refs fast-forwarded; two
 /// contenders are never both granted; a diverged local branch never force-updates.
-@Suite("Hydrangea lock release fence", .serialized)
+@Suite("Hydrangea lock release fence", .serialized, .localGitTransport)
 struct HydrangeaLockFenceTests {
     private let projectUUID = UUID(uuidString: "5C6D7E8F-9A0B-4123-8456-0123456789AB")!
     private let key = try! HydrangeaCrypto.ProjectKey(bytes: Data((0..<32).map { UInt8($0 &+ 41) }))
@@ -350,7 +350,7 @@ struct HydrangeaLockFenceTests {
         try await git.checked(["config", "commit.gpgsign", "false"], in: ownerRepo)
         try Data("one\n".utf8).write(to: URL(fileURLWithPath: ownerRepo).appendingPathComponent("a.txt"))
         try await git.checked(["add", "-A"], in: ownerRepo)
-        try await git.checked(["commit", "-m", "c1"], in: ownerRepo)
+        try await git.checked(["commit", "--allow-empty", "-m", "c1"], in: ownerRepo)
         let c1 = try await git.checked(["rev-parse", "dev"], in: ownerRepo)
 
         // Member clone at c1 (the straggler's local state). `clone` does not carry the source's
@@ -366,7 +366,7 @@ struct HydrangeaLockFenceTests {
         // Owner lands c2 and produces the base-history manifest at the landing site (§6.6).
         try Data("two\n".utf8).write(to: URL(fileURLWithPath: ownerRepo).appendingPathComponent("b.txt"))
         try await git.checked(["add", "-A"], in: ownerRepo)
-        try await git.checked(["commit", "-m", "c2"], in: ownerRepo)
+        try await git.checked(["commit", "--allow-empty", "-m", "c2"], in: ownerRepo)
         let c2 = try await git.checked(["rev-parse", "dev"], in: ownerRepo)
 
         let ownerStore = makeStore(root: root, name: "owner-store")
@@ -399,7 +399,7 @@ struct HydrangeaLockFenceTests {
         try Data("theirs\n".utf8).write(
             to: URL(fileURLWithPath: memberRepo).appendingPathComponent("c.txt"))
         try await git.checked(["add", "-A"], in: memberRepo)
-        try await git.checked(["commit", "-m", "local divergence"], in: memberRepo)
+        try await git.checked(["commit", "--allow-empty", "-m", "local divergence"], in: memberRepo)
         let diverged = try await git.checked(["rev-parse", "refs/heads/dev"], in: memberRepo)
         #expect(await fence.satisfied([head]) == false)
         let after = try await git.checked(["rev-parse", "refs/heads/dev"], in: memberRepo)

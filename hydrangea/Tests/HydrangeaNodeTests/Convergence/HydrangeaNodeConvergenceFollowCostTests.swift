@@ -192,8 +192,24 @@ import HydrangeaProtocol
         // One skip line in the 60 s window, from the first skipped pass.
         #expect(f.script.skipLines == [
             "convergence: apply skipped project=nucleic writer=d16b532c reason=refsPending"
-                + " skipped=1 nextRetryIn=28s",
+                + " skipped=1 nextRetryIn=28s retries=0",
         ])
+    }
+
+    @Test func skipLineCountsTheRefsOnlyRetriesSinceTheLastLine() async {
+        let f = await fixture()
+        dirtyRootBehindLiveLane(f)
+        // Passes at 0, 2, ... 62 s: the first skip line is at 2 s, the next at 62 s.
+        for _ in 0..<32 {
+            await f.pass()
+            f.advance(seconds: 2)
+        }
+        // The follow at 0 s is the apply; the ones at 30 s and 60 s are refs-only retries.
+        #expect(f.followSeconds == [0, 30, 60])
+        let retries = f.script.follows.count - 1
+        #expect(f.script.skipLines.count == 2)
+        #expect(f.script.skipLines.first?.hasSuffix(" retries=0") == true)
+        #expect(f.script.skipLines.last?.hasSuffix(" retries=\(retries)") == true)
     }
 
     @Test func refsPendingRetriesRefsWhenLaneStops() async {

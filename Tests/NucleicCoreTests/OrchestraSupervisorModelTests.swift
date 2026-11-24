@@ -17,7 +17,7 @@ import Testing
 /// (`SessionController.setModel`/`setEffort`) — so the assertions here stand in for the Mac's rail
 /// and menus, a paired phone's rail, and a peer Mac alike.
 @MainActor
-@Suite("Orchestra supervisor model", .serialized, .isolatedContainerSettings)
+@Suite("Orchestra supervisor model", .serialized, .isolatedContainerSettings, .hostGitTestTrust)
 struct OrchestraSupervisorModelTests {
     private func makeStore(repo: GitTestRepo) -> AppStore {
         let database = try! GRDBMetadataStore(path: nil)

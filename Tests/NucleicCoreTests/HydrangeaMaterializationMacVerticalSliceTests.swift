@@ -15,7 +15,7 @@ import Testing
 @MainActor
 @Suite(
     "Hydrangea materialization Mac vertical slice", .serialized, .isolatedContainerSettings,
-    .serializedHydrangeaNodeOverride)
+    .serializedHydrangeaNodeOverride, .localGitTransport, .hostGitTestTrust)
 struct HydrangeaMaterializationMacVerticalSliceTests {
     @Test("local-only dirty project materializes, registers, starts, and stays tenanted")
     func localOnlyDirtyProjectMaterializesAndStarts() async throws {
@@ -960,6 +960,10 @@ extension HydrangeaMaterializationMacVerticalSliceTests {
 
         // Drop every B handle, then reconstruct AppStore, node, and vault over the same support
         // directory and HOME. No process-local escrow instance is shared with the new runtime.
+        let preRestartPresenceTip = (await fixture.runner.store?.castTips() ?? []).first(where: {
+            $0.originHostID == fixture.bEndpoint.identity.hostID
+                && $0.channel == MeshCastChannel.runnerPresence
+        })?.tipSeq ?? 0
         try await fixture.restartRunner()
         let destination = try #require(fixture.runner.store)
         let restartedVault = try #require(fixture.runner.vault)
@@ -974,7 +978,8 @@ extension HydrangeaMaterializationMacVerticalSliceTests {
         #expect(restartedSeam.recoverGeneration != nil)
         #expect(!restartedSeam.producesProjectKeys)
         await destinationNode.publishPresenceNow()
-        try await fixture.requireRejoinedWithKey(expectedPair)
+        try await fixture.requireRejoinedWithKey(
+            expectedPair, publishedAfter: preRestartPresenceTip)
         let localPresence = try #require(await destination.localRunnerPresence())
         #expect(localPresence.canMaterializeProjects)
         #expect(localPresence.decryptableProjectKeyGenerations == [expectedPair])
@@ -985,7 +990,15 @@ extension HydrangeaMaterializationMacVerticalSliceTests {
         let connectedRunner = try #require(fixture.a.store.meshPeers.first {
             $0.deviceID == fixture.bEndpoint.identity.hostID && $0.connected
         })
-        await applyRestartMaterializationPeer(connectedRunner, to: fixture.a.store)
+        // `attemptDispatch` ranks once, from one snapshot, and parks the chat when no host
+        // qualifies at that instant; nothing in this test wakes a parked chat. So the dispatch
+        // must not start before the source's own preview, which ranks the same facts, names the
+        // restarted runner as the materializer.
+        let runnerGap = await applyRestartMaterializationPeer(
+            connectedRunner, to: fixture.a.store, project: prepared.project)
+        try #require(
+            runnerGap == nil,
+            "the restarted runner was not dispatchable when the dispatch was about to start: \(runnerGap ?? "")")
 
         let landingTask = Task { @MainActor in
             // An empty opening turn still creates and lands a real chat, while keeping this
@@ -1263,15 +1276,61 @@ private final class HydrangeaRunnerRestartMacFixture {
         }
     }
 
-    func requireRejoinedWithKey(_ pair: HydrangeaDecryptableProjectKey) async throws {
+    /// Waits until the source holds the RESTARTED runner's card, not the one from before the
+    /// restart. The two can carry the same content (ready, the same key generation), so content
+    /// alone proves nothing: the source's stored presence row for the runner must have a sequence
+    /// above `preRestartTip`, the runner's own presence tip taken before `restartRunner()` (both
+    /// instances write one durable cast store, so only the restarted one writes above it). That
+    /// row must be a ready card with exactly `pair`, and the source's presence view (what the
+    /// preview ranks) must equal it. On a timeout the error names the first of these that failed.
+    func requireRejoinedWithKey(
+        _ pair: HydrangeaDecryptableProjectKey, publishedAfter preRestartTip: UInt64
+    ) async throws {
         try await requireRejoined()
-        try await requireMaterializationEventually("source never observed the restarted vault key") {
-            await MainActor.run {
-                self.a.store.runnerPresenceByHost[self.bEndpoint.identity.hostID].map {
-                    $0.canMaterializeProjects
-                        && $0.decryptableProjectKeyGenerations == [pair]
-                } == true
+        @MainActor final class LastMiss { var reason = "no check ran" }
+        let miss = LastMiss()
+        let runnerID = bEndpoint.identity.hostID
+        do {
+            try await requireMaterializationEventually("source never observed the restarted card") {
+                let batches = await self.a.store.castCatchUp(
+                    origin: runnerID, channel: MeshCastChannel.runnerPresence, afterSeq: 0)
+                return await MainActor.run {
+                    let row = batches.flatMap(\.casts).filter { $0.key == runnerID }
+                        .max { $0.castSeq < $1.castSeq }
+                    guard let row else {
+                        miss.reason = "the source stores no presence row for the runner"
+                        return false
+                    }
+                    guard row.castSeq > preRestartTip else {
+                        miss.reason = "the source's stored row #\(row.castSeq) is not above the "
+                            + "runner's pre-restart tip #\(preRestartTip)"
+                        return false
+                    }
+                    guard !row.deleted, let card = RunnerPresence.decode(row) else {
+                        miss.reason = "the source's stored row #\(row.castSeq) is not a card"
+                        return false
+                    }
+                    guard card.canMaterializeProjects,
+                          card.decryptableProjectKeyGenerations == [pair] else {
+                        miss.reason = "the source's stored row #\(row.castSeq) has "
+                            + "canMaterializeProjects=\(card.canMaterializeProjects) and "
+                            + "\(card.decryptableProjectKeyGenerations.count) key generation(s), "
+                            + "not the restarted vault's one"
+                        return false
+                    }
+                    guard self.a.store.runnerPresenceByHost[runnerID] == card else {
+                        miss.reason = "the source's presence view does not equal its stored "
+                            + "row #\(row.castSeq)"
+                        return false
+                    }
+                    return true
+                }
             }
+        } catch {
+            // The fixture is @MainActor, as is `LastMiss`: a plain read.
+            let reason = miss.reason
+            throw HydrangeaMaterializationMacError.timeout(
+                "source never observed the restarted runner's card: \(reason)")
         }
     }
 
@@ -1291,20 +1350,45 @@ private final class HydrangeaRunnerRestartMacFixture {
     }
 }
 
+/// Re-applies `peer` through both projection steps, then waits (bounded, the suite's usual 30 s)
+/// until the source ranks it as the materializer for `project`. Returns nil when it still does at
+/// a final look taken after the wait, or what was missing then, so the caller can say why instead
+/// of a gate timing out 20 s later.
 @MainActor
 private func applyRestartMaterializationPeer(
-    _ peer: PeerClient.PeerPresence, to store: AppStore
-) async {
+    _ peer: PeerClient.PeerPresence, to store: AppStore, project: Project
+) async -> String? {
     store.setMeshPeersForTesting([peer])
     await store.projectionFoldPeers([peer])
-    let expected = Set([peer.deviceID])
-    _ = await hydrangeaEventually(timeout: .seconds(8)) {
+    _ = await hydrangeaEventually {
         await store.projectionPublish()
         return await MainActor.run {
-            Set(store.projection.hosts
-                .filter { $0.id != store.projectionLocalHostID }.map(\.id)) == expected
+            restartMaterializationPeerGap(peer, in: store, project: project) == nil
         }
     }
+    return restartMaterializationPeerGap(peer, in: store, project: project)
+}
+
+/// What keeps the source from ranking `peer` as the materializer for `project` right now; nil when
+/// nothing does. Reads the facts the dispatch ranks (projection readiness, then the outlook that
+/// `meshDispatchOutlook` derives with the same scorer), never a stand-in of its own.
+@MainActor
+private func restartMaterializationPeerGap(
+    _ peer: PeerClient.PeerPresence, in store: AppStore, project: Project
+) -> String? {
+    let projected = Set(store.projection.hosts
+        .filter { $0.id != store.projectionLocalHostID }.map(\.id))
+    guard projected == [peer.deviceID] else {
+        return "projection hosts are \(projected.sorted()), not [\(peer.deviceID)]"
+    }
+    guard store.projectionHostIsReady(peer.deviceID) else {
+        return "the projection does not yet admit host \(peer.deviceID) as ready"
+    }
+    let outlook = store.meshDispatchOutlook(for: project)
+    guard case .materializer = outlook else {
+        return "the dispatch outlook is \(outlook), not a materializer"
+    }
+    return nil
 }
 
 private func materializationPOSIXMode(_ url: URL) throws -> Int {

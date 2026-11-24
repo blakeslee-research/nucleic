@@ -200,6 +200,72 @@ struct HydrangeaGCGraphCacheTests {
         #expect(try blobFiles(root) == blobFiles(uncachedRoot))
     }
 
+    /// The footprint readings a test scripts: each call returns the next value, the last one
+    /// forever after.
+    private final class Footprints: @unchecked Sendable {
+        private let lock = NSLock()
+        private var values: [UInt64]
+        init(_ values: [UInt64]) { self.values = values }
+        func next() -> UInt64 {
+            lock.withLock { values.count > 1 ? values.removeFirst() : values[0] }
+        }
+    }
+
+    /// 1043: the first pass over a persisted cache reported the seed as its own memory (1042:
+    /// `peakFootprintDeltaBytes=296452336`, 45% over the cold pass's, with the 296,523-node graph
+    /// built from the file in it). A pass that seeds takes the footprint right after the seed:
+    /// `seedDeltaBytes` is the change across it and the peak is measured from there.
+    @Test func theSeedIsReportedApartAndTheFirstPassPeakExcludesIt() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = await makeStore(root: root)
+        _ = try await buildFixture(first)
+        try await saveCache(first, root: root)
+
+        // Reading 1 is the pass's start, reading 2 the one right after the seed (10,000 bytes
+        // higher: the seed's), then the pass climbs a further 500 and stays there.
+        let footprints = Footprints([1_000, 11_000, 11_500])
+        let relaunched = await makeStore(root: root)
+        await relaunched.setGarbageCollectionFootprintReader { footprints.next() }
+        #expect(await relaunched.collectGarbage(project: projectUUID, mode: .reportOnly).outcome
+            == .reportOnly)
+        let stats = try await passStats(relaunched)
+        #expect(stats.cacheSeeded > 0)
+        #expect(stats.seedDeltaBytes == 10_000)
+        #expect(stats.peakFootprintDeltaBytes == 500)
+        // The peak sample came after the seed, with the seeded graph in it.
+        #expect(stats.graphBytesAtPeak > 0)
+        // By name: the fields come after `cacheSeeded=` and before `abortedAt=` (none here).
+        let line = stats.line
+        let seeded = try #require(line.range(of: " cacheSeeded="))
+        let seedField = try #require(line.range(of: " seedDeltaBytes=10000 "))
+        #expect(seeded.upperBound <= seedField.lowerBound)
+        #expect(line.contains(" peakFootprintDeltaBytes=500 "))
+        #expect(line.contains(" graphBytesAtPeak=\(stats.graphBytesAtPeak) "))
+
+        // A second pass of the same process seeds nothing, takes no extra reading for it, and
+        // is measured from its own start.
+        let later = Footprints([20_000, 20_300])
+        await relaunched.setGarbageCollectionFootprintReader { later.next() }
+        _ = await relaunched.collectGarbage(project: projectUUID, mode: .reportOnly)
+        let again = try await passStats(relaunched)
+        #expect(again.seedDeltaBytes == 0)
+        #expect(again.peakFootprintDeltaBytes == 300)
+
+        // A store with no file seeds nothing either: its first reading is the baseline.
+        let emptyRoot = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: emptyRoot) }
+        let cold = await makeStore(root: emptyRoot)
+        _ = try await buildFixture(cold)
+        let coldFootprints = Footprints([5_000, 5_700])
+        await cold.setGarbageCollectionFootprintReader { coldFootprints.next() }
+        _ = await cold.collectGarbage(project: projectUUID, mode: .reportOnly)
+        let coldStats = try await passStats(cold)
+        #expect(coldStats.cacheSeeded == 0)
+        #expect(coldStats.seedDeltaBytes == 0)
+        #expect(coldStats.peakFootprintDeltaBytes == 700)
+    }
+
     @Test func aManifestRewrittenAfterTheSaveIsDecodedAgain() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }

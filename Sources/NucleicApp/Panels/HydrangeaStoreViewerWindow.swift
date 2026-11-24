@@ -131,9 +131,12 @@ struct HydrangeaViewerView: View {
     /// Other mesh members that can hold Copies — Macs and runners only, never phones
     /// (spec §2: phones are never Hydrangea members). Same filter `hydrangeaStoreSnapshot` uses, so
     /// presence rows and gossip rows join cleanly on `deviceID`.
+    /// A guest never holds Copies, whatever kind it declares (decision 15; tenancy plan §7.1), so a
+    /// presence row whose device is pinned here as a guest is left out as well.
     private var copyHolders: [PeerClient.PeerPresence] {
-        store.meshPeers
-            .filter { $0.kind.canOwnSessions }
+        let guestIDs = Set(store.pairedDevices.filter(\.isGuest).map(\.deviceID))
+        return store.meshPeers
+            .filter { $0.kind.canOwnSessions && !guestIDs.contains($0.deviceID) }
             .sorted { store.meshHostLabel($0.deviceID) < store.meshHostLabel($1.deviceID) }
     }
 

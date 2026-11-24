@@ -199,6 +199,18 @@ public actor HydrangeaShardStore {
     /// lands rewrites it. A process that restores and changes nothing leaves the file as it found
     /// it, so the next launch restores again.
     private var usageRestoredFileLive: Set<UUID> = []
+    /// Projects whose restored file this launch has already logged as removed before a first
+    /// mutation, so the line appears once per project per launch.
+    private var usageRestoredFileRemovalLogged: Set<UUID> = []
+    /// The file count of a persisted account this launch declined (fingerprint mismatch, unverified
+    /// chain, …): a hint for ordering the paced walk and for the large-project rule, never a
+    /// figure — the project may have changed since, and nothing reads it as usage.
+    private var usageFileCountHints: [UUID: Int] = [:]
+    /// Projects whose large-project hold has logged its start line, once per project per launch.
+    private var usageLargeHoldLogged: Set<UUID> = []
+    /// How long the scheduled pass held a large project before its window opened, handed to its
+    /// walk so `deferredMs` on the `usage walk` line still includes the hold.
+    private var usageHoldCarry: [UUID: Duration] = [:]
     /// Strict measures run inline (one actor turn, ``measureUsage(_:now:)``) and deferred measures
     /// scheduled in their place because no trustworthy account existed or the reconcile fell due.
     /// Test observability: the seam a test asserts through instead of timing.
@@ -1386,6 +1398,12 @@ public actor HydrangeaShardStore {
         let readFootprint = manifestGraphCache.footprint
         let startFootprint = readFootprint()
         var peakFootprint = startFootprint
+        /// What `peakFootprintDeltaBytes` is measured from: the footprint at entry, until a pass
+        /// that seeds its graph from the persisted cache takes the footprint right after the seed
+        /// (1043). The seed is reported on its own (`seedDeltaBytes=`) and is not the pass's.
+        var baselineFootprint = startFootprint
+        /// The graph's size when the highest sample was taken (`graphBytesAtPeak=`).
+        var peakGraphBytes = 0
         /// The phase the pass is in, and the one its highest footprint sample was taken in
         /// (`peakPhase=` on the line, 1041).
         var gcPhase = "entry"
@@ -1395,6 +1413,7 @@ public actor HydrangeaShardStore {
             if sample > (peakFootprint ?? 0) || peakFootprint == nil {
                 peakFootprint = sample
                 peakPhase = gcPhase
+                peakGraphBytes = manifestGraphCache.graphs[project]?.approximateBytes ?? 0
             }
         }
         var stats = HydrangeaGCPassStats(projectUUID: project, outcome: report.outcome)
@@ -1408,7 +1427,30 @@ public actor HydrangeaShardStore {
         /// the graph moved and whether this pass may save it.
         var graphCacheKey: HydrangeaCrypto.ProjectKey?
         var graphPresentAtStart = -1
+        /// The tail's own clock (1043): when the pass got through its door, when its sweep began,
+        /// and the time each part of the tail took (see `HydrangeaGCPassStats.tailMs`). Read once,
+        /// in the `defer`; nothing here touches the file system. `sweepListTime` is the part of
+        /// the listing time that falls inside the sweep, taken out of the sweep's.
+        var tailStart: ContinuousClock.Instant?
+        var sweepStart: ContinuousClock.Instant?
+        var tailStatTime = Duration.zero
+        var tailListTime = Duration.zero
+        var tailDecodeTime = Duration.zero
+        var tailMarkTime = Duration.zero
+        var sweepListTime = Duration.zero
         defer {
+            if let tailStart {
+                let tailEnd = passClock.now
+                stats.tailMs = HydrangeaGCPassStats.milliseconds(tailStart.duration(to: tailEnd))
+                stats.tailStatMs = HydrangeaGCPassStats.milliseconds(tailStatTime)
+                stats.tailListMs = HydrangeaGCPassStats.milliseconds(tailListTime)
+                stats.tailDecodeMs = HydrangeaGCPassStats.milliseconds(tailDecodeTime)
+                stats.tailMarkMs = HydrangeaGCPassStats.milliseconds(tailMarkTime)
+                if let sweepStart {
+                    stats.tailSweepMs = HydrangeaGCPassStats.milliseconds(
+                        sweepStart.duration(to: tailEnd) - sweepListTime)
+                }
+            }
             manifestGraphCache.collecting.remove(project)
             gcTailWaitingProjects.remove(project)
             if warmBegan { manifestGraphCache.warmStates[project]?.pendingResume = !reachedTail }
@@ -1429,9 +1471,10 @@ public actor HydrangeaShardStore {
             }
             stats.bytesFreed = report.manifestBytesRemoved + report.shardBytesRemoved
                 + report.quarantineBytesRemoved
-            if let start = startFootprint, let peak = peakFootprint {
+            if let start = baselineFootprint, let peak = peakFootprint {
                 stats.peakFootprintDeltaBytes = peak > start ? peak - start : 0
             }
+            stats.graphBytesAtPeak = peakGraphBytes
             let elapsed = passStart.duration(to: passClock.now).components
             stats.elapsedSeconds = Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
             manifestGraphCache.lastPass[project] = stats
@@ -1575,7 +1618,27 @@ public actor HydrangeaShardStore {
         // decodes any whose stamp differs, and lists every fan-out (no directory stamp is
         // persisted); the tail still forgets any node whose manifest is gone. See
         // `HydrangeaShardStoreGCGraphCache.swift`.
+        //
+        // The seed is accounted apart from the pass (1043): the graph it builds from the file is
+        // resident whatever the pass does next (on 1042 the first pass over a 296,523-node cache
+        // reported a 296 MB peak that was counted from before the seed, with
+        // `graphBytes=93470408` of graph in it). A pass that seeded takes the footprint right
+        // after the seed:
+        // `seedDeltaBytes` is that minus the footprint at entry, and `peakFootprintDeltaBytes`
+        // is measured from it. A pass that did not seed reads nothing extra and is as before.
+        let seededBefore = manifestGraphCache.graphCacheSeeded[project]
         await seedManifestGraphFromPersistedCache(project: project, key: key, storeRoot: root)
+        if seededBefore == nil, manifestGraphCache.graphCacheSeeded[project] != nil,
+           let afterSeed = readFootprint()
+        {
+            if let entry = startFootprint, afterSeed > entry {
+                stats.seedDeltaBytes = afterSeed - entry
+            }
+            baselineFootprint = afterSeed
+            peakFootprint = afterSeed
+            peakPhase = gcPhase
+            peakGraphBytes = manifestGraphCache.graphs[project]?.approximateBytes ?? 0
+        }
         graphCacheKey = key
         graphPresentAtStart = manifestGraphCache.graphs[project]?.presentCount ?? -1
         let warmStart = passClock.now
@@ -1740,6 +1803,7 @@ public actor HydrangeaShardStore {
         }
         reachedTail = true
         gcPhase = "tail"
+        tailStart = passClock.now
         manifestGraphCache.noteTailReached(project)
 
         // The warm phase yields, so the fleet snapshot the admission gate accepted can have aged
@@ -1803,6 +1867,9 @@ public actor HydrangeaShardStore {
         stats.manifests = synchronized.listed
         stats.tailFanoutsListed = synchronized.listedFanouts
         stats.tailFanoutsReused = synchronized.reusedFanouts
+        tailStatTime += synchronized.statTime
+        tailListTime += synchronized.listTime
+        tailDecodeTime += synchronized.decodeTime
         if synchronized.storeUnreadable {
             report.outcome = .blockedStoreUnreadable
             report.blockedReason = .init(code: .storeUnreadable)
@@ -1906,12 +1973,18 @@ public actor HydrangeaShardStore {
             }
             return nil
         }
-        if let incomplete = mark(roots: heads.values.map(\.manifestID)) {
+        /// `mark`, with its time added to the tail's mark figure (`tailMarkMs=`, 1043).
+        func timedMark(roots: [String]) -> String? {
+            let started = passClock.now
+            defer { tailMarkTime += started.duration(to: passClock.now) }
+            return mark(roots: roots)
+        }
+        if let incomplete = timedMark(roots: heads.values.map(\.manifestID)) {
             report.outcome = .blockedIncompleteHead
             report.blockedReason = .init(code: .incompleteHead, manifestID: incomplete)
             return report
         }
-        if let incomplete = mark(roots: retentionLedger?.markedRootManifestIDs ?? []) {
+        if let incomplete = timedMark(roots: retentionLedger?.markedRootManifestIDs ?? []) {
             // A root this store declared it retains, whose graph it can no longer complete. That
             // is exactly the shape of the loss Stage 2a exists to prevent, so the pass stops
             // rather than reclaim the rest of that root's segment around the hole.
@@ -1999,17 +2072,23 @@ public actor HydrangeaShardStore {
             case unreadable
         }
         func agedCandidate(_ url: URL, cutoff: Date) -> Aged {
-            guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
-                  let mtime = attributes[.modificationDate] as? Date
+            // One `lstat` (1043), as the lane capture's walk reads a type: `attributesOfItem`
+            // also lists and reads every extended attribute of the file, and a CPU sample of
+            // 1042's pass had 1,372 of 1,380 samples here, 316 of them in `listxattr`/`getxattr`.
+            // The mtime and the size are all this needs; a failed `lstat` is `.unreadable`, as a
+            // throwing `attributesOfItem` was.
+            guard let facts = HydrangeaGCWarmState.lstatFacts(atPath: url.path)
             else { return .unreadable }
-            guard mtime < cutoff else {
-                return .tooYoung(comesOfAge: mtime.addingTimeInterval(now.timeIntervalSince(cutoff)))
+            guard facts.modified < cutoff else {
+                return .tooYoung(
+                    comesOfAge: facts.modified.addingTimeInterval(now.timeIntervalSince(cutoff)))
             }
-            let bytes = (attributes[.size] as? NSNumber)?.uint64Value ?? 0
-            return .candidate(Candidate(url: url, id: url.lastPathComponent, bytes: bytes))
+            return .candidate(Candidate(url: url, id: url.lastPathComponent, bytes: facts.size))
         }
         var earliestComingOfAge: Date?
 
+        // The sweep (1043): choosing the candidates and removing them, to the end of the pass.
+        sweepStart = passClock.now
         let sweepCutoff = now.addingTimeInterval(-policy.sweepMinAge)
         // Every listed manifest is a held node and every held node was listed: the graph was
         // synchronized with the fan-outs, and each node knows the one it was found in. The
@@ -2093,9 +2172,13 @@ public actor HydrangeaShardStore {
         var shardCandidates: [Candidate] = []
         var shardScanFailed = false
         for fanoutName in objectFanouts {
-            guard var names = HydrangeaGCWarmState.blobNames(
+            let listStart = passClock.now
+            let listedNames = HydrangeaGCWarmState.blobNames(
                 inFanout: objectsPath + "/" + fanoutName)
-            else {
+            let listElapsed = listStart.duration(to: passClock.now)
+            tailListTime += listElapsed
+            sweepListTime += listElapsed
+            guard var names = listedNames else {
                 shardScanFailed = true
                 break
             }
@@ -2270,13 +2353,10 @@ public actor HydrangeaShardStore {
         else { return nil }
 
         func stamp(_ url: URL) -> String? {
-            guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
-                  let modified = attributes[.modificationDate] as? Date,
-                  let inode = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value
-            else { return nil }
-            newest = max(newest, modified)
-            let size = (attributes[.size] as? NSNumber)?.uint64Value ?? 0
-            return "\(inode):\(size):\(bits(modified))"
+            // One `lstat` (1043): `attributesOfItem` also reads the extended attributes.
+            guard let facts = HydrangeaGCWarmState.lstatFacts(atPath: url.path) else { return nil }
+            newest = max(newest, facts.modified)
+            return "\(facts.inode):\(facts.size):\(bits(facts.modified))"
         }
         /// nil when the root exists but cannot be read; "absent" when it does not exist.
         func tree(_ root: URL) -> String? {
@@ -2684,6 +2764,22 @@ public actor HydrangeaShardStore {
     /// every other project too) until the paced walk lands. That is the honest unknown a failed
     /// measure already is — never zero.
     public func strictTotalUsage(now: Date = Date()) throws -> HydrangeaStoreTotalUsage {
+        let reading = try strictUsageReading(now: now)
+        if let first = reading.unmeasured.first { throw HydrangeaUsageNotYetMeasured(project: first) }
+        return reading.measured
+    }
+
+    /// The partial answer behind ``strictTotalUsage(now:)``: every project whose usage is known,
+    /// and — apart from them, never folded into them as zero — the projects whose strict walk is
+    /// still deferred. Only a caller that can say which of the unmeasured projects matter to its
+    /// decision may act on this (the service's budget does: see
+    /// ``HydrangeaService/currentUsage()``); every other reader keeps ``strictTotalUsage(now:)``,
+    /// which throws for any unmeasured project. A failed inventory or an overflow still throws.
+    ///
+    /// There is deliberately no lower bound for an unmeasured project: the figure of a declined
+    /// file (``usageFileCountHints``) is a file count for ordering, not a byte count, and the
+    /// project may have shrunk or grown since it was written.
+    public func strictUsageReading(now: Date = Date()) throws -> HydrangeaStoreUsageReading {
         let projects = try strictKnownProjects()
         let present = Set(projects)
         usageAccounts = usageAccounts.filter { present.contains($0.key) }
@@ -2692,13 +2788,13 @@ public actor HydrangeaShardStore {
         var bytesTotal: UInt64 = 0
         // A project whose walk is deferred makes the total unknown, but the rest are still
         // asked (so each restores, or schedules its own walk, now rather than one query apart).
-        var unmeasured: HydrangeaUsageNotYetMeasured?
+        var unmeasured: [UUID] = []
         for project in projects {
             let bytes: UInt64
             do {
                 bytes = try accountedUsage(project, now: now).totalBytes
-            } catch let error as HydrangeaUsageNotYetMeasured {
-                unmeasured = unmeasured ?? error
+            } catch is HydrangeaUsageNotYetMeasured {
+                unmeasured.append(project)
                 continue
             }
             bytesByProject[project] = bytes
@@ -2708,8 +2804,9 @@ public actor HydrangeaShardStore {
             }
             bytesTotal = sum.partialValue
         }
-        if let unmeasured { throw unmeasured }
-        return HydrangeaStoreTotalUsage(bytesTotal: bytesTotal, bytesByProject: bytesByProject)
+        return HydrangeaStoreUsageReading(
+            measured: HydrangeaStoreTotalUsage(bytesTotal: bytesTotal, bytesByProject: bytesByProject),
+            unmeasured: unmeasured, projectCount: projects.count)
     }
 
     /// Digest of the strict durable head set, independent of JSON object or stream ordering.
@@ -3298,6 +3395,11 @@ public actor HydrangeaShardStore {
     /// another version is not restored.
     static let usageAccountFormatVersion = 1
 
+    /// A persisted account at this many unverified generations (see
+    /// ``HydrangeaUsageAccount/unverifiedGenerations``) or more is declined with
+    /// `reason=unverified chain`.
+    static let usageUnverifiedGenerationLimit = 2
+
     /// How many times the deferred re-measure retries a walk that a concurrent mutation made
     /// unusable before it drops the restored account and lets the next query measure afresh.
     static let usageVerificationAttempts = 3
@@ -3740,6 +3842,7 @@ public actor HydrangeaShardStore {
     private func forgetUsage(_ project: UUID) {
         usageAccounts[project] = nil
         usageMeasurementFailures[project] = nil
+        usageFileCountHints[project] = nil
         if strictHeadsMemo.removeValue(forKey: project) != nil {
             strictHeadsMemoDropKind[project] = "wholeProject"
         }
@@ -3883,11 +3986,24 @@ public actor HydrangeaShardStore {
         guard !blobFiles.overflow, !allBlobFiles.overflow, allBlobFiles.partialValue <= persisted.files,
               persisted.blobBytes <= persisted.totalBytes
         else { return decline("inconsistent figures") }
+        // From here the file is well-formed: whatever it says of the project's size is kept as an
+        // ordering hint if it is then declined (never as a figure: see ``usageFileCountHints``).
+        usageFileCountHints[project] = persisted.files
+        let generations = persisted.unverifiedGenerations ?? 0
+        guard generations >= 0 else { return decline("negative figures") }
+        // The clean-quit flush writes a restored-unverified account as one generation deeper than
+        // the file it came from; a figure that has been carried across two launches without a
+        // strict walk is no longer believed, so one relaunch is all an unverified account crosses.
+        guard generations < Self.usageUnverifiedGenerationLimit else {
+            return decline("unverified chain")
+        }
         guard let current = usageFingerprint(project) else { return decline("fingerprint unreadable") }
         if let difference = persisted.fingerprint.firstDifference(from: current) {
             return decline("fingerprint mismatch (\(difference))")
         }
+        usageFileCountHints[project] = nil
         var account = HydrangeaUsageAccount(measuredAt: persisted.measuredAt)
+        account.unverifiedGenerations = generations
         account.totalBytes = persisted.totalBytes
         account.blobBytes = persisted.blobBytes
         account.fileCount = persisted.files
@@ -3898,11 +4014,12 @@ public actor HydrangeaShardStore {
         usageAccounts[project] = account
         usageRestoredPending.insert(project)
         // The file stays: it describes the project exactly as this launch found it, and a launch
-        // that changes nothing should leave it so. A restored account is never written back
-        // (re-fingerprinting would launder it into a trusted snapshot), so the first mutation
-        // below this project removes the file first — `accounted` calls
+        // that changes nothing should leave it so. A restored account is not written back while
+        // the process runs (re-fingerprinting would launder it into a trusted snapshot), so the
+        // first mutation below this project removes the file first — `accounted` calls
         // `invalidateRestoredAccountFile(for:)` before it touches the disk — and only a measure
-        // that completes writes the next one.
+        // that completes, or the clean-quit flush (one `unverifiedGenerations` deeper), writes
+        // the next one.
         usageRestoredFileLive.insert(project)
         usageRestoreCount += 1
         noteUsageAccount(project, Self.usageAccountRestoredLine(
@@ -3977,36 +4094,52 @@ public actor HydrangeaShardStore {
     /// Writes `usage-account.json` for a measured account: the figures and the fingerprint of the
     /// directories as they are now. Atomic, and best effort — a project without a persisted
     /// account is merely walked at the next launch. An account that is only restored is never
-    /// written back (see ``HydrangeaUsageAccount/restoredUnverified``).
+    /// written back (see ``HydrangeaUsageAccount/restoredUnverified``) — except by the clean-quit
+    /// flush, which passes `allowUnverified` (see ``flushUsageAccounts(atQuit:)``) and then writes
+    /// it one `unverifiedGenerations` deeper than the file it came from. A placeholder
+    /// (``HydrangeaUsageAccount/unmeasured``) holds no figures and is never written.
+    ///
+    /// Returns the `unverifiedGenerations` written (0 for a measured account), or `nil` when
+    /// nothing was written.
     @discardableResult
-    private func persistUsageAccount(_ project: UUID) -> Bool {
+    private func persistUsageAccount(_ project: UUID, allowUnverified: Bool = false) -> Int? {
         usageDirtyProjects.remove(project)
-        guard let account = usageAccounts[project], !account.restoredUnverified,
+        guard let account = usageAccounts[project], !account.unmeasured,
+              !account.restoredUnverified || allowUnverified,
               (try? projectDirectoryExists(project)) == true,
               let fingerprint = usageFingerprint(project)
-        else { return false }
+        else { return nil }
+        let generation = account.restoredUnverified ? account.unverifiedGenerations + 1 : 0
         let record = HydrangeaPersistedUsageAccount(
             version: Self.usageAccountFormatVersion, project: project,
             measuredAt: account.measuredAt, files: account.fileCount,
             totalBytes: account.totalBytes, blobBytes: account.blobBytes,
             shardCount: account.shardCount, manifestCount: account.manifestCount,
-            quarantinedCount: account.quarantinedCount, fingerprint: fingerprint)
+            quarantinedCount: account.quarantinedCount, fingerprint: fingerprint,
+            unverifiedGenerations: generation > 0 ? generation : nil)
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.sortedKeys]
         do {
             try Self.atomicWrite(
                 try encoder.encode(record), to: usageAccountURL(project), root: root)
-            // The file now describes the measured account, not the one that was restored.
-            usageRestoredFileLive.remove(project)
-            return true
+            if account.restoredUnverified {
+                // An unverified file is as stale as a restored one the moment anything moves
+                // again, so it is treated as one: the next mutation under the project removes it
+                // before it happens (``invalidateRestoredAccountFile(for:)``).
+                usageRestoredFileLive.insert(project)
+            } else {
+                // The file now describes the measured account, not the one that was restored.
+                usageRestoredFileLive.remove(project)
+            }
+            return generation
         } catch {
             // A failed write may leave the restored file in place, which the measure that just
             // landed no longer matches: it goes rather than being trusted by the next launch.
             if usageRestoredFileLive.remove(project) != nil { removePersistedUsageFile(project) }
             Self.usageWalkLog.notice(
                 "usage account: project=\(project.uuidString.prefix(8), privacy: .public) write failed: \(String(describing: error), privacy: .public)")
-            return false
+            return nil
         }
     }
 
@@ -4045,9 +4178,37 @@ public actor HydrangeaShardStore {
     /// launch measures — costly but exact), a crash after the mutation leaves no file either. Only
     /// the first mutation pays (one `fileExists`, one `unlink`, one directory sync); afterwards the
     /// project is no longer in ``usageRestoredFileLive``.
+    ///
+    /// The file comes back only by the two writers that can state the disk exactly: a landed walk
+    /// (a measure, ``persistUsageAccount(_:allowUnverified:)``) and the clean-quit flush
+    /// (``flushUsageAccounts(atQuit:)``), which writes the tracked account at a moment nothing is
+    /// mid-mutation and — because it puts the project back in ``usageRestoredFileLive`` — has the
+    /// next mutation remove it again first. After a crash there is therefore no file, whatever the
+    /// session did.
+    ///
+    /// Logged once per project per launch (1042: nothing said that the files restored at launch
+    /// were gone ten minutes later).
     private func invalidateRestoredAccountFile(for project: UUID) {
         guard usageRestoredFileLive.remove(project) != nil else { return }
         removePersistedUsageFile(project)
+        if usageRestoredFileRemovalLogged.insert(project).inserted {
+            logUsage(Self.usageAccountRestoredFileRemovedLine(project: project))
+        }
+    }
+
+    /// The lines this launch's accounting added in 1043, kept as well as logged so a test can say
+    /// what was (and was not) written. Bounded.
+    private(set) var usageLoggedLines: [String] = []
+
+    private func logUsage(_ line: String) {
+        if usageLoggedLines.count >= 256 { usageLoggedLines.removeFirst(64) }
+        usageLoggedLines.append(line)
+        Self.usageWalkLog.notice("\(line, privacy: .public)")
+    }
+
+    /// `usage account: project=39E59D6F restored file removed before first mutation`.
+    static func usageAccountRestoredFileRemovedLine(project: UUID) -> String {
+        "usage account: project=\(project.uuidString.prefix(8)) restored file removed before first mutation"
     }
 
     /// Switches this store between the inline strict measure (default: a project with no account
@@ -4107,17 +4268,105 @@ public actor HydrangeaShardStore {
         scheduleUsageVerification()
     }
 
+    /// The clean-quit flush: the app's termination path (``HydrangeaService/flushUsageAccounts()``)
+    /// calls this, so a quit inside the debounce window does not cost the next launch a walk, and
+    /// so a restored account the session moved is carried over by a file (``flushUsageAccounts(atQuit:)``).
+    /// The debounced flush never calls it.
+    public func flushUsageAccounts() { flushUsageAccounts(atQuit: true) }
+
     /// Writes every account that has moved since it was last written. The debounced flush
-    /// calls it; so does the app's termination path (``HydrangeaService/flushUsageAccounts()``),
-    /// so a quit inside the debounce window does not cost the next launch a walk. An account that
-    /// is still only restored is not written (see ``persistUsageAccount(_:)``): there is nothing
-    /// current to write until its strict measure lands.
-    public func flushUsageAccounts() {
-        let projects = usageDirtyProjects
+    /// calls it with `atQuit: false`; the clean quit with `true`.
+    ///
+    /// An account that is still only restored is written *only* at a clean quit (`atQuit`; the
+    /// debounced flush keeps it dirty and leaves it alone): its in-memory figures have been kept
+    /// exact by every tracked delta since the restore (``applyUsageDelta(project:relativePath:kind:from:to:)``),
+    /// so at the quit — nothing mid-mutation, the actor holds both — they state the disk, and the
+    /// file carries ``HydrangeaPersistedUsageAccount/unverifiedGenerations`` one deeper than the
+    /// file it was restored from. A placeholder holds no figures and is never written; a project
+    /// whose account was dropped has none to write. A quit-time flush logs what it did:
+    /// `usage flush: wrote <n> verified, <k> unverified (generation g), skipped <j>` (the
+    /// generation only when an unverified file was written).
+    ///
+    /// Only a restored account at generation 0 — one that came from a verified file, or from a
+    /// measured account that aged out — is carried over, as generation 1. One already at
+    /// generation 1 that changed this session is *not* written: the next launch would decline the
+    /// file (`unverified chain`) after having tried it, so it is better that it finds none and
+    /// walks the project promptly. Launches 1 to 4 (a session's changes and a quit before the
+    /// walk lands, each time):
+    ///
+    /// 1. measures the project and writes a verified file (no generation);
+    /// 2. restores it, changes the project (the file is removed at the first change) and quits
+    ///    before the walk lands: writes generation 1;
+    /// 3. restores generation 1, changes the project (the file is removed again) and quits before
+    ///    the walk lands: writes nothing — and had it changed nothing, the file would still be
+    ///    the generation 1 it restored, untouched;
+    /// 4. finds no file and walks the project without waiting on a restored figure.
+    ///
+    /// A file at generation 2 or more is still declined on restore, for robustness.
+    ///
+    /// Every file this writes, verified or not, puts the project back in
+    /// ``usageRestoredFileLive``, so any later change before the process exits removes the file
+    /// first (``invalidateRestoredAccountFile(for:)``): the usage fingerprint does not cover the
+    /// fan-out subdirectories, and a crash after such a change must not leave a file the next
+    /// launch would accept. The debounced flush does not do this: it writes while the session is
+    /// busy, and removing its file before every first change after each write would leave a
+    /// crash during activity with no file at all (a full walk of every large store) for a window
+    /// the debounce bounds already; that exposure is the pre-existing one, and a quit is the only
+    /// write that is followed by the process's exit rather than by more work.
+    func flushUsageAccounts(atQuit: Bool) {
+        let projects = usageDirtyProjects.sorted { $0.uuidString < $1.uuidString }
         usageDirtyProjects = []
         usageFirstDirtyAt = nil
         usageLastDeltaAt = nil
-        for project in projects { persistUsageAccount(project) }
+        var verified = 0
+        var unverified = 0
+        var skipped = 0
+        var deepest = 0
+        for project in projects {
+            guard let account = usageAccounts[project] else {
+                skipped += 1
+                continue
+            }
+            if account.restoredUnverified, !atQuit {
+                // Not written until the walk lands or the process quits cleanly.
+                usageDirtyProjects.insert(project)
+                continue
+            }
+            if account.restoredUnverified, account.unverifiedGenerations >= 1 {
+                // Not carried a second launch (see above). Its file was removed at the first
+                // change; that is made certain here rather than assumed.
+                usageRestoredFileLive.remove(project)
+                removePersistedUsageFile(project)
+                skipped += 1
+                continue
+            }
+            if let generation = persistUsageAccount(project, allowUnverified: atQuit) {
+                if generation == 0 {
+                    verified += 1
+                } else {
+                    unverified += 1
+                    deepest = max(deepest, generation)
+                }
+                if atQuit { usageRestoredFileLive.insert(project) }
+            } else {
+                skipped += 1
+            }
+        }
+        if atQuit {
+            logUsage(Self.usageFlushLine(
+                verified: verified, unverified: unverified,
+                generation: unverified > 0 ? deepest : nil, skipped: skipped))
+        }
+    }
+
+    /// `usage flush: wrote 3 verified, 2 unverified (generation 1), skipped 0`; with no unverified
+    /// file written, `usage flush: wrote 3 verified, 0 unverified, skipped 0`.
+    static func usageFlushLine(
+        verified: Int, unverified: Int, generation: Int?, skipped: Int
+    ) -> String {
+        let generationPart = generation.map { " (generation \($0))" } ?? ""
+        return "usage flush: wrote \(verified) verified, \(unverified) unverified\(generationPart),"
+            + " skipped \(skipped)"
     }
 
     /// Writes the project's account now, if it has moved since it was last written. A GC pass
@@ -4155,7 +4404,7 @@ public actor HydrangeaShardStore {
                 last.advanced(by: usagePersistenceDebounce),
                 first.advanced(by: usagePersistenceMaxDelay))
             if clock.now >= due {
-                flushUsageAccounts()
+                flushUsageAccounts(atQuit: false)
             } else {
                 // A cancelled sleep returns at once with the deadline still ahead; looping on
                 // it would spin. The dirty set stays, and the next delta starts a new loop.
@@ -4167,10 +4416,48 @@ public actor HydrangeaShardStore {
 
     // MARK: - Deferred strict re-measure
 
-    /// Projects whose served account is a restored one that no strict walk has confirmed yet.
+    /// Projects whose served account is a restored one that no strict walk has confirmed yet, in
+    /// the order the paced pass walks them (``usageQueueOrder(_:)``): small first.
     func projectsAwaitingStrictUsage() -> [UUID] {
-        usageAccounts.filter { $0.value.restoredUnverified }.keys
-            .sorted { $0.uuidString < $1.uuidString }
+        usageQueueOrder(usageAccounts.filter { $0.value.restoredUnverified }.keys)
+    }
+
+    /// The paced pass's order (1043; on 1042 it was by UUID, so six projects waited behind one
+    /// that holds for ten minutes and then walks for one more):
+    ///
+    /// 1. projects not known to be large — by the account's file count, or for a placeholder the
+    ///    hint of the file it declined (``usageFileCountHints``), against the large-project
+    ///    threshold, or by their last walk — by file count, then UUID;
+    /// 2. then projects of unknown size: a placeholder with neither a figure nor a hint (its file
+    ///    was missing). Its count is 0 only because it is unknown, so it does not go ahead of the
+    ///    projects known to be small, and it does not sit behind a known-large one;
+    /// 3. then known-large projects, by file count, then UUID.
+    private func usageQueueOrder<S: Sequence>(_ projects: S) -> [UUID] where S.Element == UUID {
+        func key(_ project: UUID) -> (tier: Int, files: Int, uuid: String) {
+            guard let account = usageAccounts[project] else {
+                return (0, 0, project.uuidString)
+            }
+            let files = usageQueueFileCount(project, account: account)
+            let tier: Int
+            if isLargeUsageProject(project, account: account) {
+                tier = 2
+            } else if account.unmeasured, usageFileCountHints[project] == nil {
+                tier = 1
+            } else {
+                tier = 0
+            }
+            return (tier, files, project.uuidString)
+        }
+        return projects.map { ($0, key($0)) }.sorted {
+            ($0.1.tier, $0.1.files, $0.1.uuid) < ($1.1.tier, $1.1.files, $1.1.uuid)
+        }.map { $0.0 }
+    }
+
+    /// The figure the queue and the large-project rule read for a project: the account's file
+    /// count, or — for a placeholder, whose count is 0 because it is unknown — the declined file's
+    /// hint. A hint never raises an account that does have figures.
+    private func usageQueueFileCount(_ project: UUID, account: HydrangeaUsageAccount) -> Int {
+        account.unmeasured ? (usageFileCountHints[project] ?? 0) : account.fileCount
     }
 
     /// Whether a deferred strict walk is in flight. Test observability.
@@ -4318,8 +4605,47 @@ public actor HydrangeaShardStore {
     /// Whether `project`'s walk is a long one: its account reports more files than
     /// ``usageLargeProjectFiles``, or its last walk took more than ``usageLargeProjectWalkMs``.
     private func isLargeUsageProject(_ project: UUID, account: HydrangeaUsageAccount) -> Bool {
-        account.fileCount > usageLargeProjectFiles
+        usageQueueFileCount(project, account: account) > usageLargeProjectFiles
             || (usageLastWalkMs[project] ?? 0) > usageLargeProjectWalkMs
+    }
+
+    /// Whether the large-project window is open: the launch is ``usageLargeWalkCap`` old, or it is
+    /// ``usageLargeWalkEarliest`` old with the launch window quiet and no lane apply running.
+    private func usageLargeWindowOpen() -> Bool {
+        let age = usageVerificationLaunchAge()
+        if age >= usageLargeWalkCap { return true }
+        return age >= usageLargeWalkEarliest && usageVerificationQuietGate() && !usageLaneApplyActive()
+    }
+
+    /// Whether the scheduled pass would hold `project` right now: a large project awaiting
+    /// verification while the window is closed. Never for an ungated call, and never for an
+    /// unmeasured placeholder: the hold keeps the *verification* walk of an account whose figure is
+    /// already trusted away from a busy launch, and a placeholder has no figure — while it stands
+    /// its usage is unknown, so holding it would leave the budget unknown (a replica or pinned
+    /// project then advertises nothing) for the whole hold. Its declined file's count
+    /// (``usageFileCountHints``) orders the queue and nothing else.
+    private func isLargeProjectHeld(_ project: UUID) -> Bool {
+        guard usageVerificationGated, let account = usageAccounts[project],
+              account.restoredUnverified, !account.unmeasured,
+              isLargeUsageProject(project, account: account)
+        else { return false }
+        return !usageLargeWindowOpen()
+    }
+
+    /// Why a large project is being held, for the log: the ten-minute window, or whatever keeps
+    /// the launch window busy.
+    private func usageLargeHoldReason() -> String {
+        usageVerificationLaunchAge() < usageLargeWalkEarliest
+            ? "large-project-window" : usageVerificationQuietHolders()
+    }
+
+    /// `usage walk: project=39E59D6F large files=546000 held for large-project-window`, once per
+    /// project per launch, when the hold *starts* (the line that says how long it lasted is
+    /// logged when it ends, and 1042 had only that one).
+    private func noteLargeHoldStarted(_ project: UUID, files: Int, reason: String) {
+        guard usageLargeHoldLogged.insert(project).inserted else { return }
+        logUsage("usage walk: project=\(project.uuidString.prefix(8)) large files=\(files)"
+            + " held for \(reason)")
     }
 
     private static func milliseconds(_ duration: Duration) -> Int {
@@ -4331,10 +4657,12 @@ public actor HydrangeaShardStore {
     /// and the launch window is quiet with no lane apply running — or until it is
     /// ``usageLargeWalkCap`` old, when it goes regardless. A small project, an ungated call and a
     /// walk that has no restored account to verify pass straight through (the existing quiet rule,
-    /// ``waitForUsageQuiet()``, is all they wait for).
+    /// ``waitForUsageQuiet()``, is all they wait for) — and so does an unmeasured placeholder,
+    /// whatever its size hint says (see ``isLargeProjectHeld(_:)``).
     private func waitForLargeProjectWindow(_ project: UUID) async {
         guard usageVerificationGated, let account = usageAccounts[project],
-              account.restoredUnverified, isLargeUsageProject(project, account: account)
+              account.restoredUnverified, !account.unmeasured,
+              isLargeUsageProject(project, account: account)
         else { return }
         var waited: Duration = .zero
         var heldBy: String?
@@ -4347,6 +4675,9 @@ public actor HydrangeaShardStore {
             if heldBy == nil {
                 heldBy = age < usageLargeWalkEarliest
                     ? "large-project-window" : usageVerificationQuietHolders()
+                noteLargeHoldStarted(
+                    project, files: usageQueueFileCount(project, account: account),
+                    reason: heldBy ?? "large-project-window")
             }
             let poll = usageVerificationQuietPoll
             do { try await Task.sleep(for: poll) } catch { break }
@@ -4355,7 +4686,8 @@ public actor HydrangeaShardStore {
         }
         if let heldBy {
             let line = "usage walk: project=\(project.uuidString.prefix(8)) large"
-                + " files=\(account.fileCount) deferred \(waited.components.seconds) s for \(heldBy)"
+                + " files=\(usageQueueFileCount(project, account: account))"
+                + " deferred \(waited.components.seconds) s for \(heldBy)"
             Self.usageWalkLog.notice("\(line, privacy: .public)")
         }
     }
@@ -4472,11 +4804,64 @@ public actor HydrangeaShardStore {
 
     /// Replaces every restored account with a strict measure, one project at a time, and returns
     /// the projects it settled.
+    ///
+    /// The queue is ``projectsAwaitingStrictUsage()`` — small first — read again before every
+    /// project, so one restored while the pass runs joins it, and each project is tried once per
+    /// pass. A scheduled pass (gated) does not sit on a large project whose window is closed: it
+    /// logs the hold's start, leaves the project, walks the rest, and comes back to it when the
+    /// window opens (looking again every ``usageVerificationQuietPoll``, so a project that needs
+    /// a walk in the meantime is not left behind it). An ungated call never holds.
     @discardableResult
     func verifyRestoredUsage() async -> [UUID] {
         var settled: [UUID] = []
-        for project in projectsAwaitingStrictUsage() {
+        var attempted: Set<UUID> = []
+        var heldSince: [UUID: (at: ContinuousClock.Instant, reason: String)] = [:]
+        while true {
+            let queue = projectsAwaitingStrictUsage().filter { !attempted.contains($0) }
+            guard !queue.isEmpty else { break }
+            var next: UUID?
+            for candidate in queue {
+                if isLargeProjectHeld(candidate) {
+                    if heldSince[candidate] == nil, let account = usageAccounts[candidate] {
+                        let reason = usageLargeHoldReason()
+                        heldSince[candidate] = (ContinuousClock.now, reason)
+                        noteLargeHoldStarted(
+                            candidate, files: usageQueueFileCount(candidate, account: account),
+                            reason: reason)
+                    }
+                    continue
+                }
+                next = candidate
+                break
+            }
+            if next == nil {
+                // Only held projects remain: look again shortly, rather than sit on one.
+                do {
+                    try await Task.sleep(for: usageVerificationQuietPoll)
+                    continue
+                } catch {
+                    // Cancelled: stop waiting, as a held walk always has.
+                    next = queue[0]
+                }
+            }
+            guard let project = next else { break }
+            attempted.insert(project)
+            if let held = heldSince.removeValue(forKey: project),
+               let account = usageAccounts[project]
+            {
+                let waited = held.at.duration(to: ContinuousClock.now)
+                usageHoldCarry[project] = waited
+                let line = "usage walk: project=\(project.uuidString.prefix(8)) large"
+                    + " files=\(usageQueueFileCount(project, account: account))"
+                    + " deferred \(waited.components.seconds) s for \(held.reason)"
+                Self.usageWalkLog.notice("\(line, privacy: .public)")
+            }
             if await verifyRestoredUsage(project: project) { settled.append(project) }
+            usageHoldCarry[project] = nil
+            // A scheduled pass tells the handler as each project settles, not once at the end:
+            // with a large project held for ten minutes the budget must not wait on it to hear
+            // about the small ones that landed first. (A direct call leaves that to its caller.)
+            if usageVerificationGated { await notifyUsageVerification() }
         }
         return settled
     }
@@ -4532,6 +4917,7 @@ public actor HydrangeaShardStore {
             let stepHook = usageWalkStepHook
             let chunkEntries = max(1, usageWalkChunkEntries)
             walk.deferredMs = Self.milliseconds(usageWaitAccumulated - waitedAtStart)
+                + Self.milliseconds(usageHoldCarry[project] ?? .zero)
             let waitedAtWalkStart = usageWaitAccumulated
             usageWalkPaused = .zero
             var failure: Error?
@@ -4588,6 +4974,7 @@ public actor HydrangeaShardStore {
             Self.usageWalkLog.notice("\(line, privacy: .public)")
             usageAccounts[project] = measured
             usageMeasurementFailures[project] = nil
+            usageFileCountHints[project] = nil
             persistUsageAccount(project)
             return true
         }
@@ -7470,6 +7857,12 @@ struct HydrangeaUsageAccount: Equatable {
     /// ``HydrangeaShardStore/accountedUsage(_:now:)`` throws ``HydrangeaUsageNotYetMeasured``
     /// while it stands, and a mutation is recorded for the walk instead of being applied to it.
     var unmeasured = false
+    /// How many launches this figure has been carried across without a strict walk confirming it:
+    /// 0 for a measured account; for a restored one, the `unverifiedGenerations` of the file it
+    /// came from. The clean-quit flush writes a restored-unverified account only at 0, as 1 (one
+    /// at 1 that changed is not written: ``HydrangeaShardStore/flushUsageAccounts(atQuit:)``), and
+    /// ``HydrangeaShardStore/restoreUsageAccount(_:)`` declines a file at 2 or more.
+    var unverifiedGenerations = 0
 
     /// `false` on overflow, leaving the account unusable.
     mutating func add(_ bytes: UInt64, kind: Kind) -> Bool {
@@ -7536,6 +7929,12 @@ struct HydrangeaPersistedUsageAccount: Codable, Equatable {
     var manifestCount: Int
     var quarantinedCount: Int
     var fingerprint: HydrangeaUsageFingerprint
+    /// Absent (or 0) for an account a strict walk measured; 1 for one the clean-quit flush wrote
+    /// from a restored-unverified account that came from a verified file (a generation-1 account
+    /// that changed is not written again, so in practice no file carries more than 1). A file at 2
+    /// or more is not restored (``HydrangeaShardStore/restoreUsageAccount(_:)``). Optional so that a file
+    /// without it decodes, and a build that does not know the key ignores it.
+    var unverifiedGenerations: Int? = nil
 }
 
 /// What ``HydrangeaPersistedUsageAccount`` was true of, cheaply read: the directories whose entries
@@ -7604,6 +8003,19 @@ public struct HydrangeaStoreUsage: Codable, Sendable, Equatable {
 public struct HydrangeaStoreTotalUsage: Sendable, Equatable {
     public let bytesTotal: UInt64
     public let bytesByProject: [UUID: UInt64]
+
+    /// A store that holds nothing: a known zero (a sibling root that does not exist yet), never a
+    /// stand-in for usage that is unknown.
+    package static let zero = HydrangeaStoreTotalUsage(bytesTotal: 0, bytesByProject: [:])
+}
+
+/// What ``HydrangeaShardStore/strictUsageReading(now:)`` knows: the measured projects' usage, and
+/// the projects (sorted by UUID) whose strict walk is still deferred. `measured.bytesTotal` is a
+/// *lower bound* of the store's total whenever `unmeasured` is not empty — a display figure at best.
+public struct HydrangeaStoreUsageReading: Sendable, Equatable {
+    public let measured: HydrangeaStoreTotalUsage
+    public let unmeasured: [UUID]
+    public let projectCount: Int
 }
 
 public struct HydrangeaBudgetReservation: Sendable, Equatable {

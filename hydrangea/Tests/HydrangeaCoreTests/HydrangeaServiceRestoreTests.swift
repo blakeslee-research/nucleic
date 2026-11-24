@@ -4,7 +4,7 @@ import Testing
 @testable import HydrangeaCore
 import HydrangeaProtocol
 
-@Suite("Hydrangea service restore", .serialized)
+@Suite("Hydrangea service restore", .serialized, .localGitTransport)
 struct HydrangeaServiceRestoreTests {
     private let projectUUID = UUID(uuidString: "A3146BA8-C5CA-4028-B298-87993C2F40E2")!
     private let sessionID = "restore-session"
@@ -44,7 +44,7 @@ struct HydrangeaServiceRestoreTests {
         try await fixture.sh(["config", "commit.gpgsign", "false"], in: fixture.sourceRepo)
         try fixture.write("README.md", "base\n", in: fixture.sourceRepo)
         try await fixture.sh(["add", "-A"], in: fixture.sourceRepo)
-        try await fixture.sh(["commit", "-m", "base"], in: fixture.sourceRepo)
+        try await fixture.sh(["commit", "--allow-empty", "-m", "base"], in: fixture.sourceRepo)
         try await fixture.sh(
             ["worktree", "add", fixture.sourceWorktree, "-b", "nucleic/restore", "main"],
             in: fixture.sourceRepo)

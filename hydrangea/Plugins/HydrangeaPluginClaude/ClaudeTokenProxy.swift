@@ -165,16 +165,246 @@ public actor ClaudeTokenProxy {
         }
     }
 
-    /// Told, with this proxy's consumer label only, each time a request was served a broker token.
-    /// Never given the token (C3 A6). The binder owns session attribution: the proxy has no request
-    /// level session metadata (it does not authenticate inbound requests), so a host proxy built for
-    /// one session binds that session's observer, and nothing else reports.
+    /// Told, with this proxy's consumer label only, each time a request was served a broker token
+    /// that did not resolve to a lease key. Never given the token (C3 A6). The binder owns session
+    /// attribution for these requests: a request that presents a lease key this proxy issued is
+    /// attributed to that lease's lessee through ``LeasedCredentialServedObserver`` instead, but a
+    /// request without a key (legacy mode, or a host proxy built for one session that issues none)
+    /// carries no session metadata, so that observer is bound per session by whoever built the
+    /// proxy, and a shared listener's observer reports for every lessee.
     public typealias CredentialServedObserver = @Sendable (_ consumer: String) -> Void
     public static let credentialConsumer = "claude-token-proxy"
     private var credentialServed: CredentialServedObserver?
 
     public func setCredentialServedObserver(_ observer: CredentialServedObserver?) {
         credentialServed = observer
+    }
+
+    /// Told, with the consumer label and the lessee string the request's lease key was issued for,
+    /// each time a request that resolved to a lease was served a broker token. Never given the token
+    /// or the key. When set, a keyed request reports here INSTEAD of ``CredentialServedObserver``
+    /// (which a shared listener fans out to every lessee); a request without a key still reports
+    /// there.
+    public typealias LeasedCredentialServedObserver =
+        @Sendable (_ consumer: String, _ lessee: String) -> Void
+    private var leasedCredentialServed: LeasedCredentialServedObserver?
+
+    public func setLeasedCredentialServedObserver(_ observer: LeasedCredentialServedObserver?) {
+        leasedCredentialServed = observer
+    }
+
+    /// Tests only: whether a leased observer is installed.
+    var hasLeasedCredentialObserver: Bool { leasedCredentialServed != nil }
+
+    // MARK: - Lease keys
+
+    /// This listener's per-lease keys. The owner issues one per lease and revokes it on release;
+    /// they live as long as this proxy object (a listener repair restarts the same proxy, so its
+    /// keys survive), and the owner calls ``ClaudeProxyLeaseKeys/revokeAll()`` when it tears the
+    /// listener down for good.
+    public nonisolated let leaseKeys = ClaudeProxyLeaseKeys()
+
+    /// The request header a lease key travels in. Removed before every upstream request.
+    public static let leaseKeyHeader = "X-Hydrangea-Proxy-Lease"
+
+    /// What admission does with a request that carries no usable lease key: none at all, or one
+    /// this listener does not know (a CLI that outlived an app relaunch, a process that outlived its
+    /// lease, an agent holding a key the registry has since revoked).
+    public enum LeaseKeyMode: Sendable {
+        /// Admitted against its bearer exactly as before lease keys, and counted. This is the first
+        /// release's default: nothing that worked before lease keys stops working, a stale key
+        /// included.
+        case legacyAllowsAbsent
+        /// Refused with 403 `absent` (no key) or `unknown` (a key this listener never issued or has
+        /// revoked).
+        case required
+    }
+
+    /// Why a request was admitted in legacy mode without resolving to a lease.
+    enum LegacyAdmitReason: String, Sendable {
+        /// No lease key on the request.
+        case absent
+        /// A lease key that is not in this listener's table.
+        case unknown
+    }
+
+    /// Read on the transport's event loop by the admission resolver, synchronously, so it lives in a
+    /// lock-protected box rather than in actor state: it is `nonisolated` and settable from any
+    /// context (`proxy.leaseKeyMode = .required`), and the next request's admission sees the change.
+    public nonisolated var leaseKeyMode: LeaseKeyMode {
+        get { leaseKeyModeBox.value }
+        set { leaseKeyModeBox.value = newValue }
+    }
+    private nonisolated let leaseKeyModeBox = LeaseKeyModeBox()
+    /// Requests admitted without a key, for the rate-limited `[legacy-admit]` line.
+    private nonisolated let legacyAdmissions = LegacyAdmissionCounter()
+
+    final class LeaseKeyModeBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var mode: LeaseKeyMode = .legacyAllowsAbsent
+        var value: LeaseKeyMode {
+            get { lock.withLock { mode } }
+            set { lock.withLock { mode = newValue } }
+        }
+    }
+
+    /// Counts key-less admissions and allows one line per interval, carrying how many were admitted
+    /// since the last line.
+    final class LegacyAdmissionCounter: @unchecked Sendable {
+        private let lock = NSLock()
+        private let interval: Duration
+        private var lastLine: ContinuousClock.Instant?
+        private var suppressed = 0
+        private var admitted = 0
+
+        /// Every admission counted so far.
+        var total: Int { lock.withLock { admitted } }
+
+        init(interval: Duration = .seconds(60)) {
+            self.interval = interval
+        }
+
+        /// Count one admission. Returns how many more were admitted since the last line when a line
+        /// is due now, else nil.
+        func note(now: ContinuousClock.Instant = .now) -> Int? {
+            lock.withLock {
+                admitted += 1
+                if let lastLine, now - lastLine < interval {
+                    suppressed += 1
+                    return nil
+                }
+                let more = suppressed
+                suppressed = 0
+                lastLine = now
+                return more
+            }
+        }
+    }
+
+    /// The `[legacy-admit]` line. Carries the listener label, whether the request's key was `absent`
+    /// or `unknown`, and a count; never a header value, never the key.
+    static func legacyAdmitLine(label: String, reason: LegacyAdmitReason, more: Int) -> String {
+        "[legacy-admit] \(label) admitted a request, lease key \(reason.rawValue) (+\(more) more)"
+    }
+
+    /// The lease key a request presents, or nil: the `X-Hydrangea-Proxy-Lease` header, else a bearer
+    /// that carries the key prefix (so a later step can make the key the bearer without changing
+    /// admission). Header names and the `Bearer` scheme compare case-insensitively.
+    static func presentedLeaseKey(headers: [String: String]) -> String? {
+        if let header = headerValue(leaseKeyHeader, in: headers) {
+            return header.trimmingCharacters(in: .whitespaces)
+        }
+        let authorization = headerValue("authorization", in: headers) ?? ""
+        if let credential = bearerCredential(authorization),
+            credential.hasPrefix(ClaudeProxyLeaseKeys.keyPrefix)
+        {
+            return credential
+        }
+        return nil
+    }
+
+    /// The credential after a `Bearer` scheme (any case), trimmed; nil when the value is not a
+    /// bearer authorization.
+    private static func bearerCredential(_ authorization: String) -> String? {
+        let trimmed = authorization.trimmingCharacters(in: .whitespaces)
+        guard trimmed.count >= 7, trimmed.prefix(7).lowercased() == "bearer " else { return nil }
+        return String(trimmed.dropFirst(7)).trimmingCharacters(in: .whitespaces)
+    }
+
+    /// The inbound bearer exactly as the transport derived its admission key before lease keys:
+    /// the `Authorization` value after a case-sensitive `Bearer `, else empty.
+    static func bearerToken(headers: [String: String]) -> String {
+        let authorization = headerValue("authorization", in: headers) ?? ""
+        return authorization.hasPrefix("Bearer ") ? String(authorization.dropFirst(7)) : ""
+    }
+
+    private static func headerValue(_ name: String, in headers: [String: String]) -> String? {
+        if let exact = headers[name.lowercased()] { return exact }
+        return headers.first { $0.key.caseInsensitiveCompare(name) == .orderedSame }?.value
+    }
+
+    /// Whether an inbound header must not reach the upstream because it carries a lease key: the
+    /// lease header itself, or an `Authorization` whose bearer is a lease key.
+    static func carriesLeaseKey(name: String, value: String) -> Bool {
+        if name.caseInsensitiveCompare(leaseKeyHeader) == .orderedSame { return true }
+        guard name.caseInsensitiveCompare("authorization") == .orderedSame else { return false }
+        guard let credential = bearerCredential(value) else { return false }
+        return credential.hasPrefix(ClaudeProxyLeaseKeys.keyPrefix)
+    }
+
+    /// Admission for one request on this proxy's listener, decided on the transport's event loop.
+    ///
+    /// - The health route is exempt (no per-key caps; the service and global caps still apply).
+    /// - A presented key that resolves is counted against `lease:<lease id>`, so the per-token caps
+    ///   apply per lease.
+    /// - No key, or a key that does not resolve: `.legacyAllowsAbsent` admits against the bearer
+    ///   exactly as before lease keys (the empty bearer included) and calls `onLegacyAdmit` with
+    ///   `absent` or `unknown`; `.required` refuses with 403 and the same word. An unknown key is
+    ///   not a malformed request: the registry that issued it may have restarted, revoked it, or
+    ///   never reached this process, and legacy mode exists so that nothing that worked before lease
+    ///   keys stops working.
+    /// - The admission key is never key-shaped: a stale key presented as the bearer is counted
+    ///   against the empty bearer rather than carried into counts, logs or telemetry.
+    static func admissionDecision(
+        path: String, headers: [String: String], leaseKeys: ClaudeProxyLeaseKeys,
+        mode: LeaseKeyMode, onLegacyAdmit: (LegacyAdmitReason) -> Void
+    ) -> ControlSocketAdmissionDecision {
+        if isHealthRoute(path: path) { return .exempt }
+        var reason = LegacyAdmitReason.absent
+        if let presented = presentedLeaseKey(headers: headers) {
+            if let leaseID = leaseKeys.resolve(presented: presented) {
+                return .key("lease:\(leaseID)")
+            }
+            reason = .unknown
+        }
+        switch mode {
+        case .required:
+            return .refuse(status: 403, reason: .unauthenticated, detail: reason.rawValue)
+        case .legacyAllowsAbsent:
+            onLegacyAdmit(reason)
+            let bearer = bearerToken(headers: headers)
+            return .key(bearer.hasPrefix(ClaudeProxyLeaseKeys.keyPrefix) ? "" : bearer)
+        }
+    }
+
+    /// The resolver this proxy's transport admits with. It captures the key table, the mode box,
+    /// the legacy counter and the log, never the actor.
+    ///
+    /// The `[legacy-admit]` line is logged only once this proxy's table has issued a key: a proxy
+    /// that never issues one (the host-run and translation proxies) admits every request this way,
+    /// and a line a minute from each would bury the signal the owner reads to decide when to switch
+    /// to required mode. Admission itself does not depend on it.
+    private func makeAdmissionResolver() -> ControlSocketAdmissionResolver {
+        let leaseKeys = self.leaseKeys
+        let modeBox = self.leaseKeyModeBox
+        let legacy = self.legacyAdmissions
+        let log = self.log
+        let label = limitPolicy.listenerLabel
+        return { _, path, headers in
+            ClaudeTokenProxy.admissionDecision(
+                path: path, headers: headers, leaseKeys: leaseKeys, mode: modeBox.value,
+                onLegacyAdmit: { reason in
+                    guard leaseKeys.hasEverIssued else { return }
+                    // The resolver has no peer pid to add; the line carries none.
+                    if let more = legacy.note() {
+                        log.notice(
+                            ClaudeTokenProxy.legacyAdmitLine(
+                                label: label, reason: reason, more: more))
+                    }
+                })
+        }
+    }
+
+    /// Report one served credential: to the request's lessee when it resolved to a lease and a
+    /// leased observer is set, otherwise as before.
+    private func noteCredentialServed(headers: [String: String]) {
+        if let leasedCredentialServed, let presented = Self.presentedLeaseKey(headers: headers),
+            let lessee = leaseKeys.lessee(presented: presented)
+        {
+            leasedCredentialServed(Self.credentialConsumer, lessee)
+            return
+        }
+        credentialServed?(Self.credentialConsumer)
     }
 
     private let tokenProvider: TokenProvider
@@ -184,6 +414,18 @@ public actor ClaudeTokenProxy {
     private let log: any HydrangeaLogSink
     /// The label of the queue confining a streamed request body's upload pump (host data).
     private let uploadPumpQueueLabel: String
+    /// How long ``serve(reader:writer:)`` waits for the token provider before answering 503 (row
+    /// ER7). Assigned only by the internal initializer (tests shorten it); every other proxy keeps
+    /// the default.
+    private var tokenProviderDeadline: Duration = ClaudeProxiedLogin.tokenProviderDeadline
+    /// Row ER7's single-flight token call: at most one provider call in flight per proxy, shared
+    /// by every request that needs a token. Its bookkeeping sits behind its own lock (see
+    /// ``ClaudeProxiedLogin/TokenFlight``), not in this actor, so a waiting request never ties up
+    /// the actor; it is cancelled by ``stop()`` and when the proxy is deallocated, never by a
+    /// request.
+    private let tokenFlight: ClaudeProxiedLogin.TokenFlight
+    /// The rate limiters of this listener's local notices (LE1-1 and LE1-3).
+    private let localNotices = LocalNoticeLimiters()
     /// The upload pump's queue label for a host that names none of its own.
     public static let defaultUploadPumpQueueLabel = "claude-token-proxy.upload-pump"
     private var controlTransport: ControlSocketServer?
@@ -201,14 +443,17 @@ public actor ClaudeTokenProxy {
     /// body bytes at exactly `maximumRequestBodyBytes`.
     ///
     /// The per-token caps (`tokenConnections`, `tokenHandlers`) are 64, not the approval listener's
-    /// 8 and 16. The transport keys them on the inbound `Authorization: Bearer`, which is the
-    /// per-session secret on the approval listener but is the same staged access token for every
-    /// containerized agent on this one proxy listener (the proxy does not authenticate inbound
-    /// requests and overwrites the header upstream). Here a per-token cap is therefore an app-wide
-    /// cap, and at 8 it refused the ninth concurrent model request of the whole app with a 429 the
-    /// agent CLI reported as an API rate limit. The service cap (128 connections), the global handler
-    /// cap (256) and the buffered-input budget still bound descriptors, tasks and memory, and the
-    /// listener is reachable only by local processes that can open its socket.
+    /// 8 and 16. The transport counts them per admission key, and this proxy's admission resolver
+    /// (``admissionDecision(path:headers:leaseKeys:mode:onLegacyAdmit:)``) decides that key. A
+    /// request that presents a lease key this proxy issued is counted per lease, so the cap is a
+    /// per-session cap. A request without one (legacy mode, the first release's default, or a
+    /// listener that issues no keys) is counted against its inbound `Authorization: Bearer`, which
+    /// is the same staged access token for every containerized agent on the listener, so for those
+    /// requests the cap is still an app-wide cap, and at 8 it refused the ninth concurrent model
+    /// request of the whole app with a 429 the agent CLI reported as an API rate limit. The service
+    /// cap (128 connections), the global handler cap (256) and the buffered-input budget still bound
+    /// descriptors, tasks and memory, and the listener is reachable only by local processes that can
+    /// open its socket.
     struct LimitPolicy: Sendable {
         var transport: ControlSocketLimitPolicy
         var maximumRequestBodyBytes: Int
@@ -254,6 +499,7 @@ public actor ClaudeTokenProxy {
         uploadPumpQueueLabel: String = ClaudeTokenProxy.defaultUploadPumpQueueLabel
     ) {
         self.tokenProvider = tokenProvider
+        self.tokenFlight = ClaudeProxiedLogin.TokenFlight(tokenProvider)
         self.upstream = upstream
         self.limitPolicy = .phase1
         self.log = log
@@ -265,13 +511,16 @@ public actor ClaudeTokenProxy {
         upstream: @escaping Upstream,
         limitPolicy: LimitPolicy,
         log: any HydrangeaLogSink,
-        uploadPumpQueueLabel: String = ClaudeTokenProxy.defaultUploadPumpQueueLabel
+        uploadPumpQueueLabel: String = ClaudeTokenProxy.defaultUploadPumpQueueLabel,
+        tokenProviderDeadline: Duration = ClaudeProxiedLogin.tokenProviderDeadline
     ) {
         self.tokenProvider = tokenProvider
+        self.tokenFlight = ClaudeProxiedLogin.TokenFlight(tokenProvider)
         self.upstream = upstream
         self.limitPolicy = limitPolicy
         self.log = log
         self.uploadPumpQueueLabel = uploadPumpQueueLabel
+        self.tokenProviderDeadline = tokenProviderDeadline
     }
 
     // MARK: - Request handling (pure; unit-tested over in-memory byte streams)
@@ -291,6 +540,16 @@ public actor ClaudeTokenProxy {
             await Self.writeHealthResponse(method: request.method, generation: healthGeneration, to: writer)
             return
         }
+        // Row ER2: a target that is not a single-`/` origin form, and any CONNECT, is refused here,
+        // before the body is read or the token provider is asked, so no bearer can follow it to a
+        // host the client names.
+        if ClaudeProxiedLogin.targetVerdict(method: request.method, target: request.path)
+            == .refused
+        {
+            noteTargetRefused(method: request.method)
+            await Self.writeSimpleResponse(400, "Bad Request", to: writer)
+            return
+        }
         guard request.body.count <= limitPolicy.maximumRequestBodyBytes else {
             await Self.writeRejectionResponse(
                 limitPolicy.transport.requestTooLargeResponse, to: writer)
@@ -299,11 +558,50 @@ public actor ClaudeTokenProxy {
         // Overwrite Authorization with a broker-fresh bearer. When the broker has no token (API-key
         // mode / signed out) leave whatever the client sent, so an `ANTHROPIC_API_KEY` path is
         // untouched. `x-api-key` (API-key auth) is likewise left as the client set it.
+        // A lease key never goes upstream, resolved or not: the lease header always goes, and so
+        // does an `Authorization` whose bearer is a lease key (even with no broker token to put in
+        // its place). The proxied login's stand-in goes the same way (row ER4): it is never
+        // forwarded, whatever the provider answers.
         var headers = request.headers
-        if let bearer = await tokenProvider(), !bearer.isEmpty {
-            headers.removeAll { $0.name.caseInsensitiveCompare("authorization") == .orderedSame }
-            headers.append((name: "Authorization", value: "Bearer \(bearer)"))
-            credentialServed?(Self.credentialConsumer)
+        headers.removeAll { Self.carriesLeaseKey(name: $0.name, value: $0.value) }
+        headers.removeAll {
+            ClaudeProxiedLogin.isStandInAuthorization(name: $0.name, value: $0.value)
+        }
+        // `X-HTTP-Method-Override` and its variants never go upstream.
+        headers.removeAll { ClaudeProxiedLogin.isMethodOverrideHeader($0.name) }
+        // A request for a translated lane (another provider behind the same listener) also waits
+        // on the Claude token flight, because the route is decided inside the upstream, after this
+        // step. Accepted: the app's credential broker answers a valid token without queueing. It
+        // is recorded as an open point in the plan.
+        switch await ClaudeProxiedLogin.awaitToken(tokenFlight, within: tokenProviderDeadline) {
+        case .timedOut:
+            // Row ER7: this request's own deadline passed while the shared provider call is still
+            // running; that call is left running and answers the next request that needs a token.
+            noteTokenWaitTimedOut()
+            noteLocalRejection()
+            await Self.writeTokenWaitResponse(to: writer)
+            return
+        case .stopped:
+            // The proxy stopped while the request waited: the same local 503, no token-wait line.
+            noteLocalRejection()
+            await Self.writeTokenWaitResponse(to: writer)
+            return
+        case .cancelled:
+            // The client went away while it waited: nothing to answer, nothing to log.
+            return
+        case .answered(let token):
+            if let bearer = token,
+                !bearer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            {
+                headers.removeAll {
+                    $0.name.caseInsensitiveCompare("authorization") == .orderedSame
+                }
+                headers.append((name: "Authorization", value: "Bearer \(bearer)"))
+                noteCredentialServed(
+                    headers: Dictionary(
+                        request.headers.map { ($0.name.lowercased(), $0.value) },
+                        uniquingKeysWith: { _, last in last }))
+            }
         }
         let forwarded = UpstreamRequest(
             method: request.method, path: request.path, headers: headers, body: request.body)
@@ -312,7 +610,7 @@ public actor ClaudeTokenProxy {
         do {
             response = try await upstream(forwarded)
         } catch {
-            log.error("Claude token proxy upstream failed: \(String(describing: error))")
+            log.error("Claude token proxy upstream failed: \(Self.upstreamFailureText(error))")
             await Self.writeSimpleResponse(502, "Bad Gateway", to: writer)
             return
         }
@@ -391,6 +689,17 @@ public actor ClaudeTokenProxy {
             await writer.finish(close: true)
             return
         }
+        // Row ER2: a target that is not a single-`/` origin form, and any CONNECT, is refused
+        // before the body, the input budget or the token provider is touched. As for the health
+        // route, a body the client sent is never read and the connection closes after the answer.
+        if ClaudeProxiedLogin.targetVerdict(method: incoming.method, target: incoming.path)
+            == .refused
+        {
+            noteTargetRefused(method: incoming.method)
+            try? await Self.writeSimpleResponse(400, "Bad Request", to: writer)
+            await writer.finish(close: true)
+            return
+        }
         let declaredBodyBytes = incoming.headers["content-length"].flatMap(Int.init)
         if let declaredBodyBytes,
             declaredBodyBytes < 0 || declaredBodyBytes > limitPolicy.maximumRequestBodyBytes
@@ -433,14 +742,58 @@ public actor ClaudeTokenProxy {
             else {
                 return nil
             }
+            // A lease key never goes upstream, on any lane, resolved or not: the lease header
+            // always goes, and so does an `Authorization` whose bearer is a lease key (even when the
+            // broker has no token to put in its place).
+            guard !Self.carriesLeaseKey(name: name, value: value) else { return nil }
+            // Row ER4: the proxied login's stand-in never goes upstream either.
+            guard !ClaudeProxiedLogin.isStandInAuthorization(name: name, value: value) else {
+                return nil
+            }
+            // `X-HTTP-Method-Override` and its variants never go upstream.
+            guard !ClaudeProxiedLogin.isMethodOverrideHeader(name) else { return nil }
             return (name: name, value: value)
         }
         // Keep the token injection path byte-for-byte equivalent to the original translation:
-        // replace every client Authorization field only when the broker supplies a non-empty token.
-        if let bearer = await tokenProvider(), !bearer.isEmpty {
-            headers.removeAll { $0.name.caseInsensitiveCompare("authorization") == .orderedSame }
-            headers.append((name: "Authorization", value: "Bearer \(bearer)"))
-            credentialServed?(Self.credentialConsumer)
+        // replace every client Authorization field only when the broker supplies a non-blank token
+        // within the deadline (rows ER5 to ER7).
+        // A request for a translated lane (another provider behind the same listener) also waits
+        // on the Claude token flight, because the route is decided inside the upstream, after this
+        // step. Accepted: the app's credential broker answers a valid token without queueing. It
+        // is recorded as an open point in the plan.
+        switch await ClaudeProxiedLogin.awaitToken(tokenFlight, within: tokenProviderDeadline) {
+        case .timedOut:
+            // Row ER7: a local 503 the CLI retries; this request's own deadline passed and the
+            // shared provider call is left running. The request body was never read, so release
+            // its reservation here.
+            streamingBody.cancel()
+            noteTokenWaitTimedOut()
+            noteLocalRejection()
+            try? await Self.writeTokenWaitResponse(to: writer)
+            await writer.finish(close: true)
+            return
+        case .stopped:
+            // The proxy stopped while the request waited: the same local 503, no token-wait line.
+            streamingBody.cancel()
+            noteLocalRejection()
+            try? await Self.writeTokenWaitResponse(to: writer)
+            await writer.finish(close: true)
+            return
+        case .cancelled:
+            // The client went away while it waited: nothing to answer, nothing to log.
+            streamingBody.cancel()
+            await writer.finish(close: true)
+            return
+        case .answered(let token):
+            if let bearer = token,
+                !bearer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            {
+                headers.removeAll {
+                    $0.name.caseInsensitiveCompare("authorization") == .orderedSame
+                }
+                headers.append((name: "Authorization", value: "Bearer \(bearer)"))
+                noteCredentialServed(headers: incoming.headers)
+            }
         }
         let forwarded = UpstreamRequest(
             method: incoming.method, path: incoming.path, headers: headers,
@@ -457,7 +810,7 @@ public actor ClaudeTokenProxy {
                 try await upstream(forwarded)
             }
         } catch {
-            log.error("Claude token proxy upstream failed: \(String(describing: error))")
+            log.error("Claude token proxy upstream failed: \(Self.upstreamFailureText(error))")
             // A header timeout is the gateway giving up, not the upstream answering badly, so it
             // gets its own status; otherwise it reads as an Anthropic 502 in the client.
             if (error as? ProxyError) == .upstreamHeaderTimeout {
@@ -476,7 +829,7 @@ public actor ClaudeTokenProxy {
             // Once the upstream head is on the wire a 502 is no longer legal. Closing both the
             // response iterator (which cancels the live URLSession) and the downstream channel is
             // the only unambiguous failure signal for a truncated HTTP/SSE response.
-            log.notice("Claude token proxy response stream ended early: \(String(describing: error))")
+            log.notice("Claude token proxy response stream ended early: \(Self.upstreamFailureText(error))")
         }
         await writer.finish(close: true)
     }
@@ -615,7 +968,7 @@ public actor ClaudeTokenProxy {
         } catch {
             // The upstream stream faulted mid-body; we've already sent the head, so the best we can
             // do is close (below, via the caller's defer). The client sees a truncated stream.
-            log.notice("Claude token proxy response stream ended early: \(String(describing: error))")
+            log.notice("Claude token proxy response stream ended early: \(Self.upstreamFailureText(error))")
         }
     }
 
@@ -721,8 +1074,12 @@ public actor ClaudeTokenProxy {
     /// Internal seam so tests can run the real URLSession bridge against a loopback server.
     static func makeLiveUpstream(base: String) -> Upstream {
         { request in
-            guard let url = URL(string: base + request.path) else {
-                throw ProxyError.badUpstreamURL(request.path)
+            // Row ER9: the upstream keeps the base's scheme, host and port whatever the target
+            // says; the error carries a fixed text, never the target.
+            guard let baseURL = URL(string: base),
+                let url = ClaudeProxiedLogin.upstreamURL(base: baseURL, target: request.path)
+            else {
+                throw ProxyError.badUpstreamURL(ClaudeProxiedLogin.refusedTargetText)
             }
             var urlRequest = URLRequest(url: url)
             urlRequest.httpMethod = request.method
@@ -792,31 +1149,32 @@ public actor ClaudeTokenProxy {
                 log.notice(
                     "health_event=claude_token_proxy_transport_pressure result=rejected status=503")
             },
-            label: limitPolicy.listenerLabel
-        ) { [weak self] request, writer in
-            guard let self else {
-                // The listener outlived its proxy, which its owner must never allow (it holds the
-                // proxy until the listener's stop has finished). Count the broken invariant and
-                // answer with a status rather than a bare EOF: nothing of a response has been
-                // written yet, so a 503 is still legal framing. The write is bounded, then the
-                // connection closes.
-                let failures = ClaudeTokenProxy.orphanedHandlerInvariant.record()
-                claudeTokenProxyLifecycleLog.notice(
-                    site: "orphaned-handler",
-                    "claude token proxy \(tag) was released while its listener still served "
-                        + "a \(request.method) request (invariant failure \(failures) in this "
-                        + "process); answering 503 and closing the connection")
-                try? await ClaudeTokenProxy.withDeadline(
-                    ClaudeTokenProxy.orphanedResponseDeadline, error: .streamIdleTimeout
-                ) {
-                    try await ClaudeTokenProxy.writeSimpleResponse(
-                        503, "Service Unavailable", to: writer)
+            label: limitPolicy.listenerLabel,
+            handler: { [weak self] request, writer in
+                guard let self else {
+                    // The listener outlived its proxy, which its owner must never allow (it holds
+                    // the proxy until the listener's stop has finished). Count the broken
+                    // invariant and answer with a status rather than a bare EOF: nothing of a
+                    // response has been written yet, so a 503 is still legal framing. The write
+                    // is bounded, then the connection closes.
+                    let failures = ClaudeTokenProxy.orphanedHandlerInvariant.record()
+                    claudeTokenProxyLifecycleLog.notice(
+                        site: "orphaned-handler",
+                        "claude token proxy \(tag) was released while its listener still served "
+                            + "a \(request.method) request (invariant failure \(failures) in this "
+                            + "process); answering 503 and closing the connection")
+                    try? await ClaudeTokenProxy.withDeadline(
+                        ClaudeTokenProxy.orphanedResponseDeadline, error: .streamIdleTimeout
+                    ) {
+                        try await ClaudeTokenProxy.writeSimpleResponse(
+                            503, "Service Unavailable", to: writer)
+                    }
+                    await writer.finish(close: true)
+                    return
                 }
-                await writer.finish(close: true)
-                return
-            }
-            await self.serve(request, writer: writer)
-        }
+                await self.serve(request, writer: writer)
+            },
+            admissionResolver: makeAdmissionResolver())
         controlTransport = transport
         return transport
     }
@@ -907,6 +1265,7 @@ public actor ClaudeTokenProxy {
                     " (unix generation \($0.generation), "
                         + ($0.ownsPath ? "path still its socket" : "path no longer its socket") + ")"
                 } ?? ""))
+        tokenFlight.cancelAll()
         controlTransport?.stop()
         controlTransport = nil
     }
@@ -1341,6 +1700,19 @@ private final class StreamingUpstreamTask: NSObject, URLSessionDataDelegate, @un
         completionHandler(.allow)
     }
 
+    /// Never follows a redirect (row ER9): a 3xx could name another host, and the request carries
+    /// the bearer. `nil` makes the session deliver the 3xx itself as the response, which goes back
+    /// to the client as it is.
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+
     func urlSession(
         _ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data
     ) {
@@ -1490,4 +1862,165 @@ protocol ByteReader: Sendable {
 protocol ByteWriter: Sendable {
     func write(_ data: Data) async
     func close() async
+}
+
+// MARK: - Local answers, notices and the container listener's path guard
+
+extension ClaudeTokenProxy {
+    /// The rate limiters of one listener's local notices: LE1-1 (a refused request target) and
+    /// LE1-3 (a token wait that timed out), each at most one line a minute with a count of the rest.
+    final class LocalNoticeLimiters: @unchecked Sendable {
+        let targetRefused = LegacyAdmissionCounter()
+        let tokenWait = LegacyAdmissionCounter()
+    }
+
+    /// LE1-1: a request whose target row ER2 refused. Never carries the target.
+    func noteTargetRefused(method: String) {
+        guard let more = localNotices.targetRefused.note() else { return }
+        log.notice(
+            Self.targetRefusedLine(label: limitPolicy.listenerLabel, method: method, more: more))
+    }
+
+    /// Marks a refusal this listener answered itself (row ER7's 503) in the process-wide
+    /// local-rejection reader, so a retry the agent CLI reports as an API error is attributed to
+    /// the local proxy. Every such answer marks; only the log line is rate limited.
+    func noteLocalRejection() {
+        ControlSocketLocalRejections.shared.note(label: limitPolicy.listenerLabel)
+    }
+
+    /// What the upstream-failure line may say of an error: its type, domain and code, never its
+    /// description or user info (a `URLError` carries the failing URL, query included).
+    static func upstreamFailureText(_ error: Error) -> String {
+        let bridged = error as NSError
+        return "\(String(describing: type(of: error))), domain \(bridged.domain), code \(bridged.code)"
+    }
+
+    /// LE1-3: a token wait that row ER7 ended with a local 503.
+    func noteTokenWaitTimedOut() {
+        guard let more = localNotices.tokenWait.note() else { return }
+        log.notice(
+            Self.tokenWaitLine(
+                label: limitPolicy.listenerLabel, deadline: tokenProviderDeadline, more: more))
+    }
+
+    static func targetRefusedLine(label: String, method: String, more: Int) -> String {
+        "[target-refused] \(label) \(ClaudeProxiedLogin.loggableMethod(method)) "
+            + "request target is not origin-form (+\(more) more)"
+    }
+
+    static func pathRefusedLine(
+        label: String, method: String, target: String, enforced: Bool, more: Int
+    ) -> String {
+        "[path-refused] \(label) \(ClaudeProxiedLogin.loggableMethod(method)) "
+            + "\(ClaudeProxiedLogin.loggablePath(target)) \(enforced ? "enforced" : "observed") "
+            + "(+\(more) more)"
+    }
+
+    static func tokenWaitLine(label: String, deadline: Duration, more: Int) -> String {
+        "[token-wait] \(label) answered 503 locally: token provider did not answer within "
+            + "\(secondsText(deadline)) s (+\(more) more)"
+    }
+
+    private static func secondsText(_ duration: Duration) -> String {
+        let parts = duration.components
+        let value = Double(parts.seconds) + Double(parts.attoseconds) / 1e18
+        return value == value.rounded() ? String(Int(value)) : String(format: "%.1f", value)
+    }
+
+    /// Row ER7's answer on the in-memory transport: 503, `Retry-After`, an Anthropic-shaped
+    /// `api_error` that says the local credential proxy could not obtain a token.
+    fileprivate static func writeTokenWaitResponse(to writer: ByteWriter) async {
+        let body = ClaudeProxiedLogin.tokenWaitBody
+        let head =
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
+            + "Retry-After: \(ClaudeProxiedLogin.retryAfterSeconds)\r\n"
+            + "Content-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+        await writer.write(Data(head.utf8))
+        await writer.write(body)
+    }
+
+    /// Row ER7's answer on the live transport.
+    fileprivate static func writeTokenWaitResponse(
+        to writer: ControlSocketResponseWriter
+    ) async throws {
+        let body = ClaudeProxiedLogin.tokenWaitBody
+        try await writer.writeHead(
+            status: 503, reason: "Service Unavailable",
+            headers: [
+                ("Content-Type", "application/json"),
+                ("Retry-After", String(ClaudeProxiedLogin.retryAfterSeconds)),
+                ("Content-Length", String(body.count)),
+                ("Connection", "close"),
+            ])
+        try await writer.writeBody(body)
+    }
+
+    // MARK: Table EP
+
+    /// What a container listener's guard does with an Anthropic-bound request outside table EP's
+    /// allowlist: `enforce` answers it locally (the default), `observe` forwards it and logs it.
+    public enum UpstreamPathPolicy: Sendable, Equatable { case enforce, observe }
+
+    /// Table EP around `upstream`: `POST /v1/messages` is forwarded, `HEAD /api/hello` is answered
+    /// locally (200, empty body), anything else is answered locally with a 403 `permission_error`
+    /// under `enforce` and forwarded under `observe`, logging LE1-2 either way: the first
+    /// occurrence of each distinct method and path at once (at most 64 distinct pairs per
+    /// listener), then at most one line a minute with a count of the rest, so a log-only day
+    /// shows every path. A refusal under `enforce` is not marked in
+    /// ``ControlSocketLocalRejections`` (the CLI does not retry a 403). The returned closure is `@Sendable`; its rate limiter is
+    /// an `NSLock` box held for a few statements, never across an await. The guard sees the path
+    /// and the method only: no header, query or body reaches a log line.
+    public static func guardedUpstream(
+        _ upstream: @escaping Upstream, policy: UpstreamPathPolicy, log: any HydrangeaLogSink
+    ) -> Upstream {
+        guardedUpstream(
+            upstream, policy: policy, log: log, label: listenerLabel,
+            notices: ClaudeProxiedLogin.PathNoticeLimiter())
+    }
+
+    /// ``guardedUpstream(_:policy:log:)`` with the listener label and the rate limiter named, so a
+    /// test can read the lines of one listener it names and control the limiter's clock.
+    static func guardedUpstream(
+        _ upstream: @escaping Upstream, policy: UpstreamPathPolicy, log: any HydrangeaLogSink,
+        label: String, notices: ClaudeProxiedLogin.PathNoticeLimiter
+    ) -> Upstream {
+        { request in
+            switch ClaudeProxiedLogin.pathVerdict(method: request.method, target: request.path) {
+            case .forward:
+                return try await upstream(request)
+            case .answerLocally:
+                request.cancelStreamingBody()
+                return localUpstreamResponse(status: 200, body: Data())
+            case .notAllowed:
+                if let more = notices.note(method: request.method, target: request.path) {
+                    log.notice(
+                        pathRefusedLine(
+                            label: label, method: request.method, target: request.path,
+                            enforced: policy == .enforce, more: more))
+                }
+                switch policy {
+                case .observe:
+                    return try await upstream(request)
+                case .enforce:
+                    request.cancelStreamingBody()
+                    // Row EP3's 403 is deliberately not marked as a local rejection: the CLI does
+                    // not retry a 403, and the mark is process-wide, so it would only add
+                    // "(local token-proxy limit)" to other sessions' genuine retry lines.
+                    return localUpstreamResponse(
+                        status: 403, body: ClaudeProxiedLogin.pathNotAllowedBody)
+                }
+            }
+        }
+    }
+
+    /// A response the guard answers with itself: JSON when it has a body, nothing upstream.
+    private static func localUpstreamResponse(status: Int, body: Data) -> UpstreamResponse {
+        UpstreamResponse(
+            status: status,
+            headers: body.isEmpty ? [] : [(name: "content-type", value: "application/json")],
+            body: AsyncThrowingStream<Data, Error> { continuation in
+                if !body.isEmpty { continuation.yield(body) }
+                continuation.finish()
+            })
+    }
 }

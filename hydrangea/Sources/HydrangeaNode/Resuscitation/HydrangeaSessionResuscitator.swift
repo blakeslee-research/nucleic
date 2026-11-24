@@ -562,8 +562,11 @@ public actor HydrangeaSessionResuscitator {
             }
             try FileManager.default.createDirectory(
                 at: transcriptDir, withIntermediateDirectories: true)
-            try? FileManager.default.removeItem(at: transcriptURL)
-            try FileManager.default.copyItem(at: mirror.url, to: transcriptURL)
+            // No removal by path here: the copy publishes by rename over the name, which replaces a leftover file.
+            // Streamed into a stage renamed over the name, never copied through an entry planted
+            // there; the rewrite below reads it back without following a link (a planted link or
+            // FIFO fails the attempt, which is then discarded).
+            try TransferTranscriptFile.copy(from: mirror.url, to: transcriptURL)
 
             if let placed = lane?.nativeTranscript, let placement = nativePlacement,
                 placed.standardizedFileURL == placement.standardizedFileURL,

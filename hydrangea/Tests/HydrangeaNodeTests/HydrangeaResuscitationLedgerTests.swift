@@ -10,7 +10,8 @@ import HydrangeaContinuity
 
     private func summary(
         _ id: String, owner: String?, generation: UInt64 = 1, lastSeq: UInt64 = 10,
-        revertEpoch: UInt64? = nil, archived: Bool = false, movedTo: String? = nil
+        revertEpoch: UInt64? = nil, archived: Bool = false, movedTo: String? = nil,
+        standby: String? = nil
     ) -> WireSessionSummary {
         WireSessionSummary(
             sessionID: SessionID(rawValue: id), projectID: "p1", projectName: "Project",
@@ -18,7 +19,8 @@ import HydrangeaContinuity
             lastSeq: lastSeq, revertEpoch: revertEpoch, diffStat: nil, archived: archived,
             updatedAt: now,
             movedTo: movedTo.map { MovedDestination(deviceID: $0, deviceName: $0) },
-            ownership: owner.map { SessionOwnership(ownerDeviceID: $0, generation: generation) })
+            ownership: owner.map { SessionOwnership(ownerDeviceID: $0, generation: generation) },
+            standbyDeviceID: standby)
     }
 
     private func candidate(_ summary: WireSessionSummary) -> HydrangeaResuscitationCandidate {
@@ -109,6 +111,70 @@ import HydrangeaContinuity
                 known: [held.sessionID: held], now: now)
             #expect(changes.isEmpty)
         }
+    }
+
+    /// Canary 1042: the received-list bit was dropped on the way to the app, and gating the whole
+    /// reconcile on it froze the ledger. A connected peer whose list has not arrived still adds
+    /// and updates from the rows it shows (held over or live): they are its own summaries. Only
+    /// removal waits for the list.
+    @Test func aConnectedUnlistedPeerAddsAndUpdatesButNeverRemoves() {
+        let changed = summary("s1", owner: "mac-b", lastSeq: 10)
+        let held = candidate(summary("s1", owner: "mac-b", lastSeq: 4))
+        let gone = candidate(summary("gone", owner: "mac-b"))
+        let archived = candidate(summary("archived", owner: "mac-b"))
+        let changes = HydrangeaResuscitationLedger.reconcile(
+            peers: [HydrangeaResuscitationPeerView(
+                deviceID: "mac-b", connected: true, listed: false,
+                sessions: [
+                    changed,
+                    summary("s2", owner: "mac-b"),
+                    summary("archived", owner: "mac-b", archived: true),
+                    summary("theirs", owner: "mac-c"),
+                ])],
+            known: [held.sessionID: held, gone.sessionID: gone, archived.sessionID: archived],
+            now: now)
+        #expect(Set(changes.upserts.map(\.sessionID))
+            == Set(["s1", "s2"].map(SessionID.init(rawValue:))))
+        #expect(changes.upserts.first { $0.sessionID == held.sessionID }?.summary == changed)
+        #expect(changes.removals.isEmpty)
+        #expect(HydrangeaResuscitationLedger.removalsDeferred(peers: [
+            HydrangeaResuscitationPeerView(
+                deviceID: "mac-b", connected: true, listed: false, sessions: []),
+            HydrangeaResuscitationPeerView(
+                deviceID: "mac-c", connected: true, listed: true, sessions: []),
+            HydrangeaResuscitationPeerView(
+                deviceID: "mac-d", connected: false, listed: false, sessions: []),
+        ]) == ["mac-b"])
+    }
+
+    /// The summary that names this host as standby must reach the ledger before the list does,
+    /// or the follower never opens the lane and the owner sets it aside.
+    @Test func anUnlistedPeersSummaryNamingAStandbyUpdatesTheCandidate() {
+        let named = summary("s1", owner: "mac-b", standby: "mac-a")
+        let held = candidate(summary("s1", owner: "mac-b"))
+        let changes = HydrangeaResuscitationLedger.reconcile(
+            peers: [HydrangeaResuscitationPeerView(
+                deviceID: "mac-b", connected: true, listed: false, sessions: [named])],
+            known: [held.sessionID: held], now: now)
+        #expect(changes.upserts.map(\.summary.standbyDeviceID) == ["mac-a"])
+        #expect(changes.removals.isEmpty)
+    }
+
+    @Test func aListedPeerRemovesWhatItNoLongerListsAndKeepsTheRest() {
+        let kept = summary("kept", owner: "mac-b")
+        let keptCandidate = candidate(kept)
+        let dropped = candidate(summary("dropped", owner: "mac-b"))
+        let other = candidate(summary("theirs", owner: "mac-c"))
+        let changes = HydrangeaResuscitationLedger.reconcile(
+            peers: [HydrangeaResuscitationPeerView(
+                deviceID: "mac-b", connected: true, listed: true, sessions: [kept])],
+            known: [
+                keptCandidate.sessionID: keptCandidate, dropped.sessionID: dropped,
+                other.sessionID: other,
+            ],
+            now: now)
+        #expect(changes.upserts.isEmpty)
+        #expect(changes.removals == [dropped.sessionID])
     }
 
     @Test func eligibilityNeedsACompleteMirrorAndACodeSource() {

@@ -432,14 +432,45 @@ public final class HydrangeaKeyCustody: @unchecked Sendable {
     /// so a key written by any custody object over this directory is found at once. What the cache
     /// trades is a key that appears in the escrow by a path this object cannot see (the iCloud
     /// Keychain syncing it from another Mac) is noticed at most `recoveryMissLifetime` late.
-    /// A recovery failure is not "found nothing" and is never cached. Cleared for a slot wherever
+    /// A recovery failure is not "found nothing" and is never recorded here (the polling producer
+    /// forms remember it separately, in `recoveryFailures`). Cleared for a slot wherever
     /// this object makes a key available (`persistLocked`, `installDeliveredKey`, `attemptEscrow`,
     /// a cache or disk hit), on `forgetRecoveryMisses`, and wholly on an epoch change and when the
-    /// recovery binding changes. ONLY `keyForPresence` consults it: every other lookup (`key`,
-    /// `ensureKey`, `requireExistingKey`) always attempts recovery, so no functional path acts on
-    /// a stale miss (minting over one would fork a key the escrow holds).
+    /// recovery binding changes. Only POLLING callers consult it: `keyForPresence`, and
+    /// `ensureKey` / `requireExistingKey` when called with `toleratingRecentRecoveryMiss: true`
+    /// (the producer tick and compaction sweep). Every other lookup (`key`, and the default form
+    /// of those two) always attempts recovery. A tolerated miss never mints: the tolerant
+    /// `ensureKey` answers `keyUnavailable` on one, because minting over a stale miss would fork
+    /// a key the escrow holds.
     private var recoveryMisses: [KeySlot: Date] = [:]
     static let recoveryMissLifetime: TimeInterval = 60
+    /// Remembered recovery FAILURES: slot -> the time until which "recovery threw" is believed.
+    /// The failure itself is not cached as an answer: it says nothing about whether a key exists,
+    /// so nothing here may mint or give up a key on it. It exists because on a Mac the recorded
+    /// miss above can never stand in the producer tick: a clean "found nothing" mints in the same
+    /// call. What does repeat every pass is a recovery that THROWS (a Keychain status other than
+    /// not-found, two Macs' distinct values for one account, a malformed item), and each attempt
+    /// is a synchronous `SecItemCopyMatching` on the main actor (build-1041 hang reports:
+    /// `tickProject -> custodyKeyEnsured -> ensureKey -> HydrangeaKeyEscrow.recover ->
+    /// readItems`, on a Mac whose key directory gained no key afterwards).
+    ///
+    /// Consulted ONLY by the polling forms of `ensureKey` / `requireExistingKey`
+    /// (`toleratingRecentRecoveryMiss: true`), which answer `keyUnavailable` on it without
+    /// minting, exactly as for a recorded miss. `keyForPresence` and every one-off lookup always
+    /// ask. Recorded by any recovery that throws; voided by a recovery that answers, and wherever
+    /// a recorded miss is voided (a key made available for the slot, the forget calls, an epoch
+    /// change, a recovery rebinding). Lives `recoveryMissLifetime`.
+    private var recoveryFailures: [KeySlot: Date] = [:]
+    /// When this object last invoked the escrow writer for a slot. A slot in `escrowFailed` is
+    /// retried by the hit path of `ensureKey`; the polling form retries at most once per
+    /// `escrowRetryInterval` per slot, because each attempt is a Keychain write (and read-back) on
+    /// the caller's thread. A one-off `ensureKey` retries at once, and the first attempt after a
+    /// key write is never deferred (`persistLocked` voids the slot's entry).
+    private var escrowAttempts: [KeySlot: Date] = [:]
+    static let escrowRetryInterval: TimeInterval = 60
+    /// Advanced by every `bindGenerationAware`: an answer from a recovery that started under an
+    /// earlier binding is not remembered (it is the old binding's answer).
+    private var recoveryBindingGeneration: UInt64 = 0
     private let recoveryClock: @Sendable () -> Date
     private var canMint = true
     private var testingHooks: TestingHooks?
@@ -611,6 +642,9 @@ public final class HydrangeaKeyCustody: @unchecked Sendable {
         generationEscrow = escrow
         generationRecover = recover
         recoveryMisses.removeAll()
+        recoveryFailures.removeAll()
+        escrowAttempts.removeAll()
+        recoveryBindingGeneration &+= 1
     }
 
     public func bindRecoveryObserver(
@@ -911,9 +945,9 @@ public final class HydrangeaKeyCustody: @unchecked Sendable {
         }
     }
 
-    /// Voids every recorded recovery miss for `projectUUID` (all generations) on every custody
-    /// object over this key directory. For a path that makes a key recoverable without going
-    /// through this object (a runner vault merging a delivered bundle).
+    /// Voids every recorded recovery miss and remembered recovery failure for `projectUUID` (all
+    /// generations) on every custody object over this key directory. For a path that makes a key
+    /// recoverable without going through this object (a runner vault merging a delivered bundle).
     public func forgetRecoveryMisses(for projectUUID: UUID) {
         lockCoordinator()
         defer { unlockCoordinator() }
@@ -921,23 +955,56 @@ public final class HydrangeaKeyCustody: @unchecked Sendable {
         for weakCustody in coordinator.instances.values {
             guard let custody = weakCustody.value else { continue }
             custody.recoveryMisses = custody.recoveryMisses.filter { $0.key.uuid != projectUUID }
+            custody.recoveryFailures = custody.recoveryFailures.filter {
+                $0.key.uuid != projectUUID
+            }
         }
         recoveryMisses = recoveryMisses.filter { $0.key.uuid != projectUUID }
+        recoveryFailures = recoveryFailures.filter { $0.key.uuid != projectUUID }
     }
 
-    /// Voids every recorded recovery miss on every custody object over this key directory.
+    /// Voids every recorded recovery miss and remembered recovery failure on every custody object
+    /// over this key directory.
     public func forgetAllRecoveryMisses() {
         lockCoordinator()
         defer { unlockCoordinator() }
         coordinator.pruneInstances()
         for weakCustody in coordinator.instances.values {
             weakCustody.value?.recoveryMisses.removeAll()
+            weakCustody.value?.recoveryFailures.removeAll()
         }
         recoveryMisses.removeAll()
+        recoveryFailures.removeAll()
+    }
+
+    /// Voids what this object remembers about recovering `slot` (a miss or a failure): the slot
+    /// just became available through this object, or a recovery just gave a fresh answer.
+    private func forgetRememberedRecoveryLocked(_ slot: KeySlot) {
+        recoveryMisses.removeValue(forKey: slot)
+        recoveryFailures.removeValue(forKey: slot)
     }
 
     private func lookupKey(
         for slot: KeySlot, toleratingRecentRecoveryMiss: Bool = false
+    ) throws -> HydrangeaCrypto.ProjectKey? {
+        var servedRecordedMiss = false
+        return try lookupKey(
+            for: slot, toleratingRecentRecoveryMiss: toleratingRecentRecoveryMiss,
+            toleratingRecentRecoveryFailure: false,
+            servedRecordedMiss: &servedRecordedMiss)
+    }
+
+    /// `servedRecordedMiss` is set when the nil answer is REMEMBERED state standing in for a
+    /// recovery that was NOT attempted: a recorded miss (`toleratingRecentRecoveryMiss`) or a
+    /// remembered failure (`toleratingRecentRecoveryFailure`). A nil with it false means recovery
+    /// ran (or was intentionally skipped for suppression) and found nothing: only that answer may
+    /// justify minting, so `ensureKey`'s tolerant form reads this flag and refuses to mint on the
+    /// other. Remembered state is consulted only after the cache and the key directory, so a held
+    /// key is always returned.
+    private func lookupKey(
+        for slot: KeySlot, toleratingRecentRecoveryMiss: Bool,
+        toleratingRecentRecoveryFailure: Bool,
+        servedRecordedMiss: inout Bool
     ) throws -> HydrangeaCrypto.ProjectKey? {
         lockCoordinator()
         synchronizeEpochLocked()
@@ -977,8 +1044,8 @@ public final class HydrangeaKeyCustody: @unchecked Sendable {
             throw error
         }
         if let diskResult {
-            // A hit through any entry point voids a recorded miss for the slot.
-            recoveryMisses.removeValue(forKey: slot)
+            // A hit through any entry point voids a recorded miss or failure for the slot.
+            forgetRememberedRecoveryLocked(slot)
             unlockCoordinator()
             return diskResult
         }
@@ -987,17 +1054,32 @@ public final class HydrangeaKeyCustody: @unchecked Sendable {
             unlockCoordinator()
             return nil
         }
-        // Only a polling caller (`keyForPresence`) lets a recent "recovery found nothing" stand
-        // for `recoveryMissLifetime` and skips the escrow round trip (see `recoveryMisses`);
-        // every other lookup always attempts recovery.
+        // Only the polling producer forms (`ensureKey` / `requireExistingKey` with
+        // `toleratingRecentRecoveryMiss: true`) let a recent recovery FAILURE stand for
+        // `recoveryMissLifetime` (see `recoveryFailures`). The answer is "unavailable for now",
+        // never "no key exists": `ensureKey` reads `servedRecordedMiss` and does not mint.
+        if toleratingRecentRecoveryFailure, let failedUntil = recoveryFailures[slot] {
+            if recoveryClock() < failedUntil {
+                servedRecordedMiss = true
+                unlockCoordinator()
+                return nil
+            }
+            recoveryFailures.removeValue(forKey: slot)
+        }
+        // Only a polling caller (`keyForPresence`, or the tolerant form of `ensureKey` /
+        // `requireExistingKey`) lets a recent "recovery found nothing" stand for
+        // `recoveryMissLifetime` and skips the escrow round trip (see `recoveryMisses`); every
+        // other lookup always attempts recovery.
         if toleratingRecentRecoveryMiss, let missUntil = recoveryMisses[slot] {
             if recoveryClock() < missUntil {
+                servedRecordedMiss = true
                 unlockCoordinator()
                 return nil
             }
             recoveryMisses.removeValue(forKey: slot)
         }
         let recoveryEpoch = coordinator.epoch
+        let recoveryBinding = recoveryBindingGeneration
         let generationRecover = self.generationRecover
         let legacyRecover = self.recover
         let recoveryObserver = self.recoveryObserver
@@ -1015,16 +1097,32 @@ public final class HydrangeaKeyCustody: @unchecked Sendable {
                 recoveryRan = false
             }
         } catch {
-            // A failure is not "found nothing": nothing is cached, the next lookup retries.
+            // A failure is not "found nothing": it is never recorded as a miss, and every lookup
+            // but the polling producer forms retries at once. Those remember it for the miss
+            // lifetime so a pass does not repeat a main-thread Keychain read that keeps throwing.
+            lockCoordinator()
+            synchronizeEpochLocked()
+            if coordinator.epoch == recoveryEpoch, recoveryBinding == recoveryBindingGeneration,
+                cache[slot] == nil
+            {
+                recoveryMisses.removeValue(forKey: slot)
+                recoveryFailures[slot] = recoveryClock()
+                    .addingTimeInterval(Self.recoveryMissLifetime)
+            }
+            unlockCoordinator()
             throw KeyReadFailure.recoveryFailed
         }
         guard let recovered else {
             if recoveryRan {
                 lockCoordinator()
                 synchronizeEpochLocked()
+                // An answer supersedes a remembered failure.
+                recoveryFailures.removeValue(forKey: slot)
                 // A write, purge or rebinding while recovery was outside the lock makes the
                 // answer stale before it is stored.
-                if coordinator.epoch == recoveryEpoch, cache[slot] == nil {
+                if coordinator.epoch == recoveryEpoch,
+                    recoveryBinding == recoveryBindingGeneration, cache[slot] == nil
+                {
                     recoveryMisses[slot] = recoveryClock()
                         .addingTimeInterval(Self.recoveryMissLifetime)
                 }
@@ -1153,18 +1251,49 @@ public final class HydrangeaKeyCustody: @unchecked Sendable {
         }
     }
 
+    /// `toleratingRecentRecoveryMiss: true` is for a caller that POLLS (the producer tick, the
+    /// compaction sweep): a recorded recovery miss for the slot answers `keyUnavailable` without
+    /// the escrow round trip, for up to `recoveryMissLifetime`. It is the same answer a fresh miss
+    /// gives, so no caller can tell the two apart and none can act on the stale one in a way it
+    /// could not act on the fresh one. A remembered recovery FAILURE (`recoveryFailures`) answers
+    /// the same way for the same lifetime, where a fresh failure would have thrown
+    /// `KeyReadFailure.recoveryFailed`: either way the caller holds no key. The default always
+    /// attempts recovery.
     public func requireExistingKey(
-        for uuid: UUID, generation: UInt64
+        for uuid: UUID, generation: UInt64, toleratingRecentRecoveryMiss: Bool = false
     ) throws -> HydrangeaCrypto.ProjectKey {
         let slot = Self.slot(uuid, generation)
-        guard let held = try lookupKey(for: slot) else {
+        var servedRecordedMiss = false
+        guard let held = try lookupKey(
+            for: slot, toleratingRecentRecoveryMiss: toleratingRecentRecoveryMiss,
+            toleratingRecentRecoveryFailure: toleratingRecentRecoveryMiss,
+            servedRecordedMiss: &servedRecordedMiss)
+        else {
             throw HydrangeaKeyCustodyError.keyUnavailable(
                 projectUUID: slot.uuid, generation: slot.generation)
         }
         return held
     }
 
-    public func ensureKey(for uuid: UUID) throws -> HydrangeaCrypto.ProjectKey {
+    /// Returns the held key, recovers it from escrow, or mints one when neither exists.
+    ///
+    /// `toleratingRecentRecoveryMiss: true` is for a caller that POLLS (the producer tick): a
+    /// recorded recovery miss for the slot skips the escrow round trip for up to
+    /// `recoveryMissLifetime`. That miss is not evidence that no key exists, so the tolerant form
+    /// never mints on it: it throws `keyUnavailable` ("unavailable for now") and the next lookup
+    /// that actually attempts recovery decides between adopting an escrowed key and minting. A
+    /// recovery that RAN and found nothing mints exactly as the default form does. The default
+    /// always attempts recovery.
+    ///
+    /// On a device that mints, a clean miss never survives to the next pass (it mints), so the
+    /// tolerant form also remembers a recovery that THREW (`recoveryFailures`) for the same
+    /// lifetime and answers `keyUnavailable` on it, again without minting: a failure says nothing
+    /// about whether the escrow holds a key. And on a hit, a slot whose escrow write failed is
+    /// retried at most once per `escrowRetryInterval` by the tolerant form (each retry is a
+    /// Keychain write); the default form retries at once.
+    public func ensureKey(
+        for uuid: UUID, toleratingRecentRecoveryMiss: Bool = false
+    ) throws -> HydrangeaCrypto.ProjectKey {
         let slot = Self.slot(uuid, 1)
         lockCoordinator()
         if coordinator.startupLatched {
@@ -1178,8 +1307,15 @@ public final class HydrangeaKeyCustody: @unchecked Sendable {
                 projectUUID: slot.uuid, generation: slot.generation)
         }
         // The default lookup always attempts recovery: a stale miss here would mint a second key
-        // for a project whose key the escrow holds.
-        if let existing = try lookupKey(for: slot) {
+        // for a project whose key the escrow holds. The tolerant form may be answered by a
+        // recorded miss or a remembered failure instead, and then must not fall through to the
+        // mint below.
+        var servedRecordedMiss = false
+        if let existing = try lookupKey(
+            for: slot, toleratingRecentRecoveryMiss: toleratingRecentRecoveryMiss,
+            toleratingRecentRecoveryFailure: toleratingRecentRecoveryMiss,
+            servedRecordedMiss: &servedRecordedMiss)
+        {
             lockCoordinator()
             synchronizeEpochLocked()
             let returnEpoch = coordinator.epoch
@@ -1193,7 +1329,7 @@ public final class HydrangeaKeyCustody: @unchecked Sendable {
                 throw error
             }
             unlockCoordinator()
-            retryEscrowIfNeeded(existing, for: slot)
+            retryEscrowIfNeeded(existing, for: slot, polling: toleratingRecentRecoveryMiss)
             lockCoordinator()
             defer { unlockCoordinator() }
             try withCustodyDirectoryLockLocked(mode: .shared) { _ in
@@ -1201,6 +1337,14 @@ public final class HydrangeaKeyCustody: @unchecked Sendable {
                     existing, for: slot, expectedEpoch: returnEpoch, requireMint: true)
             }
             return existing
+        }
+        // A recorded miss or a remembered failure answered instead of a recovery: nothing here
+        // proves the escrow holds no key, so minting is not on the table. Unavailable for now;
+        // the next lookup that attempts recovery (a tolerant one after the lifetime, any default
+        // one at once) decides.
+        if servedRecordedMiss {
+            throw HydrangeaKeyCustodyError.keyUnavailable(
+                projectUUID: slot.uuid, generation: slot.generation)
         }
 
         lockCoordinator()
@@ -1298,7 +1442,7 @@ public final class HydrangeaKeyCustody: @unchecked Sendable {
                         projectUUID: slot.uuid, generation: slot.generation)
                 }
                 cache[slot] = held
-                recoveryMisses.removeValue(forKey: slot)
+                forgetRememberedRecoveryLocked(slot)
                 return
             }
             var delivered = try loadDeliveredSlotsLocked()
@@ -1655,6 +1799,7 @@ public final class HydrangeaKeyCustody: @unchecked Sendable {
         guard observedEpoch != coordinator.epoch else { return }
         cache.removeAll()
         recoveryMisses.removeAll()
+        recoveryFailures.removeAll()
         observedEpoch = coordinator.epoch
     }
 
@@ -1669,6 +1814,7 @@ public final class HydrangeaKeyCustody: @unchecked Sendable {
             guard let custody = weakCustody.value else { continue }
             custody.cache.removeAll()
             custody.recoveryMisses.removeAll()
+            custody.recoveryFailures.removeAll()
             if clearAllEscrowFailures {
                 custody.escrowFailed.removeAll()
             } else {
@@ -1838,8 +1984,10 @@ public final class HydrangeaKeyCustody: @unchecked Sendable {
                 file: url.lastPathComponent, underlying: error)
         }
         cache[slot] = key
-        // This object just made the key available: a recorded miss for the slot is void.
-        recoveryMisses.removeValue(forKey: slot)
+        // This object just made the key available: a recorded miss or failure for the slot is
+        // void, and the first escrow attempt for the key just written is never deferred.
+        forgetRememberedRecoveryLocked(slot)
+        escrowAttempts.removeValue(forKey: slot)
     }
 
     private func readExpectedKeyBytes(_ descriptor: Int32) throws -> Data {
@@ -2415,7 +2563,7 @@ public final class HydrangeaKeyCustody: @unchecked Sendable {
     private func attemptEscrow(_ key: HydrangeaCrypto.ProjectKey, for slot: KeySlot) {
         lockCoordinator()
         synchronizeEpochLocked()
-        recoveryMisses.removeValue(forKey: slot)
+        forgetRememberedRecoveryLocked(slot)
         do {
             let authorized = try withCustodyDirectoryLockLocked(mode: .shared) { _ in
                 let suppressed = try readableSuppressionLocked()
@@ -2433,6 +2581,10 @@ public final class HydrangeaKeyCustody: @unchecked Sendable {
         let attemptEpoch = coordinator.epoch
         let generationEscrow = self.generationEscrow
         let legacyEscrow = self.escrow
+        if generationEscrow != nil || (slot.generation == 1 && legacyEscrow != nil) {
+            // The escrow writer is about to run: the polling retry spacing counts from here.
+            escrowAttempts[slot] = recoveryClock()
+        }
         unlockCoordinator()
 
         let succeeded: Bool
@@ -2462,9 +2614,22 @@ public final class HydrangeaKeyCustody: @unchecked Sendable {
         }
     }
 
-    private func retryEscrowIfNeeded(_ key: HydrangeaCrypto.ProjectKey, for slot: KeySlot) {
+    /// Retries a failed escrow write for a held key. `polling` (the producer tick's `ensureKey`)
+    /// retries at most once per `escrowRetryInterval` per slot, counted from the last attempt this
+    /// object made: every attempt is a Keychain write plus read-backs on the caller's thread, and
+    /// the tick is the main actor. A one-off caller retries at once. Deferring a retry changes
+    /// nothing about the key: it is held and returned either way, and `escrowPending` keeps
+    /// reporting the slot until a write succeeds.
+    private func retryEscrowIfNeeded(
+        _ key: HydrangeaCrypto.ProjectKey, for slot: KeySlot, polling: Bool
+    ) {
         lockCoordinator()
-        let needsRetry = escrowFailed.contains(slot)
+        var needsRetry = escrowFailed.contains(slot)
+        if needsRetry, polling, let lastAttempt = escrowAttempts[slot],
+            recoveryClock() < lastAttempt.addingTimeInterval(Self.escrowRetryInterval)
+        {
+            needsRetry = false
+        }
         unlockCoordinator()
         if needsRetry { attemptEscrow(key, for: slot) }
     }

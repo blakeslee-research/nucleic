@@ -2,6 +2,7 @@ import Foundation
 import Testing
 import HydrangeaProtocol
 import HydrangeaCore
+import HydrangeaMesh
 @testable import HydrangeaNode
 
 func distinctDiagnosticsSummaryStoreSnapshot() -> HydrangeaStoreSnapshot {
@@ -1004,6 +1005,111 @@ struct HydrangeaNodeDTOCodingTests {
         try expectCoding(
             HydrangeaFleetGateSummary(pairedDevices: [attested]),
             pinned: #"{"byChannel":[{"channel":"release","cryptoFloor":\#(full),"decodeGate":\#(full),"retainedRestoreRoots":\#(full)}],"cryptoFloor":\#(full),"decodeGate":\#(full),"retainedRestoreRoots":\#(full),"unknownChannel":0}"#)
+    }
+
+    // MARK: MeshPeer.sessionListReceived (Canary 1042)
+
+    /// Canary 1042: `MeshPeer` had no `sessionListReceived`, so the app read every peer as "list
+    /// not received" and the resuscitation ledger froze. The node must carry the bit both ways.
+    @Test func meshPeerCarriesSessionListReceivedFromThePresence() {
+        for received in [false, true] {
+            let presence = PeerClient.PeerPresence(
+                deviceID: "peer-1", label: "Studio", connected: true,
+                sessionListReceived: received)
+            #expect(MeshPeer(presence).sessionListReceived == received)
+        }
+    }
+
+    /// The key is written only when true: every encoding with it false is byte-identical to the
+    /// one before the field existed (the literal below is `minimalPeer`'s pinned form in
+    /// `clientDTOsHavePinnedStableJSON`), and an encoding without the key decodes as false.
+    @Test func sessionListReceivedIsEncodedOnlyWhenTrue() throws {
+        let previous = #"{"canAcknowledgeDispatch":false,"canReceiveSessionTransfer":false,"canReleaseLocks":false,"canResolveProcessStall":false,"canRevertSession":false,"canRouteAppMessages":false,"canServeTreeApprovals":false,"canServeUnifiedProjection":false,"canSkipToolCall":false,"canStartChatDirect":false,"canStopBackgroundWatches":false,"canTransferOnRequest":false,"connected":false,"deviceID":"peer-0","kind":"mac","label":"Archive Peer","remotePeers":[],"sessions":[]}"#
+        let unlisted = MeshPeer(
+            deviceID: "peer-0", label: "Archive Peer", kind: .mac, connected: false,
+            sessionListReceived: false)
+        try expectCoding(unlisted, pinned: previous)
+        #expect(unlisted == minimalPeer)
+
+        let decoded = try JSONDecoder().decode(MeshPeer.self, from: Data(previous.utf8))
+        #expect(!decoded.sessionListReceived)
+        let explicitFalse = previous.replacingOccurrences(
+            of: #""sessions":[]"#, with: #""sessionListReceived":false,"sessions":[]"#)
+        #expect(
+            try !JSONDecoder().decode(MeshPeer.self, from: Data(explicitFalse.utf8))
+                .sessionListReceived)
+
+        let listed = MeshPeer(
+            deviceID: "peer-0", label: "Archive Peer", kind: .mac, connected: false,
+            sessionListReceived: true)
+        try expectCoding(
+            listed,
+            pinned: previous.replacingOccurrences(
+                of: #""sessions":[]"#, with: #""sessionListReceived":true,"sessions":[]"#))
+        #expect(listed != unlisted)
+    }
+
+    /// Every stored property of `PeerClient.PeerPresence` is set to a non-default value, and each
+    /// must reach `MeshPeer` under the same name with the same value. A field added to the
+    /// presence and not to `MeshPeer` (or not set here) fails this test instead of being dropped
+    /// silently on the way to the app. The reverse half (`MeshPeer` back to a presence) lives in
+    /// the app, in `AppStoreTests`.
+    @Test func everyPresenceFieldSurvivesTheMeshPeerProjection() {
+        let at = Date(timeIntervalSince1970: 1_700_000_000)
+        let summary = WireSessionSummary(
+            sessionID: SessionID(rawValue: "s1"), projectID: "p1", projectName: "Project",
+            backend: .claudeCode, status: .awaitingInput, title: "t", branch: "b",
+            lastSeq: 3, diffStat: nil, updatedAt: at,
+            ownership: SessionOwnership(ownerDeviceID: "peer-full", generation: 2))
+        var presence = PeerClient.PeerPresence(
+            deviceID: "peer-full", label: "Full Peer", kind: .cloud,
+            connected: true, transport: .tailnet,
+            grantedScope: .control,
+            remotePeers: [PeerSummary(deviceID: "peer-x", label: "X", kind: .mac, online: true)],
+            sessions: [summary],
+            dashboard: DashboardSnapshot(counts: .empty, activity: [], projects: [], todos: []),
+            appFacets: ["com.example.peer": .string("facet")],
+            canReceiveSessionTransfer: true,
+            canAcknowledgeDispatch: true,
+            canTransferOnRequest: true,
+            canStartChatDirect: true,
+            canStartChatOnRequestingDevice: true,
+            canResolveProcessStall: true,
+            canSkipToolCall: true,
+            canRevertSession: true,
+            canStopBackgroundWatches: true,
+            canReleaseLocks: true,
+            canServeTreeApprovals: true,
+            canRouteAppMessages: true,
+            canServeUnifiedProjection: true,
+            canMaterializeProjects: true,
+            canRouteIntelligence: true,
+            hydrangeaStorage: storagePresence,
+            lastError: "degraded",
+            dialFailure: PeerDialFailure(reason: .refused, endpoint: "lan", firstFailureAt: at),
+            sessionListReceived: true)
+        // Tenancy T4's package marks (not in the public init).
+        presence.dashboardReceived = true
+        presence.canSyncTranscripts = true
+
+        let defaults = Dictionary(
+            uniqueKeysWithValues: Mirror(reflecting: PeerClient.PeerPresence(
+                deviceID: "", label: "")).children.compactMap { child in
+                child.label.map { ($0, String(reflecting: child.value)) }
+            })
+        let projected = Dictionary(
+            uniqueKeysWithValues: Mirror(reflecting: MeshPeer(presence)).children.compactMap {
+                child in child.label.map { ($0, String(reflecting: child.value)) }
+            })
+        let fields = Mirror(reflecting: presence).children.compactMap { child in
+            child.label.map { ($0, String(reflecting: child.value)) }
+        }
+        #expect(fields.count == defaults.count)
+        #expect(fields.contains { $0.0 == "sessionListReceived" })
+        for (name, value) in fields {
+            #expect(value != defaults[name], "set \(name) to a non-default value in this test")
+            #expect(projected[name] == value, "MeshPeer must carry PeerPresence.\(name)")
+        }
     }
 
     private func device(

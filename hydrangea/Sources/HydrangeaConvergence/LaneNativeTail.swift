@@ -32,6 +32,10 @@ public struct LaneNativeTail: Sendable, Equatable {
 
     public init() {}
 
+    /// The largest native file streamed (8 GiB; no honest one reaches it). A larger file streams
+    /// nothing, exactly as an unreadable one does. Shared with the node's other native reads.
+    package static let nativeByteLimit = 8 << 30
+
     /// The ops for `location`'s file as it is now. Nil location (the session has no native file
     /// yet) streams nothing.
     ///
@@ -42,10 +46,13 @@ public struct LaneNativeTail: Sendable, Equatable {
     public mutating func poll(
         _ location: HydrangeaNativeTranscriptLocation?, maxBytes: Int = .max
     ) -> [LaneOp] {
-        guard let location, let handle = try? FileHandle(forReadingFrom: location.url)
+        // The native file is in the agent's home: no link is followed at its name and a FIFO
+        // never blocks (`TranscriptFileOpen`); such an entry streams nothing, like a missing file.
+        guard let location, let handle = try? TranscriptFileOpen.openExisting(location.url, .read)
         else { return [] }
         defer { try? handle.close() }
-        guard let size = try? handle.seekToEnd(), (try? handle.seek(toOffset: 0)) != nil
+        guard let size = try? handle.seekToEnd(), size <= UInt64(Self.nativeByteLimit),
+            (try? handle.seek(toOffset: 0)) != nil
         else { return [] }
         let head = (try? handle.read(upToCount: Self.prefixBytes)) ?? Data()
         var ops: [LaneOp] = []

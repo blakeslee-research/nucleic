@@ -188,6 +188,11 @@ import Testing
         #expect(await waitUntil { order.values.count == 2 })
         #expect(order.values == [1, 2])
         #expect(budget.snapshot().peer("A")?.waiters == 1)
+        // h3-sdk-fix-7 (class T): the waits above only record their failure; an index past the end ends the test process.
+        guard granted.value.count >= 1 else {
+            Issue.record("only \(granted.value.count) of the 1 expected reservations were granted (h3-sdk-fix-7: index after a wait)")
+            return
+        }
         granted.value[0].release()
         #expect(await waitUntil { order.values.count == 3 })
         #expect(order.values == [1, 2, 3])

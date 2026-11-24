@@ -30,7 +30,8 @@ let gitCredentialLog = Logger(subsystem: "com.nucleic", category: "gitcred")
 // flags live in `UserDefaults`; the actual secrets (token, private key, passphrase) live in the
 // Nucleic-owned secret store, never in defaults and never on a command line.
 //
-// Sandbox provisioning is host-side and mirrors `SessionController.exportLoginCredentials`: the
+// Sandbox provisioning is host-side, like the session home's other seeding (no Claude login is
+// exported any more; the container's proxy holds it): the
 // secret files are written into the session's bind-mounted claude-home (0600), and the
 // container's git/ssh are pointed at them via environment variables. Nothing is `container
 // exec`'d in; the files refresh each turn, so changing the secret takes effect on the next
@@ -1160,10 +1161,12 @@ public enum GitHubCredentialProvisioner {
                 // equivalent of `gh config set git_protocol ssh`.
                 let hostGhDir = (hostHomeDir as NSString).appendingPathComponent(Self.ghConfigDir)
                 let containerGhDir = (containerHomeDir as NSString).appendingPathComponent(Self.ghConfigDir)
-                try? FileManager.default.createDirectory(
-                    atPath: hostGhDir, withIntermediateDirectories: true)
-                let configPath = (hostGhDir as NSString).appendingPathComponent("config.yml")
-                writeSecret("git_protocol: ssh\n", to: configPath)
+                // The directory is a name the container can plant a link at: it is made a real
+                // directory without following one, and the file is written only into that.
+                if preparedDirectory(atPath: hostGhDir) {
+                    let configPath = (hostGhDir as NSString).appendingPathComponent("config.yml")
+                    writeSecret("git_protocol: ssh\n", to: configPath)
+                }
                 env["GH_CONFIG_DIR"] = containerGhDir
             }
             if let token = config.token, !token.isEmpty {
@@ -1363,18 +1366,97 @@ public enum GitHubCredentialProvisioner {
 
     /// Write `contents` to `path` with 0600 permissions, enforcing the mode even if the file
     /// already existed (a prior turn's copy). Best-effort, matching the credential-export path.
+    ///
+    /// A sandbox home is a directory the container can write, so a name under it may be a link or a
+    /// special file the container planted. Such an entry is removed (the link itself, never its
+    /// target, and never opened), and the file is written by a temporary file in the same
+    /// directory renamed over the name (`SecretFile.write`, which sets 0600 on the file before the
+    /// rename), so a name is replaced and never written through and no permission change reaches
+    /// a link's target.
     private static func writeSecret(_ contents: String, to path: String) {
-        FileManager.default.createFile(atPath: path, contents: Data(contents.utf8))
-        try? SecretFile.restrictToOwner(path: path, isDirectory: false)
+        guard clearedForWrite(path) else { return }
+        _ = try? SecretFile.write(Data(contents.utf8), to: URL(fileURLWithPath: path))
     }
 
-    /// Like `writeSecret` but 0700 — the file is meant to be executed (the askpass helper).
+    /// Like `writeSecret` but 0700 — the file is meant to be executed (the askpass helper). Same
+    /// replace-by-rename rule: the temporary file is created 0700 and renamed over the name.
     private static func writeScript(_ contents: String, to path: String) {
-        let fm = FileManager.default
-        fm.createFile(
-            atPath: path, contents: Data(contents.utf8),
-            attributes: [.posixPermissions: 0o700])
-        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path)
+        guard clearedForWrite(path) else { return }
+        #if os(Windows)
+        _ = try? SecretFile.write(Data(contents.utf8), to: URL(fileURLWithPath: path))
+        #else
+        let url = URL(fileURLWithPath: path)
+        let temporary = url.deletingLastPathComponent()
+            .appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp").path
+        let descriptor = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode_t(0o700))
+        guard descriptor >= 0 else { return }
+        let data = Data(contents.utf8)
+        var written = fchmod(descriptor, mode_t(0o700)) == 0
+        if written {
+            written = data.withUnsafeBytes { buffer -> Bool in
+                var offset = 0
+                while offset < buffer.count {
+                    let count = write(descriptor, buffer.baseAddress! + offset, buffer.count - offset)
+                    if count < 0 {
+                        if errno == EINTR { continue }
+                        return false
+                    }
+                    offset += count
+                }
+                return true
+            }
+        }
+        let closed = close(descriptor) == 0
+        if written && closed && rename(temporary, path) == 0 { return }
+        _ = unlink(temporary)
+        #endif
+    }
+
+    /// Whether `path` can be written by replacing it: a name that is absent or a regular file is
+    /// left for the write to replace; a symbolic link or any other kind (a FIFO, a socket, a
+    /// directory) is removed first, unread and unfollowed, and one line from a closed vocabulary (the
+    /// file's own name, one of the constants above; no path, no content) says so. False when such an
+    /// entry could not be removed.
+    private static func clearedForWrite(_ path: String) -> Bool {
+        switch ClaudeSessionHomeScrub.entryKind(atPath: path) {
+        case .absent, .regularFile:
+            return true
+        case .symlink, .other:
+            return removedEntry(atPath: path)
+        }
+    }
+
+    /// Removes the directory entry at `path` itself and logs it; true when the name is gone.
+    private static func removedEntry(atPath path: String) -> Bool {
+        try? FileManager.default.removeItem(atPath: path)
+        let gone = ClaudeSessionHomeScrub.entryKind(atPath: path) == .absent
+        if gone {
+            let name = (path as NSString).lastPathComponent
+            gitCredentialLog.notice(
+                "Managed Git provisioning: removed a link or special entry at \(name, privacy: .public)")
+        }
+        return gone
+    }
+
+    /// Makes `path` a real directory without following anything: a name that is absent is created
+    /// (a non-recursive create, which fails on an existing name rather than following it); a real
+    /// directory is kept; a symbolic link or any other kind is removed first (the link itself) and
+    /// the directory created in its place. True when a real directory is there afterwards.
+    private static func preparedDirectory(atPath path: String) -> Bool {
+        func isRealDirectory() -> Bool {
+            guard ClaudeSessionHomeScrub.entryKind(atPath: path) == .other else { return false }
+            // Not a link (`lstat`), so what `fileExists` reports is this entry's own kind.
+            var isDirectory: ObjCBool = false
+            return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory)
+                && isDirectory.boolValue
+        }
+        if isRealDirectory() { return true }
+        if ClaudeSessionHomeScrub.entryKind(atPath: path) != .absent {
+            guard removedEntry(atPath: path) else { return false }
+        }
+        try? FileManager.default.createDirectory(
+            atPath: path, withIntermediateDirectories: false)
+        return isRealDirectory()
     }
 
     /// Single-quote a string for safe interpolation into a `/bin/sh` script. The only interpolated

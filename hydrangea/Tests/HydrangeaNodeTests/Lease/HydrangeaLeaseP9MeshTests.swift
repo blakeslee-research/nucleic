@@ -106,6 +106,11 @@ struct HydrangeaLeaseP9MeshTests {
         #expect(await mesh.drive { mesh.lease.serving.processes.count == 1 })
         #expect(await mesh.guestRead("fmt.swift") == "let a =  1\n")
         try await mesh.guestWrite("fmt.swift", "let a = 1\n")
+        // h3-sdk-fix-7 (class T): the wait above only records its failure; an index past the end ends the test process.
+        guard mesh.lease.serving.processes.count >= 1 else {
+            Issue.record("only \(mesh.lease.serving.processes.count) of the 1 expected command processes started (h3-sdk-fix-7: index after a wait)")
+            return
+        }
         mesh.lease.serving.processes[0].finish(0)
         #expect(await wait(format, mesh) == 0)
         #expect(mesh.ownerRead("fmt.swift") == "let a = 1\n")
@@ -128,6 +133,11 @@ struct HydrangeaLeaseP9MeshTests {
         try mesh.ownerWrite("notes.txt", "owner's notes\n")
         try await mesh.guestWrite("notes.txt", "guest's notes\n")
         try await mesh.guestWrite("out/generated.txt", "built\n")
+        // h3-sdk-fix-7 (class T): the wait above only records its failure; an index past the end ends the test process.
+        guard mesh.lease.serving.processes.count >= 1 else {
+            Issue.record("only \(mesh.lease.serving.processes.count) of the 1 expected command processes started (h3-sdk-fix-7: index after a wait)")
+            return
+        }
         mesh.lease.serving.processes[0].finish(0)
         await mesh.settle()
         #expect(await wait(build, mesh) == 0)
@@ -139,6 +149,11 @@ struct HydrangeaLeaseP9MeshTests {
         // The next command's note names only what its own write-back parked.
         let again = try await mesh.borrower.exec(F.exec(lease.id))
         #expect(await leaseEventually { mesh.lease.serving.processes.count == 2 })
+        // h3-sdk-fix-7 (class T): the wait above only records its failure; an index past the end ends the test process.
+        guard mesh.lease.serving.processes.count >= 2 else {
+            Issue.record("only \(mesh.lease.serving.processes.count) of the 2 expected command processes started (h3-sdk-fix-7: index after a wait)")
+            return
+        }
         mesh.lease.serving.processes[1].finish(0)
         #expect(await wait(again, mesh) == 0)
         #expect((again as? any WorkspaceExecCompletionNoting)?.completionNote == nil)
@@ -212,6 +227,11 @@ struct HydrangeaLeaseP9MeshTests {
         try await mesh.guestWrite("out.txt", "built after adoption\n")
         let run = try await mesh.borrower.exec(F.exec(second.id))
         #expect(await leaseEventually { mesh.lease.serving.processes.count == 1 })
+        // h3-sdk-fix-7 (class T): the wait above only records its failure; an index past the end ends the test process.
+        guard mesh.lease.serving.processes.count >= 1 else {
+            Issue.record("only \(mesh.lease.serving.processes.count) of the 1 expected command processes started (h3-sdk-fix-7: index after a wait)")
+            return
+        }
         mesh.lease.serving.processes[0].finish(0)
         #expect(await wait(run, mesh) == 0)
         #expect(mesh.ownerRead("out.txt") == "built after adoption\n")

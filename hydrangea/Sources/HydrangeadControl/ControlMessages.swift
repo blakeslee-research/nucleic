@@ -252,8 +252,8 @@ public struct ControlClients: Codable, Sendable, Equatable {
 public struct ControlClientApprove: Codable, Sendable, Equatable {
     /// The client's id, or its name when exactly one client holds it.
     public var clientID: String
-    /// The rights to grant; absent grants the default (`sessions.own`, `mesh.view`,
-    /// `mesh.dispatch`). `credentials.read` is granted only when listed.
+    /// The rights to grant; absent grants the default (`sessions.own`, `mesh.dispatch`).
+    /// `mesh.view` and `credentials.read` are granted only when listed.
     public var rights: [ControlClientRight]?
     /// Pin the client's Apple Team ID: a connection under its name whose code signature does not
     /// carry it is refused (Darwin; a Linux daemon refuses the pin).
@@ -789,6 +789,233 @@ public struct ControlSessionEvents: Codable, Sendable, Equatable {
         self.next = next
         self.finished = finished
         self.missed = missed
+    }
+}
+
+// MARK: - Mesh view (node tenancy T4)
+
+// What this daemon's node sees of the hosts it dials (client right `mesh.view`). Every optional is
+// omitted when nil. The daemon's node view narrows and bounds every answer; a reply carries at most
+// 1 MiB of entries, a quarter of the control frame.
+
+/// Where the node's view stood when an answer was read. `epoch` is random per daemon run, so a
+/// cursor kept across a restart is answered at once with the current state instead of parking.
+public struct ControlMeshCursor: Codable, Sendable, Equatable {
+    public var epoch: UInt64
+    public var generation: UInt64
+    public var sequence: UInt64
+
+    public init(epoch: UInt64, generation: UInt64, sequence: UInt64) {
+        self.epoch = epoch
+        self.generation = generation
+        self.sequence = sequence
+    }
+}
+
+/// The body of `meshPeers`, `meshSessions` and `meshPresence` when they carry one.
+public struct ControlMeshQuery: Codable, Sendable, Equatable {
+    /// Device IDs of the hosts to read; absent reads every host the node dials.
+    public var hosts: [String]?
+    /// `meshSessions`: only the projects whose repo identity or host-local ID is this.
+    public var project: String?
+    /// `meshSessions`: the cursor of the answer the client already has; with `waitSeconds` the read
+    /// parks until the view moved past it.
+    public var after: ControlMeshCursor?
+    /// How long to park when `after` is current, in seconds (the daemon caps it at 60); absent
+    /// answers at once.
+    public var waitSeconds: Double?
+    /// `meshSessions`: sessions per page (the daemon caps it at 1,000; absent is 200).
+    public var limit: Int?
+    /// The most bytes of entries one answer carries (capped at 1 MiB; absent is 256 KiB).
+    public var maxBytes: Int?
+    /// `meshSessions`: the previous answer's `nextPage`.
+    public var page: String?
+
+    public init(
+        hosts: [String]? = nil, project: String? = nil, after: ControlMeshCursor? = nil,
+        waitSeconds: Double? = nil, limit: Int? = nil, maxBytes: Int? = nil, page: String? = nil
+    ) {
+        self.hosts = hosts
+        self.project = project
+        self.after = after
+        self.waitSeconds = waitSeconds
+        self.limit = limit
+        self.maxBytes = maxBytes
+        self.page = page
+    }
+}
+
+public struct ControlMeshHost: Codable, Sendable, Equatable {
+    public var deviceID: String
+    public var label: String
+    public var kind: PeerKind
+    public var connected: Bool
+    /// The transport the connection runs over, where known (a short name such as `tcp`).
+    public var transport: String?
+    /// The scope the host granted this node.
+    public var grantedScope: DeviceScope?
+    /// Why the last dial failed, while it is failing.
+    public var dialFailure: String?
+    /// False until the host's session list arrived on the current connection.
+    public var sessionListReceived: Bool
+    /// The host serves transcript fetches; false answers `meshTranscript` as unsupported.
+    public var servesTranscripts: Bool
+
+    public init(
+        deviceID: String, label: String, kind: PeerKind, connected: Bool, transport: String? = nil,
+        grantedScope: DeviceScope? = nil, dialFailure: String? = nil, sessionListReceived: Bool,
+        servesTranscripts: Bool
+    ) {
+        self.deviceID = deviceID
+        self.label = label
+        self.kind = kind
+        self.connected = connected
+        self.transport = transport
+        self.grantedScope = grantedScope
+        self.dialFailure = dialFailure
+        self.sessionListReceived = sessionListReceived
+        self.servesTranscripts = servesTranscripts
+    }
+}
+
+public struct ControlMeshPeers: Codable, Sendable, Equatable {
+    public var cursor: ControlMeshCursor
+    public var hosts: [ControlMeshHost]
+    /// Set when the answer was cut at `maxBytes`; narrow by `hosts` to read the rest.
+    public var truncated: Bool?
+
+    public init(cursor: ControlMeshCursor, hosts: [ControlMeshHost], truncated: Bool? = nil) {
+        self.cursor = cursor
+        self.hosts = hosts
+        self.truncated = truncated
+    }
+}
+
+public struct ControlMeshHostSessions: Codable, Sendable, Equatable {
+    public var deviceID: String
+    /// The host's projects this node may see; empty until the host's dashboard arrived.
+    public var projects: [WireProject]
+    /// `WireSessionSummary` is `HydrangeaProtocol.SessionSummary`; the alias lives in modules this
+    /// target does not import, so the underlying type is named.
+    public var sessions: [SessionSummary]
+
+    public init(deviceID: String, projects: [WireProject], sessions: [SessionSummary]) {
+        self.deviceID = deviceID
+        self.projects = projects
+        self.sessions = sessions
+    }
+}
+
+public struct ControlMeshSessions: Codable, Sendable, Equatable {
+    public var cursor: ControlMeshCursor
+    public var hosts: [ControlMeshHostSessions]
+    /// Set when the answer stopped at `limit` or `maxBytes`; pass it as the next request's `page`.
+    public var nextPage: String?
+    public var truncated: Bool?
+
+    public init(
+        cursor: ControlMeshCursor, hosts: [ControlMeshHostSessions], nextPage: String? = nil,
+        truncated: Bool? = nil
+    ) {
+        self.cursor = cursor
+        self.hosts = hosts
+        self.nextPage = nextPage
+        self.truncated = truncated
+    }
+}
+
+public struct ControlMeshTranscriptRequest: Codable, Sendable, Equatable {
+    /// The device ID of the host the session lives on.
+    public var host: String
+    public var sessionID: SessionID
+    /// The `seq` to read on from (the previous answer's `next`); absent reads the tail.
+    public var after: UInt64?
+    /// The most events one answer carries (the daemon caps it at 512; absent takes the cap).
+    public var limit: Int?
+    public var maxBytes: Int?
+    /// How long to wait for an event past `after` when there is none, in seconds (capped at 60).
+    public var waitSeconds: Double?
+
+    public init(
+        host: String, sessionID: SessionID, after: UInt64? = nil, limit: Int? = nil,
+        maxBytes: Int? = nil, waitSeconds: Double? = nil
+    ) {
+        self.host = host
+        self.sessionID = sessionID
+        self.after = after
+        self.limit = limit
+        self.maxBytes = maxBytes
+        self.waitSeconds = waitSeconds
+    }
+}
+
+public struct ControlMeshTranscript: Codable, Sendable, Equatable {
+    public var host: String
+    public var sessionID: SessionID
+    /// Oldest first, each with its `seq`.
+    public var events: [AgentEvent]
+    /// The `seq` to pass as the next request's `after`.
+    public var next: UInt64
+    /// Events between `after` and the first one returned could not be read (the host no longer
+    /// holds them).
+    public var missed: Bool?
+    /// Why the live view of the session ended: `disconnected`, `refused` or `reverted` (an open
+    /// string); absent while the session is followed live.
+    public var ended: String?
+
+    public init(
+        host: String, sessionID: SessionID, events: [AgentEvent], next: UInt64, missed: Bool? = nil,
+        ended: String? = nil
+    ) {
+        self.host = host
+        self.sessionID = sessionID
+        self.events = events
+        self.next = next
+        self.missed = missed
+        self.ended = ended
+    }
+}
+
+public struct ControlMeshPresenceCard: Codable, Sendable, Equatable {
+    public var hostID: String
+    public var presence: RunnerPresence
+
+    public init(hostID: String, presence: RunnerPresence) {
+        self.hostID = hostID
+        self.presence = presence
+    }
+}
+
+public struct ControlMeshPresence: Codable, Sendable, Equatable {
+    public var cards: [ControlMeshPresenceCard]
+    public var truncated: Bool?
+
+    public init(cards: [ControlMeshPresenceCard], truncated: Bool? = nil) {
+        self.cards = cards
+        self.truncated = truncated
+    }
+}
+
+public struct ControlMeshDiffRequest: Codable, Sendable, Equatable {
+    public var host: String
+    public var sessionID: SessionID
+    /// The patch is cut at this many bytes (capped at 1 MiB; absent is 256 KiB).
+    public var maxBytes: Int?
+
+    public init(host: String, sessionID: SessionID, maxBytes: Int? = nil) {
+        self.host = host
+        self.sessionID = sessionID
+        self.maxBytes = maxBytes
+    }
+}
+
+public struct ControlMeshDiff: Codable, Sendable, Equatable {
+    public var host: String
+    public var diff: WireSessionDiff
+
+    public init(host: String, diff: WireSessionDiff) {
+        self.host = host
+        self.diff = diff
     }
 }
 

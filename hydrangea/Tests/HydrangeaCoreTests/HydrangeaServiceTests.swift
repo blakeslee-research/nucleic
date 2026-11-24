@@ -7,7 +7,7 @@ import HydrangeaProtocol
 /// HYDRANGEA_SHARDING §15 phase 3 (service half): enrollment as an honest inability, the
 /// produce-on-tick pipeline (worktree + session history + project-base history), cadence
 /// gating, head announcements, and key custody with injectable escrow.
-@Suite("Hydrangea service", .serialized)
+@Suite("Hydrangea service", .serialized, .localGitTransport)
 struct HydrangeaServiceTests {
     private let projectUUID = UUID(uuidString: "0AC0FFEE-1234-4567-89AB-CDEF01234567")!
 
@@ -46,7 +46,7 @@ struct HydrangeaServiceTests {
         try await f.sh(["config", "tag.gpgsign", "false"], in: f.repo)
         try f.write("README.md", "hydrangea service fixture\n", in: f.repo)
         try await f.sh(["add", "-A"], in: f.repo)
-        try await f.sh(["commit", "-m", "init"], in: f.repo)
+        try await f.sh(["commit", "--allow-empty", "-m", "init"], in: f.repo)
         return f
     }
 
@@ -195,7 +195,7 @@ struct HydrangeaServiceTests {
 
         try f.write("second.txt", "own lane resumes\n", in: f.repo)
         try await f.sh(["add", "second.txt"], in: f.repo)
-        try await f.sh(["commit", "-m", "own lane resumes"], in: f.repo)
+        try await f.sh(["commit", "--allow-empty", "-m", "own lane resumes"], in: f.repo)
         let restarted = makeService(f)
         let second = try #require(await restarted.produceBaseHistoryNow(project))
         let secondManifest = try #require(
@@ -998,7 +998,7 @@ struct HydrangeaServiceTests {
         // has a snapshot to take as well.
         try f.write("shipped.txt", "committed work\n", in: f.sessionWT)
         try await f.sh(["add", "-A"], in: f.sessionWT)
-        try await f.sh(["commit", "-m", "move the tip"], in: f.sessionWT)
+        try await f.sh(["commit", "--allow-empty", "-m", "move the tip"], in: f.sessionWT)
         try f.write("work.txt", "more uncommitted work\n", in: f.sessionWT)
 
         _ = FileManager.default.createFile(atPath: arm, contents: Data())
@@ -1103,7 +1103,7 @@ struct HydrangeaServiceTests {
         // Move every non-worktree stream and run a second complete service pass. None may acquire
         // a page or a synthetic explicit-empty assertion merely because the worktree has a ledger.
         try await f.sh(["add", "-A"], in: f.sessionWT)
-        try await f.sh(["commit", "-m", "advance history"], in: f.sessionWT)
+        try await f.sh(["commit", "--allow-empty", "-m", "advance history"], in: f.sessionWT)
         try f.write("after.txt", "second worktree capture\n", in: f.sessionWT)
         try Data("line-1\nline-2\n".utf8).write(to: native)
         await service.appendLockEvent(
@@ -1389,7 +1389,7 @@ struct HydrangeaServiceTests {
         try await f.sh(["switch", "--quiet", "-c", "feature"], in: f.repo)
         try f.write("feature.txt", "work that only exists on feature\n", in: f.repo)
         try await f.sh(["add", "-A"], in: f.repo)
-        try await f.sh(["commit", "-m", "feature work"], in: f.repo)
+        try await f.sh(["commit", "--allow-empty", "-m", "feature work"], in: f.repo)
         service.noteProjectActivity(projectUUID: projectUUID)
         await service.tick(
             sessions: [], projects: [project], now: start.addingTimeInterval(1))
@@ -1424,7 +1424,7 @@ struct HydrangeaServiceTests {
         try await f.sh(["switch", "--quiet", "-c", "feature"], in: f.repo)
         try f.write("feature.txt", "work that only exists on feature\n", in: f.repo)
         try await f.sh(["add", "-A"], in: f.repo)
-        try await f.sh(["commit", "-m", "feature work"], in: f.repo)
+        try await f.sh(["commit", "--allow-empty", "-m", "feature work"], in: f.repo)
         await service.tick(sessions: [], projects: [project])
 
         let pin = try await service.captureProjectForDispatch(project)
@@ -1522,7 +1522,15 @@ struct HydrangeaServiceTests {
     /// bytes are *identical* across observations, while every fresh-validation `add -A` re-runs
     /// the filter through an index with no stat cache and produces a different tree. Only the
     /// independent tree build can catch this.
+    ///
+    /// Seam T6 (H3, section 3.12.7): the filter is written into the repository's own config (`<C>/config`) and carried
+    /// into the SDK's profile only inside the seam, so the caller wraps every SDK call that must see it (here the
+    /// capture) in `HostGitHardening.$testCarriesRepositoryFilters` (integration finding I4).
     private func installUnstableWorkingTree(_ f: Fixture) async throws {
+        try await installUnstableWorkingTreeBody(f)
+    }
+
+    private func installUnstableWorkingTreeBody(_ f: Fixture) async throws {
         let script = f.root.appendingPathComponent("nonce-filter.sh")
         try Data("#!/bin/sh\ncat\nod -An -N16 -tx1 /dev/urandom\n".utf8).write(to: script)
         try FileManager.default.setAttributes(
@@ -1530,8 +1538,13 @@ struct HydrangeaServiceTests {
         try f.write(".gitattributes", "flaky.txt filter=nonce\n", in: f.repo)
         try f.write("flaky.txt", "stable in the index\n", in: f.repo)
         try await f.sh(["add", "-A"], in: f.repo)
-        try await f.sh(["commit", "-m", "a file whose clean filter never agrees"], in: f.repo)
-        try await f.sh(["config", "filter.nonce.clean", script.path], in: f.repo)
+        try await f.sh(["commit", "--allow-empty", "-m", "a file whose clean filter never agrees"], in: f.repo)
+        // Into `<C>/config` directly, as a user's own git would write it: through the SDK runner the key would land in
+        // the profile's `S/config` only (a `filter.**` key is never replayed) and the next refresh would drop it.
+        let config = try FileHandle(forWritingTo: URL(fileURLWithPath: f.repo).appendingPathComponent(".git/config"))
+        try config.seekToEnd()
+        try config.write(contentsOf: Data("[filter \"nonce\"]\n\tclean = \"\(script.path)\"\n".utf8))
+        try config.close()
         // Arbitrary refs are not logged by default, and the root anchor is what counts attempts.
         try await f.sh(["config", "core.logAllRefUpdates", "always"], in: f.repo)
         // The filter only runs where git must re-hash, so the index's stat cache has to miss.
@@ -1573,9 +1586,18 @@ struct HydrangeaServiceTests {
         var announced: [HydrangeaStreamKey] = []
         service.onHeadAdvanced = { announced.append($0.key) }
 
+        // Seam T6 over the capture, the only SDK work that must see the repository's filter (finding I4).
+        #if DEBUG
+        await HostGitHardening.$testCarriesRepositoryFilters.withValue(true) {
+            await #expect(throws: HydrangeaProjectCaptureError.captureBusy) {
+                try await service.captureProjectForDispatch(project)
+            }
+        }
+        #else
         await #expect(throws: HydrangeaProjectCaptureError.captureBusy) {
             try await service.captureProjectForDispatch(project)
         }
+        #endif
 
         #expect(try await rootAnchorWrites(f) - baseline == 3)
         #expect(
@@ -1629,7 +1651,7 @@ struct HydrangeaServiceTests {
         service.projectMutationFence = HydrangeaProjectMutationFence()
         try f.write("second.txt", "so a depth-1 clone truncates something\n", in: f.repo)
         try await f.sh(["add", "-A"], in: f.repo)
-        try await f.sh(["commit", "-m", "second"], in: f.repo)
+        try await f.sh(["commit", "--allow-empty", "-m", "second"], in: f.repo)
         try await f.sh(["config", "uploadpack.allowfilter", "true"], in: f.repo)
         let origin = "file://" + f.repo
 
@@ -1676,7 +1698,7 @@ struct HydrangeaServiceTests {
         let project = makeProject(f)
         try f.write("second.txt", "a second commit to bisect over\n", in: f.repo)
         try await f.sh(["add", "-A"], in: f.repo)
-        try await f.sh(["commit", "-m", "second"], in: f.repo)
+        try await f.sh(["commit", "--allow-empty", "-m", "second"], in: f.repo)
         await service.tick(sessions: [], projects: [project])
 
         try await f.sh(["switch", "--quiet", "--detach", "HEAD"], in: f.repo)
@@ -1742,7 +1764,7 @@ struct HydrangeaServiceTests {
         try await f.sh(["config", "tag.gpgsign", "false"], in: path)
         try f.write("README.md", "\(name)\n", in: path)
         try await f.sh(["add", "-A"], in: path)
-        try await f.sh(["commit", "-m", "init"], in: path)
+        try await f.sh(["commit", "--allow-empty", "-m", "init"], in: path)
         return HydrangeaService.ProjectInput(
             uuid: uuid, displayName: name, rootPath: path, defaultBranch: "main")
     }
@@ -1863,7 +1885,7 @@ struct HydrangeaServiceTests {
         try await f.sh(["switch", "--quiet", "-c", "feature"], in: project.rootPath)
         try f.write("feature.txt", "feature history\n", in: project.rootPath)
         try await f.sh(["add", "-A"], in: project.rootPath)
-        try await f.sh(["commit", "-m", "feature history"], in: project.rootPath)
+        try await f.sh(["commit", "--allow-empty", "-m", "feature history"], in: project.rootPath)
 
         await service.tick(sessions: [], projects: [project])
 
@@ -1912,7 +1934,7 @@ struct HydrangeaServiceTests {
         service.noteProjectActivity(projectUUID: projectUUID)
         try f.write("after-remote.txt", "changed remote\n", in: project.rootPath)
         try await f.sh(["add", "-A"], in: project.rootPath)
-        try await f.sh(["commit", "-m", "change after remote"], in: project.rootPath)
+        try await f.sh(["commit", "--allow-empty", "-m", "change after remote"], in: project.rootPath)
         await service.tick(sessions: [], projects: [project])
         let refreshed = try #require(
             (try await historyChain(service, projectUUID: projectUUID)).last?
@@ -1949,6 +1971,47 @@ struct HydrangeaServiceTests {
         #expect(
             try await historyChain(malformedService, projectUUID: projectUUID)
                 .first?.manifest.project.cloneURL == nil)
+    }
+
+    /// h3-sdk-int-3 (the supervisor's decision: a remote's URL is read under the profile): the manifest's project ref
+    /// (`HydrangeaService.projectRef`, `remote get-url origin` for `cloneURL`, and `TransferGitProbe.repoIdentity` for
+    /// `normalizedRemote`) never takes a remote the repository's config only INCLUDES: an agent's
+    /// `include.path` naming another repository's config made plain git print that repository's URL. Here the
+    /// included file defines `remote.origin.url` with made-up credentials: nothing is published and the project stays
+    /// local-only. An honest remote (the repository's own config) is still published, stripped. Fails on the code
+    /// before (`remote` reads were inert, run as plain git, so the included forge URL was published).
+    @MainActor
+    @Test func aRemoteOnlyIncludedFromAnotherConfigIsNeverPublished() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let service = makeService(f)
+        let included = f.root.appendingPathComponent("other-config").path
+        try f.write(
+            "other-config",
+            "[remote \"origin\"]\n\turl = https://made-up-user:made-up-token@forge.included.test/other/repo.git\n",
+            in: f.root.path)
+        let config = f.repo + "/.git/config"
+        let own = try String(contentsOfFile: config, encoding: .utf8)
+        try Data((own + "[include]\n\tpath = \(included)\n").utf8).write(to: URL(fileURLWithPath: config))
+
+        await service.tick(sessions: [], projects: [makeProject(f)])
+        let ref = try #require(try await historyChain(service, projectUUID: projectUUID).first?.manifest.project)
+        #expect(ref.cloneURL == nil)
+        #expect(ref.normalizedRemote == nil)
+        #expect(ref.localOnly == true)
+
+        let honest = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: honest.root) }
+        let honestService = makeService(honest)
+        try await honest.sh(
+            ["remote", "add", "origin", "https://made-up-user:made-up-token@forge.honest.test/team/repo.git"],
+            in: honest.repo)
+        await honestService.tick(sessions: [], projects: [makeProject(honest)])
+        let honestRef = try #require(
+            try await historyChain(honestService, projectUUID: projectUUID).first?.manifest.project)
+        #expect(honestRef.cloneURL == "https://forge.honest.test/team/repo.git")
+        #expect(honestRef.normalizedRemote == "forge.honest.test/team/repo")
+        #expect(honestRef.localOnly == false)
     }
 
     @MainActor
@@ -2112,7 +2175,7 @@ struct HydrangeaServiceTests {
 
         try f.write("changed.txt", "new tip changes the fingerprint\n", in: f.repo)
         try await f.sh(["add", "-A"], in: f.repo)
-        try await f.sh(["commit", "-m", "change fingerprint"], in: f.repo)
+        try await f.sh(["commit", "--allow-empty", "-m", "change fingerprint"], in: f.repo)
         await #expect(throws: refusal) { try await service.captureProjectForDispatch(project) }
         let secondCount = (try String(contentsOf: log, encoding: .utf8))
             .split(whereSeparator: \.isNewline).count
@@ -2375,7 +2438,7 @@ struct HydrangeaServiceTests {
         try await f.sh(["switch", "--quiet", "-c", "feature"], in: f.repo)
         try f.write("feature.txt", "work that only exists on feature\n", in: f.repo)
         try await f.sh(["add", "-A"], in: f.repo)
-        try await f.sh(["commit", "-m", "feature work"], in: f.repo)
+        try await f.sh(["commit", "--allow-empty", "-m", "feature work"], in: f.repo)
         first.noteProjectActivity(projectUUID: projectUUID)
         await first.tick(
             sessions: [], projects: [project], now: start.addingTimeInterval(1))
@@ -2486,7 +2549,7 @@ struct HydrangeaServiceTests {
         try await f.sh(["switch", "--quiet", "-c", "feature"], in: f.repo)
         try f.write("feature.txt", "work that only exists on feature\n", in: f.repo)
         try await f.sh(["add", "-A"], in: f.repo)
-        try await f.sh(["commit", "-m", "feature work"], in: f.repo)
+        try await f.sh(["commit", "--allow-empty", "-m", "feature work"], in: f.repo)
 
         let onFeature = try await service.captureProjectForDispatch(project)
         #expect(onFeature.branches.map(\.ref) == ["refs/heads/main", "refs/heads/feature"])
@@ -3299,6 +3362,279 @@ struct HydrangeaServiceTests {
         #expect(try await service.projectKeyBundle(producerDeviceID: "runner-B") == nil)
         #expect(!FileManager.default.fileExists(atPath: f.hydrangeaRoot
             .appendingPathComponent("project-key-bundle-inventory.json").path))
+    }
+
+    private final class EscrowReadCounter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = 0
+        func increment() { lock.lock(); value += 1; lock.unlock() }
+        var count: Int { lock.lock(); defer { lock.unlock() }; return value }
+        /// Takes back reads the test itself caused (see `headsAreEmpty`).
+        func discount(_ reads: Int) { lock.lock(); value -= reads; lock.unlock() }
+    }
+
+    /// Whether the store holds no heads for the project, without counting the read: the store opens
+    /// its heads with the project key, a one-off `custody.key(for:)` that asks the escrow for a key
+    /// that is not held. That read is the test's observation, not one the tick paths made.
+    @MainActor
+    private func headsAreEmpty(
+        _ service: HydrangeaService, reads: () -> Int, discount: (Int) -> Void
+    ) async -> Bool {
+        let before = reads()
+        let empty = await service.store.heads(projectUUID: projectUUID).isEmpty
+        discount(reads() - before)
+        return empty
+    }
+
+    /// The Keychain read on the main actor found in the Canary 1042 soak: the periodic tick asked
+    /// the escrow for a project whose key was unavailable on every pass. Polling callers now let a
+    /// recent miss stand for 60 s; a one-off action and a key arrival never see it.
+    @MainActor
+    @Test func theTickAsksTheEscrowOnceAWhileForAnUnavailableKey() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let service = makeService(f)
+        let project = makeProject(f)
+        let session = try await makeSession(f)
+        let counter = EscrowReadCounter()
+        service.custody.bindGenerationAware(
+            escrow: nil, recover: { _, _ in
+                counter.increment()
+                return nil
+            })
+        // A device that may not mint: the gate reads (`requireExistingKey`), so the missing key
+        // stays missing, which is the shape of the three projects in the soak.
+        service.custody.bindMintAuthority(canMintProjectKeys: false)
+
+        // Periodic passes inside the lifetime: one escrow read in all, one log edge.
+        await service.tickProject(project)
+        await service.tickProject(project)
+        await service.tick(sessions: [session], projects: [project])
+        #expect(counter.count == 1)
+        #expect(service.periodicCustodyUnavailable == [projectUUID])
+        #expect(await headsAreEmpty(
+            service, reads: { counter.count }, discount: { counter.discount($0) }))
+
+        // A turn-boundary capture is a one-off: it always asks.
+        await service.tickSession(session)
+        #expect(counter.count == 2)
+
+        // A key delivered by a path custody cannot see is picked up by the next tick once the
+        // path forgets the miss (the app's runner-vault merge does).
+        service.custody.forgetRecoveryMisses(for: projectUUID)
+        await service.tickProject(project)
+        #expect(counter.count == 3)
+
+        // A key delivered through custody ends the miss on its own: the next tick uses it
+        // without another escrow read, produces, and re-arms the log edge.
+        let delivered = try HydrangeaCrypto.ProjectKey(bytes: Data(repeating: 0x6B, count: 32))
+        try service.custody.installDeliveredKey(
+            delivered, projectUUID: projectUUID, generation: 1)
+        await service.tickProject(project)
+        #expect(counter.count == 3)
+        #expect(service.periodicCustodyUnavailable.isEmpty)
+        #expect(!(await service.store.heads(projectUUID: projectUUID)).isEmpty)
+    }
+
+    // MARK: - The key gate on a device that mints (the Mac shape)
+
+    /// A stand-in for the Keychain: what a recovery answers (a key, "found nothing", or a throw)
+    /// and an escrow writer that fails until told otherwise, each counting its calls.
+    private final class ScriptedKeychain: @unchecked Sendable {
+        enum Answer { case key(HydrangeaCrypto.ProjectKey), nothing, failure }
+        enum Injected: Error { case keychain }
+        private let lock = NSLock()
+        private var answer: Answer
+        private var escrowFails = true
+        private var reads = 0
+        private var writes = 0
+
+        init(_ answer: Answer) { self.answer = answer }
+
+        func willAnswer(_ newAnswer: Answer) {
+            lock.lock()
+            answer = newAnswer
+            lock.unlock()
+        }
+
+        func escrowSucceeds() {
+            lock.lock()
+            escrowFails = false
+            lock.unlock()
+        }
+
+        var readCount: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return reads
+        }
+
+        var writeCount: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return writes
+        }
+
+        /// Takes back reads the test itself caused (see `headsAreEmpty`).
+        func discountReads(_ count: Int) {
+            lock.lock()
+            reads -= count
+            lock.unlock()
+        }
+
+        func recover() throws -> HydrangeaCrypto.ProjectKey? {
+            lock.lock()
+            reads += 1
+            let current = answer
+            lock.unlock()
+            switch current {
+            case .key(let key): return key
+            case .nothing: return nil
+            case .failure: throw Injected.keychain
+            }
+        }
+
+        func escrow() throws {
+            lock.lock()
+            writes += 1
+            let fail = escrowFails
+            lock.unlock()
+            if fail { throw Injected.keychain }
+        }
+
+        func bind(to custody: HydrangeaKeyCustody) {
+            custody.bindGenerationAware(
+                escrow: { _, _, _ in try self.escrow() },
+                recover: { _, _ in try self.recover() })
+        }
+    }
+
+    /// On a Mac a clean "found nothing" mints at once, so what can repeat every pass is a
+    /// recovery that throws (build-1041 hang reports: `tickProject -> custodyKeyEnsured ->
+    /// ensureKey -> HydrangeaKeyEscrow.recover -> SecItemCopyMatching` on the main thread, on a Mac
+    /// whose key directory gained no key afterwards). The polling gate asks it once per window and
+    /// never mints on it; a one-off action asks every time; a recovery that answers ends it.
+    @MainActor
+    @Test func onAMacTheTickAsksAThrowingRecoveryOnceAWhileAndNeverMints() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let service = makeService(f)
+        let project = makeProject(f)
+        let session = try await makeSession(f)
+        let keychain = ScriptedKeychain(.failure)
+        keychain.bind(to: service.custody)
+        #expect(service.custody.canMintProjectKeys)
+
+        // Periodic passes inside the window: one Keychain read in all, no mint, no content.
+        await service.tickProject(project)
+        await service.tickProject(project)
+        await service.tick(sessions: [session], projects: [project])
+        #expect(keychain.readCount == 1)
+        #expect(keychain.writeCount == 0)
+        #expect(service.periodicCustodyUnavailable == [projectUUID])
+        #expect(await headsAreEmpty(
+            service, reads: { keychain.readCount }, discount: { keychain.discountReads($0) }))
+
+        // A turn-boundary capture is a one-off: it asks, and a failure still mints nothing.
+        await service.tickSession(session)
+        #expect(keychain.readCount == 2)
+        #expect(keychain.writeCount == 0)
+        #expect(await headsAreEmpty(
+            service, reads: { keychain.readCount }, discount: { keychain.discountReads($0) }))
+
+        // The Keychain answers again (unlocked, or the duplicate item resolved). A watcher capture
+        // is a one-off too: it asks at once, adopts the escrowed key rather than minting, and
+        // produces.
+        let escrowed = try HydrangeaCrypto.ProjectKey(bytes: Data(repeating: 0x6C, count: 32))
+        keychain.willAnswer(.key(escrowed))
+        #expect(await service.captureNow(
+            projectUUID: projectUUID, sessionID: nil, project: project))
+        #expect(keychain.readCount == 3)
+        #expect(!(await service.store.heads(projectUUID: projectUUID)).isEmpty)
+        #expect(service.custody.key(for: projectUUID)?.bytes == escrowed.bytes)
+        #expect(keychain.writeCount == 0)
+
+        // The key is held: the next passes use it without the Keychain and re-arm the log edge.
+        await service.tick(sessions: [session], projects: [project])
+        #expect(keychain.readCount == 3)
+        #expect(service.periodicCustodyUnavailable.isEmpty)
+    }
+
+    /// A slot whose escrow write failed is retried by the hit path of the gate. The polling gate
+    /// retries at most once per window per slot; a one-off action retries at once; a successful
+    /// write ends the retries.
+    @MainActor
+    @Test func onAMacTheTickRetriesAFailedEscrowWriteOnceAWhile() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let service = makeService(f)
+        let project = makeProject(f)
+        let session = try await makeSession(f)
+        let keychain = ScriptedKeychain(.nothing)
+        keychain.bind(to: service.custody)
+
+        // The first pass finds nothing, mints, writes the escrow at once, and the write fails.
+        await service.tickProject(project)
+        #expect(keychain.readCount == 1)
+        #expect(keychain.writeCount == 1)
+        #expect(service.custody.escrowPending(for: projectUUID))
+        #expect(!(await service.store.heads(projectUUID: projectUUID)).isEmpty)
+
+        // Periodic passes inside the window: the held key, and no further Keychain write.
+        await service.tickProject(project)
+        await service.tick(sessions: [session], projects: [project])
+        await service.tick(sessions: [session], projects: [project])
+        #expect(keychain.writeCount == 1)
+        #expect(keychain.readCount == 1)
+        #expect(service.custody.escrowPending(for: projectUUID))
+
+        // A one-off action in the same window retries at once.
+        await service.tickSession(session)
+        #expect(keychain.writeCount == 2)
+
+        // A successful write ends the retries for every caller.
+        keychain.escrowSucceeds()
+        #expect(await service.captureNow(
+            projectUUID: projectUUID, sessionID: nil, project: project))
+        #expect(keychain.writeCount == 3)
+        #expect(!service.custody.escrowPending(for: projectUUID))
+        await service.tick(sessions: [session], projects: [project])
+        await service.tickSession(session)
+        #expect(keychain.writeCount == 3)
+        #expect(keychain.readCount == 1)
+    }
+
+    /// A watcher-triggered capture without a session is a one-off action: a recovery miss another
+    /// lookup recorded a moment ago is not served to it, so a key that just reached the escrow is
+    /// adopted at once instead of the capture being refused for up to 60 s.
+    @MainActor
+    @Test func captureNowWithoutASessionIsNeverServedARecordedMiss() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let service = makeService(f)
+        let project = makeProject(f)
+        let keychain = ScriptedKeychain(.nothing)
+        keychain.bind(to: service.custody)
+
+        // An unrelated lookup (a presence poll) records a miss for the slot.
+        #expect(service.custody.keyForPresence(for: projectUUID, generation: 1) == nil)
+        #expect(keychain.readCount == 1)
+        // The key reaches the escrow behind custody's back (iCloud Keychain sync from the Mac
+        // that minted it).
+        let escrowed = try HydrangeaCrypto.ProjectKey(bytes: Data(repeating: 0x6D, count: 32))
+        keychain.willAnswer(.key(escrowed))
+
+        // The cadence pass is a poll: served the recorded miss, it neither reads nor mints.
+        await service.tickProject(project)
+        #expect(keychain.readCount == 1)
+        #expect(await service.store.heads(projectUUID: projectUUID).isEmpty)
+
+        // The watcher capture asks, adopts the escrowed key, and produces.
+        #expect(await service.captureNow(
+            projectUUID: projectUUID, sessionID: nil, project: project))
+        #expect(keychain.readCount == 2)
+        #expect(service.custody.key(for: projectUUID)?.bytes == escrowed.bytes)
+        #expect(!(await service.store.heads(projectUUID: projectUUID)).isEmpty)
     }
 }
 

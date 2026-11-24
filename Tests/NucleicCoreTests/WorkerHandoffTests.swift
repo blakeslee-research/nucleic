@@ -11,7 +11,7 @@ import Testing
 /// into it through the merge queue when its run ends, instead of leaving the work stranded on a
 /// branch that is archived a line later.
 @MainActor
-@Suite("Worker edits go home to the parent", .serialized, .isolatedContainerSettings)
+@Suite("Worker edits go home to the parent", .serialized, .isolatedContainerSettings, .hostGitTestTrust)
 struct WorkerHandoffTests {
     private let now: @Sendable () -> Date = { Date(timeIntervalSince1970: 1_700_000_000) }
 

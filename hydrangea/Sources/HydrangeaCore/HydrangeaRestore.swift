@@ -856,26 +856,56 @@ public struct HydrangeaRestore: Sendable {
             }
         }
 
-        let traversal = try await git.run(
+        // h3-sdk-fix-9 (S8-1): the traversal prints one line per reachable object (41 bytes each for SHA-1), so its
+        // honest size has no bound; it goes to a scratch file (the runner's redirected limit, 16 GiB, bounds it; past
+        // that the restore fails closed with the runner's refusal) and is read back one chunk at a time, never whole.
+        // The scratch folder is made new (a fresh name, not made if it exists), as the snapshotter makes its own, and
+        // removed on every way out of this function.
+        let manager = FileManager.default
+        let scratch = manager.temporaryDirectory
+            .appendingPathComponent("hydrangea-verify-\(UUID().uuidString)", isDirectory: true)
+        try manager.createDirectory(
+            at: scratch, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? manager.removeItem(at: scratch) }
+        let listing = scratch.appendingPathComponent("objects")
+        let traversal = try await git.runRedirected(
             ["rev-list", "--objects", "--no-object-names", "--missing=print"] + tips,
-            in: repoPath)
+            in: repoPath, stdoutFile: listing)
         guard traversal.ok else {
             let reason = traversal.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
             throw HydrangeaRestoreError.connectivityCheckFailed(
                 reason.isEmpty ? "rev-list exited \(traversal.status)" : reason)
         }
-        for rawLine in traversal.stdout.split(whereSeparator: { $0 == "\n" || $0 == "\r" }) {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            if line.isEmpty { continue }
+        func check(_ bytes: ArraySlice<UInt8>) throws {
+            let line = String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { return }
             if line.hasPrefix("?") {
                 throw HydrangeaRestoreError.connectivityCheckFailed(
                     "object \(line.dropFirst()) is missing from the applied history")
             }
             guard Self.isObjectID(line) else {
                 throw HydrangeaRestoreError.connectivityCheckFailed(
-                    "unreadable rev-list output: \(line)")
+                    "unreadable rev-list output: \(line.prefix(200))")
             }
         }
+        let reader = try FileHandle(forReadingFrom: listing)
+        defer { try? reader.close() }
+        var pending: [UInt8] = []
+        while let chunk = try reader.read(upToCount: 1 << 20), !chunk.isEmpty {
+            try Task.checkCancellation()
+            pending.append(contentsOf: chunk)
+            var start = pending.startIndex
+            while let end = pending[start...].firstIndex(where: { $0 == 0x0A || $0 == 0x0D }) {
+                try check(pending[start..<end])
+                start = end + 1
+            }
+            pending.removeSubrange(..<start)
+            // One object ID per line: a "line" this long is no rev-list output (and is never held whole).
+            guard pending.count <= 4096 else {
+                throw HydrangeaRestoreError.connectivityCheckFailed("unreadable rev-list output: an overlong line")
+            }
+        }
+        try check(pending[...])
     }
 
     /// A bare object ID as `--no-object-names` prints one: lowercase hex, SHA-1 or SHA-256 wide.

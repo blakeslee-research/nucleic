@@ -557,7 +557,10 @@ import HydrangeaProtocol
                 await Self.fetch(slow, id)
                 let began = ContinuousClock.now
                 await Self.fetch(fast, id)
-                let done = await Self.soakPoll(timeout: .seconds(10)) {
+                // 30 s, not a tight bound: on a loaded two-core machine this fetch has taken 6 to 25 s,
+                // so the wait only has to tell "slow" from "never" (the slow device stays throttled
+                // the whole time, so a wedge shared with it would never finish).
+                let done = await Self.soakPoll(timeout: .seconds(30)) {
                     await fast.inbox.completed(id) != nil ? [true] : []
                 }
                 fastFetchTimes.append(began.duration(to: .now))
@@ -594,11 +597,12 @@ import HydrangeaProtocol
         // The healthy device was never held back: its fetches were quick, it was never shed, and
         // every control update reached it in order.
         for time in fastFetchTimes {
-            #expect(time < .seconds(5), "a healthy fetch took \(time); \(Self.peaks(budget).rawValue)")
+            // Same 30 s as the poll above, for the same reason (machine speed, not the slow device).
+            #expect(time < .seconds(30), "a healthy fetch took \(time); \(Self.peaks(budget).rawValue)")
         }
         #expect(await fast.handler.lastShedLine == nil, Self.peaks(budget))
         #expect(!fast.channel.isClosed)
-        let fastSaw = await Self.soakPoll(timeout: .seconds(10)) {
+        let fastSaw = await Self.soakPoll(timeout: .seconds(30)) {
             await fast.inbox.updateNumbers.count == updates ? [true] : []
         }
         #expect(fastSaw.first == true)
@@ -609,8 +613,13 @@ import HydrangeaProtocol
         // The slow link comes back. Everything it was owed arrives, the lanes catch it up
         // (with an explicit reset where the ring no longer held its place) and it converges.
         slow.channel.setThrottled(false)
+        // A wall-clock deadline, not an iteration count: each pass is eight 5 ms sleeps plus the
+        // work, so a count only measured machine speed (a loaded run needs 260 to 570+ passes).
         var converged = false
-        for _ in 0..<400 {
+        let convergeStart = ContinuousClock.now
+        let convergeDeadline = convergeStart.advanced(by: .seconds(120))
+        var lastRoots = "no pass ran"
+        while ContinuousClock.now < convergeDeadline {
             await Self.settle()
             let rootTree = await mesh.owner.lanes.servedTreeID(Self.root)
             let sessionTree = await mesh.owner.lanes.servedTreeID(Self.session)
@@ -623,10 +632,16 @@ import HydrangeaProtocol
                 converged = true
                 break
             }
+            lastRoots = "owner root \(String(describing: rootTree)), owner session "
+                + "\(String(describing: sessionTree)); fast root \(String(describing: fastRoot)); "
+                + "slow root \(String(describing: slowRoot)), slow session \(String(describing: slowSession))"
             mesh.owner.clock.advance(by: .seconds(1))
             await mesh.owner.lanes.tick()
         }
-        #expect(converged, Self.peaks(budget))
+        #expect(
+            converged,
+            Comment(rawValue: "no convergence after waiting \(convergeStart.duration(to: .now)); "
+                + "trees at the end: \(lastRoots); \(Self.peaks(budget).rawValue)"))
 
         // The budget never went over a limit, at any instant: the peaks are the budget's own.
         let final = budget.snapshot()

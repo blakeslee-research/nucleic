@@ -69,6 +69,45 @@ they ride on changes already being made (Track E).
 | Connector vault fills and the lending grant (owner, 2026-11-11, decisions D5 and D6) | **D5:** for a vault fill requested through a connector, the broker runs on the member Mac hosting the lent workspace. The gateway forwards the request over a new guest-to-Mac path and never holds a vault entry, and its grant never includes `credentials.receive` for vault entries. **D6:** lending is expressed as a new, fifth signed `DeviceGrant`, `workspace.lease`. The Mac's lease grantor enforces it, and Macs on older builds fail closed | D6 extends the four grants of 'Third-party headless agent products' (2026-11-08); D5 adds a rule to the vault broker placement in vault plan §3.4 |
 | Gateway SDK and wire approvals are staged (owner, 2026-11-11, decision D7) | **Approved now:** G-W6 (the framing for the user-owned `hydrangead edge` forwarder) and G-W7 (the `gateway` role and its configuration), which the skeleton wave G1 needs. **To be approved before T5 starts:** G-W1 (`WireSessionSummary.startedByClient`) and G-W2 (the taint behaviour and `WireSessionSummary.tainted`). **To come back to the owner when written up after the G0 spike:** G-W3 (the `workspace.lease` grant: its shape is decided by D6, its exact semantics return with the write-up), G-W4 (the `gateway-connector/v1` and `gateway-mandate/v1` corpora), G-W5 (the `gateway.audit` channel), and four items the gateway plan had not named: G-W8 (a guest-to-Mac request path for consent and confirmation cards and the Mac's signed answer; D5's forwarding path belongs here), G-W9 (a Mac-served diff and result view for guest-started sessions), G-W10 (streamable-HTTP MCP transport with OAuth on `HydrangeaToolServer`), G-W11 (guest admission to the `org.hydrangea.workspace.lease` grantor) | The gateway plan's single approval request for all of §6 |
 | Gateway design defaults accepted (owner, 2026-11-11, decision D8) | All twelve open design defaults of the gateway plan's section 10 are accepted as written. Cloudflare Tunnel stays an owner opt-in only, because it terminates TLS at Cloudflare's edge and is not end to end | None |
+| Gateway first version supports both certificate challenges (owner, 2026-11-11, decision D9, given after the G0 spike) | The gateway's first version supports both DNS-01 and TLS-ALPN-01. The G0 spike found that the TLS library the SDK pins gives its per-handshake callback only the server name, so answering `acme-tls/1` in process needs a small ClientHello pre-parser in front of the TLS handler; that work is part of G1. G1's re-estimate (7 to 14 eng-days) includes it. See [Track G](#track-g-external-agent-gateway) | The option in the G0 results of DNS-01 only in G1 with TLS-ALPN-01 later (about 1.5 eng-days less); the gateway plan's reading of TLS-ALPN-01 as a listener feature with per-handshake certificate selection |
+| Gateway uses both certificate challenges (owner, 2026-11-11, second decision set) | The gateway's first version supports both DNS-01 and TLS-ALPN-01. This is the same decision as D9 in the row above, which was recorded when the G0 spike result arrived; it is listed here only so the second set is complete. Nothing changes | None |
+| Track T wave T3: two SDK additions (owner, 2026-11-11, second decision set; tenancy plan decisions s and t) | Both approved. (1) `canEnforceGuests`, a capability bit on both capability structs (`WireCapabilities` on `Welcome`, `WireClientCapabilities` on `Hello`), encoded only when true. A node withholds every guest roster entry from a peer that does not advertise it, so a Mac on build 1042 (which holds guests but does not enforce them) never learns a guest. It gates guest admission only, which is new in T3. (2) `guestProjectKeys()`, a delegate method on `SyncHostBridge` with a default that returns no keys, mapping the host's local projects to the project keys a `GuestGrant` names, for the pairing sheet's project picker and the per-project filters at the serving Mac. Both follow `OwnerCapabilityGating`. See [Track T](#track-t-node-tenancy-owner-decisions-2026-11-08) and tenancy plan section 7.1 | Adds to 'Track T SDK changes approved' (2026-11-10) and 'Track T wave T2: two SDK additions' (2026-11-10), whose text did not cover them |
+| Model proxy: a lease key per session, legacy mode first (owner, 2026-11-11, second decision set) | Each model-proxy lease gets its own key (`hpl1_` plus 32 random bytes), sent by the agent in the header `X-Hydrangea-Proxy-Lease` and stripped before the request goes upstream. The first release changes nothing that works today: `legacyAllowsAbsent` (the default) admits a request with an absent or unknown key as before and logs `[legacy-admit]` at most once a minute; `required` mode refuses both with 403 and is the setting `nucleic.claude.tokenProxy.requireLeaseKey` (default off, read when a listener is created). Built in `0458a5a521`. It is the per-session half of the per-container proxy secret that vault item E1 builds on. See '2026-11-11 Canary 1042 soak, 1043 slices, T3 and V2 work breakdowns, Track G G0', Fix 6 | None; it is the proxy secret that 'Vault companion E1 timing' (D4) placed in the next wave, and answers the per-container admission key left open by the token proxy fix `3af79a31d4` |
+| Vault deletions and the recently-deleted copy (owner, 2026-11-11, second decision set; vault plan V2-D6, decision n) | A deletion of a vault entry (a `CredentialTombstone` of kind `vault-entry/<uuid>`) is honoured only from a device that may author entries, which is a member Mac or a member `hydrangead`. Each Mac keeps a local recently-deleted copy of a deleted entry for 30 days. See [Track V](#track-v-credential-vault-and-fill-broker-owner-decisions-2026-11-08) and the vault plan section 6.1.3 | None |
+| Track T wave T3 guest rules (owner, 2026-11-11, third decision set; tenancy plan decisions u to y) | Five rules, each as recommended, confirming the supervisor decisions T3-7 to T3-11. **u:** a device that declares `iphone` goes through the pairing sheet on the Mac with Member preselected, and the iOS app's wait for the Mac's answer rises from 10 seconds to about two minutes (a new part T-F, no wire change). **v:** a Mac refuses to join a host that declares a kind other than `mac` or `cloud`. **w:** when a device has two trusts, guest wins (a device that any Mac paired as a guest is a guest everywhere). **x:** only a member Mac introduces members; a device first learned from any other sender is held as a grantless guest until a Mac confirms it. **y:** leaving the mesh also tombstones guest pins and closes their connections, which revokes those guests mesh-wide. Two narrower points beside u and x, and T3-12 (the Mac does not drop a joiner's connection as dead while the pairing sheet waits), stay supervisor decisions the owner may overturn. T3 becomes about 11.5 eng-days. See [Track T](#track-t-node-tenancy-owner-decisions-2026-11-08) and tenancy plan sections 7.1.8 and 7.1.9 | Supervisor decisions T3-7 to T3-11 (now owner decisions), and T3-5 in part: `leaveMesh` no longer leaves guest pins alone. Phones no longer keep trust on first use |
+| Track V wave V2 rules (owner, 2026-11-11, third decision set; vault plan decisions o to s, V2-D7 to V2-D11, section 10 Q35 to Q39) | **o (V2-D7):** versions authored by a device that is later unpaired stay in force on every device that applied them; new versions, withdrawals and deletions from it are refused, and "Revoke all standing grants" (V7) is the remedy for a lost device. **p (V2-D8):** no new entry or widening applies automatically in V2; each is held on every receiver until confirmed there, and `autoAccept` is honoured for no author, a member Mac included. **q (V2-D9):** adding a device to an entry's `delivery`, or turning a device's `autoAccept` on, is a widening; removing one or turning it off is a narrowing. **r (V2-D10):** a Mac keeps the 30-day recently-deleted copy also when an entry is withdrawn from it and when an applied version drops the old secret. **s (V2-D11):** `HydrangeaVaultHostDelegate` and `HydrangeaNodeConfiguration.Delegates.vault` are approved public SDK surface (vault plan section 8 item 11). Note that the tenancy plan uses the letters o to r for the gateway decisions of the first set; the two lists are separate | The auto-apply path of vault plan section 3.3 for a member Mac author (not built in V2), and the Track V paragraph below that says a signed `autoAccept` applies a widening when a member Mac authored it, which no longer holds in V2 |
+| Gateway wire items, stage one approved (owner, 2026-11-12, gateway plan decision D10) | G-W4 (the connector and mandate records), G-W5 (the `gateway.audit` channel), G-W8 (the guest-to-Mac request path), G-W10 (MCP over HTTPS with OAuth) and G-W11 (guest admission to the lease grantor) are approved as specified in the gateway plan's section 6. G-W9 (results and diffs) and G-W3 (`workspace.lease`) stay proposed until their waves (G3 and G7), under the staged approval of 2026-11-11; G-W1 and G-W2 are still to be approved before T5 starts. Wording: gateway plan D10, sections 6.3 to 6.5, 6.7 and 6.8. See [Track G](#track-g-external-agent-gateway) | The "proposed" status of those five items in the gateway plan's section 6 and in the 2026-11-11 staging row (D7), which listed them as returning to the owner |
+| Gateway lending: no class by default, project checkout allowed (owner, 2026-11-12, gateway plan decisions D11 and D12; WQ1 and WQ2) | **D11:** no workspace class is preselected for lending; the user ticks each class when granting and each Mac opts in per class. **D12:** a lent workspace may hold a project checkout in the first version: a copy of the published branch with no write-back, and the approval card warns that the whole tree becomes visible to the vendor (about 1.5 eng-days, now counted in G7). Wording: gateway plan section 6.10 and 6.2 | The engineering resolution of 2026-11-11 that the first version lends without a project if the G0 spike finds the checkout too costly; Open question 15 below |
+| Macs require proof of a card approval (owner, 2026-11-12, gateway plan decision D13; WQ3) | A dispatch or lease that a gateway makes on a card must carry an answer signed by one of the user's Macs, and the Mac checks it. Guests that must carry proofs are marked by a sixth grant value (the specification names it `confirm.required`; decision D15 of 2026-11-14 replaced it with `confirm.exempt`, see the row on Mac-signed approval unless exempt), shipped in the same build as the guest start gate (T5). Not required for standing mandates. About 1.5 eng-days, in G4 and G5. Wording: gateway plan sections 6.5 and 6.10. The write-up and approval of the field that carries the answer on a guest start is due before T5 starts (the owner was not asked it) | The 2026-11-11 resolution that Macs trust the gateway's grant alone and that confirmation cards are enforced only on the gateway (the engineering resolutions of Track G and the gateway plan) |
+| Gateway connector lifetime (owner, 2026-11-12, gateway plan decision D14; WQ4) | A connector lasts 90 days and is renewed by an approval card on a Mac before it expires. Wording: gateway plan sections 6.3 and 6.10 | None (the bearer fallback stays at 30 days) |
+| Local renderer pairing flag (owner, 2026-11-12, tenancy plan decision z; Q6) | One more public addition to Hydrangea's SDK: a flag on `SyncHost.beginPairing` that marks a pairing code as the local renderer's, so a first pairing made with that exact code is pinned as a member without asking the user, never with a guest grant. It restores the Windows host daemon (`nucleic-hostd`) pairing its own renderer on a fresh install or reset, which T3 otherwise declines at once. Approved 2026-11-12 and built 2026-11-13 (`e06db41aee`); it is T3's third public change after `canEnforceGuests` and `guestProjectKeys()`. Wording: tenancy plan decision z and section 6 item 14. See [Track T](#track-t-node-tenancy-owner-decisions-2026-11-08) | The "leave hostd pairing broken until a later wave" option of tenancy plan section 7.1.8 Q6 |
+| Vault rotation by a device that is not a Mac is held (owner, 2026-11-13, vault plan decision t, V2-D12; V2-Q6) | A rotation (a new secret, username or TOTP seed for an existing entry) authored by a daemon or any other member that is not a Mac is held on every receiver until a Mac confirms it; a rotation authored on a Mac applies at once. This closes the way a compromised `hydrangead` could move agents into an account it controls. Built in vault wave V3 (`e93cccff0c`, 2026-11-14), with tests, as the hold with rules A and E; V3 is not wired, and the rotation hold is live on a node whose vault is on. Wording: vault plan decision t, section 6.1 V2-Q6 and the V3 wave row. See [Track V](#track-v-credential-vault-and-fill-broker-owner-decisions-2026-11-08) | Every member author's rotation applies at once, as V2 builds it |
+| Send calls report their result (owner, 2026-11-13, tenancy plan decision aa; section 6 item 15) | A public change to Hydrangea's SDK: `SyncClient.send` and `PeerClient`'s `sendCommand` and `respondRemoteApproval` return a result that tells sent, no session and refused apart (a message whose content nests too deeply for the encoder is refused), with existing callers still compiling; both apps then show the true reason and keep an approval card on screen when a send is refused. Approved 2026-11-13, not yet built; it lands in the next wave with its own tests. Wording: tenancy plan decision aa and section 6 item 15. See [Track T](#track-t-node-tenancy-owner-decisions-2026-11-08) | Leaving the send calls silent: the Mac shows its generic unreachable error and the iOS app only logs |
+| Track T wave T4 answers (owner, 2026-11-14; tenancy plan decisions ab to ae; section 7.2.4 Q1, Q2, Q3 and Q5; section 6 items 16 and 17) | Four answers, each as recommended. **ab (Q1):** guest access to shared preferences and project settings is deferred to T7; T4 ships four of the six control commands approved as section 6 item 9 (`meshPeers`, `meshSessions`, `meshTranscript`, `meshPresence`), parts V-C and V-E are not built, and `guestShareableFields()` is not approved now. **ac (Q2):** a new optional wire field `WireProject.repoKey`, set only in the project list sent to a guest from the keys the Mac already filters that guest with; members and phones receive what they receive today. **ad (Q3):** a `meshDiff` command on `hydrangead`'s local control socket, and the public control message bodies of the mesh view commands as listed in section 7.2.3. **ae (Q5):** `mesh.view` is removed from `defaultApprovedRights`, so a program approved without named rights does not get it; the daemon's operator and legacy clients keep it. Q4 (rights-only separation of local programs) was not put to the owner and stays as decision 2 of T1. Wording: tenancy plan decisions ab to ae. See [Track T](#track-t-node-tenancy-owner-decisions-2026-11-08) | Tenancy plan section 7.2.4's options (B) and (C) for Q1, Q2, Q3 and Q5 |
+| Track V wave V3 answers (owner, 2026-11-14; vault plan decisions u to w; V3-Q2 to V3-Q4) | Three answers, each as recommended. **u (V3-Q2):** the daemon's operator may confirm a held new entry or widening for the daemon's own copy; a rotation held under decision t waits for a Mac. **v (V3-Q3):** a fill's audit event names the executor in clear and the site as a digest salted with the entry id, both inside the event's existing `fields`. **w (V3-Q4):** `credentials_list` shows an entry's label to the agent, cut to 64 characters and stripped of control and markup characters. V3-Q1 was withdrawn before it was asked (the supervisor's tenancy rule T3-21). Built in V3 (`e93cccff0c`, 2026-11-14); V3 is not wired. Wording: vault plan decisions u to w and section 6.2.10. See [Track V](#track-v-credential-vault-and-fill-broker-owner-decisions-2026-11-08) | The vault plan's options (b) and (c) for V3-Q2 to V3-Q4 |
+| Gateway: Mac-signed approval unless exempt (owner, 2026-11-14, gateway plan decision D15; WQ9) | Every guest needs a Mac-signed approval for dispatch and lending unless its grant holds `confirm.exempt`. This replaces the grant value `confirm.required` of decision D13 (the row above on proof of a card approval); the intent of D13 is unchanged. An older Mac can only remove the exemption, which makes the guest stricter. Wire item G-W12 itself is still proposed, and WQ5 to WQ8, WQ10 and WQ11 are still open. Wording: gateway plan decision D15 and section 6.10. See [Track G](#track-g-external-agent-gateway) | The grant value `confirm.required` named in D13 and in the row above |
+| Auto-approve never promotes to a Mac (supervisor, 2026-11-14, tenancy plan rule T3-21; vault plan K0) | Not an owner decision; the owner may overturn it. Under T3-15, auto-approve never answers a promotion to kind `mac`, it declines, and `hydrangead` refuses to start with kind `mac` together with auto-approve. First pairings with a live code stay automatic, so runner provisioning keeps working. Found by the vault V3 planning pass and its critic: on a node with `inboundPairingPolicy` auto-approve, an already-paired device could reconnect declaring `mac` and be promoted with nobody asked. Landed before T4 and V3 in `04ff42231a` (2026-11-14). Wording: tenancy plan rule T3-21 | The vault plan's owner question V3-Q1 (withdrawn) |
+| Typing into a chat on another Mac reports a failed send (owner, 2026-11-14, tenancy plan decision af; section 6 item 18) | `PeerClient.sendRemoteInput` and its lease wrapper return the same `SyncClient.SendResult` as the three calls of decision aa, so the Mac app can say why a message typed into a chat on another Mac was not sent and keep the text. No new type and no wire change. Built in `2c59c3525c` (2026-11-14). Wording: tenancy plan decision af | The 2026-11-14 tracker entry's open question whether this fourth call should also report a failed send |
+| Vault V3: suspensions are scoped and expire (owner, 2026-11-14; see the vault plan, section 10) | A breaker suspension counts by key: the session key counts `workspaceNotAllowed` and every other misfill; the entry and device keys ignore `workspaceNotAllowed`. An entry or device suspension lifts by itself after 30 minutes, with an audit record `breakerResumed` reason `expired`; a session's suspension does not lift. Built in `e93cccff0c`. Wording: see the vault plan, section 10 | The plan's breaker that stays tripped until resumed |
+| Vault V3: the login list shows only usable entries (owner, 2026-11-14; see the vault plan, section 10) | `credentials_list` leaves out an entry this product or this device may not use (the plan listed it with `fillable: false`). Without an origin filter it shows label and kind and no sites; sites appear only for the origin the agent names, and then that origin alone. Built in `e93cccff0c`. Wording: see the vault plan, section 10 | The plan's list with `origins` and `fillable: false` |
+| Vault V3: a second attestation after a slow approval (owner, 2026-11-14; see the vault plan, section 10) | When an approval took longer than 10 s, the page is attested again before the secret is released; a changed page or field refuses the fill and does not count as a misfill. Built in `e93cccff0c`. Wording: see the vault plan, section 10 | A fill released against the attestation taken before the approval |
+| Vault V3: a daemon's delete-and-recreate is accepted (owner, 2026-11-14; see the vault plan, section 10) | A daemon that deletes an entry and creates a new one shortly after is not blocked. V7 is to show 'new entry from X shortly after X deleted Y' so the owner sees the pattern. Nothing is built for it in V3. Wording: see the vault plan, section 10 | None |
+| Gateway: G-W12 questions WQ5 to WQ8, WQ10 and WQ11 answered (owner, 2026-11-15, gateway plan decisions D16 to D21) | Six answers, each as recommended. **D16 (WQ5), 'Named Mac, once':** the gateway picks the Mac before it asks, the card says "Runs on <Mac>", and only that Mac accepts the approval, once, within 15 minutes; if that Mac goes away first, the agent asks again. **D17 (WQ6), 'Task, branch, model, effort':** task text, project, review or change mode, starting branch, model and effort are on the card and checked by the Mac; where the gateway names none, the card shows "<Mac>'s default". **D18 (WQ7), 'Step, project, mode, budget':** a mandate in force must have a dispatch or lease step allowing this project and mode (review unless the step says change), and this Mac must be under the mandate's daily budget; the task text is not checked; the budget is per Mac; about half a day, built in G6. **D19 (WQ8), 'Only you answer risky prompts':** the gateway may type messages, but any prompt beyond sandboxed reads and in-worktree edits, and every plan review or question, comes back to the owner. **D20 (WQ10), 'Touch ID and Face ID':** Touch ID or the password on a Mac, Face ID or the passcode on a phone; an older phone's answer does not count until the app is updated (a new phone capability on the wire); about 1 day, built in G4. **D21 (WQ11), 'Scroll to the end':** Approve stays disabled until the owner has scrolled to the end, on the Mac and the phone; an older phone gets the card only when the whole text fits; about three quarters of a day, built in G4. Wording: gateway plan decisions D16 to D21 and section 6.10 | D18 partly reverses decision D13's "no Mac-side matcher" (the row on proof of a card approval above); the sentence of the row 'Gateway: Mac-signed approval unless exempt' saying that WQ5 to WQ8, WQ10 and WQ11 are still open |
+| Gateway: G-W12, G-W1 and G-W2 approved (owner, 2026-11-15, gateway plan decision D22) | G-W12 (the Mac-signed start permit, the `gatewayProof` field on a guest's start, the corpus `gateway-start-permit/v1`), G-W1 (the display-only `startedByClient` label) and G-W2 (the taint behaviour and `WireSessionSummary.tainted`) are approved with the answers above. G-W12's lease half waits for G-W3, which is still proposed. G-W12 is about 7 eng-days in all, 3.5 of them in T5. T5 no longer waits for the owner. Wording: gateway plan decision D22, sections 6 and 6.8a | The 'to be approved before T5 starts' status of G-W1 and G-W2 (the row 'Gateway SDK and wire approvals are staged', D7); the 'still proposed' status of G-W12 |
+| Track T: control error codes and `repoKey` for a guest granted all projects (owner, 2026-11-15, tenancy plan decisions ag and ah; rules T3-26 and T3-24; section 7.2.10 items 15 and 12) | **ag (T3-26), 'Add both codes':** two additive public values of `ControlErrorCode` in `hydrangead-control/v1`, `hostNotConnected` and `timedOut`, with fixtures; T5's new commands use them from the start; approved, not built, built in T5 (tenancy plan section 6 item 19). **ah (T3-24), 'Keep as built':** `WireProject.repoKey` is also set for a guest granted all projects. Wording: tenancy plan decisions ag and ah. See [Track T](#track-t-node-tenancy-owner-decisions-2026-11-08) | The supervisor rules T3-26 ('no new control error codes without the owner') and T3-24 ('to be put to the owner'), which were open |
+| V3's public declarations (owner, 2026-11-15, vault plan decision ab, V3-D23; V3-Q9) | `VaultFillRequest.additionalData(nonce:attestationDigest:entryID:version:fields:submit:)`, `VaultFillPayload: CustomReflectable` and the fake executor's `CustomStringConvertible`, `CustomDebugStringConvertible` and `CustomReflectable` conformances are approved as public; `VaultFakeExecutor.executorClass` became `package` access, in commit `5945a33ca` (2026-11-15, verified on macOS). The associated data that binds `fields` and `submit` (V3-D14) is confirmed. The three dependency changes to existing targets in `Package.swift` were not put to the owner as a question and stay recorded as changes the owner has been told of. Wording: vault plan section 10 item 47 and section 8. See [Track V](#track-v-credential-vault-and-fill-broker-owner-decisions-2026-11-08) | The 'awaiting the owner' status of those four declarations in the vault plan section 8 |
+| Sizes accepted: T4, V3 and G-W12 (owner, 2026-11-15) | 'Accept; size at breakdown'. **T4** at about 9.75 eng-days against 4 (+5.75); **V3** at 16 against 6 (+10), which takes the vault core from 52 to about 63 (the vault plan's section 6.2.8 adds 0.5 each to V5 and V6, 7 to 7.5 and 4 to 4.5); **G-W12** at about 7 more (+7: T5 +3.5, and in Track G G4 +3.5, G6 +0.5, G7 +1, less D13's 1.5 already counted, so Track G +3.5). Each later wave is sized when its breakdown is written. The estimate tables of the Track T, V and G rows and the Order and milestones totals carry the new figures (note of 2026-11-15); the dates are not recomputed. Wording: tenancy plan 7.2.9, vault plan 6.2.8, gateway plan 6.8a (g) | The 'a size the owner has not yet approved' status of the T4 and V3 sizes (Track T and Track V rows, the 2026-11-14 entries) and the 'if approved' status of G-W12's 7 |
+| Vault companion item E1: public declarations and questions E1-Q1, E1-Q2, E1-Q4 (owner, 2026-11-15, vault plan decision ac; section 8 item 1, section 10 items 52 to 56) | Four answers, each as recommended. **E1's two public declarations, 'Approve both':** `ClaudeTokenProxy.UpstreamPathPolicy` and `guardedUpstream(_:policy:log:)` in the Claude plugin are approved as public, because the app is a separate package. **E1-Q1, 'With the proxy-secret wave':** the model proxy for `hydrangead` (Part D, about 2.5 eng-days) is built with the wave that decision j of 2026-11-11 places right after E1; until then the daemon's containers keep the plaintext access token; it lands before any guest-started session can run on a daemon. **E1-Q2, 'Remove in E1':** a per-session Claude container no longer receives the user's OpenAI, xAI and other providers' keys; a script in such a session that calls another provider with the user's key stops working until the user supplies a key. **E1-Q4, 'Later, with E3':** E1 leaves the MCP server entries in the seeded `.claude.json`; recorded as an open exposure. Not asked, the default recorded: E1-Q3, Anthropic API keys later, with E2. E1-Q5 (the size) is not a question any more (next row). Wording: vault plan decision ac, sections 4.1.13, 8 and 10 | The 'PROPOSED' status of E1's two public declarations (vault plan section 8) and the 'OPEN' status of E1-Q1 to E1-Q4 |
+| Order of the next waves and tenancy T5's questions TQ1, TQ2, TQ4, TQ5 (owner, 2026-11-15, tenancy plan decisions ai, aj and ak; rule T3-35; section 7.3.11) | **ai, 'E1, T5a, V4, then T5b':** T5 is split into T5a (steering from `hydrangead`, hydrangea package only) and T5b (guest starts on the Mac) (TQ1, yes). The proxy-secret wave and the egress policy E4 are built before T5b, so that T5b can open when it lands instead of shipping closed. This settles TQ2 in this sense: guest starts stay refused until E1, the proxy-secret wave, E4 and forced tracing exist, and those are scheduled ahead of T5b; where exactly the proxy-secret wave and E4 fall between V4 and T5b is the supervisor's to place. **aj (TQ4), 'Remove, with migration':** `mesh.dispatch` is no longer among the rights a local program gets when it is approved without named rights; a one-time migration (stored version 3) takes it from programs approved that way earlier, as T4 did for `mesh.view` (rule T3-23), and such programs must be approved again with the right. **ak (TQ5), 'Approve as listed':** the twelve public control bodies of T5a's eight commands are approved. Wording: tenancy plan decisions ai to ak, section 7.3.11 | The 'to be put to the owner' status of TQ1, TQ2, TQ4 and TQ5 and the order of rule T3-35 'if the owner keeps TQ2's default' |
+| Sizes accepted at breakdown: E1, V4 and T5 (owner, 2026-11-15, second set) | The standing decision 'Accept; size at breakdown' applies to the three breakdowns written the same day: **E1** at 5.5 eng-days against 2 (+3.5; vault plan section 4.1.12; E1 to E4 17 to 20.5); **V4** at 15 against 3 (+12; vault plan section 6.3.8; the vault core 63 to 75); **T5** at 23.25 against 9.5 (+13.75), as T5a 6.5 and T5b 16.75 (tenancy plan section 7.3.12), with about 1.5 more in T7 for the daemon's source delegate and parking (10 to 11.5), and gateway G4 about 3 less because its Mac half moves into T5b (13 to about 10). V4b (lease renewal, 4 to 5) stays proposed until V4-Q1 is answered and is not in the accepted totals. The estimate tables of the Track T, V and G rows and the Order and milestones totals carry the new figures (note of 2026-11-15, second set); the dates are not recomputed and the completion estimate has not been re-sampled. Wording: vault plan 4.1.12 and 6.3.8, tenancy plan 7.3.12 | The 'size not yet accepted' status of E1's 5.5 (E1-Q5), V4's 15 (V4-Q4) and T5's 23.25 (T5a 6.5, T5b 16.75) |
+| Session-directory hardening goes before T5a, V4 and T5b (owner, 2026-11-15, third set; storage hardening plan section 5, items 1, 3 and 4) | Four answers, each as recommended. **'All of H1 now':** all of the session-directory hardening H1 is built before tenancy T5a, vault V4 and tenancy T5b. **'H2: yes, break it down after H1':** H2, which stops the shared control container from mounting the whole sessions root, is broken down after H1 (the breakdown is section 3 of the plan). **'Keep adopting, safely read':** the app keeps adopting a refreshed Codex or Grok login from a session home, read without following links; whether a login written by a container should be trusted at all stays vault E2's question. **'App now, package twin later':** the helper type that holds a session home open and acts only through single-component calls lives in the app first and gets its twin in the `hydrangea` package in H1b. See [Track H](#track-h-session-directory-and-host-git-hardening-owner-decisions-2026-11-15-and-2026-11-16) and `hydrangea/docs/HYDRANGEA_SESSION_STORAGE_HARDENING_PLAN.md` | The 2026-11-15 order 'E1, T5a, V4, then T5b' (tenancy decision ai), in that the hardening now goes ahead of T5a; nothing else of it changes |
+| Order of the hardening slices: stopgaps first (owner, 2026-11-15, fourth set; storage hardening plan section 5, item 2) | 'Stopgaps, then H2, then rest': H1-0 (the stopgaps), then H2, then the rest of H1, then H1b. Recorded as given; the owner's answer of 2026-11-16 in the row 'Host git hardening before H2' changes where H3 falls, and the sixth set of answers of 2026-11-16 settles that order | The third set's open question of how the slices of H1 are ordered; superseded in part by the 2026-11-16 rows below |
+| H2's first landing bumps the data-root format; the mount guard protects the Mac's own login folders; a one-time scan renames aside linked chat folders (owner, 2026-11-16, fifth set; storage hardening plan questions H2-Q1, H2-Q5 and H2-Q7, section 5 items 5 to 7) | Three answers, each as recommended. **H2-Q1, 'Bump in landing 1':** the data-root format goes to 2 in H2's first landing, so that a build older than the guard that opens that Mac's data root afterwards opens it read-only; still exposed, and stated: a build already running at that moment until it quits, builds older than the guard, and state planted earlier. **H2-Q5, 'Also the login folders':** the mount guard also refuses a sandboxed project whose folder contains this Mac's own `~/.claude`, `~/.codex`, `~/.grok` or `~/.ssh`. **H2-Q7, 'Scan for linked folders':** a one-time scan at the first H2 launch renames aside any chat folder that is a link or not a folder, without following it, before session rows are read; hooks planted into per-session homes stay, as documented. The size effect (+1.5 in landing 1: the scan 1.0, the bump 0.25, review 0.25) is in the Track H table. Wording: storage plan sections 3.3.7, 3.3.13 and 3.3.14 | The plan's conditional wording on the mount guard; the 'no format bump' and 'no cleanup of planted state' options of H2-Q1 and H2-Q7 |
+| Host git hardening before H2: **settled later on 2026-11-16, in the sixth set of answers (next row), with the true sizes in front of the owner** (owner, 2026-11-16, fifth set; host git hardening plan section 8, question 0) | The owner chose, at the recommended option, 'First landing before H2': host git hardening's first landing (H3 landing 1) goes before H2, so the order of work is H1-0, H3 landing 1, H2 (landing 1 and 2), then H3 landing 2 together with the rest of H1, then H1b. **The sizes the owner decided on were wrong.** The supervisor's question described that landing as 'a few days' and all of H3 as '17 to 18 engineer-days'. The plan as written after two critics has landing 1 at 23.0 engineer-days (28.75 with the app-owned git directory for the turn-end reads) and all of H3 at 38.75. The decision was recorded as made and nothing of H3 was dispatched; the order was put to the owner again with the true sizes as question 0 of the plan's section 8.2 (four options, from landing 1 with the app-owned directory before H2, 28.75, to H2 first, with what stays exposed under each; the plan recommends option 1), and **the owner answered it later the same day** (next row). See [Track H](#track-h-session-directory-and-host-git-hardening-owner-decisions-2026-11-15-and-2026-11-16) and `hydrangea/docs/HYDRANGEA_HOST_GIT_HARDENING_PLAN.md` | The order of 2026-11-15 (fourth set: stopgaps, H2, rest), which this answer reordered and the correction re-opens |
+| Host git hardening: the order and the plan's eight questions (owner, 2026-11-16, sixth set; host git hardening plan section 8.2, questions 0 and a to g) | The owner answered all eight, each at the recommended option, with the true sizes in front of them. **Order, option R:** H3 landing 1, including the app-owned git directory for the turn-end reads (option R), is built before H2. The order of work is H1-0 (committed), H3 landing 1 with option R, H2, then H3 landing 2 with the rest of H1, then the approval sheet H3-1, then T5a, V4, the proxy-secret wave with E4, and T5b. **(a) Hooks and repository programs on an explicit ship, push or commit:** never in H3; a per-project approval sheet (H3-1, about 2.5 engineer-days) after landing 2. **(f) The checked copy of the index:** built in landing 1. **(e) Repository-local ssh command, credential helpers and signing:** kept for projects that were never sandboxed and are not Control projects (half a day more in landing 1). **(c) Edits inside a submodule's working tree** no longer count as changes. **(d)** A repository whose location or settings changed during a git call is quarantined until the app restarts. **(g) Strict mode for a git newer than the list:** for hook-firing calls only. **Six smaller effects accepted:** folder remotes are refused except 'Convert to control'; repositories using git-crypt, nbstripout or their own merge driver cannot ship from the app after landing 2 until H3-1; hook-firing calls are refused on git 2.54.x; there is no app git for sandboxed sessions of a project whose folder is a linked worktree or a submodule checkout; the nvrsion pre-land hook is labelled now and moved into the container later; plain http remotes stay allowed. Sizes: H3 landing 1 is 23.0 + 5.75 + 0.5 = 29.25, H3-1 is 2.5, H3 is 41.75. See [Track H](#track-h-session-directory-and-host-git-hardening-owner-decisions-2026-11-15-and-2026-11-16) and `hydrangea/docs/HYDRANGEA_HOST_GIT_HARDENING_PLAN.md` | The 'OPEN' status of question 0 and of the plan's questions a to g, and the 'H2 first' alternative of the order |
+| Host git landing 1 with the app-owned profile; the app's own stash refused with a submodule; the H2 format bump confirmed on corrected facts; the build Mac's local snapshots (owner, 2026-11-16, seventh set; host git hardening plan section 8.3, questions h and i; storage hardening plan section 5, item 5, and H2-D49) | Four answers, each at the recommended option. **(a) Question h, 'App-owned profile':** landing 1 of host git hardening is built with the app-owned profile for every program-capable git call. The real admin directory stays the git directory; the common directory is a folder under the app's data root with a config the app writes from a closed list of carried data keys, linked into the real repository for objects and refs; the repository's own config, hooks and attribute files are never read for those calls, on any git version. Sizes: **landing 1 47.0 engineer-days** (39.25 writing, 3.0 freeze and integration, 4.75 review; it was 29.25 in this document), **landing 2 1.0** (it was 10.0, because the racy closed-list config check is not built), **H3 48.0 in the plan's figure** (landing 1 + landing 2); with the approval sheet H3-1 (2.5, unchanged) the Track H table's figure is **50.5** (it was 41.75). **His sixth-set answers on refusing hook-firing calls on git 2.54.x and on strict mode for hook-firing calls are superseded by this, in the less disruptive direction: nothing is refused by version.** **(b) Question i, 'Refuse it':** the app refuses its own stash (autoship's `stash`) in a repository whose index holds a submodule; it closes the last program run that needs no user action. **(c) The H2 format bump, 'Keep it in landing 1':** it stays in H2's first landing, confirmed with corrected facts (the bump itself was chosen in the fifth set, H2-Q1): when he chose it on 2026-11-16 he had been told that an older build would start no turn and no container on a newer root. That was not the whole truth. A build that exists today still starts turns on a newer root through about fifteen automatic or indirect paths (an interrupted Orchestra run recovered at launch, the Monitor and Obsidian event sinks, messages from other devices, the lock-wait recovery, the context switch, the step handoff, standby prewarm and others), each in a shared container that mounts the whole sessions root; only builds cut from `48790c6b7` on (H2-G0) go fully read-only. The alternatives, bumping at the stable release or not at all, stop none of those paths and give up the ones the bump does stop. **(d) The build Mac's disk, 'Delete the seven':** the seven Time Machine local snapshots on the build Mac may be deleted to free disk (the earlier decision of this kind, 'Delete all four' of 2026-11-15, is answer 12 in the tracker entry '2026-11-15: the owner's twelve answers', not in this table; deleting snapshots stays the owner's decision each time). **Done on 2026-11-16:** six of the seven named snapshots existed and were deleted with `tmutil deletelocalsnapshots` (the one of 2026-11-14 no longer existed); a newer local snapshot (2026-11-15-232901) and the three `com.apple.os.update` snapshots were left untouched; free space on the data volume went from 52 GiB to 90 GiB. See [Track H](#track-h-session-directory-and-host-git-hardening-owner-decisions-2026-11-15-and-2026-11-16), `hydrangea/docs/HYDRANGEA_HOST_GIT_HARDENING_PLAN.md` and `hydrangea/docs/HYDRANGEA_SESSION_STORAGE_HARDENING_PLAN.md` | In the sixth set: the sizes of H3 landing 1 (29.25) and landing 2 (10.0) and of H3 (41.75), and the answers to (g) and to the smaller effect 'hook-firing calls are refused on git 2.54.x'; the fifth set's H2-Q1 stands, on the corrected description |
+| Host git: removing a chat's worktree, and landing 1 as revised after the second fact-finding step (owner, 2026-11-16, eighth set; host git hardening plan section 8.4) | Two answers, each at the recommended option. **(a) 'App checks, then force':** before the app removes a chat's worktree it checks the worktree itself and then removes it with `--force`, so git starts no second git inside a submodule. Edits that exist only inside a submodule of a chat worktree are removed with it (the app's own check ignores edits inside a submodule; the automatic reclaim already forced such removals); this confirms the supervisor's decision H3-D90. **(b) 'Proceed as revised':** host git landing 1 is built as the plan now stands, at **53.10 engineer-days** (44.85 writing, 3.25 freeze and integration, 5.0 review; it was 47.0 in the seventh set); landing 2 stays 1.0, **H3 is 54.10 in the plan's figure and 56.6 with the approval sheet H3-1** (2.5; it was 50.5). **The question showed him a correction first:** he had been told earlier that the commit form of the submodule chain (chain 23) was closed at no cost ('the app never runs commit when nothing is staged'). It was not. The app's per-edit commit for nvrsion names its paths; the check covered only a commit without paths; with nothing to commit git started a second git inside a submodule, which runs that submodule's own filter at an agent edit with no user action. The fix, `--allow-empty` on every app commit after a check that found something to commit, costs about a quarter of an engineer-day and loses nothing for users (a race lost against the agent makes an empty commit, never a program run); the refusal of the app's own stash in a repository with a submodule (seventh set, answer b) stays. Wording: host git hardening plan section 8.4 and the supervisor's decisions H3-D86 to D101 | The 'open for the owner, not yet asked' status of section 8.4's two questions; the size paragraph's figures (52.75 and 53.75), which the plan corrects; the 47.0 of landing 1 and the 50.5 of the Track H row for H3 in the seventh set; the earlier statement to the owner that the commit form of the submodule chain was closed at no cost |
+| The build Mac's disk, 'Delete the eleven' (owner, 2026-11-18; the third decision of this kind, after 'Delete all four' of 2026-11-15, answer 12 of the tracker entry '2026-11-15: the owner's twelve answers', and 'Delete the seven', seventh set (d), of 2026-11-16) | One answer: the eleven Time Machine local snapshots on the build Mac, named `com.apple.TimeMachine.2026-11-16-192828` to `com.apple.TimeMachine.2026-11-17-190622`, may be deleted to free disk; the system update snapshots (`com.apple.os.update`) are left untouched; deleting snapshots stays the owner's decision each time. They held the space of files deleted since 16 November, and free space on the data volume had fallen from 62 to 46 GiB, the floor for lane mirrors, during the presence fix's final verification. **Done on 2026-11-18:** free space on the data volume went from 46 GiB to 84 GiB. See the entry '2026-11-18: the presence fix committed, the host git plan made dispatchable, an incident and the disk' | None |
 
 ## Starting point (verified 2026-10-08)
 
@@ -2119,7 +2158,7 @@ Owner decisions (2026-11-08):
 
 | Item | Size | Status |
 |---|---|---|
-| Stage 1 (T0-T9): same-Mac groundwork, multi-client control socket, grants and guest trust, Mac enforcement and UI, view API, dispatch, credentials, runner (T7, shared with D2), non-Swift clients, acceptance | 52 eng-days | planned (2026-11-08); wave T0: landed in code 2026-11-09 (`76d28513e`), owner step pending (agent install and `--check` on a Mac); SDK changes approved 2026-11-10 (design §6 items 1 to 10 and 12), T1 starts in the next wave; wave T1 landed in code 2026-11-10 (`82f1dedb4`); wave T2 (grants and guest trust, the first mesh wire changes) landed in code 2026-11-10 (`d44d1ff004`; see '2026-11-10 Canary 1041 soak, 1042 slices, Track T T2, Track V V1'). Correction 2026-11-10 (owner decision l, second round): runner boxes no longer need `node.kind=cloud` set first. An existing `hydrangead` install that has an identity and no `node.kind` keeps `cloud` (sticky kind, `<stateDirectory>/node-kind`) and logs a warning; fresh installs default to `headless`; boxes running `nucleicd` are unaffected; next is T3 |
+| Stage 1 (T0-T9): same-Mac groundwork, multi-client control socket, grants and guest trust, Mac enforcement and UI, view API, dispatch, credentials, runner (T7, shared with D2), non-Swift clients, acceptance | about 82 eng-days (**updated 2026-11-15, second set:** it was 66.75 until the owner accepted T5 at its breakdown, 23.25 as T5a 6.5 and T5b 16.75 against 9.5, +13.75, and T7 at 11.5 against 10, +1.5: 66.75 + 13.75 + 1.5 = 82; 66.75 was 57.5 until earlier the same day, when the owner accepted T4 at about 9.75 against 4, +5.75, and G-W12's 3.5 in T5, so T5 was 9.5 against 6: 57.5 + 5.75 + 3.5 = 66.75; 57.5 was 52 until 2026-11-11: T3 was re-estimated from 6 to about 11.5 after its work breakdown, and 52 - 6 + 11.5 = 57.5) | planned (2026-11-08); wave T0: landed in code 2026-11-09 (`76d28513e`), owner step pending (agent install and `--check` on a Mac); SDK changes approved 2026-11-10 (design §6 items 1 to 10 and 12), T1 starts in the next wave; wave T1 landed in code 2026-11-10 (`82f1dedb4`); wave T2 (grants and guest trust, the first mesh wire changes) landed in code 2026-11-10 (`d44d1ff004`; see '2026-11-10 Canary 1041 soak, 1042 slices, Track T T2, Track V V1'). Correction 2026-11-10 (owner decision l, second round): runner boxes no longer need `node.kind=cloud` set first. An existing `hydrangead` install that has an identity and no `node.kind` keeps `cloud` (sticky kind, `<stateDirectory>/node-kind`) and logs a warning; fresh installs default to `headless`; boxes running `nucleicd` are unaffected; wave T3 (guests: Mac enforcement and UI) planned 2026-11-11 in the tenancy plan's section 7.1 in six parts (T-A Mesh, T-B Node, T-C `AppStore.swift` with one writer, T-D the rest of `NucleicCore`, T-E UI, T-F iOS), and landed in code 2026-11-13 on the branch (`3cb97fdb10`; the review rules T3-13 to T3-20 and the owner's decisions of 2026-11-12 in `5b6d2f30a6`; the third T3 SDK addition, the local-renderer flag on `SyncHost.beginPairing`, owner decision z, built in `e06db41aee`; see '2026-11-12 and 2026-11-13: tenancy wave T3, vault wave V2, transport hardening, and follow-ups in verification'), in no build yet, with the owner drill pending (needs `hydrangead install --user` on octopus); size about 11.5 eng-days (T-A 3.75, T-B 2, T-C 1.75, T-D 1, T-E 1.75, T-F 0.75, build and fixes 0.5); the two T3 SDK additions (`canEnforceGuests`, `guestProjectKeys()`) approved in the second decision set and rules u to y in the third (see the Decisions table); T3 also closes the deny-by-default gap for guests at the SDK live views (see '2026-11-11 Canary 1042 soak, 1043 slices, T3 and V2 work breakdowns, Track G G0'); open after T3: the items listed in the 2026-11-12 and 2026-11-13 entry, among them the unnumbered wire change for how a Mac-signed approval answer reaches the Mac (owner decision D13), needed before T5; wave T4 (a read-only view of the mesh for local programs on `hydrangead`, parts V-A, V-B and V-D of the tenancy plan's section 7.2) landed in code 2026-11-14 on the branch (`5883d03b19`; see '2026-11-14, later: tenancy wave T4, the input-result change and a test fix'), in no build yet, at about 9.75 eng-days against 4, a size the owner accepted on 2026-11-15; vault wave V3 landed in code 2026-11-14 (`e93cccff0c`) and is not wired; T5 no longer waits for the owner: on 2026-11-15 the owner decided WQ5 to WQ8, WQ10 and WQ11 and approved G-W12, G-W1 and G-W2 (gateway plan D16 to D22; G-W12's lease half waits for G-W3), approved the two additive control error codes of rule T3-26 (tenancy decision ag, built in T5), kept `repoKey` for a guest granted all projects as built (decision ah), and accepted G-W12's 3.5 eng-days in T5 (see the Decisions table). T5's work breakdown was written the same day (tenancy plan section 7.3, `77d1775ed`, revised after a critic pass): T5 is split into T5a, steering from `hydrangead` (about 6.5 eng-days), and T5b, guest starts on the Mac (about 16.75), 23.25 in all, accepted at breakdown. The owner then answered TQ1 (yes), TQ2 (settled by the order), TQ4 and TQ5 (tenancy decisions ai to ak; Decisions table): the order is E1, T5a, V4, then T5b, with the proxy-secret wave and E4 built before T5b so that it opens when it lands; `mesh.dispatch` leaves the default rights with a migration; the twelve control bodies are approved. Still open, asked when T5b's wave comes up: TQ3, TQ6, TQ9, TQ10. Nothing of T5 is built |
 | Stage 2 (T10-T15): control v2 and delegate bridge, node host switch, lock table in the daemon, mirror store, durability, custody and lanes, identity and lifecycle, acceptance and soak | 44 eng-days | planned (2026-11-08); starts after D2 and T1-T3; control v2 (design §6 item 11) and the `HydrangeaLockClient` seam are not yet approved and return when Stage 2 is designed in detail |
 
 Design: `hydrangea/docs/HYDRANGEA_NODE_TENANCY_PLAN.md` (§12 holds the tracker summary).
@@ -2135,7 +2174,13 @@ Team-ID signed) serving delegates over control v2, with the in-process node kept
 `nucleic.hydrangea.nodeHost`. Wire changes need owner approval (`PeerKind` `headless`, trust and
 `GuestGrant` on roster entries, `requestedGrants` and `grant` in Hello and Welcome, `canHoldGuests`,
 `startedByDeviceID`, `RunnerPresence` isolation, the dispatch delegate split, control v1 tags,
-`json.sock`, control v2): approved 2026-11-10 except control v2. Total 96 eng-days; all 15 owner decisions accepted with their defaults on 2026-11-10.
+`json.sock`, control v2): approved 2026-11-10 except control v2. Total about 101.5 eng-days (it was 96, Stage 1 52 plus Stage 2 44; on
+2026-11-11 the T3 work breakdown raised T3 from 6 to about 11.5, so Stage 1 is 57.5 and 57.5 + 44 = 101.5; the Order and milestones totals
+and the tenancy plan's own wave table still carry 96); all 15 owner decisions accepted with their defaults on 2026-11-10. **Updated
+2026-11-15:** about 110.75 eng-days (T4 4 to about 9.75 and T5 6 to 9.5 on the owner's acceptance, so Stage 1 is 66.75 and 66.75 + 44 =
+110.75); the tenancy plan's §12 summary carries it, and its §7 wave table still carries 4, 6, 57.5 and 101.5. **Updated again
+2026-11-15 (second set):** about 126 eng-days (T5 9.5 to 23.25 as T5a 6.5 and T5b 16.75, +13.75, and T7 10 to 11.5, +1.5, so Stage 1
+is 82 and 82 + 44 = 126); the tenancy plan's §7 wave table and §12 summary carry the same figures.
 
 **Dependencies.** Stage 2 starts after D2 and T1-T3. T7 is cross-listed under D2, which retires
 `nucleicd` in favour of `hydrangead` as a runner. Track V's V4 depends on Track T's `headless` kind and
@@ -2152,17 +2197,20 @@ for every guest-started session, owner decision D3) ships in T5's build. See [Tr
   rebuilds them, before any T2 build reaches them. Correction 2026-11-10: since owner decision l of 2026-11-10, an existing
   `hydrangead` install that has an identity and no `node.kind` keeps `cloud` (sticky kind) and logs a warning, fresh installs
   default to `headless`, and machines running `nucleicd` are unaffected.
-- T3 (6): after T2, landing before D2 closes because Stage 2 reuses T1-T3; its S1, S2 and S3 guest rules
+- T3 (6, about 11.5 since the 2026-11-11 work breakdown): after T2, landing before D2 closes because Stage 2 reuses T1-T3; its S1, S2 and S3 guest rules
   follow those items' app waves. +G0 beside it (2026-11-11); the gateway pairs as a guest from here.
-- T4 (4): with the Track S S2 and S3 follow-ups, since `meshValues` and `meshProjectSettings` serve S2's
+- T4 (4; about 9.75 as built, accepted 2026-11-15): with the Track S S2 and S3 follow-ups, since `meshValues` and `meshProjectSettings` serve S2's
   values map and S3's project settings. +G3 (2026-11-11): gateway G3 wraps its view layer, so T4 is built as
   an in-process node view layer that both the control verbs and G3 call.
-- T5 (6): with D2, because its delegate split is T7's prerequisite. + gateway G4's Mac half (owner decision
+- T5 (6; 9.5 with G-W12's 3.5, accepted 2026-11-15; 23.25 since its breakdown, accepted the same day, as T5a 6.5 and T5b 16.75): with D2, because its delegate split is T7's prerequisite. + gateway G4's Mac half (owner decision
   2026-11-11, D3): the Mac-side guest start gate also applies the tainted-session profile, so no Mac build
-  accepts an unrestricted guest start; G-W1 and G-W2 are approved before T5 starts.
+  accepts an unrestricted guest start; G-W1 and G-W2 are approved before T5 starts. **Order (owner, 2026-11-15, tenancy decision ai):**
+  vault E1, T5a, V4, then T5b. T5a (steering from `hydrangead`; no Mac change) follows E1 and precedes V4; T5b (guest starts on the Mac,
+  with G4's Mac half) follows V4 and the vault plan's proxy-secret wave and E4, which are built before it so that it opens when it
+  lands instead of shipping closed; where exactly those two fall between V4 and T5b is the supervisor's to place.
 - T6 (5): with S1's `mcp-secret-bundle` kind (Macs only, so the guest recipient filter excludes it) and
   Open question 8, which sets its rotation default; its vault part follows Track V's V2.
-- T7 (10): is D2's runner switch, counted once (2.5 of D2's baseline 5).
+- T7 (10; 11.5 since 2026-11-15, +1.5 for the daemon's dispatch source delegate and parking, which T5 no longer builds, tenancy rule T3-29): is D2's runner switch, counted once (2.5 of D2's baseline 5).
 - T8 (3): any time after T1, beside T2 and T3. +G1 (2026-11-11): both are `hydrangead`'s outward client surfaces.
 - T9 (3): with D2's acceptance (M4); drills A to D share its Linux two-node setup and Darwin `make test`.
 - Stage 2 (T10-T15, 44): starts after D2 and T1-T3 and overlaps the conversion. T10-T14 run in the
@@ -2201,9 +2249,9 @@ Owner decisions (2026-11-08):
 
 | Item | Size | Status |
 |---|---|---|
-| Core (V0-V8 with V5b): spike 2, store and model 5, replication 6, broker and tools 6, `hydrangead` 3, macOS guest executor 7, Tier B base image 5, Linux AT-SPI executor 4, Nucleic Mac UI, wiring and Nucleic-side vault tools 8, acceptance with the cross-host computer-use relay 6 | 52 eng-days | planned (2026-11-08); wave V0 DONE 2026-11-10 (run from the Orchestra session under the owner's one-time exception to the no-VM rule; results in `docs/spikes/VAULT_V0_RESULTS.md`); SDK changes (design §8) approved 2026-11-10, including items 7 (executor contract) and 9 (guest agent protocol versions), which V0 changed in shape and which the owner approved as revised on 2026-11-10 (second round). Nothing in V3, V5 or V6 is blocked on the owner any more. The core estimate is 52 eng-days, approved 2026-11-10 (second round; it was 49, and V5 6 to 7, V5b 4 to 5 and V6 3 to 4 account for the 3). The ten questions V0 raised, design §10 Q16 to Q25, are decided at their recommended defaults; wave V1 (entry model and local store) landed in code 2026-11-10 (`a02a4ab0a1`; see '2026-11-10 Canary 1041 soak, 1042 slices, Track T T2, Track V V1'), next is V2 |
+| Core (V0-V8 with V5b): spike 2, store and model 5, replication 6, broker and tools 6, `hydrangead` 3, macOS guest executor 7, Tier B base image 5, Linux AT-SPI executor 4, Nucleic Mac UI, wiring and Nucleic-side vault tools 8, acceptance with the cross-host computer-use relay 6 | 75 eng-days (**updated 2026-11-15, second set:** 63 until the owner accepted V4 at 15 against 3, +12, at its breakdown, vault plan section 6.3.8: 63 + 12 = 75, and 2 + 5 + 6 + 16 + 15 + 7.5 + 5 + 4.5 + 8 + 6 = 75; V4b, lease renewal at 4 to 5, stays proposed and is not added, 79 to 80 with it; 63 was 52 until earlier the same day, when the owner accepted V3 at 16 against 6, +10, and V5 and V6 at 0.5 more each, as the vault plan's section 6.2.8 states; in this list V4 is 15, V3 is 16, V5 7.5 and V6 4.5) | planned (2026-11-08); wave V0 DONE 2026-11-10 (run from the Orchestra session under the owner's one-time exception to the no-VM rule; results in `docs/spikes/VAULT_V0_RESULTS.md`); SDK changes (design §8) approved 2026-11-10, including items 7 (executor contract) and 9 (guest agent protocol versions), which V0 changed in shape and which the owner approved as revised on 2026-11-10 (second round). Nothing in V3, V5 or V6 is blocked on the owner any more. The core estimate is 52 eng-days, approved 2026-11-10 (second round; it was 49, and V5 6 to 7, V5b 4 to 5 and V6 3 to 4 account for the 3). The ten questions V0 raised, design §10 Q16 to Q25, are decided at their recommended defaults; wave V1 (entry model and local store) landed in code 2026-11-10 (`a02a4ab0a1`; see '2026-11-10 Canary 1041 soak, 1042 slices, Track T T2, Track V V1'); wave V2 (replication) planned 2026-11-11 in the vault plan's section 6.1 in five parts W1 to W5 (protocol and wire, the `HydrangeaVault` record and classifier, audit, replicator and node wiring, Nucleic wiring), and landed in code 2026-11-13 on the branch (`e06db41aee`; review fixes recorded in the vault plan by `c99d3f38eb`; see '2026-11-12 and 2026-11-13: tenancy wave T3, vault wave V2, transport hardening, and follow-ups in verification'), in no build yet. V2 has no production author and no interface, so it replicates nothing on the owner's Macs until V3 and V4 build on its seams; the owner's question V2-Q6 (rotations authored by a device that is not a Mac) was answered on 2026-11-13 (vault plan decision t, V2-D12): such a rotation is held until a Mac confirms it, which V3 builds; the code applies it at once until then. It was planned with the owner's V2-D6 (second decision set) and V2-D7 to V2-D11 (third; see the Decisions table). V2's 6-day figure predates the breakdown and has not been re-estimated, so the 52-day core stands until it is. Under V2-D8 no new entry or widening applies automatically in V2 and `autoAccept` is honoured for no author, so the design paragraph below, which says a signed `autoAccept` applies a widening when a member Mac authored it, describes the later state; wave V3 (the fill broker, executors, a hold on rotations by a device that is not a Mac, and the reduction of vault tool results; vault plan section 6.2) landed in code 2026-11-14 on the branch (`e93cccff0c`; see '2026-11-14, later still: vault wave V3 and a soak test fix'), built but not wired (nobody can fill anything: no production code builds the broker or registers an executor), in no build yet, sized at 16 eng-days against 6 in the earlier estimate, a size the owner accepted on 2026-11-15 (the core is now 63); on the same day the owner approved V3's public declarations beyond the approved list, except that `VaultFakeExecutor.executorClass` becomes `package` access in a follow-up commit (vault plan decision ab); V4's work breakdown was written the same day (vault plan section 6.3, `1c9034fd6`, revised after a critic pass): the broker built on the daemon with the tools dark in production until V8, 15 eng-days against 3, accepted at breakdown; lease renewal moved out to V4b (proposed). V4 follows E1 and tenancy T5a (order of 2026-11-15: E1, T5a, V4, then T5b). Open for the owner, asked when V4's parts are dispatched: V4-Q1 (lease renewal to V4b), V4-Q2 (who may use the vault commands), V4-Q3 (what 'cancel the run' does on a fill card). Nothing of V4 is built. Status 2026-11-15: companion E1 built (`d74ce3247`, on the branch, in no build, the owner's drills pending); next the slice H1; V4's breakdown written |
 | V9 Browser executor (optional) | 6 eng-days | planned (2026-11-08); not in the core total |
-| Companion E1-E4 (no plaintext credentials in containers, egress policy) | 17 eng-days | approved 2026-11-10: GO after V3, all four, E1 first, each riding with the related work in Placement; not in the core total. Update 2026-11-11 (owner decisions D1 and D4): E1 (2) and E4 (6) now count in the platform total with [Track G](#track-g-external-agent-gateway), because gateway waves G4 and G7 need them, and leave the optional list; E2 (4) and E3 (5) stay optional. E1 is built right after V3 with its per-container proxy secret in the next wave |
+| Companion E1-E4 (no plaintext credentials in containers, egress policy) | 20.5 eng-days (**updated 2026-11-15, second set:** 17 until E1 was sized at its breakdown, 5.5 against 2, +3.5, accepted by the owner: 5.5 + 4 + 5 + 6 = 20.5; E1 and E4 count 11.5 in the platform total, 8 before; Part D's 2.5, the daemon's model proxy, is built with the proxy-secret wave and not counted here) | approved 2026-11-10: GO after V3, all four, E1 first, each riding with the related work in Placement; not in the core total. Update 2026-11-11 (owner decisions D1 and D4): E1 (2) and E4 (6) now count in the platform total with [Track G](#track-g-external-agent-gateway), because gateway waves G4 and G7 need them, and leave the optional list; E2 (4) and E3 (5) stay optional. E1 is built right after V3 with its per-container proxy secret in the next wave |
 
 Design: `hydrangea/docs/HYDRANGEA_CREDENTIAL_VAULT_PLAN.md` (§11 holds the tracker summary). Entries
 are one `CredentialKind` per entry (`vault-entry/<uuid>`) on the secret store, sealed per consenting
@@ -2234,15 +2282,15 @@ V3, V5, V5b and V8's computer-use relay, which is built as a reusable piece that
 - V1 (5): with the Track S S5 follow-up, since `EnumerableSecretStore` is the presence-only Keychain query
   and retires S5's 60 s presence cache.
 - V2 (6): after V1 and T2, with S1's sealed `mcp-secret-bundle` kind, reusing S2's held-entry machinery.
-- V3 (6): with A3 (approvals and session control in the SDK), which carries the per-use approval path the
+- V3 (6; 16 as built, accepted 2026-11-15): with A3 (approvals and session control in the SDK), which carries the per-use approval path the
   broker uses.
-- V4 (3): with D2, after T2's `headless` kind and grants; its control verbs and corpus additions join T1's
-  control tags.
-- V5 (6): with C5's remaining VM lease items (the guest-agent feed and kernel facets), which also change
+- V4 (3; 15 since its breakdown of 2026-11-15, accepted the same day): with D2, after T2's `headless` kind and grants; its control verbs and corpus additions join T1's
+  control tags. Order of 2026-11-15: after vault E1 and tenancy T5a, before T5b.
+- V5 (6; 7 since V0, 7.5 by the vault plan's section 6.2.8, accepted 2026-11-15): with C5's remaining VM lease items (the guest-agent feed and kernel facets), which also change
   `HydrangeaVMAgent`, so there is one agent protocol bump and one clone re-cut.
 - V5b (4): with the UAMDM base build under provisioning recipe 21 (a C1 owner step), so one base-build
   round produces both bases; it needs V0's profile results.
-- V6 (3): right after V5, whose executor contract and conformance suite it reuses. No tracker item touches
+- V6 (3; 4 since V0, 4.5 by the vault plan's section 6.2.8, accepted 2026-11-15): right after V5, whose executor contract and conformance suite it reuses. No tracker item touches
   the Linux desktop guest agent; C1's Linux microVM rungs boot headless hydrangeaOS guests.
 - V7 (8): with the next app-surface slice (the rest of B9 W3 and S3's held-entry UI), which shares the
   Mesh Viewer, Settings and held-arrival surfaces.
@@ -2255,7 +2303,10 @@ V3, V5, V5b and V8's computer-use relay, which is built as a reusable piece that
   (owner decisions D1 and D4) for E1 and E4:* vault E1 (2) is built right after V3, with its per-container
   proxy secret (also the per-container admission key left open by the token proxy fix `3af79a31d4`) in the next
   wave, and vault E4 (6) rides with C3's A5 DNS wiring as before; both now count in the platform total with
-  Track G, because gateway G4 and G7 need them. The optional remainder is V9 after V8, E2 and E3.
+  Track G, because gateway G4 and G7 need them. The optional remainder is V9 after V8, E2 and E3. *Update 2026-11-15:* vault E1
+  counts 5.5 (its breakdown, accepted at breakdown), so E1 and E4 count 11.5; the proxy-secret wave carries the inbound
+  authentication that left E1, and, by the owner's answer to E1-Q1, the daemon's model proxy (Part D, about 2.5); it and E4 are
+  built before tenancy T5b. The proxy-secret wave has no size of its own in any total yet: it is sized at its breakdown.
 - G2 (Track G) reuses V2's audit chain; G8 uses V3, V5, V5b and V8's relay (see [Track G](#track-g-external-agent-gateway)).
 
 **Acceptance.** The drills of the design doc §5, run in V8: D1 headless fill, D2 plain-field misfill,
@@ -2282,7 +2333,7 @@ Owner direction (2026-11-11):
 
 | Item | Size | Status |
 |---|---|---|
-| G0 spike 3, G1 skeleton and reachability 7, G2 authorization server and consent 7, G3 read-only tools 5, G4 confirmation, taint profile and budgets 9, G5 dispatch and approvals 5, G6 mandates 6, G7 machine lending 8, G8 vault through connectors 5, G9 red team 6 | 61 eng-days, rough, re-estimated after G0 | approved 2026-11-11 (owner decisions D1 to D8); G-W6 and G-W7 approved, the other wire items staged (see the Decisions table); nothing built; next is G0 |
+| G0 spike 3 (done), G1 skeleton and reachability 14 (G1a 8.5, G1b 5.5), G2 authorization server and consent 9.5, G3 read-only tools 5, G4 confirmation, taint profile and budgets 9.5, G5 dispatch and approvals 5 (G4 and G5 share 1.5 more for the card proof), G6 mandates 6, G7 machine lending 9.5, G8 vault through connectors 5, G9 red team 6 | 74 eng-days, updated 2026-11-12 (it was 69.5 after G0 and 61 before: 3 + 14 + 9.5 + 5 + 9.5 + 5 + 6 + 9.5 + 5 + 6 + 1.5 = 74; the 4.5 added are G-W5 0.5 and G-W8 1 in G2, the project checkout 1.5 in G7, and the card proof 1.5 in G4 and G5, all decided 2026-11-12). Still conditional: G-W9's 1.5 (G3 5 to 6.5) if it is approved as specified, which would make 75.5. **Updated 2026-11-15: 77.5 eng-days** (74 + 3.5, the owner having accepted G-W12's about 7 more: G4 +3.5, G6 +0.5 and G7 +1, less D13's 1.5 shared by G4 and G5, and 3.5 more in T5, which Track T carries). In the wave list above that makes G4 13 (9.5 + 3.5; the 1.5 shared with G5 is replaced by the new work, split never set), G5 5, G6 6.5 and G7 10.5, and 3 + 14 + 9.5 + 5 + 13 + 5 + 6.5 + 10.5 + 5 + 6 = 77.5; with G-W9 it would be 79. **Updated again 2026-11-15, second set: about 74.5 eng-days** (77.5 - 3: G4's Mac half, about 3 eng-days of the taint profile, moves into tenancy T5b, whose breakdown counts it; G4 13 to about 10, and 3 + 14 + 9.5 + 5 + 10 + 5 + 6.5 + 10.5 + 5 + 6 = 74.5; with G-W9 it would be 76) | approved 2026-11-11 (owner decisions D1 to D8; D9 added after the spike); G0 done 2026-11-11 (`2efd086510`, `docs/spikes/GATEWAY_G0_RESULTS.md`) except the round trip against a public CA's staging endpoint, which waits for the owner's domain and DNS token; G-W6 (its specification grew) and G-W7 approved, the other wire items staged (see the Decisions table); both certificate challenges confirmed again in the second decision set of 2026-11-11 (same as D9); the seven remaining wire items (G-W3, G-W4, G-W5, G-W8 to G-W11) were specified in the gateway plan's section 6 on 2026-11-11 (`b0ed9c06aa`) with four questions for the owner (WQ1 to WQ4, section 6.10). **2026-11-12 (owner decisions D10 to D14):** G-W4, G-W5, G-W8, G-W10 and G-W11 approved as specified; G-W9 and G-W3 stay proposed until their waves (G3 and G7); G-W1 and G-W2 still to be approved before T5 starts; WQ1 to WQ4 decided (no class lent by default, a project checkout allowed in a lent workspace, Macs require proof of a card approval, connectors last 90 days), see the Decisions table. The sizes in this row now carry the decided additions (G-W5 0.5 and G-W8 1 in G2, the checkout 1.5 in G7, the card proof 1.5 in G4 and G5), making the track 74 eng-days (82 with vault E1 and E4); G-W9's 1.5 stays out until it is approved. **2026-11-15 (owner decisions D16 to D22):** G-W12 (the Mac-signed start permit), G-W1 and G-W2 approved, with WQ5 to WQ8, WQ10 and WQ11 decided (single use on a named Mac, task, branch, model and effort fixed by the approval, mandates matched on step, project, mode and daily budget, only the owner answers risky prompts, Touch ID or Face ID, scroll to the end); G-W12's lease half waits for G-W3; the track is 77.5 eng-days (85.5 with vault E1 and E4); G-W3 and G-W9 stay proposed until their waves; no product code built; next is G1 beside T8, after T3 for pairing |
 
 Design: `hydrangea/docs/HYDRANGEA_EXTERNAL_AGENT_GATEWAY_PLAN.md`. The gateway is a `hydrangead` in a new
 `gateway` role, running as its own device and paired as a Track T guest, whose signed grant is the ceiling the
@@ -2293,16 +2344,18 @@ terminates TLS at Cloudflare's edge. The gateway is its own OAuth 2.1 authorizat
 under the MCP authorization specification, and consent completes only after approval on a member Mac or the
 iPhone, which signs a connector record. The BR relay is off for the gateway and no Tailnet is used.
 
-Milestones:
-- **M-G1 read-only connector** = G0 to G3, about 22 days.
-- **M-G2 dispatch** = plus G4, G5 and G6, about 20 days.
+Milestones (re-estimated 2026-11-11 after G0):
+- **M-G1 read-only connector** = G0 to G3, about 31.5 days (3 + 14 + 9.5 + 5; it was about 30 on 2026-11-11 and about 22 before G0; 33 if G-W9 is approved).
+- **M-G2 dispatch** = plus G4, G5 and G6, about 21.5 days since the second set of 2026-11-15 (about 10 + 5 + 6.5; it was about 24.5 earlier that day with G4 at 13; about 22 on 2026-11-12, 9.5 + 5 + 6 + 1.5 for the card proof, about 20.5 on 2026-11-11 and about 20 before G0).
 - **M-G3 lending** = plus G7.
 - **M-G4 vault** = plus G8.
 
 **Dependencies.** G1 needs T3 to pair the gateway as a guest (since T2, a `headless` device with no verified
 grant is refused until a Mac confirms it). G3 wraps T4's view layer. G4's Mac half ships in T5's build. A3
 carries the approval pipeline that G4's cards join. C3's A5 DNS wiring gives the trace summary part of G3 and
-carries vault E4. Vault companion items E1 and E4 are counted with this track, because G4 and G7 need them.
+carries vault E4. Vault companion items E1 and E4 are counted with this track, because G4 and G7 need them (11.5 eng-days since
+2026-11-15: E1 5.5, E4 6; the added total with this track is 74.5 + 11.5 = 86). G4's Mac half is built in tenancy T5b, which waits for
+E1, the proxy-secret wave and E4 (owner, 2026-11-15, tenancy decision ai).
 V2's audit chain is reused by `gateway.audit`. G7 needs C5's remaining VM lease items (D4+M3). G8 needs V3,
 V5, V5b and V8's computer-use relay.
 
@@ -2336,21 +2389,26 @@ V5, V5b and V8's computer-use relay.
 
 **Placement (2026-11-11).** The waves are interleaved with existing items, not run after them (owner,
 2026-11-11). Each rides with the item it shares work or a prerequisite with:
-- G0 (3): now, beside T3. A research and Linux prototype spike with no VM. Owner step: the domain and the DNS
-  token.
-- G1 (7): with T8 (after T1, beside T2 and T3), since both are `hydrangead`'s outward client surfaces. The
-  skeleton is portable; pairing the gateway as a guest needs T3.
-- G2 (7): after G1, V2 and T3. `gateway.audit` reuses V2's audit chain; the consent card and connector rows
+- G0 (3): **done 2026-11-11** (`2efd086510`, `docs/spikes/GATEWAY_G0_RESULTS.md`): a research and Linux prototype spike
+  with no VM. What remains is the round trip against a public CA's staging endpoint, which waits for the owner's
+  domain and DNS token (the kit's README gives the command).
+- G1 (14, was 7; split into G1a 8.5 and G1b 5.5): with T8 (after T1, beside T2 and T3), since both are `hydrangead`'s
+  outward client surfaces. G1a is the TLS 1.3 listener with the ClientHello pre-parse (owner decision D9: both
+  certificate challenges in the first version), the ACME client with both challenges, ARI renewal, the DNS-01
+  drivers, direct reachability and health. G1b is `hydrangead edge`, the tunnel per G-W6 with its corpus, and the
+  lab drills; it can start once G-W6's frame table is agreed. The skeleton is portable; pairing the gateway as a
+  guest needs T3. G1's acceptance needs the owner's domain and DNS token, and a scan of the Swift listener.
+- G2 (9.5, was 8 on 2026-11-11 and 7 before G0; +1.5 on 2026-11-12 for G-W5 and G-W8): after G1, V2 and T3; it serves both MCP revisions (2025-11-25 and 2026-07-28) on one endpoint. `gateway.audit` reuses V2's audit chain; the consent card and connector rows
   join T3's guest pairing sheet, Peers row and Mesh Viewer guest section.
 - G3 (5): with T4, whose view layer it wraps. Its trace summary part follows C3's A5 DNS wiring (with vault
   E4). M-G1 closes here.
-- G4 (9), in two halves. The Mac half (taint from `startedByDeviceID` and guest trust, the restricted
+- G4 (about 10 since T5's breakdown of 2026-11-15, its Mac half, about 3 eng-days, having moved into tenancy T5b; 13 earlier that day, G-W12's 3.5 replacing its share of the 1.5 below; 9.5 before that, was 9; adds pending confirmation handles bound to the connector; and, from 2026-11-12, part of the 1.5 it shares with G5 for the card proof a Mac checks, split not set), in two halves. The Mac half (taint from `startedByDeviceID` and guest trust, the restricted
   profile, `startedByClient` and `tainted` on `WireSessionSummary`, the start-path audit) ships in the same
   build as T5's Mac-side guest start gate, inside D2. The gateway half (cards, budgets, breaker, classifier)
   follows G2 and A3 [+V3], after vault E1 and E4.
-- G5 (5): after G4, in the conversion's owner-step tail; it adds gateway tools over T5's verbs.
-- G6 (6): in the conversion's owner-step tail beside T10 to T14; gateway-only. M-G2 closes here.
-- G7 (8): after the conversion, once C5's remaining VM lease items (D4+M3) and E4's allowlist mode are on dev.
+- G5 (5; it carried the rest of a 1.5 shared with G4 for the card proof on 2026-11-12, which the 2026-11-15 sizes replace, so it is 5 again): after G4, in the conversion's owner-step tail; it adds gateway tools over T5's verbs.
+- G6 (6.5 since 2026-11-15, +0.5 for the mandate form of G-W12; 6 before): in the conversion's owner-step tail beside T10 to T14; gateway-only. M-G2 closes here.
+- G7 (10.5 since 2026-11-15, +1 for G-W12's lease proof step; 9.5, was 8; +1.5 on 2026-11-12 for the project checkout of a lent workspace): after the conversion, once C5's remaining VM lease items (D4+M3) and E4's allowlist mode are on dev.
 - G8 (5): after G7 and V8, using V8's computer-use relay; its drill mirrors the vault's.
 - G9 (6): the M-G1 and M-G2 drill parts (4) in the owner-step tail; the full adaptive suite with a real
   connected agent (2) after G8.
@@ -2360,15 +2418,83 @@ confirmation flood, stolen token, gateway compromise, output poisoning, lending 
 connector), run in G9 at each milestone.
 
 **Owner steps.**
-- Approve G-W1 and G-W2 before T5 starts.
-- A domain and a DNS-provider token scoped to one TXT record, before G0's ACME round trip.
+- Approve G-W1 and G-W2 before T5 starts: **done 2026-11-15** (decision D22). G-W1, G-W2 and G-W12 (the write-up of how the
+  answer reaches the Mac on a guest start, with the sixth grant value) are approved, with WQ5 to WQ8, WQ10 and WQ11 decided (D16
+  to D21). Nothing in this list waits for the owner before T5 starts.
+- A domain, and a DNS-provider token scoped to one TXT record where the provider allows it (deSEC and Route 53 do;
+  Cloudflare scopes a token to a whole zone, so there it is a CNAME to a separate ACME-only zone). Revised
+  2026-11-11: the spike ran without them, so they are now needed only for the staging round trip against a public CA
+  and for G1's acceptance, and TLS-ALPN-01 needs no DNS token at all.
 - Optionally a VPS for the `hydrangead edge` forwarder.
-- One vendor account per agent, for G9.
-- The remaining wire items (G-W3, G-W4, G-W5, G-W8 to G-W11) after G0.
+- One vendor account per agent, for G9 and the fifteen live-test questions of the G0 results (see Open
+  question 16).
+- Wire items, updated 2026-11-12: stage one is approved (G-W4, G-W5, G-W8, G-W10, G-W11) and WQ1 to WQ4 are answered (decisions
+  D10 to D14), so nothing of the original staged list is waiting except the later approvals. What remains for the owner: the
+  domain and the DNS token (above) for the staging round trip and G1's acceptance; the approval of G-W9 when G3's wave is due
+  (about 2026-11-19 by the gateway plan's section 6.9) and of G-W3 when G7's is (about 2026-12-23); and G-W1 and G-W2, with the
+  items above, before T5 starts. G-W6's specification grew after G0 (it was approved as an item before the prototype).
+  *Updated 2026-11-15:* G-W1, G-W2 and G-W12 were approved (D22), so the last item is done. What remains for the owner: the domain
+  and the DNS token, which G1's acceptance needs and G1's start does not; G-W9 when G3's wave is due; G-W3 when G7's is (it also
+  approves G-W12's lease half).
 
 ---
 
-## Hardening and incidents (2026-10-21 to 2026-11-10)
+## Track H: Session-directory and host git hardening (owner decisions 2026-11-15 and 2026-11-16)
+
+Goal: close the ways an agent in a container can make the host act outside what the user approved. An agent can plant a link, swap a
+directory, create a FIFO or pre-create a name in the directories the app reads, writes and removes on its behalf (session directories,
+agent homes, archives, logins), and it can write the git metadata of the repositories in which the app runs host `git`, so that programs
+named by repository config run on the Mac as the user, some at every turn end. Track H is not part of the video-beat milestones; it
+rides ahead of tenancy T5a, vault V4 and tenancy T5b by the owner's decision of 2026-11-15 (see the Decisions table). Plans:
+`hydrangea/docs/HYDRANGEA_SESSION_STORAGE_HARDENING_PLAN.md` (H1-0, H2, the rest of H1 and H1b; R1, the relocation fix, is noted there in section 3.2.3 as outside H2) and
+`hydrangea/docs/HYDRANGEA_HOST_GIT_HARDENING_PLAN.md` (H3). The entry '2026-11-16: hardening slices H1-0 and R1 built, host git finding,
+H2 breakdown' in Hardening and incidents is the account of what was found and done; the entry '2026-11-18: the presence fix committed, the host git plan made
+dispatchable, an incident and the disk' carries what followed up to the freeze; the entry '2026-11-24: host git landing 1 merged into `dev` as it
+stands, what was verified and what is open' carries the landing as merged and the list of what is not closed.
+
+| Item | Size | Status |
+|---|---|---|
+| H1-0 Stopgaps (no transcript or side file opened through a link; the archiver works in a private directory beside the sessions root; Codex and Grok login pushes and read-backs checked without following links) | not sized in advance | built 2026-11-16 (`0dbe9eb6d`, `d8425c3b9`), on `dev` since the merge of 2026-11-24; closes the named-file cases and leaves the swapped-directory and swap-in-a-window cases to H2 and the rest of H1 |
+| R1 Chats open again after Chat Storage was moved (session rows rebased onto the current root, with a journal) | about 2 (the plan's design figure) | built 2026-11-16 (`005d82678`), on `dev` since the merge of 2026-11-24; a settings action for a drive removed for good is a follow-up |
+| H3 landing 1 Host git hardening: one rule for how host git is started in both runners, every program-capable git call run in a profile the app owns (the repository's own config, hooks and attribute files are never read for it, on any git version), pins, pointer and link rules, scratch mounts only from recorded roots, staging through a checked copy of the index | **54.20** (45.45 writing, 3.75 freeze and integration, 5.0 review; it was **53.10** = 44.85 + 3.25 + 5.0 when the owner accepted it on 2026-11-16, and 47.0 = 39.25 + 3.0 + 4.75 when the owner answered question h, and 29.25 = 23.0 + 5.75 option R + 0.5 repository-local ssh command, credential helpers and signing kept for projects never sandboxed and not Control projects, before the first fact-finding step; the second step, 'step 0b', added 6.10, and about 1.0 of that growth would be needed under every option of question h; **the growth of 1.10 from 53.10 to 54.20 comes from making the plan dispatchable (commit `8361d07e5`, 2026-11-18): the freeze of declarations lands as compiling code, +0.5, and three small additions to parts, +0.6 (R6 +0.25 for producing the fixture of git's config keys, R7 +0.25 for the one write by path that had no owner, K0 +0.1 for its index file by descriptor); it is reported to the owner, who approved 53.10 on 2026-11-16 and set no threshold**; **2026-11-24: the spend of rounds 6a to 6h and of the package's rounds 7 to 9 is not recomputed and not in the totals, and round 6i has no figure in them: the 6i plan estimates 66 writer-hours, about 5 to 5.5 working days, from its own breakdown**) | **BUILT AND MERGED INTO `dev` ON 2026-11-24, NOT CLOSED (owner's instruction of that day).** The branch is folded into `dev` as one single-parent squash, as it stands after app round 6h and package round 9; the merge is not a clean bill: the entry of 2026-11-24 lists what is open on `dev`, including six critical findings (for each the entry says whether it is older than this landing), and the supervisor's recommendation is that **no build for other people is cut from `dev` before round 6i has landed**. **Next: round 6i** (plan `.orchestra-notes/h3-6i-plan.md`, durable path in the entry; nine writers, about 5 to 5.5 working days), then the package's round 10. Plan `c02d1dbdb`, revised 2026-11-16 after its second fact-finding step on git 2.39.5, 2.47.3 and 2.56.1; the owner's seventh set answered question h, option a, and question i, and his **eighth set accepted this size**, 'Proceed as revised', and chose 'App checks, then force' for removing a chat's worktree (Decisions table); built before H2 (owner, 2026-11-16, sixth set). Made dispatchable on 2026-11-18 (`8361d07e5`), the freeze committed as compiling stubs (`15cb31b1a`), then built in rounds 6a to 6h (app) and 7 to 9 (package). **Verified:** the app through round 6g with its proof table (60 of 60 rows bite); round 6h compiled with package round 9 and its suites run, its proof table NOT run (163 rows prepared, two run and both bite, the other 161 moved into round 6i's integration); the whole package on the Mac at round 9; the whole app suite on round 6h passes in one process (6,301 tests in 628 suites, one known older failure), and package round 9 is sound on Linux with glibc; **the static musl build of the Linux daemon is broken on `dev` already and by one new app file of this landing (see the entry)** |
+| H3 option R The app-owned git directory for the turn-end reads (part of landing 1) | 5.75 (inside landing 1's 54.20, 53.10 when decided; the profile design now covers every program-capable call, and option R's parts stay in landing 1) | decided (owner, 2026-11-16, sixth set; host git plan question 8.2.b, recommended option): built in landing 1 (merged into `dev` 2026-11-24 with it; open findings: see landing 1's row) |
+| H3 landing 1b Closing the race that landing 1's checks cannot close: git, run by the app or the package, still writes through a link an agent swaps in while the call runs (reflogs, lock files, `FETCH_HEAD`, message files, the work tree itself) | the owner's choice of 2026-11-18, a shadow admin directory, about **11.5** (the design drill's figure: app 7 + package 4.5); the design study of 2026-11-20 recommends operating-system confinement of every host git process plus a pin of the remote address, about **34.5** (about 17.5 for 'the race closed on the Mac, app and package'; the pin 5.5 on its own); not in the totals | **decision open again; not started.** On 2026-11-18 the owner chose 'right after landing 1' for the shadow directory, before H2 (the Decisions table has no row for that answer). The design study (`.orchestra-notes/h3-1b-design-draft.md`, 952 lines, a draft for the owner and the critics) finds that the shadow leaves three things open (the work tree's own writes and reads by path below the top folder, the app's own data files that git can be made to write through a link, and parent-folder redirects) and recommends confinement instead; its Mac facts (`.orchestra-notes/h3-1b-facts-mac.md`, sandbox half only) say the go/no-go facts hold and the profile text as written has one bug (`link()` is not re-allowed inside the allowed folder). The audit of 2026-11-20 adds that confining git does not cover the app's OWN file operations in agent-writable folders; part K of round 6i starts to close those. The owner decides between the two before 1b is planned; the study's questions for the owner are its section 9 |
+| H2 landing 1 The shared control container stops mounting the whole sessions root: signed marker, one-way migration of control homes to `<root>/.control-homes/<id>/`, the mount guard, removal, the data-root format bump and the one-time scan | 20.75 (it was 20.0; 14.25 writing and freeze before the fact-finding step) | planned (breakdown 2026-11-15, two critics, the owner's answers 2026-11-16 applied; corrected by its fact-finding step, plan `72c43604a`, supervisor decisions H2-D48 to D55); not started (2026-11-24: the order stands as the owner set it on 2026-11-16 unless the decision on landing 1b, next row, changes it; the round-6i plan hands this landing two items it does not close: the shared control container still mounts the whole sessions folder, which every Control chat can write (owner question: narrow it here, by per-session containers for Control chats or a folder holding only the homes), and the storage sweep's recursive delete by path, which needs a removal helper that opens its folders link-free) |
+| H2 landing 2 Archiver, exclusions, orphan report, a settings action | 7.0 (4.25 writing) | planned; not started (unchanged on 2026-11-24) |
+| H2-G0 On a read-only data root no turn, backend or container starts (one check where every turn and container start passes; tests that pin the list of entry points); outside H2's two landings | 1.0 | built 2026-11-16 (`48790c6b7`), on `dev` since the merge of 2026-11-24; every build cut from it on honours a newer data-root format completely; builds that already exist cannot be changed |
+| H3 landing 2 The Hydrangea data-source gate for quarantined repositories (part N); the closed-list config check of repository config, check-then-run, is not built | 1.0 (it was 10.0) | planned (plan `898e235e8`); not started (unchanged on 2026-11-24); the owner's order puts it after H2, together with the rest of H1 |
+| H3-1 The per-project approval sheet for hooks and repository programs on an explicit ship, push or commit (also lets projects using git-crypt, nbstripout or their own merge driver ship from the app again) | 2.5 (about) | decided (owner, 2026-11-16, sixth set; host git plan question 8.2.a); not started (2026-11-24: still after landing 2 and before T5a); until it is built, landing 1 as merged never runs a repository's hook or program on an explicit ship, push or commit, so a project that needs git-crypt, nbstripout or its own merge driver cannot ship from the app |
+| The rest of H1 Every host operation under a session home made descriptor-relative (E1's seeding and scrub, the SSH and Git files, the hook passthrough, the Codex and Grok login push and read-back, locate and undo of native transcripts, the archiver's walk and prune of a home, removal of a session directory) | not broken down; the earlier estimate was 15 to 18 | design notes exist as working notes and are to be revised into the storage plan's section 4.1 before it is built; built together with H3 landing 2 |
+| P1 The stale presence card after a link drop, fixed on both sides (the hydrangea node's and the app's receipt of a catch-up batch; see the entries of 2026-11-16 and 2026-11-18 and watch item 24) | about 2 (a diagnosis figure, tests included, not a breakdown; it was not changed when the work grew: the change took four fix rounds, each with its own review) | **committed 2026-11-18**, on `dev` since the merge of 2026-11-24: `18e89e855` (the node's side) and `e3a1888e4` (the app's side). It contains a second fix, no presence publication after a node's `stop()` (the real cause of the load-sensitive test; see the entries). Found by the headless-runner materialization test, a product defect rather than hardening; counted here because it rides on the same branch and ahead of the hardening builds. What is not closed is listed in the entry of 2026-11-18 |
+| P2 Overlapping `stop()` calls of the node are serialised (a follow-up of P1's last review; older than P1: a second `stop()` can return while the first is still stopping, so the contract that no write of the node lands after `stop()` returns holds only for the first caller) | about 0.5 (a first figure, not a breakdown) | **committed** (`597911d89`, 'overlapping stop() calls of the node wait for each other'); on `dev` since the merge of 2026-11-24 |
+| H1b The hydrangea side: the Claude plugin's MCP and step-hook files with approval-server bearer tokens, the plugins' reads of native transcripts, the Codex tail, the standby lane's read, the importer's and resuscitator's writes, and the package twin of the helper type | not broken down | to be revised into the storage plan's section 4.2 before it is built |
+| **H2 total** | **27.75** (28.75 with H2-G0) | 20.75 + 7.0 = 27.75 (it was 27.0); H2-G0's 1.0 is its own row and sits outside both landings |
+| **H3 total** | **57.7** (the plan's own figure for H3, **55.20**, is landing 1 + landing 2 and leaves out H3-1) | 54.20 + 1.0 + 2.5 = 57.70 (landing 1 54.20 = 45.45 + 3.75 + 5.0; landing 2 1.0; H3-1 2.5 as before); it was 56.60 = 53.10 + 1.0 + 2.5, then 50.5 = 47.0 + 1.0 + 2.5 and, before that, 41.75 = 29.25 + 10.0 + 2.5 |
+
+**Order of work, as decided.** E1 is built. H1-0 and R1 are built (2026-11-16). All of H1 goes before tenancy T5a, vault
+V4 and tenancy T5b (owner, 2026-11-15); the proxy-secret wave and E4 still come before T5b. H2's landing 1 carries the format bump and
+the one-time scan (2026-11-16). H1b is last in the storage plan's own order and is read here as covered by 'all of H1'; the owner's
+answers do not name it separately. **Settled later on 2026-11-16 (sixth set of answers, with the true sizes in front of the owner; the
+first question of the day had carried a wrong size):** the order of work is H1-0 (committed), H3 landing 1 with option R (29.25 then; 47.0 after the plan was rebuilt around the app-owned profile, seventh set),
+H2, then H3 landing 2 with the rest of H1, then the approval sheet H3-1 (2.5), then T5a, V4, the proxy-secret wave with E4, and T5b.
+All eight questions of the host git plan's section 8.2 are answered, each at the recommended option (Decisions table, sixth set). **The seventh set
+(later on 2026-11-16, after the plan was rebuilt around the app-owned profile) answered questions h and i, also at the recommended option, and
+changed the sizes only; the order above is unchanged** (Decisions table, seventh set). **As of 2026-11-24 landing 1 is built through round 6h and merged into `dev`, not closed: round 6i is next** (entry of 2026-11-24), then the package's round 10 and the decision on landing 1b (the owner chose on 2026-11-18 to put the shadow directory between landing 1 and H2; the study of 2026-11-20 argues for another design at about three times the size, so that choice is open again); the order after that is the one above. H2-G0 is built
+and sits ahead of H2 in the build order. The storage plan has no open owner question left.
+
+**Sized so far** (eng-days, excluding M6; the arithmetic is in the note 'Revised 2026-11-16' under Order and milestones): R1 2 + H2 27.75
++ H2-G0 1.0 + H3 56.6 + P1 2 = **89.35** (R1 2 + H2 27.75 = 29.75; + H2-G0 1.0 = 30.75; + H3 56.6 = 87.35; + P1 2 = 89.35). **Recomputed later on 2026-11-16, after the host git plan's
+second fact-finding step and the owner's eighth set:** it was 83.25 (R1 2 + H2 27.75 + H2-G0 1.0 + H3 50.5 + P1 2); the change is H3 +6.10 (landing 1 53.10 against 47.0; landing 2 and H3-1 as before) = +6.10,
+and 83.25 + 6.10 = 89.35. Before that it was 70.75 (R1 2 + H2 27.0 + H3 41.75; H3 +8.75, H2 +0.75, H2-G0 +1.0 and P1 +2.0 = +12.5 to reach 83.25). The order of work is unchanged.
+**Recomputed on 2026-11-18, on the same basis** (landing 1 54.20 and so H3 57.7 with H3-1; P2, about 0.5, is added): R1 2 + H2 27.75 + H2-G0 1.0 + H3 57.7 + P1 2 + P2 0.5
+= **90.95** (2 + 27.75 = 29.75; + 1.0 = 30.75; + 57.7 = 88.45; + 2 = 90.45; + 0.5 = 90.95). It was 89.35; the change is +1.60, of which H3 +1.10 (landing 1 54.20 against 53.10) and P2 +0.5.
+The platform total is 445 + 90.95 = **535.95 excluding M6** (565.95 with M6; it was 534.35 and 564.35); see the note 'Revised 2026-11-16' under Order and milestones. The order of work is unchanged.
+Not counted: H1-0 (built, not sized in advance), the rest of H1 (not broken down; earlier estimate 15 to 18), H1b (not broken down), and the growth that P1 has had since its diagnosis
+figure of about 2 (four fix rounds and the stop fix; P1 stays at the diagnosis figure, not a breakdown).
+
+---
+
+## Hardening and incidents (2026-10-21 to 2026-11-24)
 
 Fixes that cut across the tracks, driven by canary soaks and two incident write-ups
 ([INCIDENT_2026-10-23_CANARY_JETSAM.md](../../docs/INCIDENT_2026-10-23_CANARY_JETSAM.md),
@@ -4739,6 +4865,1629 @@ The 1042 watch list, as exact lines to look for or to find absent:
   paired-device row for the other shows `canHoldGuests`; no change in roster send rate.
 - [ ] No new hang report on atlas at the 1042 update (Sparkle).
 
+**2026-11-11 Canary 1042 soak, 1043 slices, T3 and V2 work breakdowns, Track G G0 (`43ef94adf7`, `e6c23cea2c`, `fdc8aa82ab`, `0458a5a521`, `d83bfbbe0f`, `d535cbb048`, `2efd086510`, `b0ed9c06aa`, `ac23fdfeca`, `8772a5cd94`).**
+What Canary 0.10.23 (1042) showed on both Macs, the regression it contained and the fixes written for it, three hang reports analysed,
+and the planning work done the same day for Track T T3, Track V V2 and Track G. The commits are on `nucleic/tidy-coral-lynx-jkxd`, oldest
+first: the standby hotfix, the gateway G0 results and plan fold (`2efd086510`, `b0ed9c06aa`), the stall-watchdog probe, storage and custody,
+the token proxy lease key, the lock owner index, diagnostics, the plans commit `ac23fdfeca`, and Fix 9 (`8772a5cd94`, verified on the
+Mac). No product code for Tracks T3, V2 or G was written today; those are plans.
+
+What is in the 1042 binary, and what 1043 will contain. The owner's merges of this branch into `dev` are single-parent squash commits (a
+check with git: none of this branch's commit hashes, `a02a4ab0a1` through `f57ccf8aea` and today's, is an ancestor of `dev` or of
+`canary`), although the content is there. The 1042 release commit `ca38f4b211` (`release(canary): v0.10.23 (build 1042)`) has exactly the
+app and package sources of the squash `1b32ce0b36`, which carries the content of `a02a4ab0a1` through `f57ccf8aea`. Two consequences:
+- Whether a commit is in a build must be answered by content (diff the build's release commit against the squash, or read the file), not
+  by ancestry. `git merge-base --is-ancestor` answers no for every commit of this branch, including ones that shipped.
+- The local `dev` tip `8cd7b69aa5` does not contain today's hotfix (it has the 1041 and 1042 content of the branch and not
+  `43ef94adf7`). A 1043 cut from `dev` before this branch is squashed in again would ship the standby regression again.
+
+The 1042 watch list, one item at a time (both Macs). Verdicts are PASS, FAIL or NOT JUDGED. Capture times are not recorded in this entry.
+
+- Launch, PASS. On atlas the install step that took 30,004 ms on 1041 took 169 ms. Octopus reached its launch milestone 9,742 ms after
+  launch (1041: `sinceLaunch=9861 ms`).
+- Standby lanes and the ledger (the first four items of the 1042 list), FAIL, and the cause was a regression in 1042 itself (Fix 1). The
+  standby ledger was frozen on both Macs: no standby coverage, the same seven set-asides logged about every 12 minutes, and it never
+  healed. None of the relaunch behaviour (`resumed`, `first-attach`) could be judged. Until a build with `43ef94adf7` is installed, 1042
+  has no standby coverage and a frozen Resuscitate list.
+- Usage accounting, PASS for the launch half and a finding for the rest. Both stores ran in deferred measurement mode and every account was
+  restored from its file at launch. The finding: the restored files did not survive a normal session (Fix 3).
+- GC graph cache, PASS. It was loaded on the second launch. For project 39E59D6F the pass seeded 296,523 nodes from the cache, decoded 36
+  manifests, peaked at 296 MB including the seed, and took 71 s; its tail phase took 30 to 46 s. The tail is now instrumented (Fix 5). The
+  296 MB was the cache seed itself (Fix 5 explains why the figure is restated).
+- Follower applying pinned history once, PASS. Three pin identities were each applied once and atlas ran no git child processes for it.
+- Token proxy, PASS. No local 429 refusals after the per-token cap went from 8 to 64 in 1042.
+- Track T T2 mesh lines, PASS as expected: none of the five lines appeared, because no guest was paired.
+- Hang reports, none at capture time. Three were written later on octopus, at 09:12:56Z, 09:13:01Z and 09:13:04Z (analysis below).
+- NOT JUDGED in this evaluation, carried to the 1043 list (item 9): `retire catch-up: drained ...`, the `end=` clearing and `missingBytes=`
+  fields of the lane lines, no new hang report on atlas at the 1042 update (Sparkle), and no hang report tagged `cachedelete-on-main-thread`
+  or `keychain-on-main-thread` with load averages in its header.
+
+Analysis of the three hang reports (build 1042, octopus). The hang reporter (`Sources/NucleicApp/MainThreadHangReporter.swift`) starts the
+macOS `sample` tool when it detects that the main thread has not answered. Each hang lasted about 1.0 s and the main thread recovered 5 to
+37 ms after detection; because the sample starts at detection, the reports show the main thread just after each hang, not during it. They
+are three distinct hangs, not one sampled three times. What the three windows show:
+- The main thread was about 96% busy in all three. 40 to 64% was SwiftUI and AppKit display-cycle work (`NSHostingView` layout and
+  constraint updates, view-graph update) with almost no app code under it: the 20 frames per second `IntelligenceEnergyFill` timeline took
+  2 to 7% and the sidebar list about 4%.
+- In one report, 36% was projection publish on the main actor, of which 18% was deallocating the previous projection in the `projection`
+  setter and 14% was deriving the sidebar presentation. Fix 9 addresses the deallocation.
+- In the same report, 7% was under `scheduleManagedCredentialSync -> retryUnresolvedProjectKeySecurityWork -> publishPresenceNow ->
+  presenceCard -> localRunnerPresence -> HydrangeaKeyCustody`, mostly key-file reads under the directory lock, with 5 samples in a Keychain
+  read. That is the presence path, not the durability tick; it is left open (open items below).
+- In another report, 2.5% was under `refreshMeshLockFold -> sidebarProjects`, which Fix 9 addresses.
+- `hydrangeaLockContextBatch`, garbage collection and usage accounting did not appear in any of the three.
+- The machine was under heavy memory pressure at the time (94 to 180 MB free, about 12.6 GB compressed, load average 8 to 10 on 12 cores)
+  while this Orchestra session ran builds and several workers, so the SwiftUI share is partly the machine, and the app's own share is the
+  items above.
+
+Keychain evidence. On atlas, 24 hours of unified log showed only `SecItemCopyMatching` calls for Keychain items: the main thread made 17,321
+reads since launch, in bursts of exactly ten every 4 to 10 s, about 2 ms per burst, from a caller not yet identified. There were no Keychain
+writes on either Mac. On 1041, three hang reports had shown the durability tick reaching escrow recovery on the main thread
+(`custodyKeyEnsured -> ensureKey -> HydrangeaKeyEscrow.recover -> SecItemCopyMatching`). Octopus has minted no project key since 2026-09-29,
+so those recoveries were throwing rather than missing cleanly, which is what Fix 4 now remembers for 60 s. An observability gap: the
+custody's failure lines are written with `print`, which does not reach the unified log, so a soak capture cannot see them.
+
+Fixes in this wave. Paths are under `hydrangea/Sources` unless they start with `Sources/Nucleic`.
+
+Fix 1. The standby ledger was frozen on 1042 (`43ef94adf7`).
+- Cause. `22aebbdc26` (the 1042 fix for standby lanes lost at a relaunch) gated `HydrangeaResuscitationLedger.reconcile` on a peer's session
+  list having been received, so that a freshly connected peer's empty list could not wipe the ledger. The flag is set correctly on
+  `PeerClient.PeerPresence`, but `MeshPeer`, the node's projection of a presence, had no such field, and the app rebuilds its presences from
+  `MeshPeer` values. Every peer therefore reached the ledger as "list not received", and reconcile skipped every peer: the ledger never
+  added, updated or removed anything. The follower never learned that the owner had named it standby and opened no lane; the owner set it
+  aside after 120 s and again after each 600 s hold-out.
+- Fix. `MeshPeer` carries `sessionListReceived` (encoded only when true, so every existing encoding is byte-identical) and the app's
+  presence rebuilt from a `MeshPeer` keeps it. The ledger's gate now covers removals only: every connected peer's summaries are added and
+  updated whether or not its list has arrived, and an unreceived list still removes nothing, so a dropped flag can no longer freeze
+  additions. New line, once per connection: `ledger: <peer8> connected, session list not received; removals deferred`.
+- The lesson, as the commit states it. The earlier tests built a presence by hand and called the ledger directly, around the node snapshot,
+  so they bypassed the fold that dropped the field. The new tests go through the production path (`foldHydrangeaPeerSnapshot` with
+  `MeshPeer` values), pin the encoding, and check with `Mirror` that every presence field survives the `MeshPeer` projection, so the next
+  added field cannot be dropped silently.
+
+Fix 2. The stall watchdog cancelled healthy turns on 1042 (`e6c23cea2c`).
+- Evidence. The cross-session stall watchdog cancelled healthy turns in this Orchestra session several times, with the message "Several
+  sessions in this shared container stopped receiving expected activity" (marked safe to retry). Three sessions in one container that were
+  only waiting on long model responses (no stream activity for 90 s, onsets within 10 s of each other) were taken for a stalled container and
+  stopped together, repeatedly through the day.
+- Fix. `ContainerWorkspaceManager` now probes the container before it delivers that outcome. A responsive probe cancels nothing and logs
+  `generation_health event=cross_session_silence_probed_healthy container=<name> generation=<n> affected_sessions=<n> action=none`. The runs
+  involved keep a 20-minute bound each, after which their silence is surfaced anyway. A probe that fails, times out, or gives no verdict
+  within 20 s surfaces the stall as before, with the same message (`activity_correlation decision=probe_verdict_deadline ...
+  action=surface_errors`). A later surfacing of remembered runs logs `activity_correlation decision=probed_healthy_runs_surfaced ...`.
+- Until a build with this fix is installed, keeping to about four long-thinking workers in one container reduces the misfire.
+
+Fix 3. Usage accounts now survive a normal run (`fdc8aa82ab`).
+- Cause. In 1042 a restored account was trusted for the launch, but its file was removed at the first change and not written back until a full
+  verification walk landed, so one ordinary session meant a full walk at the next launch, and one large project held at the head of the
+  verification queue blocked every small one behind it.
+- Fix. A restored account that deltas kept current is written at clean quit as generation 1. A changed account already at generation 1 is not
+  written, and a file at generation 2 or more is declined, so at most two launches pass without a walk. The file is still removed before the
+  first change, and the quit flush re-arms that for every file it writes, so a crash never leaves a stale file. The verification queue runs
+  small projects first, then unknown size, then large; a size hint orders the queue but never holds a project that has no figure. The byte
+  budget skips an unmeasured project only when its holding ledger shows it cannot count against the cap (one predicate serves both the cap and
+  the exemption). An unmeasured trace root makes usage unknown instead of counting as zero, and a trace root that does not exist yet is a
+  known zero. The trace store starts in deferred measurement mode, and the producer's trace GC gate asks whether the trace root holds the
+  project instead of reading a usage figure (empty while unmeasured). This also closes the 1041 residual that the trace store's auxiliary
+  usage undercounted the combined total.
+- New lines: `usage account: project=<8> restored file removed before first mutation`; `usage walk: project=<8> large files=<n> held for
+  <reason>` (when a hold starts) and `... deferred <n> s for <reason>` (when it ends); `budget: usage unknown (<detail>), advertising nothing`
+  and `budget: usage known again bytes=<n> after <ms> ms`; `usage flush: wrote <n> verified, <k> unverified (generation g), skipped <j>`.
+- Verification caught two regressions of this change before commit: trace GC was skipped for unmeasured projects, and a fresh node with no
+  trace directory advertised nothing and was never chosen as a replica. Both are fixed with tests. The test
+  `gcFullModePolicyChangesNothingUnderReportOnlyOrOrphanOnly` compared a sampled memory footprint and failed on the Mac at the previous commit
+  too; it now ignores that one field.
+
+Fix 4. The durability tick stops re-asking the Keychain (`fdc8aa82ab`).
+- The periodic callers of `custodyKeyEnsured` now tolerate a recent miss or failure for 60 s: the lookup throws `keyUnavailable` without
+  asking again and without minting. Escrow write retries from the tick are paced the same way. One-off lookups (turn-boundary capture,
+  dispatch, Clean Up, lock events, capture without a session) always ask, and every key arrival clears the remembered state. Review found
+  that a first version did not cover the Mac case: on a Mac a clean miss mints at once, so what repeats is a recovery that throws, and the
+  committed version tolerates that for 60 s.
+- New line, printed and not logged: `custody: project=<8> key unavailable; recovery retried at most every 60 s`, once when the periodic gate
+  first finds a key unavailable, re-armed by the key arriving.
+- Not covered: the presence path (`localRunnerPresence`) and the unattributed ten-read bursts (open items).
+
+Fix 5. GC accounting and cheaper stats (`fdc8aa82ab`).
+- The age check and the fan-out fingerprint use one `lstat` instead of an attribute read that also fetched extended attributes. The `gc pass:`
+  line gains `seedDeltaBytes`, `graphBytesAtPeak` and a tail breakdown (`tailMs`, `tailFanouts=<listed>/<named from the graph>`,
+  `tailStatMs`, `tailListMs`, `tailSweepMs`, `tailMarkMs`, `tailDecodeMs`) before `abortedAt`. When a pass seeds its graph from the persisted
+  cache the footprint baseline restarts after the seed, so `peakFootprintDeltaBytes` is the pass's own growth; the seed is reported alone as
+  `seedDeltaBytes`. On 1042 the 296 MB reported for 39E59D6F was the seed.
+
+Fix 6. A lease key per session on the model proxy, legacy mode first (`0458a5a521`).
+- Why. Agents in a shared container all presented the same bearer token to the app's local model proxy, so the proxy could not tell sessions
+  apart: its admission cap was shared by the whole app, any process in the container could use the listener, and credential use was
+  attributed to every consumer. The owner approved a per-session key on 2026-11-11, with a first release in which nothing that works today
+  stops working. It is also the per-container proxy secret that vault item E1 builds on (decision D4).
+- Built. `ControlSocketServer` takes an optional admission resolver (the approval socket passes none and behaves as before); a new rejection
+  reason `unauthenticated` answers 403 and does not mark the local-limit flag. `ClaudeProxyLeaseKeys` issues, counts and revokes keys (`hpl1_`
+  plus 32 random bytes) and compares by hash without an early exit. `ClaudeTokenProxy` reads the header `X-Hydrangea-Proxy-Lease`, counts a
+  keyed request under its lease rather than the bearer, and strips the header and any key-shaped bearer before the request goes upstream, on
+  the genuine and the translated lanes. The agent side (`ClaudeModelProxy`) asks for a keyed lease, keeps its key across a listener repair,
+  and sends it through `ANTHROPIC_CUSTOM_HEADERS`, merged with any existing value. The app issues a key when a lease is recorded, revokes it
+  on release and revokes all keys when a listener is torn down for good. Lease keys are redacted from command labels and from the shell
+  feed's command rows and previews, which were not redacted before.
+- Two modes. `legacyAllowsAbsent` (the default) admits a request whose key is absent or unknown exactly as before and logs `[legacy-admit]
+  <label> admitted a request, lease key <absent|unknown> (+N more)` at most once a minute, only on a proxy that has issued a key. `required`
+  refuses both with 403. The mode is the setting `nucleic.claude.tokenProxy.requireLeaseKey` (default off), read when a listener is created.
+- A review found that legacy mode admitted a request carrying a stale key; that was closed before the build.
+- Not done, and to settle before the setting is turned on (open items): a user's Claude `settings.json` can set `ANTHROPIC_CUSTOM_HEADERS` in
+  its env block and drop the lease header; a flipped setting reaches a running listener only when it is next created; and a process in the same
+  container under the same user can still read another session's key from its environment, so required mode stops accidental mixing, not a
+  hostile neighbour.
+
+Fix 7. Orchestra lock owners resolved from one index (`d83bfbbe0f`). `hydrangeaLockContextBatch()` runs on the main actor and resolved each
+controller's Orchestra lock owner by searching every session summary, so its cost grew with controllers times summaries. The 1042 evaluation
+flagged it as main-actor work that grows with the number of workers holding locks. It now builds one summary-by-id index per batch and both
+resolvers read from it; the owner each controller resolves to is unchanged. It did not appear in any of the three hang reports.
+
+Fix 8. Diagnostics (`d535cbb048`). The hang reporter could start a second `sample` while the first was still running, so hangs a few seconds
+apart produced overlapping reports; it now skips a new sample while one is in flight (and logs `hang: sampler already running; not starting
+another`, category `hang`), and a skipped detection does not spend a slot of the hourly report budget. The follower's `convergence: apply
+skipped` line ends with `retries=<n>`, the number of refs-only retries since the previous line, which were invisible in the 1042 logs.
+
+Fix 9. Main-thread slices from the hang reports (`8772a5cd94`, verified on macOS: the three new suites, including `ProjectionRetireTests`
+and `ProjectClonerControlBaseTests`, and the full root suite pass; files `Sources/NucleicCore/AppStore+Projection.swift` and
+`Sources/NucleicCore/Git/ProjectCloner.swift`). It answers the hang reports' main-thread samples:
+- Freeing the retired projection off the main actor. In the fold's publish, `projection = result.projection` dropped the last reference to the
+  old projection tree and freed it on the main thread (18% of one report's samples). The old value is now parked in a box
+  (`ProjectionRetireBox`) before the assignment and cleared on one low-priority serial queue (`ProjectionRetirer`), so the free happens there
+  whichever side drops its box reference last. Fold cadence, what is published and observer notification are unchanged. The rebind's staged
+  publication assigns the projection in a second place (near `AppStore+Projection.swift:351`), which is not changed and still frees on the
+  main actor; that is left for a follow-up (open items).
+- A cheaper project filter in `refreshMeshLockFold`. It folded `sidebarProjects` (building and sorting a summary for every project) only to
+  take the Nucleic-controlled ones. The new `meshLockFoldProjectIDs()` yields the same set of ids (local controlled projects plus connected
+  peers' controlled dashboard projects with no local counterpart) without the summaries; the set and the fold's result are unchanged, and a test compares it with the old computation on a fixture with local, peer, controlled,
+  uncontrolled, duplicated and synthesized projects.
+- A cached home-directory lookup in `ProjectCloner.controlBase`. `Project.isNucleicControlled` called it once per summary and each call
+  looked up the home directory; it is now computed once per distinct `HOME` value (`ControlBaseCache`), so a caller that redirects `HOME` still
+  gets the redirected base.
+
+Planning work done the same day (documents only; nothing built).
+- Track G, wave G0 (`2efd086510`, `b0ed9c06aa`; results in `docs/spikes/GATEWAY_G0_RESULTS.md`): see the Track G section for the sizes. After the
+  spike the gateway plan's section 6 specifies seven wire items for owner approval (G-W3, G-W4, G-W5, G-W8, G-W9, G-W10, G-W11), each marked
+  proposed, with four questions for the owner (WQ1 to WQ4, section 6.10). The specification work found that a guest pinned at control scope
+  could open SDK live views on today's build, because the view routing checks scope only. No guest can be paired before T3 ships its pairing
+  sheet, and T3 closes this with a deny-by-default rule for guests.
+- Track T, wave T3 (`ac23fdfeca`; tenancy plan section 7.1): an enforcement inventory of every place a paired device can act or receive (all
+  79 inbound message cases, 16 broadcasts, live views, cast channels, connection-time pushes and candidate lists), frozen interfaces, and six
+  parts with disjoint file scopes (T-A Mesh, T-B Node, T-C `AppStore.swift` with one writer, T-D the rest of `NucleicCore`, T-E UI, T-F iOS).
+  Size: about 11.5 eng-days against 6 (T-A 3.75, T-B 2, T-C 1.75, T-D 1, T-E 1.75, T-F 0.75, build and fixes 0.5).
+- Track V, wave V2 (`ac23fdfeca`; vault plan section 6.1): one decision table for an arriving record, frozen interfaces, the two corpora, and
+  five parts W1 to W5 ordered against T3. Its 6-day figure predates the breakdown and has not been re-estimated.
+- Owner decisions of 2026-11-11 (second and third sets) are in the Decisions table; the tenancy and vault plans hold their full wording.
+
+Reviews. Every fix was reviewed adversarially before the build, and the plans by a critic before any implementer started. What that changed:
+- Token proxy: a case where legacy mode admitted a stale key was closed.
+- Custody: the first version did not cover the Mac case, where the repeating failure is a recovery that throws (Fix 4).
+- Stall watchdog probe: six gaps, three of which could have left a real stall unsurfaced: a probe that ignored cancellation held the incident
+  in `probing` for the whole generation; a cluster that formed while a probe was in flight was dropped; runs remembered as probed healthy lost
+  their bound when a later incident resolved. A failed probe on a later incident now also surfaces remembered runs that are still silent, a run
+  stopped by its long bound no longer re-correlates with later runs, and an incident ends when its last remembered run leaves.
+- T3 plan: three exposures the first inventory missed (the deferred-snapshot flush, node-owned credential and dispatch paths that bypass the
+  app's backstops, and `listPeers` answering a build that cannot enforce guests), and it kept the public SDK changes to the two approved.
+- V2 plan: eleven defects corrected before any code was written, among them a crash on a sender-chosen date, a way for a compromised daemon to
+  have its own widenings applied automatically by changing its pinned kind, and `delivery` changes treated as neutral.
+
+Verification. macOS (octopus): both packages build; root 4,619 Swift Testing tests and 136 XCTest on the final tree before Fix 9, and 4,633 and 136 with
+Fix 9's three new suites (`8772a5cd94`), hydrangea 5,459 Swift Testing tests and 43
+XCTest, on the final tree. Linux: the hydrangea package builds and all 27 test modules pass (5,556 Swift Testing tests plus 36 XCTest);
+`make check-convergence` 553 PASS and 0 DRIFT; purity 180 hits with 8 unclassified, which is the baseline; protocol ABI 545 of 545 files
+byte-identical. The Linux pass needed no edits. Intermittent failures seen, all in code the fixes do not touch and all passing when run alone:
+- `TraceVMEndpointSecurityWiringTests.aLeasedVMsEnvironmentGoesToTheTapNotTheLocalTrace` (known, on the load-sensitive list).
+- `HydrangeaLeaseVMGuestTraceTests`, "A guest the tap does not host contributes nothing": it received a leftover event from the previous test in
+  the same session.
+- `HydrangeaHostGitCapTests.aSlotHeldByAnotherProcessCountsAndFreesWhenItDies`: hung once in `Process.waitUntilExit` after the child had gone.
+- On Linux, only the documented load-sensitive suites.
+The test log is block-buffered, so the last line printed before a stall is not where the run was.
+
+Open after this wave. Each item says what would close it.
+- The SwiftUI view-graph load in the hang reports (40 to 64% of main-thread samples with almost no app code under it). Closes with a
+  symbolicated or Instruments trace that names the views.
+- The sidebar derive inside projection publish (14% in one report). Closes when the derive is measured on its own and moved or made
+  incremental; nothing in this wave changes it.
+- The staged publication's second assignment of `projection` (near `AppStore+Projection.swift:351`) still frees on the main actor. Closes by
+  applying Fix 9's box to that assignment (Fix 9 is committed and verified on macOS; the follow-up is not started).
+- `NewChatComposer.selectedSummary` still recomputes `sidebarProjects` on the main thread. Closes when it reads a cached or filtered value.
+- Key-file reads on the presence path (`localRunnerPresence -> HydrangeaKeyCustody`, under the directory lock, with a Keychain read). Closes
+  when presence is published from a cached card or the read moves off the main actor.
+- The unattributed Keychain read bursts on atlas (ten reads every 4 to 10 s from the main thread, 17,321 since launch). Closes when a caller is
+  named, for example by a hang report or a spindump taken during a burst.
+- The hang reporter samples after recovery, so it shows the main thread after the hang. Closes when the sampler is started before the stall
+  ends (a continuous low-rate sample) or the report records the main thread's stack at detection.
+- Custody diagnostics do not reach the unified log (`print`). Closes when the custody lines use the unified logger.
+- `HydrangeaNodeTraceReplication.usageBytes()` answers 0 for an unmeasured root. It is public and has no production caller. Closes when it
+  answers unknown or the symbol is removed.
+- An empty trace slot in `HydrangeaDurabilityRuntime` answers unknown for ever. Production always fills it. Closes when the empty case is
+  either an error or documented as test-only.
+- The sweep's `deleteSessionStreams` still asks the escrow on every pass for a key-missing project. Closes when it takes the same 60 s
+  tolerance as the tick.
+- Preconditions for turning on `nucleic.claude.tokenProxy.requireLeaseKey`: a user's `settings.json` env can override
+  `ANTHROPIC_CUSTOM_HEADERS`; the mode is read at listener creation; a neighbour process under the same user can read a key from the
+  environment. Closes when each is answered (a guard or a documented limit), then a soak with the setting on.
+- The two intermittent tests above (`HydrangeaLeaseVMGuestTraceTests` leftover event; `HydrangeaHostGitCapTests` hang in `waitUntilExit`).
+  Closes when each fails or passes on a repeated run in a scratch container with a captured cause.
+- The vault plan still describes the earlier design in places: its section 8 item 3, the section 11 summary and the "Conflicts" paragraph of
+  3.3 (the owner's V2 decisions change auto-apply and where a conflict loser is kept). Closes with a consistency edit to the vault plan.
+- Whether "a Mac must confirm" a held widening on a `hydrangead` means the daemon's own `vault confirm` or only a Mac. To settle before V4.
+- The iOS limitation that the Mac does not withdraw a pairing request the phone abandoned. Closes with the T-F follow-up or an owner decision to
+  accept it.
+- The seed's resident cost. 39E59D6F's cache seed added about 296 MB of footprint on a 1042 relaunch, against about 100 MB estimated from
+  336 B per node. Closes with the first 1043 `seedDeltaBytes` against `graphBytesAtPeak` (watch item 5).
+- From earlier entries, anything still open that today did not touch stays as written there (the 1041 entry's engineering list: the
+  `index-pack` gate and applied-objects probe, the content-removal signal for the follow memo, the projection fold's CPU share under the
+  2026-10-08 fold-cadence constraint, the `Policy.mainUsageBytes` sentinel, labels for the other token-proxy listeners, `PeerClient.reconcile`
+  dialing a guest that declares mac, and the Linux test container's unreaped children).
+
+Owner-side steps.
+- Squash this branch into `dev` before cutting 1043 (see the 1042 binary note: otherwise 1043 ships the standby regression).
+- The suggested `ssh` stanza for atlas.
+- A domain and a DNS-provider token for the gateway's staging round trip and G1 acceptance.
+- A go-ahead or not for a VM run to verify the two guest agent fixes from vault V0.
+- `hydrangead install --user` on octopus, if Track T's daemon is to be soaked.
+- The two-Mac mirror drill.
+- `make move-stray-knowledge-stores`.
+- Acknowledging the `[stashRetained]` git-recovery item on octopus.
+- The `Policy.mainUsageBytes` SDK question (the `UInt64.max` unknown sentinel on a public signature).
+- The gateway questions WQ1 to WQ4 (gateway plan section 6.10) and approval or rejection of the seven wire items (section 6.9), the first of
+  which, G-W11, is wanted before T3 starts.
+
+The 1043 watch list, as exact lines to look for or to find absent. Items 1 to 8 are new; item 9 carries the unjudged items of the 1042 list.
+
+- [ ] 1. Standby coverage returns on both Macs. Look for `standby: covering session <id> gen=<n>` on each Mac for the sessions the other
+  Mac's owner names. Pass: those lines appear within about 2 minutes of both Macs being connected, `standby: set aside <device> for session
+  <id> after <n> s without coverage ...` does not repeat (zero after the first 10 minutes of both Macs being up; a set-aside while the other
+  Mac was down or just relaunching is not a failure), and the Resuscitate list changes when a session is created or archived. Right after
+  the 1043 install, `outcome=reset:first-attach` on `lanes: resets for ...` happens once per standby lane (1042 had none open), and not
+  again after a second relaunch. A `ledger: <peer8> connected, session list not received; removals deferred` line is logged once per
+  connection and is explained by a peer that has not yet sent its session list (a Mac that just connected, or a peer kind that sends none);
+  a Mac that stays unlisted for more than a minute, or the line repeating for one connection, is a failure.
+- [ ] 2. Stall watchdog. Pass: no healthy turn is cancelled, including with more than four long-thinking workers in one container (no
+  "Several sessions in this shared container stopped receiving expected activity" message on a turn that was only waiting on the model), and
+  `generation_health event=cross_session_silence_probed_healthy ... action=none` appears where 1042 would have cancelled. Examine any
+  `activity_correlation decision=probe_verdict_deadline` (the probe gave no verdict in 20 s) or `decision=probed_healthy_runs_surfaced`
+  (a remembered run reached its 20-minute bound): each is acceptable only if the container really was stalled or the run really was silent
+  for 20 minutes.
+- [ ] 3. Usage accounts. At a clean quit (not a kill) the termination log carries `usage flush: wrote <n> verified, <k> unverified
+  (generation 1), skipped <j>`. The next launch logs `usage: measurement deferred (no inline
+  strict walk) root=<dir>`, restores every account without a strict walk (no `usage walk: project=<8> files=<n> ... chunks=0` in install, a
+  small `install` lap), and logs `usage account: project=<8> restored file removed before first mutation` once per project that changed in
+  the session and for no other. `usage walk: project=<8> large files=<n> held for <reason>` appears only for a project that has a restored
+  figure, never for an unmeasured one. Record how long `budget: usage unknown (<detail>), advertising nothing` lasts after launch (note the
+  detail, including `trace root usage unavailable`) until `budget: usage known again bytes=<n> after <ms> ms`. Pass: after a launch where
+  every account restored there is no unknown line or a short one; for a project with no file it ends when its walk finishes, and in any case
+  no later than 35 minutes after launch (the large-walk cap is 1,800 s from launch, plus the walk, 48 s for 39E59D6F on 1041).
+- [ ] 4. Custody. Pass: no hang report shows a tick-driven Keychain read on the main thread (no `custodyKeyEnsured`, `ensureKey` or
+  `HydrangeaKeyEscrow.recover` frames under the durability tick, and no report tagged `keychain-on-main-thread` from the tick). The line
+  `custody: project=<8> key unavailable; recovery retried at most every 60 s` is printed, not logged, so it cannot be seen in the unified log
+  or in a soak capture: it appears only on the app's standard output, which is visible only if the Canary binary is started from a terminal.
+  Until custody uses the unified logger (open items), the hang-report frames are the observable, and `SecItemCopyMatching` main-thread read
+  counts per hour on atlas, compared with 17,321 since launch on 1042, are the secondary one.
+- [ ] 5. GC. The `gc pass:` line carries `seedDeltaBytes=`, `graphBytesAtPeak=` and the tail fields. For project 39E59D6F, `tailStatMs` should
+  explain the 30 to 46 s tail: the author expects about three stat calls per manifest, so `tailStatMs` should be the largest of the five parts
+  and at least half of `tailMs` (this threshold is the entry author's; if `tailListMs`, `tailMarkMs` or the unaccounted remainder of `tailMs`
+  dominates, the explanation is wrong and the next wave looks there). `peakFootprintDeltaBytes` now excludes the seed, so the 300 MB bound
+  restated in the 1041 and 1042 entries now bounds the pass's own growth; pass is below 300 MB, and on a second launch expect a much smaller
+  figure than 1042's 296 MB because that was the seed. Record `seedDeltaBytes` and `graphBytesAtPeak`: if the seed adds far more footprint than
+  the graph weighs at peak, the load allocates more than the graph keeps (open items).
+- [ ] 6. Token proxy. Pass: `[legacy-admit] <label> admitted a request, lease key absent|unknown (+N more)` at most once a minute and only on
+  the container model proxy (not on the host-run or translation proxies); no 403 from the proxy (no `[reject-403] ...` line); no
+  `(local token-proxy limit)` suffix on retry messages after an unauthenticated refusal; sessions started on 1043 carry the header, so no
+  `absent` line comes from a session started after the install (an `absent` line from a session started before it is expected until that
+  session ends).
+- [ ] 7. Hang reports. Pass: no two reports from overlapping samples (a second detection while one `sample` runs logs `hang: sampler already
+  running; not starting another` and writes no file); now that Fix 9 ships with the other fixes, the projection deallocation slice is gone from main-thread samples (the
+  `projection` setter's release no longer appears under the fold's publish); and the follower's line `convergence: apply skipped ...
+  nextRetryIn=<n>s retries=<n>` appears with `retries` counting the refs-only retries (not zero while a pin is retrying).
+- [ ] 8. Launch and memory figures as in the previous entry, for comparison: `startSyncServer phases: ... install=<ms> ... sinceLaunch=<ms>`
+  (octopus 1042: 9,742 ms; atlas install 169 ms), `reconcile.transferEngine=<ms>`, octopus footprint at launch, run high and open descriptors
+  (1041: 1.65 GB, 2.26 GB, 254 to 353), atlas footprint (1041: 690 to 780 MB).
+- [ ] 9. Carried from the 1042 list, not judged: `retire catch-up: drained <n> chats (skipped <k> unarchived) in <ms> ms` after launch; `end=`
+  cleared after a served attach and `missingBytes=` on `lanes: resets for`; no new hang report on atlas at the 1043 update (Sparkle); and,
+  from the 1042 list, no hang report tagged `cachedelete-on-main-thread` or `keychain-on-main-thread`, with load averages in report headers.
+
+**2026-11-12 and 2026-11-13: tenancy wave T3, vault wave V2, transport hardening, and three follow-ups (`3cb97fdb10`, `5b6d2f30a6`, `2d22d543a7`, `e06db41aee`, `c99d3f38eb`, `9f48816a91`, `bad5c30439`, `419f08b399`).**
+No Canary build was cut or installed on these two days. Both Macs still run build 1042 (Canary 0.10.23), so there is no soak to
+evaluate. This entry records what landed, how it was checked, what was decided, what stays open, and what to watch when the next build
+is installed. The five commits are on `nucleic/tidy-coral-lynx-jkxd`, oldest first: T3 (`3cb97fdb10`), the plans commit with the T3
+review rules and the owner's decisions of 2026-11-12 (`5b6d2f30a6`), transport hardening (`2d22d543a7`), V2 with the local-renderer
+pairing flag (`e06db41aee`), and the plans commit that records V2's review fixes (`c99d3f38eb`). Three follow-up commits came after them and are described below: deep tool content on sync (`9f48816a91`), the lease P6 and sync liveness test fixes (`bad5c30439`) and the two process-exit test fixes (`419f08b399`). None of the eight is in `dev` or in any build,
+and the previous entry's rule applies again: whether a commit is in a build is answered by content, because the owner's merges of this
+branch are squash commits. The 1043 watch list of the 2026-11-11 entry stands for the next build and is not repeated here; the watch
+items at the end of this entry add to it (they are numbered 10 to 18; items 17 and 18 were added on 2026-11-14).
+
+Terms used below. A *member* is a device the user trusts fully: their own Macs and phones, and their own `hydrangead` runners. A *guest*
+is a device the user pairs with limited, signed rights (a *grant*), for example a third-party headless agent product. The *pairing sheet*
+is the window on a Mac that asks the user, for a device that is trying to pair, whether it is a Member or a Guest. A *hold* is a device that
+is pinned with no rights because something other than a member Mac introduced it. A *tombstone* is the record that a paired device was
+revoked. A *pin* is a Mac's stored record of a paired device.
+
+What T3 does (`3cb97fdb10`; the specification is the tenancy plan's section 7.1). Until T3 every paired device was in effect a full
+member. Now a guest gets nothing it was not explicitly granted, wherever a paired device can act or receive, whatever kind it declares.
+- Mesh. One switch over all 79 inbound message cases decides what a guest may send, before any scope check, and another decides every
+  broadcast. Neither has a default, so a new message case does not compile until it has a guest rule. Session lists, dashboards,
+  transcript reverts and deferred snapshots sent to a guest are cut to the projects its grant names. Live views and cast channels are
+  refused or filtered, and SDK live views refuse a guest in every namespace. A guest's connection is closed when its pin is revoked or its
+  grant is revised. A Mac never dials a guest, and guests are left out of standby, mirror, dispatch, evacuation, lease and replication
+  candidates. A Mac withholds guests from the rosters and peer lists it sends to a build that cannot enforce them.
+- Pairing. Every first pairing of any device, whatever kind it declares (an iPhone and unknown kinds included), asks the user and waits.
+  The host does not drop the connection as dead while the answer is pending, caps the wait at 135 seconds, and does not pin a joiner that
+  left meanwhile. Phones may answer only for a joiner that declares `mac` and asks for no rights. A Mac refuses to join a host that declares
+  a kind other than `mac` or `cloud`. Any change of a pin's kind to `mac` asks again.
+- Rosters. A device that any Mac paired as a guest is a guest everywhere. Only a member Mac introduces members. A revocation outlives a
+  re-pairing, so a Mac that was offline cannot bring revoked rights back. Gossip never makes a pin a Mac.
+- App. The conversion from the node's paired device had dropped `trust` and `grant`; it now carries them. The pairing sheet replaces the
+  old alert and is shown app-wide, with the main window opened for it when none exists. Remote Access gains a Guests group (Edit, Confirm,
+  Revoke) and the Mesh Viewer a guests section. Every entry point that attributes a message to a sender refuses a guest and an unknown
+  sender. No project key or provider login is sealed to a guest. Leaving the mesh also revokes this Mac's guests.
+- iOS. After the encrypted handshake the phone waits up to 130 seconds for the Mac's answer, shows its own key fingerprint, and a
+  reconnect no longer tears down a pairing in flight.
+- Wire and SDK. One capability bit, `canEnforceGuests`, on `Welcome` and `Hello`, encoded only when true, and the bridge requirement
+  `guestProjectKeys()`; both were approved on 2026-11-11 (decisions s and t). Protocol ABI is unchanged (545 of 545).
+
+The review rules (`5b6d2f30a6`). The two adversarial reviews of T3 added eight rules, recorded as supervisor decisions T3-13 to T3-20
+that the owner may overturn, each with its reason, in the tenancy plan's decision record: a hold ends when a member Mac vouches for the
+device or it is paired directly (T3-13); a revocation outlives a re-pairing (T3-14); becoming a Mac always asks (T3-15); the pairing wait is
+capped and a joiner that left is not pinned (T3-16); reauthorization closes guests and not tombstoned members (T3-17); broadcasts to a guest
+are decided per connection (T3-18); the app's sender rule (T3-19); the sheet's rules (T3-20). The same commit brings section 7.1's
+inventory, interfaces, compatibility, acceptance and log lines in line with the code and records the owner's decisions of 2026-11-12.
+
+What V2 does (`e06db41aee`, `c99d3f38eb`; the specification is the vault plan's section 6.1). A vault entry (a login, token or TOTP seed;
+credential kind `vault-entry/<uuid>`) now travels between the user's devices as a sealed record signed by its author, over the existing
+credential transport, handled by a replicator inside the node; it never reaches the app's or the daemon's ordinary credential handling.
+Each device classifies an arriving record against one decision table and applies it, holds it for the user's confirmation on that device,
+refuses it, or keeps it as a conflict. The rules are the owner's: no new entry and no change that widens who or what may use a secret is
+applied automatically, for any author (adding a device to an entry's recipients is a widening); an arrival is judged against the policy in
+force, including a narrowing that arrived as a racing sibling; versions from an author that is later unpaired stay in force, while its new
+versions, withdrawals and deletions are refused; a deletion is honoured only from a device that may author; a Mac keeps a copy of the
+displaced record for 30 days on every deletion, withdrawal and rotation; a confirmation names the version it confirms. A device that does
+not advertise the new capability is sent nothing vault, and neither is a guest. Every outcome is an event on a signed hash chain,
+published on the new cast channel `vault.audit` to members that hold the capability. **V2 has no author and no interface:** nothing in
+the app, the daemon or the control socket creates, shows or confirms an entry. Authoring is exercised only by tests, and V3 and V4 build on
+the seams left for them. So on the owner's Macs the vault replicates nothing yet. The public SDK surface is the capability bit
+`canHoldVaultEntries` (encoded only when true), the kind helpers on `CredentialKind`, the channel, the audit event types, one observation
+field, and the node delegate `HydrangeaVaultHostDelegate` with `Delegates.vault`, as the owner approved on 2026-11-11 (V2-D11). Two corpora
+pin the bytes: additions to `fixtures/vault-entry/v1` and the new `fixtures/vault-audit/v1`.
+
+The local-renderer pairing flag (`e06db41aee`; tenancy decision z of 2026-11-12, the third approved public change of T3). T3's rule that
+every first pairing asks the user left the Windows host daemon (`nucleic-hostd`) unable to pair its own renderer on a fresh install or a
+reset, because the daemon arms a pairing code on `SyncHost` and opens no node pairing window, and T3 declines such a request at once.
+`SyncHost.beginPairing` now takes `localRenderer:`. A first pairing made with a code minted that way, arriving over loopback from a device
+that does not declare a session-owning or headless kind, is pinned as a member without asking and never with a grant. The loopback check
+accepts plain and SwiftNIO-tagged address forms, the latter being what the daemon's listener reports. A review found that the flag did not
+work for its only caller before this was corrected. The tenancy plan marks decision z and its SDK item built. The branch has no Windows
+build, so the flag is tested on Linux and macOS only (open items).
+
+Transport hardening (`2d22d543a7`). A pre-existing remote crash, now closed. Before this commit hostile CBOR could crash a node, and the
+decoder code was last changed on 2026-11-02, so build 1042 and every earlier build carry it. What was found: a length above `Int.max`
+trapped; a count chosen by the sender reserved memory before any byte was read (five bytes could ask for about 48 GB); nesting recursed
+without bound; the decoder trapped converting a huge or infinite float to an integer and narrowing an integer above 255 to a byte (so one
+bad element crashed any `Data` field). One entry point, the handshake preamble, is decoded before pairing, so any device that could open a
+connection could do it, not only a paired one. It predates this week's work; T3 made it matter more because a guest is a third-party
+program served by the same decoders. What changed: every length and count is checked against the bytes that remain, reservations are a
+capped hint, nesting is limited to 64 on decode and on encode (measured, not guessed: decoding free-form content costs about 4 KiB of stack
+per level in a debug build, so the earlier figure of 256 could overflow a 512 KiB thread; the package's own deepest structure is 7
+levels), and numeric conversions are exact or throw. Decode errors describe a value's shape instead of printing it. A punch token of the
+wrong length used to reach a precondition in `PunchWire.encode` through a direct-upgrade offer that any connected device may send; the two
+datagram encoders can no longer trap, the upgraders decline a malformed offer, and a peer's candidate list is capped at 32. `e06db41aee`
+adds the preamble cap: a preamble above 4,096 bytes is refused before it is decoded (the real one is 75 to 108 bytes). No well-formed input
+decodes differently apart from nesting deeper than 64, which is now refused; the fixture corpora are unchanged.
+
+How the two waves were made. The method is what the owner is trusting, so it is stated once for both.
+- T3. A planner wrote a work breakdown with frozen interfaces between six parts (mesh, node, the app's `AppStore.swift` with one writer, the
+  rest of `NucleicCore`, the user interface, iOS). A critic revised the plan before any code was written (it found three exposures the first
+  inventory missed). The six parts were written in parallel by separate workers who only syntax-checked their own files. One worker
+  integrated and built everything on the Mac, and the six parts compiled together without a single mismatch at the seams. Two reviewers
+  attacked the result while it built, their findings were fixed, and the result was verified again on the Mac and on Linux.
+- V2. The same method with five parts (protocol and wire, the entry record and classifier, audit, replicator and node wiring, the app's
+  wiring). The critic corrected eleven defects in the acceptance rules before any code was written.
+- What the reviews found, because the reviews are where the defects were found and not the tests. T3: the guest gate held but the rules
+  around it did not. A runner could leave the user's own Macs held for good, a revoked grant could be replayed, a runner could turn itself
+  into a Mac, the pairing sheet had no presenter outside the QR sheet, and leaving the mesh with a guest present lost the leave gossip. V2:
+  the commit message names six defects in the rules that protect against a compromised member daemon (among them a way to destroy a secret
+  on every Mac without a kept copy, and a way to undo a Mac's narrowing), that the renderer flag did not work for its only caller, and five
+  declarations made public without approval; the vault plan's review note lists twelve rule changes. Every one of these is fixed with a
+  test.
+
+Regressions the verification passes caught before commit. Each is a case where the change would have broken the user's own devices.
+- T3: this Mac's own in-process command was refused as coming from an unknown sender after the app's sender rule was tightened.
+- T3: adding a phone from another phone's "Add a device" screen could no longer complete, because the pairing sheet was presented only
+  while the QR sheet was open. It is now answered on the Mac that made the code (and the sheet is presented app-wide).
+- T3: the Windows host daemon could not pair its own renderer. The cause was the pairing window guard described above, not the sheet's
+  presenter. It was found by the reviews, left out of T3 because the fix is a public SDK change that needed the owner, approved on
+  2026-11-12 and built in V2's commit.
+- T3: leaving the mesh with a guest present dropped the members' links before the leave was gossiped.
+- The iOS app did not build at all from this branch before `3cb97fdb10`, for two reasons older than T3: libproc was used under a condition
+  that is true on iOS (`FileDescriptorLimit.swift`, since `b86f2ba859`) and two switches lacked a case (`RemoteStore.swift`, since
+  `5beddead9b`). Nothing in the regular Mac or Linux verification builds the iOS scheme, so nobody had seen it. It is now built as the
+  last step of each Mac verification pass. The iOS app has no test target; its proof is the Xcode build and the owner drill.
+
+Verification at the passes before the follow-ups. macOS: hydrangea 5,848 Swift Testing tests and 43 XCTest, app 4,738
+and 136, and the iOS scheme builds. Linux: 27 modules, 5,959 Swift Testing tests and 36 XCTest, including twelve end-to-end guest tests on
+two and three real nodes and six end-to-end vault tests on two real nodes that run only on Linux. `make check-convergence` 553 PASS and
+0 DRIFT. Protocol ABI 545 of 545 files byte-identical. Purity 186 hits with 8 unclassified, which is the baseline since T3 added six
+classified references for existing wire names the guest gate must spell out. The totals are those of V2's commit message; T3's own commit
+message reports 5,543 and 43 on macOS and 5,648 and 36 on Linux at its time. No Canary build was installed, so these are the only checks.
+With the three follow-ups (`9f48816a91`, `bad5c30439`, `419f08b399`), verified on 2026-11-13. macOS: hydrangea 5,869 Swift Testing tests and
+43 XCTest; the app (root package) 4,738 and 136, with the one known issue `nodeOverrideGateBoundsTheWaitAndNamesTheHolder`; the iOS scheme
+builds. Linux: 27 modules, 5,980 and 36. `make check-convergence` 553 PASS and 0 DRIFT, protocol ABI 545 of 545, purity 186 hits with 8
+unclassified, all unchanged.
+
+Decisions of 2026-11-12. The owner decided tenancy decision z (the local-renderer flag) and the gateway decisions D10 to D14 (wire items
+G-W4, G-W5, G-W8, G-W10 and G-W11 approved; no workspace class lent by default; a lent workspace may hold a copy of the published branch;
+a gateway's dispatch or lease made on a card must carry an answer signed by one of the user's Macs; connectors last 90 days). They are in
+the Decisions table above and in the gateway plan; this entry only points to them. The supervisor decisions T3-13 to T3-20 and V2's review
+rules (`c99d3f38eb`) are not owner decisions and may be overturned. One question was added for the owner: V2-Q6, whether a rotation
+authored by a device that is not a Mac should be held until a Mac confirms it (a rotation can change the username and the TOTP seed and so
+move an agent into another account). Decided 2026-11-13, with the recommended option: such a rotation is held until a Mac confirms it
+(vault plan decision t, V2-D12). It is not built: the code still applies it at once, and vault wave V3 builds the hold with tests, after
+settling how a Mac author is told from another member (vault plan, section 6, V3 row). Also decided 2026-11-13: the send calls
+(`SyncClient.send`, `PeerClient.sendCommand`, `PeerClient.respondRemoteApproval`) report their result, so both apps show the true reason
+when a send is refused (tenancy plan decision aa, section 6 item 15); approved, being built now, with its own
+tests.
+
+Incidents in the working process.
+- A verification worker armed a background watch on a long Linux build and was never woken. The session was restarted in the meantime,
+  and the worker sat for about 32 hours until the owner noticed. Workers are now told to poll instead of waiting to be woken. The
+  underlying stall was real: on Linux about two full runs in five of the node test module never finished.
+- That stall is explained. Lease test P6 (`pendingPerHeldExitAndAbsentOnDirect`, the `.lan` case) steps a virtual clock and then awaits a
+  completion with no bound. Under load, a heartbeat that lands a few milliseconds late makes the borrower re-arm its timer after the
+  test's last clock step, so the clock stops one step short and the await is never resumed. It is a defect in the test's clock handling,
+  not in the lease code: with a real clock a late-registered timer only fires late. The test now nudges the clock until the timer fires,
+  within a bound, and every wait in it has a deadline (`bad5c30439`). Ten of ten full Linux runs of the node test module finished
+  afterwards, where about four of ten had hung. Lease tests P4, P5 and `silentGrantorIsLost` have the same shape and are not changed.
+- A Mac build run with the host's injected git variables set failed to fetch a pinned dependency. A re-run then re-resolved and rewrote
+  `hydrangea/Package.resolved` with twelve newer dependency versions. It was noticed before the commit and the file was restored; the
+  full verification passes had run with the committed pins. Every Mac command now unsets those variables, and the file is checked before
+  each commit.
+- Two Mac tests hang intermittently in `Process.waitUntilExit()` after their child process has exited
+  (`HydrangeaStoreRootLockTests.aRootHeldByAChildProcessFailsClosedAndFreesWhenTheChildDies` and
+  `HydrangeaHostGitCapTests.aSlotHeldByAnotherProcessCountsAndFreesWhenItDies`, the second of which hung once in the previous entry's
+  verification too). Both are fixed in `419f08b399`: `waitUntilExit()` spins the calling thread's run loop and, on a cooperative-pool
+  thread, can miss the termination notice, so the tests now poll for the exit with a 30 s bound and kill the child and fail when it
+  passes. On Linux the same tests also showed that Foundation's `Process` gives the child the signal mask of the spawning thread, and a
+  test's pool thread blocks SIGTERM, which `terminate()` sends; the Python and Perl child programs now clear their mask before taking
+  the lock. Eleven other test files call `waitUntilExit()` and have not been changed.
+- The build Mac's disk is nearly full. Octopus is 98 to 99 percent full. During the Mac pass the lane-mirror tests failed when free
+  space fell under the lane mirror floor of 46.3 GiB (`HydrangeaNodeLanes.volumeStrain`), and the app itself refuses new lane mirrors
+  under that floor, so this is not only a test matter. Deleting the session's 16 GB Linux scratch image under `.git/nucleic-scratch/` in
+  the main checkout took free space from 46.0 GiB to about 57 GiB. Linux passes now create a sparse scratch image for the pass (24 GB
+  nominal, so the volume under `TMPDIR` has more than 10 GiB free for the lane-mirror tests) and delete it at the end.
+
+Follow-ups, committed on 2026-11-13.
+- Deeply nested tool content on sync (`9f48816a91`). The new nesting limit of 64 protects a node, but a frame nested deeper cannot be
+  encoded, and the senders dropped the whole message without a log line (the known consequence `2d22d543a7` names). One deep tool
+  result made a live events batch go with its neighbours, a snapshot never arrive, a transcript fetch fail at the same event on every
+  retry, and `hydrangead` drop its `sessionEvents` reply. Now display content is bounded before it is sent: each subtree deeper than 48
+  levels is carried as a string of its JSON text, at most 16 KiB per subtree and 64 KiB per value. Content a receiver acts on is never
+  altered. An approval whose input is too deep is not offered remotely and is answered on the host; a resolution keeps its id and
+  decision kind and drops a too-deep updated input. `PeerClient.sendCommand` answers false for a refused send, where it answered true
+  for a silent drop. Every refused send, withheld approval, bounded message and undecodable frame leaves one log line per distinct kind,
+  subject and reason on a connection, without content (the line shapes are in watch item 15). No public signature changed. The files
+  are `ConnectionHandler.swift`, `PeerClient.swift`, `JSONValue.swift`, `SyncClient.swift` and `ControlCodec.swift`, with a new
+  `DisplayContentBounding.swift` and three new test files.
+- The lease P6 test fix and bounded waits with a longer liveness deadline (1.5 s) in `SyncHostLivenessTests` (`bad5c30439`).
+- The two process-exit test fixes (`419f08b399`), described above.
+
+What the owner will notice in the next build, in one place.
+- Every new device, a phone included, now meets a pairing sheet on the Mac (Member or Guest). Adding a phone from another phone's "Add a
+  device" screen is answered on the Mac that made the code and is no longer hands-free. With background mode off and every window closed
+  there is no observer, and the request waits until the node's 120 second deadline declines it.
+- The iOS app must be rebuilt and installed to get the longer wait for the Mac's answer. An older iOS app gives up 10 seconds after
+  joining the relay room without a welcome, so a sheet left longer fails it; scanning again works (with a fresh code if the Mac pinned the
+  device, since the pin consumes the code).
+- A device approved as a Mac on one Mac is asked about again on each other Mac when it first connects there as a Mac, since gossip never
+  makes a pin a Mac.
+- A Mac that is not yet known to this Mac is not offered as a transfer destination until its roster arrives.
+- Leaving the mesh also revokes this Mac's guests, on the Macs connected at that moment. The Leave message says so; a Mac that is not
+  connected does not hear of it.
+- The vault replicates nothing yet (see above): there is nothing to see.
+
+Mixed versions. T3 and V2 each add a capability bit that is sent only when true. A Mac on build 1042 has neither bit, so it does not
+enforce guests, and a new Mac withholds guests from it in rosters and peer lists; a new Mac sends it no vault record, tombstone or
+`vault.audit` cast. A phone advertises neither bit. Both of the owner's Macs should move to the new build together before any guest is
+paired, because a guest paired directly with a 1042 Mac would be pinned there as a member (a recorded residual, tenancy plan section 7.1.6).
+
+Open after this wave. Each item says what would close it. The previous entry's open items that this work did not touch stay as written
+there and are not repeated.
+- V2-Q6 (rotations authored by a device that is not a Mac): decided 2026-11-13, held until a Mac confirms (vault plan decision t). Not
+  built; the code applies such a rotation at once. Closes when V3 builds the hold with tests, after it settles how a Mac author is told
+  from another member (a pinned kind that T3-10 and T3-15 protect, which are supervisor decisions, and a daemon receiver's own pins).
+- How a Mac-signed approval answer reaches the Mac on a gateway start or lease (owner decision D13 needs it). It is a wire change nobody
+  has approved or numbered, and it is needed before tenancy wave T5. Closes with a written wire item and the owner's approval.
+- Whether the two apps should show the true reason when a send is refused: decided 2026-11-13, yes (tenancy plan decision aa, section 6
+  item 15). `SyncClient.send`, `PeerClient.sendCommand` and `PeerClient.respondRemoteApproval` will return a result (sent, no session,
+  refused) with existing callers still compiling, and both apps will show the reason and keep an approval card on screen when a send is
+  refused. Being built now; until it lands the Mac shows its generic unreachable error and the iOS app only logs. Closes when it is built
+  with its own tests.
+- Concurrent grant edits on two Macs can produce the same revision with different terms, and each Mac keeps its own (a T2 design limit
+  that T3's stale-sheet check makes rarer). Closes with a revision rule that breaks the tie.
+- A pre-revocation grant can be replayed if every Mac that saw the revocation loses its store, and tombstones are never pruned (one per
+  device ever revoked). Closes with a revision floor in the store or on the wire, and a pruning rule.
+- Lease tests P4, P5 and `silentGrantorIsLost` can hang the way P6 did. Closes with the same clock handling, or a bound on each await.
+- Eleven other test files call `waitUntilExit()`. Closes when each is made bounded, or shown not to hang.
+- `GitRunnerTimeoutTests` fails in every full `HydrangeaCoreTests` run on Linux and passes when run alone. Closes with a cause found and
+  fixed, or its addition to the documented load-sensitive list.
+- `HydrangeaMeshBudgetSoakTests.aSlowFollowerParksIsResetExplicitly…` failed once under load. Closes with a bound that holds under load,
+  or a run that shows it was a one-off.
+- The build Mac's disk. Octopus is 98 to 99 percent full, under the lane mirror floor of 46.3 GiB at times (see the incident above).
+  Closes when the owner frees disk space on octopus. Closed 2026-11-14: the owner freed it (the cause was Time Machine local
+  snapshots; see the 2026-11-14 entry).
+- `SyncHostLivenessTests` and several lease and lane suites are load-sensitive on the two-core Linux container. Closes with bounded waits
+  and a run on a larger container, or with their addition to the documented load-sensitive list.
+- The iOS app has no test target. Closes with a test target, or the owner's acceptance of the build and the drill as its proof.
+- The Windows host daemon's renderer code is single use and is not re-armed if a later pairing replaces it, and the renderer flag has not
+  run on Windows. Closes with a re-arm and a run on a Windows host.
+- The Guests group's line for a held device still says a member needs Revoke and a fresh pairing, which T3-13 makes untrue. Closes with the
+  text change in the app.
+- The node's guest-credential revocation backstop test cannot observe a landed tombstone with the test runtime (tenancy plan, section
+  7.1.9). Closes with a runtime that lets the test see it.
+
+Owner-side steps. Everything above is on the branch only.
+- Squash this branch into `dev` before cutting the next build. It also carries the previous entry's fixes, so the previous entry's first
+  step is the same step. Nothing after Canary 1042 is on `dev`, which receives this branch as single-parent squashes made by the owner,
+  so the follow-up fixes above ship only after the owner squashes the branch again.
+- Free disk space on octopus (see the incident above). Done 2026-11-14 (the 2026-11-14 entry has the cause: Time Machine local
+  snapshots).
+- Rebuild and install the iOS app with the new build, to get the longer wait for the Mac's answer.
+- Move both Macs to the new build together, before any guest is paired.
+- Run `hydrangead install --user` on octopus, then run the T3 owner drill (tenancy plan, section 7.1.7): pair an agent-mode `hydrangead`
+  as a guest with `mesh.view` and one project, see what it can and cannot do, and revoke it.
+- V2-Q6 is answered (2026-11-13); nothing remains for the owner on it until V3 reports how it tells a Mac author from another member.
+- The steps still outstanding from the previous entry's list, as written there.
+
+Watch list additions for the next build. These are items 10 to 16 and add to the 1043 list above, which is not repeated. Both Macs, from
+launch. `<8>` is the first eight characters of a device ID. The mesh lines go to the `mesh-lifecycle` log category, the node lines to the
+node's diagnostics log, and the app lines to `meshDiag` (tenancy plan, section 7.1.2).
+
+- [ ] 10. No guest is paired, so no guest line should appear on either Mac. Search both Macs' logs for any of: `mesh: guest <8> served r`,
+  `mesh: guest <8> refused`, `mesh: guest <8> connection closed`, `mesh: not dialing guest <8>`, `mesh: roster to <8> withheld`,
+  `mesh: peer list to <8> withheld`, `credentials: no seal to guest <8>`, `credentials: dropped`, `dispatch: guest <8> excluded`,
+  `standby: guest <8> excluded`, `mesh: member <8> is now guest`, `mesh: leaving the mesh tombstoned`. Pass: none appears. Any one is
+  examined: name the device in it and check who answered the pairing sheet for it, because it means some device is a guest that the owner
+  did not knowingly pair as one.
+- [ ] 11. Pairing. This is judged only if a new device is added during the soak; if none is, mark it NOT JUDGED (a PASS would be wrong).
+  A new device, a phone included, produces the pairing sheet on the Mac, and answering produces exactly one line
+  `pairing: <8> answered as <member|guest> (declared <kind>...)` (or `pairing: <8> answered: declined` for a decline). Pass: no pairing is
+  declined by the clock while a sheet is on screen, meaning no `pairing: <8> not answered within <n> s: declined` line at 120 or 135
+  seconds with the sheet still showing; no `closed before welcome` error for a joiner that is waiting for an answer; no
+  `pairing: phone answer for <8> ignored` line and no `pairing: refused to join <8>: host declares <kind>` line (each needs a case the owner
+  does not create in a soak). A new iOS app waiting on the sheet shows "Waiting for <Mac> to confirm this iPhone" for as long as the sheet
+  is open, up to 130 seconds.
+- [ ] 12. Existing devices after the upgrade. Before installing, record the device list of the standby picker, the sidebar, Managed Git and
+  shared settings on each Mac. Pass: after the upgrade both Macs and the phones reconnect as members with no pairing sheet and no
+  promotion ask; none of these lines appears: `mesh: pinned <8> (<kind>) as grantless guest: introduced by` (a device was held),
+  `mesh: kept <8>'s kind, capabilities and label: <8> is not a member mac` and `mesh: kept <8>'s kind <kind>: gossip from <8> never makes
+  a pin a mac` (a pin was kept from changing), `mesh: unknown sender <8> refused` and `credentials: no seal to unknown requester <8>` (the
+  app refused a sender it has no pin for), `mesh: held <8> (<kind>) is now a member` (a hold ended, so there was one); and the four lists
+  show the same devices as before. A `mesh: unknown sender` line naming this Mac's own device ID is the regression found in T3's
+  verification coming back, and is a failure.
+- [ ] 13. Leave and revoke are not exercised by a soak, and no soak result stands in for them. The owner drill (tenancy plan, section
+  7.1.7) covers them: a guest `hydrangead` is paired with `mesh.view` and one project and shown to see that project's sessions only; its
+  grant is edited to add `mesh.dispatch` (the row says "not yet in use on this build", the daemon reconnects at revision 2, a start is
+  refused); it is revoked on atlas and within 5 seconds both Macs log `mesh: guest <8> connection closed: revoked` and the daemon's
+  reconnects fail; a `hydrangead` code pasted on atlas is refused with `pairing: refused to join <8>: host declares headless`; a phone is
+  paired with Wi-Fi off, left on the sheet for about 90 seconds, then answered Member; and a declined phone shows the decline text with no
+  second sheet on the Mac. Guest conversion, gossip holds and leaving the mesh are covered by the Linux tests and are not drilled.
+- [ ] 14. Vault. There is no line that says the capability is advertised, so the observables are these. The `nodeStart laps:` line on each
+  Mac has a `vault=<n> ms` lap, and its value is small (the sealing-key read is bounded at 3 seconds). Pass: none of `vault: off reason
+  noStore`, `vault: off reason noSealingKey` or `vault: off reason sealingKeyPending` appears; if `sealingKeyPending` appears it must be
+  followed on the same Mac by `vault: on after sealingKeyPending`, and a `vault` lap near 3,000 ms is recorded as the stalled read it is.
+  No `vault: refused`, `vault: held`, `vault: dropped` or `vault audit:` line appears, since nothing authors an entry. A `vault:` line
+  naming an entry is a failure to examine.
+- [ ] 15. Hardening. None of these appears in normal use. The preamble refusal: the error text `handshake preamble too large` (the
+  connection's error to the dialer). The direct-offer refusal: a decline with the text `malformed direct offer`. The follow-up lines
+  (`9f48816a91`): `<peer> sent a frame this host could not decode: <reason>; answered malformed`, `<peer> did not send <kind><subject>: <reason>;
+  the message was dropped`, `sync client did not send <kind><subject>: <reason>; the message was dropped`, `sync client skipped a host frame
+  it could not decode: <reason>`, `<peer> did not offer an approval (<kind>)...`, `<peer> sent <kind><subject> with content nested deeper
+  than 48 levels shown as text`, and `<peer> sent the resolution of approval <id> (<kind>) without its updated input: nested deeper than 48
+  levels`. Pass: none of them appears between the two Macs and the owner's phones. One that does is examined for a real deeply nested tool
+  result, which is the one expected cause of the bounding lines. The direct upgrade between the two Macs must still succeed as often as
+  before. No direct-upgrade log line was found in the code to count, so the observable is the connection path the app shows for the link
+  between the two Macs (direct or relay): record it before the upgrade and compare it after, over a day with both Macs up.
+- [ ] 16. Baseline for the tombstone change. Tombstones are now kept across a re-pairing, so the paired-device store can only grow. Record
+  the byte size and entry count of `paired-devices.json` in each Mac's data root before the upgrade and after the first week. Pass: the
+  size changes only when a device is paired or revoked; growth with no pairing or revocation is examined.
+- [ ] 17. Auto-approve and promotion (`04ff42231a`, added 2026-11-14). On a node that approves pairings by itself (`nucleicd`, or
+  `hydrangead` when configured so), the diagnostics line `pairing: promotion of <first 8 characters of the device id> declined: pinned as
+  <kind>, reconnects declaring another kind; auto-approve does not promote a device to a Mac; a person must approve it on a Mac, or the
+  device must be re-paired` is logged once per declined promotion. Pass: it does not appear on a runner that reconnects with the kind it
+  was paired with. One that does is examined: it names a paired device that now declares another kind, which is either a runner that was
+  re-provisioned (re-pair it with a code) or the case the rule exists for. The send-result refusals (`a912dc4b4a`) are covered by the
+  `sync client did not send` and `<peer> did not send` lines of item 15; a message to a Mac with no live session now shows its reason in
+  the app instead of vanishing, so a user report of that is read against those lines.
+- [ ] 18. Mesh view for local programs (tenancy wave T4, `5883d03b19`, added 2026-11-14). It matters only on a `hydrangead` that a
+  local program reads through `hydrangead control mesh ...`; on a soak where none does, mark it NOT JUDGED. Lines, with `<8>` the first
+  eight characters of an ID and `<tag>` meaning `<8> on <8>` (a session on a host): the daemon's lines go to its standard error, the
+  `view:` lines to the node's diagnostics log, and the three `mesh:` lines to `mesh-lifecycle` on a Mac.
+  (a) Migration, once per migrated client at the first start after the upgrade: `hydrangead: clients: client <name> (<id>) was approved
+  with the former default rights: mesh.view dropped (grant it by name with `hydrangead clients approve <client> --rights ...`)`. Pass:
+  it names only programs approved without named rights before the upgrade; a program the owner uses must be granted the right by name,
+  and a later `refused <verb>` line (below) is the sign that one was not.
+  (b) Usage and refusal, once per connection and verb: `hydrangead: control: client <name> (<id>) uses <verb>` and `hydrangead: control:
+  client <name> (<id>) refused <verb>: needs mesh.view`. Pass: no `refused` line for a program the owner granted the right to.
+  (c) The view layer: `view: following <tag> (readers <n>, holders <h>)` and `view: stopped following <tag>: <idle|disconnected|refused|
+  reverted|stopped> after <duration>, <n> events served` should match in count; `view: <8> disconnected: <n> session(s) and <m>
+  follow(s) dropped` follows a host's disconnect; `view: <8> session list not yet received on this connection: serving no sessions for
+  it` and `view: <8> dashboard not yet received on this connection: serving no projects for it` appear once per connection. Examine:
+  `view: busy: ...` (a cap was reached), `view: closing <tag> to make room: no holder counts on it`, `view: transcript hole for <tag>:
+  <n> event(s) never sent; buffer restarted at <seq>`, `view: transcript gap for <tag>: <n> missed (host holds no older events)`,
+  `view: transcript for <tag>: host's snapshot not received in time`, `view: <tag> still closing after <duration>`, and `view: diff for
+  <tag> unavailable: <refused|not connected|timed out>`.
+  (d) Guests, only if a guest is paired (not in a soak; item 10 expects none): `mesh: project keys re-read for <g> guest
+  connection(s): <before> to <after> key(s); <n> visible session(s) dropped` (V9, one per pass and only when the keys changed),
+  `mesh: guest <8> view held until its project keys are re-read: the project set changed` (V14, once per stale period) and `mesh: guest
+  <8> sent a filtered session list: <n> session(s) left its view` (V13, after a drop). Pass: every V14 is followed by the guest's list
+  and dashboard being sent again; a guest held at nothing for longer than the 30 s key interval is examined, since the host's key task
+  may not be running.
+- [ ] 19. Vault V3 (`e93cccff0c`, added 2026-11-14). Nothing in the product builds the broker or registers an executor, so no fill, no
+  approval card and no executor line can occur; any `vault: fill requested`, `vault: filled`, `vault: refused`, `vault: approval`,
+  `vault: breaker` or `vault: executor` line is a failure to examine. Lines that can occur on a node with the vault on, `<8>` being the first
+  eight characters of an ID (the node lines go to the node's diagnostics log, the two `ConnectionHandler` lines to the mesh log):
+  (a) Rotation hold. Only a rotation, or a new entry, authored by a daemon or another member that is not a Mac produces it: `vault: held
+  entry <8> v<n> from <8> author <8> ... for rotation` (or `for widening,rotation`). A soak authors no entry, so none should appear; one
+  that does names a device that wrote an entry, which is examined. `vault: not confirmed entry <8> reason needsMac|useAuthoring|guest|
+  heldChanged` and `vault: not committed entry <8> reason heldContent` need a person or a program to act on a held entry, so they are
+  examined the same way.
+  (b) `vault: evicted entry <8> copies <n> reason heldCopyCap`: a held-derived recently-deleted copy was dropped because an entry already
+  had 2. It needs held records to be displaced, so it should not appear; one that does means a device that is not a Mac keeps rotating an
+  entry. `vault: eviction failed entry <8> reason heldCopyCap` is a store error and is examined at once.
+  (c) Fill view, served on every node whose vault is on. `vault fill view: opened by <8>` and `vault fill view: closed <8> reason
+  idle|ended|error` appear only if a peer opens a view, which no program does yet; none is expected. `vault fill view: refused <8> reason
+  forbidden|unsupported|tooManyViews` and `vault fill view: declined <8> <op> executor ... reason
+  malformed|unsupported|unknownExecutor|executorRefused|notYours` mean a peer sent a fill message: a guest, or a device that does not
+  advertise `canHoldVaultEntries`, is `forbidden`, and `unknownExecutor` is expected from any peer that asks, because the executor list is
+  empty. Name the device and check what it runs. `vault fill view: <8> suppressed <n> lines` means a peer flooded the view.
+  (d) Start lap. The `nodeStartLaps:` line has a `vaultFill=<n> ms` lap next to `vault`, and its value is small. A value near the 3,000 ms
+  bound of the sealing-key read is the stalled read of item 14 again.
+  (e) The two `ConnectionHandler` lines, once per message that needed it: `<peer> sent <kind><subject> with <n> private tool result(s)
+  reduced to their outcome` and `<peer> sent <kind><subject> with <n> private tool call input(s) reduced to the tool name`. The first
+  appears when a tool result starts with `{"private":true,` (the marker is in-band, so page text or command output that begins with it
+  counts); the second when a tool named `credentials_*` is called. No tool of that name is served yet, so either line is examined for what
+  ran.
+- [ ] 20. Claude container login (companion item E1, `d74ce3247`, added 2026-11-15). Only on a Mac, and only for a Claude session that runs in a
+  container. `<tag>` is the session's short ID and `<label>` the listener's label; the lines go to the `claudeAuth` log category. None
+  records a token, a key or a path.
+  (a) Ordinary. `[path-refused] <label> <METHOD> <path> observed (+<n> more)`: a request to an Anthropic path other than `POST /v1/messages`
+  and `HEAD /api/hello` was forwarded because the path rule is in log-only mode (`nucleic.claude.tokenProxy.pathPolicy` set to `observe`,
+  the log-only day of drill E1-O2). Each distinct method and path is logged once, then at most one line a minute with a count, so the
+  day's lines are the list of paths to consider for the allowlist; none is a fault. Also ordinary, once per session home and not on
+  later turns: `Claude session home <tag>: settings.json removed <key names>` (or `settings.local.json`, or `.claude.json`) when the
+  user's own settings carry a credential, endpoint, proxy or helper key; a key that switches the endpoint also shows the user a note in
+  the session. The same line on every turn of one home means something in the container writes the key back: examine. Chosen by the
+  owner: `Claude container login: token proxy is off by setting; containers receive the access token` (once per run).
+  (b) A turn was refused or a request was answered locally; each is examined, and none of them means a leak. `Claude container login:
+  turn not started reason noRelay` (the container was created without the relay socket) and `reason notListening` (the proxy was not
+  serving): the turn failed instead of running on the token. `Claude container login: this host has no container credential proxy;
+  containers receive the access token` should not appear on a Mac with the app. `[path-refused] <label> <METHOD> <path> enforced (+<n>
+  more)`: a request was answered 403 under the enforced rule; if the CLI needs that path, a turn fails or loses a feature and the path is
+  a candidate for the allowlist, and if it does not, something in the container asked for it. `[token-wait] <label> answered 503 locally:
+  token provider did not answer within 30 s (+<n> more)`: the CLI retries it; expected only while a sign-in has been open for longer
+  than 30 s, and otherwise the broker or the Keychain read stalled. `Claude session home <tag>: home changed during turn setup (<step>);
+  turn not started`, with `<step>` one of `seeding`, `config seed`, `hook passthrough`, `login file`, `settings`, `settings re-seed`,
+  `config`, `ssh config`, `git credentials`, `agent login`, `agent seeding`: the home's directory was replaced between two steps of the
+  setup, which a container can do in a shared control container; one such line is examined, and it is read as group (c) when it
+  repeats for one session.
+  (c) Examine at once: something in a container planted a link or a special file, or a request tried to aim the proxy at another host.
+  `Claude session home <tag>: session directory is not a directory of this user; turn not started`; `Claude session home <tag>: home is
+  not a directory of this user; turn not started`; `Claude session home <tag>: replaced a link at claude-home` (the turn ran with a fresh
+  home); `Claude session home <tag>: removed a login file without reading it` (this build writes no login file into a home, so a
+  container wrote one); `Claude session home <tag>: <file> replaced by a link or special file after the re-seed; removed`; `SSH config:
+  removed a link or special entry at .ssh` and `... at .ssh/config`; `SSH config: left unchanged (too large or not readable as a regular
+  file)` (over 1 MiB, or not a regular file); `Managed Git provisioning: removed a link or special entry at <name>`; and `[target-refused]
+  <label> <METHOD> request target is not origin-form (+<n> more)` (a request whose target was a full URL or a `CONNECT` host). Name the
+  session, find what ran in its container and look at that session's home. These lines are the only trace of an attempt. The open items
+  of the entry '2026-11-15, third entry: E1 built' (a link at `.codex` or `.grok`, a swap of `.ssh`) write no line at all.
+  (d) Pass: nothing from (c); from (b) only what a sign-in or a log-only day explains; a Claude subscription turn in a container
+  completes, and a `printenv` in that session returns a fixed stand-in where the access token was.
+- [ ] 21. Session-directory stopgaps (H1-0, `0dbe9eb6d` and `d8425c3b9`, added 2026-11-16). Both Macs, from the first launch of a build that contains
+  them. `<8>` is the first eight characters of a chat's ID. No line holds a token, a login value or file contents. These lines are the only trace of an
+  attempt: the cases H1-0 leaves open (a swap at an intermediate directory, a swap of `.codex` or `.grok` between check and effect, a hard link) write no line.
+  (a) Planted link, FIFO or directory: **examine at once**, because each means something that can write the chat's directory or home (an agent in the shared
+  control container, or the chat's own agent in its home) created a link, a FIFO, a directory or an oversized file where the host expected a regular file. Name the
+  chat and look at what ran in it. In the unified log, subsystem `com.nucleic`: `side_file_refused file=<name> session=<8> op=<operation> errno=<n>` (category
+  `transcript-settled`, error level, once per file and operation per process: the render index, a cursor source, the seam check, hydrate or preview refused to open
+  a side file; the chat still works, without that acceleration; the entry is left as it is). The login files of a Codex or Grok home, notice level, `<dir>` being
+  `.codex` or `.grok`: `Agent home <tag>: replaced a link or special entry at <dir>` (the host removed a planted link and went on with a fresh directory) and
+  `Agent home <tag>: could not replace a link or special entry at <dir>`; `Agent home <tag>: <dir> is not a directory; login step skipped`; `Agent home <tag>:
+  auth.json under <dir> is not a file or a link; left in place`; and on the read-back of a refreshed login, `Agent home <tag>: <dir> is not a directory; nothing
+  adopted` and `Agent home <tag>: auth.json under <dir> is not a regular file; nothing adopted`. An archive that is not what the archiver wrote: `Session
+  storage: refused the archive of <8>: <reason>` (once per chat and reason per process; the reason names what was wrong, for example that the archive is not a
+  regular file, that a member lies beneath a symbolic-link member, that a member has an absolute name or lies outside the session's directory, or that the
+  archive changed while it was read; no member name or path is in the line). The same refusal shows the user 'This chat's archive could not be opened, so its
+  history cannot be shown', and the archive is kept. `Session storage: there is no usable private work directory beside Chat Storage (a link is at its work
+  directory's name)` or `(something other than a directory is at its work directory's name)` or `(its work directory is not owned by this user)`: something
+  replaced the private work directory's name beside the sessions root, which no container mounts unless Chat Storage was relocated inside a mounted tree.
+  (b) Examine, not necessarily hostile. `Session storage: the archiver's private work directory is unusable (<reason>); archive operations that need it are
+  refused` (once per process; the reasons are `an operation directory cannot be created`, `it cannot be created`, `it is not a directory`, `the sessions root
+  has no usable name` and `the sessions root cannot be inspected (errno <n>)`). `Session storage: there is no usable private work directory beside Chat Storage
+  (<reason>), so archived chats cannot be opened or archived there; moving Chat Storage into a folder on that volume fixes it`: expected only when Chat Storage
+  sits at the top of a volume or its parent folder cannot be written, which the owner knows; on any other Mac it is a fault. `Session storage: the archiver's work
+  directory is on a volume without file locks; operations run unlocked there and its start-up sweep removes nothing`: expected only on a network volume.
+  `Session storage: kept a staged extraction of <8> in the private work directory: its archive is gone, so it may be the only copy`: an interrupted restore left a
+  staged unpack that may hold the only copy of a chat; look in `<parent of Chat Storage>/.<Chat Storage folder name>.nucleic-work` before anything is cleaned.
+  `Session storage: <name> appeared during a staged restore; keeping the directory and leaving the archive in place` and `Session storage: extracting <id> failed
+  (<error>); the archive is kept`: a restore met an existing directory or failed; the archive is untouched. In the package's log, subsystem `com.nucleic`,
+  category `transcript`: `Native transcript snapshot skipped: size <n> bytes exceeds the limit (session <id>)` (notice, once per session): a native transcript over 8
+  GiB is not snapshotted; a transcript that large is not expected, so it is examined for a sparse file made by something in the container (as group (a)).
+  (c) Pass: none of (a) on either Mac; none of (b) except what the owner's own storage layout explains; snapshots of ordinary chats continue (no `Native transcript
+  snapshot skipped` line for a chat of ordinary size, and the process footprint does not climb during a snapshot pass).
+- [ ] 22. Relocation repair (R1, `005d82678`, added 2026-11-16). Both Macs, at each launch. The lines go to the unified log, subsystem `com.nucleic`, category
+  `session-storage` (notice level); the integrity scan's own line is in the same unified log. An ordinary launch, with no row outside the registered sessions root,
+  logs nothing from the repair and does no file check. None of these lines means a planted link or FIFO; the one place a link matters is the journal file's
+  name, which is in the data root, not under a container's mounts.
+  (a) A Mac whose Chat Storage was never moved: no `Session storage path repair` line at all. A Mac whose Chat Storage was moved on a canary or dev build: one line at
+  the first launch of this build, `Session storage path repair: <n> of <m> planned chats rebased onto the registered root (<k> native transcript paths)`, with
+  `n` equal to `m` and the chats that existed at the move opening again with their history; no line at later launches. A trailing `; left alone: <count> <reason>`
+  names rows the repair did not touch, by reason: `storedVolumeAbsent` (the stored root is on a volume that is not mounted: expected if the drive is unplugged,
+  and a fault to fix if the drive is gone for good, see the follow-up on repointing), `storedStorageExists` (the chat has files at its old place and its row was
+  not rebased: examine which copy is the real one before anything is deleted), `caseVariantOfCurrentRoot`, `unrecognisedLayout` and `noStorage` (the row has no
+  files anywhere). `; the registered root is absent` means Chat Storage's folder is missing, for instance an unmounted drive.
+  (b) Examine: `Session storage path repair: skipped, the file checks for <n> chats outside the registered root did not finish within the deadline; nothing written,
+  the next launch tries again` (a stalled volume; a repeat on every launch means a mount that hangs); `Session storage path repair: skipped (<failure>)` and
+  `Session storage path repair: skipped, <n> planned rebases not written (<failure>)` (the journal or the database write failed; the failure text names only an error
+  type; nothing was rebased, or rows may have reverted while journal lines were written, so read the journal before trusting it). The integrity scan line
+  `Session storage integrity scan: <n> chats checked, <q> quarantined (<f> new), <r> under a missing root, ...` has `r` above zero only while a sessions root is
+  missing; the scan no longer re-creates the folder, so 'Move Back' stays possible.
+  (c) The journal `session-path-repair.jsonl` in the data root: absent on a Mac that never moved storage; otherwise one line per rebased chat, written before the row
+  changed, holding only IDs, paths and a date. It stays small. A new set of lines at every launch means a row keeps reverting (a failed write, or something
+  rewriting the stored path), and is examined.
+  (d) Pass: no line on a Mac that never moved storage; on one that did, the single line above and then silence; no chat that vanishes when clicked.
+- [ ] 23. What to check on the two Macs after the build that contains H1-0 and R1 is installed (added 2026-11-16; it is not a log search). (1) An archived chat
+  restores: open one that exists only as a packed archive (`<id>.tar.gz` in Chat Storage; archive mutations pack chats only once they are on, so on a Mac where they are
+  off pick any chat the Mac packed earlier, or skip this check and say so); its history shows, and no `Session storage: refused the archive` line appears for an
+  archive the app wrote itself. (2) No `.nucleic-work` directories pile up: beside Chat Storage there is exactly one `.<folder name>.nucleic-work` directory, and its
+  contents are empty or a few short-lived operation directories that a later launch's sweep removes; a second such directory, or a count that grows from day to day,
+  means operations are not being cleaned up. (3) The repair's journal file stays absent or small (item 22 (c)). (4) Launch time is unchanged from the previous build:
+  with no row outside the root the repair costs one table scan on a background thread, a few milliseconds for about 2,200 rows, and no file check; compare the time to
+  a usable sidebar and the `nodeStart laps:` line with the previous build's. (5) A Codex or Grok chat in a container still starts, and a login the agent refreshed is
+  still adopted after the turn (the read-back now refuses a link or special file, which an honest home does not hold). (6) A chat's snapshots still ship and the
+  footprint stays flat during a snapshot pass.
+- [ ] 24. The stale presence card after a link drop (the finding of the entry of 2026-11-16, fix P1; added 2026-11-16, for the next soak). Both Macs, any build before P1
+  is installed. No line holds a token, a login value or file contents. **What the defect looks like in the logs** (a chat sent to the other Mac stays waiting although that
+  Mac is connected; the user sees it as a parked chat or as the other Mac missing from the composer's choice of where to materialise): on the dispatching Mac, the node's
+  diagnostics line `dispatch: materializer tier missed (no host); <id>: presenceNotReady` (`<id>` is the first characters of the chat's ID); in the app's mesh log, a
+  catch-up line for `runner.presence` (`casts ⇐ <host> (catch-up)` with `runner.presence×1`) shortly after `peer connected: <host>`, followed by a `presence: <host> …`
+  line; and on the other Mac, no further presence cast (`cast → runner.presence #<n>`) after its last good one. The catch-up line alone is ordinary on every reconnect;
+  it is the three together, for one chat, that identify the defect. Examine the first time it is seen, and note whether it healed by itself at the next link drop or only
+  when the other Mac's card changed or its app was relaunched. **What to check once a build with P1 is installed on both Macs:** drop the link for a few seconds (switch
+  one Mac's network off and on) and send a chat that has to be materialised on the other Mac; it lands there, with nothing changed on the other Mac in between, and the
+  `presenceNotReady` line does not appear for it. Repeat it a few times, since the defect needs the newer card to arrive before the older batch. Still not covered by P1 and
+  not a failure of it: a parked chat that waits because a host's readiness flipped with no presence change (follow-up in the entry of 2026-11-16). **Added later on 2026-11-16:** the headless-runner materialization test that led to this item turned out to have a different cause, a
+  publication by a stopped node (the bullet 'The load-sensitive test, corrected' in the entry of 2026-11-16), so the lines above are what to look for on real machines, and after a build with the
+  fix is installed the check stays the same: a chat sent across a brief link drop lands. (c) Pass: no
+  `presenceNotReady` line for a Mac that is connected and ready; a chat sent across a brief link drop lands.
+  **Updated 2026-11-18: the fix is committed** (`18e89e855`, the node; `e3a1888e4`, the app), on this branch only. **It ships only after the owner squashes this branch into `dev`** (`dev`
+  receives single-parent squashes made by the owner), and a build cut from `dev` after that contains it; the running Canary builds do not. The check once such a build is installed on both
+  Macs is unchanged, as above: drop the link for a few seconds and send a chat that has to be materialised on the other Mac; it lands, and no `presenceNotReady` line appears for it.
+  What the fix does not close is listed in the entry of 2026-11-18.
+
+**2026-11-14: planning for T4, V3 and G-W12, and the owner's nine answers, and five commits of fixes (plans `12ac7a43d1`, `71f23d46c6`, `270997076d`; code `a912dc4b4a`, `34357750a0`, `3f78d11e49`, `04ff42231a`, `c7a755383a`).**
+No build was cut. The five code commits are on `nucleic/tidy-coral-lynx-jkxd`, on top of `7a04c07c85`. The T4 work breakdown (tenancy plan section 7.2), the V3 work breakdown (vault plan section 6.2) and the
+proposed wire item G-W12, the Mac-signed start permit (gateway plan section 6.8a), are written, and each was revised after a critic pass.
+- **Owner answers.** Tenancy T4: Q1 (guest shared preferences and project settings wait for T7), Q2 (`WireProject.repoKey` for guests),
+  Q3 (`meshDiff` and the control bodies) and Q5 (`mesh.view` leaves `defaultApprovedRights`); Q4 was not asked and stays as approved.
+  Vault V3: Q2 (the daemon's operator confirms its own copy, not a rotation), Q3 (a fill's audit event names the executor and a salted
+  site digest) and Q4 (`credentials_list` shows a cut, cleaned label). Gateway: WQ9 (every guest needs a Mac-signed approval unless it
+  holds `confirm.exempt`, replacing `confirm.required`). A ninth answer came later the same day: tenancy decision af, below. See the
+  Decisions table.
+- **Three defects found by this planning and by the follow-ups' verification, fixed before T4 and V3** (all three are in commits on the
+  branch, none in `dev` or a build). (1) `3f78d11e49`: on Linux every child started with SIGHUP, SIGINT and SIGTERM blocked (inherited
+  from libdispatch and Swift concurrency threads), so a graceful stop only took effect at SIGKILL and two lease paths without a SIGKILL
+  step did nothing; a hung git command is now killed 0.3 s after its deadline instead of 3.3 s. Not changed: those two lease paths and the
+  root package's login-shell and pre-land hook timeouts still have no SIGKILL step, so a child that ignores SIGTERM keeps running.
+  (2) `c7a755383a`: `hydrangead` never drained the node's event stream, which grew without bound; the daemon now reads and discards it
+  and counts what it drained. (3) `04ff42231a`: auto-approve promoted a reconnecting device to a Mac with nobody asked (tenancy rule
+  T3-21, vault K0); an auto-approving node now declines a promotion of a pinned device, and `hydrangead` refuses node kind `mac` with
+  auto-approve. First pairings with a live code stay automatic.
+- **Send results, owner decision aa (`a912dc4b4a`).** `SyncClient.send`, `PeerClient.sendCommand`, `PeerClient.respondRemoteApproval`
+  and the lease wrappers return `SyncClient.SendResult` (sent, no session or refused), and both apps tell the user why a send did not go
+  out. An adversarial review found two iPhone faults and nine smaller points; all are fixed in the commit. The iPhone app has no test
+  target, so its logic is compiled but not tested. Tenancy plan section 6 item 15 is built.
+- **NucleicCore did not build on Linux (`34357750a0`).** The root package's NucleicCore, which `nucleicd` is built from, had been broken
+  by three missing or unguarded imports, the oldest since 2026-11-03. Nothing builds the root package on Linux routinely, so nobody saw
+  it. NucleicCore and the `nucleicd` product build on Linux again. Import blocks only; nothing changes on macOS. No routine build was
+  added.
+- **Verification of the five commits.** macOS: hydrangea 5,891 Swift Testing and 43 XCTest; the app 4,755 and 136 with the one known
+  issue `nodeOverrideGateBoundsTheWaitAndNamesTheHolder`; the iOS scheme builds with its widget extension. Linux: 27 modules, 6,016 and 36;
+  NucleicCore and the `nucleicd` product build. Convergence 553 PASS and 0 DRIFT, with ABI fixtures 545 of 545. Purity 186 hits with 8
+  unclassified, unchanged. Three full Linux `HydrangeaNodeTests` runs finished, so lease P6 did not hang.
+- **Disk on octopus (corrects the disk items of the 2026-11-12 and 2026-11-13 entry).** On 2026-11-14 octopus was down to about 20 GiB
+  free. The cause was not live data: five Time Machine local snapshots of 2026-11-13 held every file deleted since they were taken (a day
+  of deleted Linux scratch images and build output). Deleting 34 GiB the owner approved (a 25 GB macOS restore image and an old
+  worktree's build output) freed nothing until the owner approved deleting the five snapshots; `tmutil deletelocalsnapshots` then released
+  about 108 GiB (23 GiB free to 131 GiB). The earlier failures of lane-mirror tests on the Mac were this (free space under the 46.3 GiB
+  floor), not the working directory of the test run. The owner step 'free disk space on octopus' is done. What remains is a habit: when
+  space is short, check `tmutil listlocalsnapshots /` first, and deleting snapshots is the owner's decision each time.
+- **Open: a mesh soak test.** `HydrangeaMeshBudgetSoakTests.aSlowFollowerParksIsResetExplicitly…` failed in one of three full Linux
+  `HydrangeaNodeTests` runs and in 2 of 16 runs alone on the new tree, against 0 of 16 on the tree before. It was already listed as
+  load-sensitive. It is being investigated; no cause is recorded here.
+- **Decision af (owner, a ninth answer, 2026-11-14).** `PeerClient.sendRemoteInput` and its lease wrapper return the same
+  `SyncClient.SendResult`, so the Mac app can say why a message typed into a chat on another Mac was not sent and keep the text. No new
+  type, no wire change. Tenancy plan decision af and section 6 item 18. Built later the same day in `2c59c3525c` (see the next entry).
+- **Sizes awaiting the owner's approval.** The breakdowns size V3 at 16 eng-days against 6 in the estimate and T4 at about 9.75 against
+  4; G-W12 would add about 7 if approved. The plans' estimate tables and totals are not changed.
+- **Open for the owner.** WQ5 to WQ8, WQ10 and WQ11 (before T5); and the new sizes. The question whether typing into a chat on another
+  Mac should also report a failed send is answered (decision af).
+- **Next.** The input-result change (item 18) and T4 parts V-A, V-B and V-D have landed (next entry); then V3. Watch item 17 above covers
+  the declined-promotion line.
+- **Shipping.** Nothing after Canary 1042 is on `dev`. `dev` receives this branch as single-parent squashes made by the owner, so all of
+  this ships only after the owner squashes the branch again.
+
+**2026-11-14, later: tenancy wave T4, the input-result change and a test fix (`2c59c3525c`, `a1fb68b9a1`, `5883d03b19`).**
+No build was cut. Three commits on `nucleic/tidy-coral-lynx-jkxd`, on top of `b8aaac7ae9`.
+- **Commits.** `2c59c3525c` (decision af, tenancy plan section 6 item 18): `PeerClient.sendRemoteInput` and
+  `HydrangeaNodeClientLease.sendRemoteInput` return `SyncClient.SendResult`; the Mac app puts unsent text back only into the chat it
+  came from and otherwise saves it to the prompt stash; an older race that could send a message to whichever chat was open is closed in
+  the same function. `a1fb68b9a1`: the transcript mirror tests wait for the fetch with a bound (`TranscriptMirrorTests.backfillsGapFromOwner`
+  failed about one run in three, alone). `5883d03b19` (68 files): tenancy wave T4, a read-only view of the mesh for local programs on
+  `hydrangead`: five control commands (`meshPeers`, `meshSessions`, `meshTranscript`, `meshPresence`, `meshDiff`) behind the `mesh.view`
+  right, `hydrangead control mesh ...`, a node view layer (`HydrangeaNodeView`, package access) that the external gateway will call later,
+  `WireProject.repoKey` (item 16) and the `meshDiff` and control bodies (item 17), both built. `protocol-abi` stays at 545 of 545.
+- **Verification of the three.** macOS: hydrangea 6,011 Swift Testing and 43 XCTest; the app 4,762 and 136 with the one known issue
+  `nodeOverrideGateBoundsTheWaitAndNamesTheHolder`; the iOS scheme builds with its widget extension. Linux: 27 modules, 6,145 and 36,
+  including nine end-to-end tests on real nodes that compile only on Linux (`LinuxNodeViewEndToEndTests`,
+  `LinuxNodeViewThreeNodeTests`, `LinuxDaemonMeshViewEndToEndTests`); each wave suite five of five on both platforms. Convergence 553
+  PASS and 0 DRIFT, ABI fixtures 545 of 545. Purity 186 hits with 8 unclassified, unchanged.
+- **Five faults two adversarial reviews found in T4, fixed in `5883d03b19`.** (1) A guest's dashboard was not re-sent after a project key
+  change. (2) Programs approved before T4 kept the view right. (3) A kept subscription had a silent gap in its transcript. (4) A large
+  diff's file list exceeded the control frame and killed the client's connection. (5) A failed diff request waited out its 15 s timeout.
+  About twenty smaller points were fixed with them.
+- **Supervisor decisions during the wave** (tenancy plan rules T3-22 to T3-26; none is an owner decision, and the owner may overturn them).
+  T3-22: a guest's view fails closed while its project keys are stale, until a read that started after a project-set change has been
+  applied; this goes beyond the plan, which would have left a window in which a guest saw a session whose project had just left its set.
+  T3-23: programs approved before T4 without named rights lose `mesh.view` by a one-time migration (registry file version 2); legacy and
+  bootstrap clients keep it. T3-24: `repoKey` is also set for a guest granted all projects, and for a project with no root commit it
+  is derived from the remote. T3-25: when a local program disconnects only its mesh reads are cancelled; `sessionEvents` (T1) still
+  ignores cancellation. T3-26: no new control error codes; an unsupported host and a timeout both answer `failed`, told apart by the message.
+- **Load-sensitive tests** seen failing in full runs and passing alone (not in this wave's code). macOS:
+  `HydrangeaNodeLanesWave4Tests.aLaneIsPlacedWhereTheHostSaysAndAnOldDefaultLaneIsRebuiltThere`, `HydrangeaLeaseVMGuestTraceTests`
+  ('A guest the tap does not host contributes nothing'), and, newly seen in the root package,
+  `HydrangeaMaterializationMacVerticalSliceTests.headlessRunnerReloadsVaultAfterRestartAndMaterializes`. Linux:
+  `SyncHostBudgetSoakTests.reservingLaneProducersHoldASlowLink…`,
+  `HydrangeaServeTickWorktreeCacheTests.anEntryIsRefreshedAfterItsMaxAgeWhateverTheGenerationSays` (about one run in three, even alone),
+  `HydrangeaLeaseP4MeshTests` (two tests) and `HydrangeaMeshBudgetSoakTests.aSlowFollowerParksIsResetExplicitly…`.
+- **Open: the mesh soak test.** `HydrangeaMeshBudgetSoakTests.aSlowFollowerParksIsResetExplicitly…` failed in two of three full Linux
+  `HydrangeaNodeTests` runs on the tree of these commits and passed alone three of three. Its investigation is still running; no
+  cause is recorded here.
+- **Open for the owner.** WQ5 to WQ8, WQ10 and WQ11 (the six G-W12 questions, before T5). `repoKey` for a guest granted all projects
+  (T3-24). Two additive control error codes, one for an unsupported host and one for a timeout (T3-26). A public requirement on the
+  host delegates for a guest's project keys: a node built from the public host delegates serves a project-scoped guest nothing today
+  (`HydrangeaHostDelegateBridge` has no `guestProjectKeys`), so the project-scoped cases are tested at the mesh level and not end to end.
+  The sizes: T4 came to about 9.75 eng-days against 4, V3 is sized at 16 against 6, and G-W12 at about 7 if approved; the estimate
+  tables are not changed. Smaller open points, with what closes each, are in the tenancy plan's section 7.2.10 (items 12 to 18).
+- **Next.** Vault wave V3, being written now.
+- **Shipping.** Nothing after Canary 1042 is on `dev`. `dev` receives this branch as single-parent squashes made by the owner, so all of
+  this ships only after the owner squashes the branch again.
+
+**2026-11-14, later still: vault wave V3 and a soak test fix (`ebdadbcccb`, `e93cccff0c`).**
+No build was cut. Two commits on `nucleic/tidy-coral-lynx-jkxd`. The owner merged `dev` into the branch at `c07d324686` (2026-11-14, 15:04
+Pacific; one file of the app, `Sources/NucleicCore/OAuthLoopback.swift`); `ebdadbcccb` is below that merge in history and `e93cccff0c` sits
+on top of it.
+- **Commits.** `ebdadbcccb`: `HydrangeaMeshBudgetSoakTests.aSlowFollowerParksIsResetExplicitly` failed about one run in four on a two-core
+  Linux container. The investigation found no regression and no product defect: 31 of 144 traced runs failed before the Linux signal-mask
+  change (`3f78d11e49`) and 40 of 144 after, and of 219,000 git children traced none was killed at a deadline or a cancel. The cause is
+  in the test: its converge loop counted 400 iterations of eight 5 ms sleeps, which bounds how fast the machine is, not how long the
+  follower takes. It now runs against a 120 s wall-clock deadline and reports how long it waited. The healthy follower's fetch bounds go
+  from 5 s and 10 s to 30 s; under load that fetch sometimes took 6 to 25 s on both trees, and why is not known. Test-only. Not changed: a
+  second test in the same file still uses the same fixed-count pattern (200 iterations), and several polls later in the test have bounds
+  of 10 s and 20 s. This closes the 'Open: a mesh soak test' items of the two earlier 2026-11-14 entries. `e93cccff0c` (119 files): vault
+  wave V3, below.
+- **What V3 is.** An agent can ask for a saved login to be filled into a page without holding it: it sees handles and outcomes, and the
+  secret travels sealed to the executor that shows the page. The pieces are the fill broker (table B of the vault plan's section 6.2: vault
+  switch and breaker, the entry and its grant, the workspace and an admitted executor, a page attestation no older than 2 s, origin and
+  field checks, limits, an approval card for per-use entries), the executor contract with a registry, a transport over a live view served by
+  the executor's host and a conformance library with a fake executor, the hold on a rotation or new entry written by a device that is not a
+  member Mac (table P3, with rules A and E), the reduction of vault tool results and call inputs on the display path, the fill messages, the
+  capability `canHostVaultExecutors`, 11 new audit kinds and the corpus `vault-fill/v1` (35 files; `vault-audit/v1` gains 12 and
+  `vault-entry/v1` gains 3). `protocol-abi` is untouched (545 of 545). The 119 files are 36 source, 30 test, 52 fixture and one file of the
+  app (`Sources/NucleicCore/AppStore+SharedPreferences.swift`, which classifies two executor class names as local).
+- **V3 is not wired.** No production code builds the broker, registers an executor or exposes the tools, no target links
+  `HydrangeaVaultTools`, and the only executor is the fake one, admitted only through a test seam. After this commit nobody can fill
+  anything. Live on a node whose vault is on: the rotation hold with rules A and E and the confirm refusals; the held-copy cap; the
+  capability `canHostVaultExecutors`, with live views forced on; the fill view served, answering an empty executor list; the reduction of
+  results and call inputs of any tool named `credentials_*` on the sync wire and in `hydrangead`'s control replies; and the `vaultFill`
+  start lap. Nothing reads the `hydrangea.vault.enabled` setting yet (the broker's switch is `setEnabled`).
+- **Verification.** On the committed tree, macOS: hydrangea 6,410 Swift Testing and 43 XCTest; the vault suites five times
+  (`HydrangeaVaultTests` 510, `HydrangeaVaultToolsTests` 33, `HydrangeaVaultExecutorConformanceTests` 25, the node fill suite 21, the node
+  trust suite 6); the app's package builds and `SharedPreferencesRegistryTests` passes 19 of 19. On the tree before the last small round,
+  macOS: the app's full suite 4,762 and 136 with the one known issue `nodeOverrideGateBoundsTheWaitAndNamesTheHolder`, and the iOS scheme
+  builds. The app's full suite and the iOS build were not repeated on the committed tree. Linux (committed tree): 29 modules, 6,558 and 36;
+  `LinuxVaultFillEndToEndTests` 11, `LinuxVaultRotationHoldEndToEndTests` 3 and `LinuxVaultReplicationEndToEndTests` 6, five times each
+  (they compile only on Linux); `HydrangeaNodeTests` 1,447. Convergence 553 PASS and 0 DRIFT, ABI fixtures 545 of 545. Purity 186 hits with
+  8 unclassified, unchanged.
+- **Seven faults three review rounds found in V3, fixed before `e93cccff0c`.** Two adversarial reviews of the wave found four. (1) A
+  sent secret could end with no audit event of its own: junk-handle calls used up the session's refusal slots, and a fill whose receipt
+  then went wrong was counted into a suppressed total that nothing wrote. (2) Any signed app was accepted as the browser. (3) A held
+  rotation that was displaced was discarded with no copy. (4) A stale hold reason lent old content: the rule that keeps held content out of
+  fills read the reason recorded when the record was held, which could be out of date. A re-review of those fixes found two that the fixes
+  had introduced. (5) The kept copies of held records could be filled by a daemon, so a Mac's own old password was not kept. (6) A second
+  attestation after a slow approval skipped the full last check. A review of the corrections found one more. (7) A path under an allowed
+  Apple root that links to the writable volume (`/System/Library/CoreServices/CoreTypes.bundle/Contents/Library`) was accepted; it is now
+  one of 8 excluded subtrees. Smaller points were fixed with them.
+- **Found on the build Mac on 2026-11-14.** `/System/Volumes/Preboot/Cryptexes` and its `Incoming` directory are mode 0777 on macOS 27.2
+  (26B5101f). That is why the allowlist's cryptex roots are narrowed to `App/` and `OS/`. `/Applications/Safari.app` is refused (a link to
+  the writable volume).
+- **Where the code differs from the plan's frozen text of section 6.2** (the vault plan is updated separately): the associated data also
+  binds `fields` and `submit`; the broker takes extra parameters; `buildVaultBroker(approvals:operatorHandoff:) async throws` and
+  `vaultBroker()` replace `vaultBroker(approvals:operatorHandoff:)`; `confirmHeldRotation` is new; the list leaves out entries this product
+  may not use and shows no sites unless one is asked for; a 'cancel run' answer on the card denies the fill and does not cancel the run (the
+  plan says it does); a vault tool's call input is reduced to `{}`; entry and device suspensions lift after 30 minutes.
+  `ConnectionHandler.swift` gained two log lines although the part lists named it as untouchable.
+- **Owner decisions of 2026-11-14 on V3** (four, in addition to decisions u to w; see the Decisions table): suspensions are scoped and
+  expire after 30 minutes; the login list shows only usable entries and no sites unless one is asked for; a second attestation when an
+  approval took longer than 10 s; a daemon's delete-and-recreate is accepted, to be shown in V7. Lettering and wording: see the vault plan,
+  section 10.
+- **Open, not fixed in V3** (the commit message has the full list): the audit kinds `executorAdmitted` and `executorRevoked` are declared
+  and never written (admission has no caller until V5); the private marker is in-band, so a tool whose own output starts with it is
+  reduced too, and closing that needs the call ids at the place results are recorded (V4, V7); on ACP backends the decoder drops the tool
+  name, so a vault call's input would not be reduced there (V4); the conformance case `fill-element-changed` reports passed with a
+  `skipped:` detail for a real executor, until V5; a suspension's 30 minutes do not run while a Mac sleeps; the registry logs an
+  executor's class as the local executor gives it; `@unchecked Sendable` in five places; what path a real executor reports for Safari is
+  for V5 to confirm.
+- **Load-sensitive tests** seen failing in full runs and passing alone. macOS, the app's package, full run only:
+  `HydrangeaMaterializationMacVerticalSliceTests.headlessRunnerReloadsVaultAfterRestartAndMaterializes` (known) and
+  `TraceVMEndpointSecurityWiringTests.aLeasedVMsEnvironmentGoesToTheTapNotTheLocalTrace` (new; passed alone three of three). Linux,
+  `HydrangeaCoreTests`, on a container with about 1.7 GB usable: the 'volume free cache' test (known) and
+  `HydrangeaSnapshotRestoreTests.aSuccessfulStreamDoesNotWaitForAnOrphanedGrandchild` (new; failed one of three alone; it polls about 1 s
+  for a spawned child). No cause is known for either new one.
+- **Operations notes.** Free disk on the build Mac was 46 to 49 GiB during these passes, against the 46.3 GiB the lane-mirror tests need,
+  so a lane-mirror failure there is read against free space first. Each Linux pass takes about 4 GiB while it runs. A message sent to a
+  Linux worker that had already finished woke it, and it rebuilt its 4 GiB scratch image, which sat unused until it was found and deleted;
+  it probably caused the next Linux build's out-of-memory kill at two jobs.
+- **Open for the owner.** Four public declarations in V3 beyond the approved list: `VaultFillRequest.additionalData(...)` also binds
+  `fields:` and `submit:`; `VaultFillPayload` is `CustomReflectable` (a redacted mirror); `VaultFakeExecutor.executorClass` (made `package` in `5945a33ca`); and the fake's
+  `CustomStringConvertible`, `CustomDebugStringConvertible` and `CustomReflectable` conformances. Chrome is not on the browser allowlist.
+  The product-named executor classes (`nucleic.macos-guest-ax`, `nucleic.linux-guest-atspi`) are literals inside the package. The sizes: V3
+  is sized at 16 eng-days against 6 in the estimate, T4 at about 9.75 against 4, and G-W12 at about 7 if approved; the estimate tables are
+  not changed. Still standing from the earlier entries: WQ5 to WQ8, WQ10 and WQ11 (the six G-W12 questions, before T5); `repoKey` for a guest
+  granted all projects (T3-24); two additive control error codes (T3-26); the public requirement on the host delegates for a guest's project
+  keys; and the owner steps of the 2026-11-12 and 2026-11-13 entry (new build on both Macs together, iOS rebuild, `hydrangead install
+  --user` on octopus and the T3 owner drill).
+- **Next.** V4 (the vault's control verbs in `hydrangead`, with D2); companion E1 follows V3 under decision D4 of 2026-11-11.
+- **Watch item 19** is added to the list above (the log lines a soak can see from V3).
+- **Shipping.** Nothing after Canary 1042 is on `dev`. `dev` receives this branch as single-parent squashes made by the owner, so all of
+  this ships only after the owner squashes the branch again.
+
+**2026-11-15: the owner's twelve answers (documents only).**
+Recorded in the four plans; no code and no build in this entry. Each answer is the recommended option, and each is recorded once in
+full in the plan that owns it, with a pointer in the Decisions table.
+- **The answers.**
+  1. WQ5, single use: 'Named Mac, once' (gateway plan D16).
+  2. WQ6, what the approval fixes: 'Task, branch, model, effort' (D17).
+  3. WQ7, mandates: 'Step, project, mode, budget', about half a day in G6; it partly reverses D13's 'no Mac-side matcher' (D18).
+  4. WQ8, after approval: 'Only you answer risky prompts' (D19).
+  5. WQ10, proof of presence: 'Touch ID and Face ID', about 1 day in G4, with a new phone capability on the wire (D20).
+  6. WQ11, long task text: 'Scroll to the end', about three quarters of a day in G4 (D21).
+  7. The wire items for T5's build: 'Approve all three': G-W12, G-W1 and G-W2 are approved; G-W12's lease half waits for G-W3 (D22).
+  8. Tenancy rule T3-26: 'Add both codes', `hostNotConnected` and `timedOut` in `hydrangead-control/v1`, approved and built in T5
+     (tenancy decision ag, section 6 item 19).
+  9. Tenancy rule T3-24: 'Keep as built', `repoKey` also for a guest granted all projects (tenancy decision ah).
+  10. V3's public declarations: '1, 2, 4; make 3 package' (vault decision ab, section 10 item 47): `executorClass` became `package` in
+      commit `5945a33ca` (2026-11-15), verified on macOS. The three manifest changes were not put as a question and stay
+      recorded as changes the owner has been told of.
+  11. Sizes: 'Accept; size at breakdown': T4 about 9.75 eng-days against 4, V3 16 against 6 (the vault core 52 to about 63), G-W12
+      about 7 more. See the note of 2026-11-15 under 'Order and milestones'.
+  12. The build Mac's disk: 'Delete all four': the four Time Machine local snapshots of 13 and 14 November may be deleted. A worker
+      is doing it now; this entry is the only place it is recorded, and whether it finished is not recorded here.
+- **What the answers unblock.** Answers 1 to 9 unblock T5's work breakdown, which is being drafted: T5 no longer waits for the owner
+  (tenancy plan section 6, gateway plan sections 6.8a and 6.10). Answer 10 settles V3's public surface, so V4's breakdown, which is
+  being drafted, starts from a settled surface, and the follow-up to V3 (`VaultFakeExecutor.executorClass` to
+  `package`) is commit `5945a33ca` (2026-11-15), verified on macOS. Answer 11 closes the 'Sizes awaiting the owner's approval' items of the two 2026-11-14 entries. Answer 12
+  gives the room the lane-mirror tests need on the build Mac (about 46.3 GiB free) once the snapshots are gone.
+- **Not asked, with the default recorded.** Chrome joins the browser allowlist when its team ID has been read from a real install (V5).
+  The conformance result keeps reporting a skipped case as passed with a `skipped:` detail until V5. The two product-named executor
+  classes (`nucleic.macos-guest-ax`, `nucleic.linux-guest-atspi`) are decided in V5. A public `guestProjectKeys` requirement on the
+  host delegates is raised when a delegate-built node must serve project-scoped guests (tenancy plan section 7.2.10 item 13).
+  `Policy.mainUsageBytes` keeps its documented sentinel. The gateway's domain and DNS token are an owner step that G1's acceptance
+  needs and G1's start does not.
+- **Still open for the owner.** G-W3 (at G7's wave, which also approves G-W12's lease half) and G-W9 (at G3's wave). `.cancelRun` on a
+  per-use fill card denies the fill and does not cancel the run (vault plan section 6.2.11 item 27). Every node with the vault on
+  advertises `canServeLiveViews` (item 34). The supervisor decisions of the V3 wave (V3-D8 to V3-D22, with V3-D14 now confirmed) and
+  of T4 (T3-22, T3-23, T3-25), which the owner may overturn. The owner steps of the 2026-11-12 and 2026-11-13 entry (a new build on both
+  Macs together, an iOS rebuild, `hydrangead install --user` on octopus and the T3 owner drill), and the domain and DNS token. The
+  completion estimate has not been re-sampled.
+- **Next.** T5's breakdown and V4's breakdown are being drafted. The follow-up commit to V3 is done: `5945a33ca` (2026-11-15) made `VaultFakeExecutor.executorClass` `package` access, verified on macOS (the package builds with its tests, 595 vault tests pass, the app's package builds, convergence 553 PASS). The four Time Machine local snapshots are deleted on the build Mac too (free space went from 51 GiB to 115 GiB). *(Added later the same day: the breakdowns of T5 and V4 are written, and E1's; see the next entry.)*
+
+**2026-11-15, second set: the owner's seven answers; three breakdowns written; E1 is being built (documents only).**
+Recorded in the four plans; no code and no build in this entry. Each answer is the recommended option, and each is recorded once in
+full in the plan that owns it, with a pointer in the Decisions table (the three new rows after 'Sizes accepted: T4, V3 and G-W12').
+- **The answers.**
+  1. E1's two public declarations, `ClaudeTokenProxy.UpstreamPathPolicy` and `guardedUpstream(_:policy:log:)`: 'Approve both'
+     (vault plan decision ac, section 8 item 1). They are public because the app is a separate package.
+  2. E1-Q1, the daemon's half: 'With the proxy-secret wave'. The model proxy for `hydrangead` (Part D, about 2.5 eng-days) is built
+     with the wave that decision j of 2026-11-11 places right after E1; until then the daemon's containers keep the plaintext access
+     token; it lands before any guest-started session can run on a daemon (decision ac).
+  3. E1-Q2, other providers' keys: 'Remove in E1'. A per-session Claude container no longer receives the user's OpenAI, xAI and other
+     providers' keys; a script in such a session that calls another provider with the user's key stops working until the user supplies
+     a key (decision ac).
+  4. E1-Q4, MCP servers' secrets in the seeded `.claude.json`: 'Later, with E3'. E1 leaves the MCP server entries; recorded as an open
+     exposure (decision ac).
+  5. The order of the next waves: 'E1, T5a, V4, then T5b'. T5 is split into T5a and T5b (TQ1, yes). The proxy-secret wave and E4 are
+     built before T5b, so that T5b can open when it lands instead of shipping closed. TQ2 is settled in this sense: guest starts stay
+     refused until E1, the proxy-secret wave, E4 and forced tracing exist, and those are scheduled ahead of T5b (tenancy decision ai).
+     Where exactly the proxy-secret wave and E4 fall between V4 and T5b is the supervisor's to place.
+  6. TQ4: 'Remove, with migration'. `mesh.dispatch` is no longer among the rights a local program gets when it is approved without
+     named rights; a one-time migration (stored version 3) takes it from programs approved that way earlier, as T4 did for `mesh.view`
+     (rule T3-23); such programs must be approved again with the right (tenancy decision aj).
+  7. TQ5: 'Approve as listed'. The twelve public control bodies of T5a's eight commands are approved (tenancy decision ak).
+- **Not asked, the default recorded.** E1-Q3, Anthropic API keys (Control's key in a shared control container, the daemon's
+  `anthropic-api-key`): later, with E2's key-injecting proxy. E1-Q5, E1's size, is not a question any more: by the owner's standing
+  decision of 2026-11-15, 'Accept; size at breakdown', a wave's size is the one its breakdown gives, so E1 is 5.5 eng-days (the plan
+  had 2); the same decision accepts V4 at 15 (V4-Q4 is no longer a question) and T5 at 23.25.
+- **Written today, each after a critic pass that changed its shape.**
+  - V4's breakdown (vault plan section 6.3, `1c9034fd6`): the critic judged a draft of 15 days in six parts 'revise and reshape'; lease
+    renewal moved out to wave V4b; the vault tools are dark in production until an executor is reachable (a session's own container is
+    never a fillable workspace, mesh-started sessions get none); only the daemon's own user holding `operator` may use the vault commands
+    or answer a fill card; two of its ten must-change items would have broken owner decisions.
+  - T5's breakdown (tenancy plan section 7.3, `77d1775ed`): 14 must-change items taken in; a daemon's dispatch became a ranked direct
+    start, so parking and the daemon's source delegate moved to T7; a local program steers only the mesh sessions it started; a tainted
+    session derives its taint inside `createSession` and starts with project and local setting sources off. The breakdown is written
+    as two waves, T5a and T5b.
+  - E1's breakdown (vault plan section 4.1, `f437ec71c`): six must-change items taken in, among them a spawn rule that fell through to
+    the real token when no proxy socket was relayed, and an upstream URL that a `CONNECT` target could point at another host.
+- **Experiment P0 (vault plan 4.1.3, done 2026-11-15).** Claude Code 2.1.325 in a container with only loopback, a fake model endpoint as
+  `ANTHROPIC_BASE_URL` and invented stand-ins: it completes plain, resumed and tool-calling turns with any stand-in in
+  `CLAUDE_CODE_OAUTH_TOKEN`, asking the base URL only for `POST /v1/messages?beta=true` and `HEAD /api/hello`.
+  It also calls the hard-coded `api.anthropic.com` about four times per turn, sending the OAuth variable's value as `Bearer` on three
+  calls and the proxy's lease header on one; with `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` only `POST /v1/messages` is left.
+- **The live exposure E1 closes (vault plan section 4.1, in its own words).** 'Every Claude container turn writes the user's full
+  Claude login, refresh token included, as `.credentials.json` into the session's home, a directory mounted read-write into the
+  container, and removes it only after the broker has finished (a refresh can keep it there for seconds); anything still running in
+  that container, or any other session of a shared control container, can copy it. The app also reads a "newer" login file back from
+  that home into its Keychain item, after every turn and before each export, and the credential mesh seals that item to every device:
+  a hostile container can plant its own account's login with a far-future expiry and replace the user's login on every device of the
+  mesh. The real access token sits in the agent's environment, readable by every process in the container. And the seeded copies of the
+  user's `~/.claude/settings.json`, `settings.local.json` and `~/.claude.json` can carry Anthropic keys, a key helper or another
+  endpoint.' What remains after E1: Codex and Grok login files until E2, the GitHub token and SSH keys until E3, the daemon's containers
+  until Part D, Linux `nucleicd` and Windows hosts, the MCP servers' secrets, and the subscription itself, usable through the proxy from
+  inside the container while the session's lease lives.
+- **E1 is being built now.** Two parts, A (the plugin) and B (the app), written edit-only; then one integration build on macOS and on
+  Linux, then two adversarial reviews and a re-check; one commit. Nothing of it is on `dev`.
+- **The order of the next waves.** E1, then T5a, then V4, then T5b; the proxy-secret wave (with Part D) and E4 are built before T5b, their
+  place between V4 and T5b being the supervisor's. V4b stays proposed until V4-Q1 is answered.
+- **Sizes (the standing decision; eng-days, excluding M6; arithmetic in the note 'Revised 2026-11-15, second set').** E1 2 to 5.5 (E1 to E4
+  17 to 20.5); V4 3 to 15 (the vault core 63 to 75); T5 9.5 to 23.25 as T5a 6.5 and T5b 16.75, T7 10 to 11.5 (Track T 110.75 to 126); G4
+  13 to about 10 (Track G 77.5 to 74.5); remaining total 417.25 to 445. V4b (4 to 5) is not added. The completion estimate has not been
+  re-sampled and no date is recomputed.
+- **Still open for the owner, asked when their waves come up.** Tenancy TQ3 (the bridge's public surface), TQ6 (interrupting a revoked
+  guest's sessions), TQ9 (per-guest limits), TQ10 (the text of T5's own refusals), all of T5b. Vault V4-Q1 (lease renewal to V4b), V4-Q2
+  (who may use the vault commands), V4-Q3 (what 'cancel the run' does on a fill card). MCP servers' secrets stay an open exposure until E3.
+  The proxy-secret wave has no size of its own in any total yet. The open items of the entry above stand.
+
+**2026-11-15, third entry: E1 built, a Claude container holds no login (`d74ce3247`).**
+No build was cut. One commit on `nucleic/tidy-coral-lynx-jkxd`, 36 files, 9,523 insertions and 355 deletions. Nothing after Canary 1042 is on
+`dev`; it receives this branch as single-parent squashes made by the owner, so all of this ships only after the owner squashes the branch
+again. The owner's drills of vault plan 4.1.9 have not been run, and the commit says the owner runs them on a Mac before relying on E1,
+one day in log-only mode among them.
+- **What E1 is.** A Claude subscription session in a container no longer holds the user's login. The container's token variable holds a
+  fixed stand-in and the CLI starts with nonessential traffic off (measured on Claude Code 2.1.325: the CLI then makes one request,
+  `POST /v1/messages`, to the local proxy). The proxy puts the bearer in per request, forwards only `POST /v1/messages`, answers
+  `HEAD /api/hello` itself and refuses any other path with a local 403 (a setting makes that rule log-only); a turn is refused, never run
+  on the token, when the proxy is not relayed or not listening. The app writes no login file into a session home and reads none back,
+  strips a closed list of credential, endpoint, proxy and helper keys from the seeded settings and `.claude.json`, and checks that a
+  session home is a real directory of this user, again before each host-side step of the turn setup. Public and approved (decision ac):
+  `ClaudeTokenProxy.UpstreamPathPolicy` and `guardedUpstream(_:policy:log:)`. Plan: vault plan section 4.1; owner decisions j and ac.
+- **What was true in the builds the owner runs today, which E1 closes.** Every turn wrote the full login, refresh token included, into the
+  session's home, which is mounted read-write into the container; the app read a newer login file back from that home into the Keychain, so
+  a hostile container could replace the user's login on every device of the mesh; the access token was in the container's environment.
+- **Fixed here, existing defects found on the way** (each reachable by an agent in a container with no action by the user): the monitor
+  tool's process inherited the container spec's environment, so `printenv` returned the access token; the app wrote the seeded
+  `.claude.json` through a planted link, overwriting a host file of the container's choice; the SSH-config step read `.ssh/config`
+  through a planted link and wrote the text into the home, so any host file the user can read was copied into the container's home (a
+  link at `.ssh` or `config` is now removed, never followed); the GitHub provisioning writes and the hook step followed a link planted at
+  a file's own name; in a shared container one session could replace another's home with a link to a host directory.
+- **NOT fixed here, waiting for the slice H1** (all older than E1, none made worse by it). Needs no race: a link planted at `.codex` or
+  `.grok` makes the host delete, or overwrite, its own Codex or Grok login; a FIFO at `.codex/auth.json` or `.grok/auth.json` blocks the
+  turn setup. Needs a race: a swap of `.ssh` between the SSH-config step's check and its removal or write can delete the user's own
+  `~/.ssh/config`, or place a config written by the container there, and commands in it then run on the Mac; the same at `.codex` for the
+  Codex hook file (integrity only) and at `.nucleic-gh`. The template seeding and the Codex and Grok home seeding copy under one check, and
+  the read-back of a Codex or Grok login follows links (its adoption is E2's question). The race is easy for the hook file and the
+  SSH-config removal, and a microsecond one for the SSH-config write.
+- **Not in E1** (commit message): the daemon's containers, and containers on Linux and Windows hosts, still receive the access token (the
+  daemon's proxy comes with the proxy-secret wave); the Codex, Grok and GitHub files in a home (E2, E3); the MCP servers' secrets in the
+  seeded `.claude.json` (E3). Also open: requests for another provider on the same listener wait on the Claude token fetch, and six
+  comments in other files still name a deleted function.
+- **Five review rounds, and what each found** (two on the build, one on each of three fix rounds). Review 1, a hostile container: (1) the
+  monitor tool and the MCP start-up probe handed the token to the container; (2) a swapped home in a shared container; (3) the hook step
+  ran after the scrub. Review 2, availability: (4) the 30 s token deadline in front of the broker's gate would have failed every session
+  during a sign-in, which is why the broker now answers a valid stored token without queueing behind it. The review of those fixes:
+  (5) the remaining window on the home, and (6) the broker's late removal of a login file, which followed a swapped home and needed no
+  race. Found by the re-check itself, introduced by the fixes: (7) a refused home became a host run on prewarm and on a step handoff.
+  The review of round 2: (8) the SSH-config step copied any host file into the home with no race, and (9) the config seed's window.
+  The review of round 3: three older defects one level deeper (the list under 'NOT fixed here'), left for the next slice by decision.
+- **Decisions.** The supervisor committed E1 at round 3 and follows it with a slice, H1, that makes every host-side step under a session
+  home descriptor-relative; its design is being written. The supervisor reversed the plan's decision E1-D17: when the proxy serves a
+  container the real token is not staged in the container's spec at all (the plan staged it, so that prewarm's comparison of the port's
+  environment stayed unchanged). The owner's decisions on E1 are in the entry before this one.
+- **Verification** (commit message). macOS, on the committed tree: the app's full suite, 4,883 Swift Testing and 136 XCTest with the one
+  known issue; the affected suites three more times (783 tests); the iOS scheme builds; the plugin's 245 tests five times. On the tree
+  before the last round, which changed no file of the `hydrangea` package: the package's full suite, 6,499 and 43, with one
+  load-sensitive test that passes alone. Linux: the app's core target compiles on the committed tree; on the tree before the last round,
+  the plugin's 245 tests five times and its three nearest targets; on the tree after the first fix round, all 29 modules, 6,646 and 36.
+  The app's test target does not exist on Linux. Convergence 553 PASS and 0 DRIFT, ABI fixtures 545 of 545; purity 186 hits with 8
+  unclassified, unchanged.
+- **Load-sensitive tests** seen failing in these passes and passing alone, none in changed code. macOS:
+  `SyncHostBudgetSoakTests.reservingLaneProducersHoldASlowLinkUnderItsLimitWithoutAShed` (failed 2 of 9 alone on a loaded Mac),
+  `HydrangeaServiceAccountingTests` 'volume free cache', `HydrangeaServiceTests.anElapsedBudgetRefusalRetriesWithoutARefChange`,
+  `OrchestraRestartRecoveryTests.secondRelaunchBriefsNobody`,
+  `TraceVMEndpointSecurityWiringTests.aLeasedVMsEnvironmentGoesToTheTapNotTheLocalTrace`,
+  `CredentialMeshTests.wholeKindTombstoneIntentSurvivesCrashBeforeDrain`, and
+  `HydrangeaMaterializationMacVerticalSliceTests.headlessRunnerReloadsVaultAfterRestartAndMaterializes` (failed three of three alone at a
+  load average near 43, and passed five of five when the Mac was quieter; the owner's own applications loaded the build Mac during these
+  passes). Linux: `ConnectionHandlerCapacityWaiterTests.eachLaterSampleWakesTheNextOnlyWhileTheBacklogAllows` (new on the list).
+- **Operations notes.** Free disk on the build Mac was 92 to 108 GiB in these passes. Each Linux pass took a 6 to 7 GiB scratch image,
+  deleted at its end. A status listing once showed `Package.resolved` as modified with an empty diff: a stale status, not a change.
+- **Open for the owner.** The drills of plan 4.1.9. Still standing from the earlier entries: tenancy TQ3, TQ6, TQ9 and TQ10 (all of T5b,
+  asked when its wave comes up); vault V4-Q1, V4-Q2 and V4-Q3 (asked when V4's parts are dispatched). MCP servers' secrets stay an open
+  exposure until E3, and the daemon's containers until the proxy-secret wave.
+- **Next.** The slice H1, then tenancy T5a, then vault V4 (the order of 2026-11-15); the proxy-secret wave and E4 before T5b.
+- **Watch item 20** is added to the list above (the log lines a soak can see from E1 on a Mac).
+
+**2026-11-16: hardening slices H1-0 and R1 built, host git finding, H2 breakdown (`ea2b3de6e`, `4e0537fae`, `6f3773ca3`, `0dbe9eb6d`, `d8425c3b9`, `005d82678`).**
+No build was cut. Six commits on `nucleic/tidy-coral-lynx-jkxd`, on top of `4223df6e4`: three of code (`0dbe9eb6d`, `d8425c3b9`, `005d82678`, 45
+file changes, 11,444 insertions and 309 deletions, built and tested together and committed in that order) and three of plans (the storage hardening plan,
+`ea2b3de6e` and `4e0537fae`, and the host git hardening plan, `6f3773ca3`). Nothing of it is on `dev`. The owner's answers of 2026-11-15 (third and
+fourth sets) and 2026-11-16 (fifth set) are in the Decisions table, and the items are in [Track H](#track-h-session-directory-and-host-git-hardening-owner-decisions-2026-11-15-and-2026-11-16).
+- **H1-0 as built, the stopgaps** (`0dbe9eb6d`, hydrangea half; `d8425c3b9`, app half). What was true in the builds the owner runs today: an agent
+  in the shared control container can write the directory of every chat, and any agent can write its own home, which holds its native
+  transcript. With no race needed, a link planted at a transcript's name made the host append to, read, truncate, copy or ship a file of the
+  user's, and a FIFO there hung the host; a link at a transcript side file made the host read a file of the user's into the interface or append
+  to it; a crafted archive, or a planted staging name, let the archiver's `tar` write outside the session; and a link at `.codex` or `.grok` made
+  the host delete or overwrite the user's own Codex or Grok login. What is closed: every open of a transcript or side file is no-follow and
+  non-blocking and accepts only a regular file (`TranscriptFileOpen` in the package, `SessionFileOpen` in the app); the writer, reader, tail repair,
+  restore path (`DurableFileReplace`), transfer importer, session copy, resuscitator, lane tail and the lanes' native cut and staging read, rewrite
+  or copy through those helpers; the snapshotter opens a native transcript once and reads only the part not yet shipped, in 2 MiB windows, and skips
+  a file over 8 GiB with one log line per session; the archiver works in a private directory beside the resolved sessions root, never inside it,
+  holds a lock on each operation's directory, judges an archive's listing before extraction and no longer restores flags, ACLs or extended
+  attributes; and the Codex and Grok login directory, file, lock file and temporary names are checked without following before the host removes,
+  writes or reads back a login. Where no such directory can exist (Chat Storage at the top of a volume, or a parent that cannot be written) archive
+  operations are refused with an explanation, and a chat that exists only as an archive keeps its row and shows it. No new public declaration.
+- **What H1-0 does not close** (recorded in the commit messages and in the storage plan's section 2; each is for H2 or the rest of H1). A link or a swap
+  at an intermediate directory; hard links within a container's mounts; on the restore path, the rename publishes whatever entry holds the stage's
+  name, and a swap of the destination between its `lstat` and the open yields no backup; a swap of `.codex` or `.grok` between the check and the
+  effect (one attempt per turn); adopting a login a container wrote (accepted until vault E2); seeding permissions and copies under one check;
+  recursive removals by path on the importer's and the resuscitator's cleanup paths; whole-file reads of up to 8 GiB in the header rewrite and in
+  lane staging; no caps on archive size, member count or run time, and the archive listing's judge can be bypassed (`tar`'s own refusals are what
+  confine extraction); a mapped transcript or side file on a local volume still kills the process if a container cuts it short (ends for canonical
+  transcripts with H2); the Windows branches are not compiled by any suite; the staged write in the lanes has no test. A relocated root inside a
+  mounted tree exposes the work directory until H2's mount guard. A supervisor decision the owner may overturn: no archive operation at all on a root
+  at the top of a volume, rather than a work directory a container could tamper with.
+- **Reviews, and the faults that fix rounds introduced** (commit messages: three review rounds on the hydrangea half, four on the app half, two on R1).
+  Three faults were put in by fix rounds and taken out by the next round: a fallback work directory inside the sessions root, which a container can list
+  and write, so the sweep could be redirected and the archiver's own steps inside an operation directory go by path; a sweep by one app process that
+  removed another process's live operations (two release channels share one root); and a 1 GiB read limit on the snapshotter's native transcript, which
+  would have stopped a large chat's snapshots for good without a word, replaced by no limit at all, so that a sparse file made the host read holes
+  without end (now the 8 GiB skip above). **The working rule drawn from it: every fix round gets its own review before commit.** The fix round is code
+  nobody has read yet, and these three were found only because a later round read it.
+- **Verification of H1-0 and R1** (commit messages). macOS, hydrangea package on the tree at the third commit: the full run, 29 targets, 6,581 Swift
+  Testing tests and 43 XCTest tests; one load-sensitive failure (`reservingLaneProducersHoldASlowLinkUnderItsLimitWithoutAShed`) that passes alone;
+  the new suites three more times; purity 186 hits with 8 unclassified, unchanged; convergence 553 PASS and 0 DRIFT; ABI fixtures 545 of 545, fixtures
+  untouched. macOS, the app on the tree two commits on, on a quiet machine: 4,988 Swift Testing tests and 136 XCTest tests with the one known issue, and
+  one load-sensitive test (`aLeasedVMsEnvironmentGoesToTheTapNotTheLocalTrace`) that passes alone; the new suites three more times; the iOS scheme
+  builds. Linux, the package: a cold build and an incremental one; all 29 targets, 6,729 Swift Testing tests and 36 XCTest tests; the core, transfer and
+  resuscitation suites three times; convergence 553 PASS and 0 DRIFT. Linux, the app: the core target compiles on the tree two commits on, including
+  the branches written for Linux that no macOS build compiles; the app's test target does not exist on Linux. R1's own suite is 26 tests, among them a
+  move with the real relocator after which a chat's events load again, and a test that fails if the call in `loadSessions` is removed.
+- **R1, chats open again after Chat Storage was moved** (`005d82678`). Found on 2026-11-16 while designing H2; in canary and dev, not in `main`. **The bug:**
+  moving Chat Storage (Settings, Disk Space) renames or copies the whole sessions root and never touched the database, where every session row stores an
+  absolute transcript path. Rows load and save that value as it is, so after a move every chat that existed before it pointed at a file that was gone:
+  it vanished from the sidebar when clicked, a message sent to it was dropped, and the integrity scan quarantined it under the old root, re-creating that
+  folder, which then made 'Move Back' fail. Nothing was deleted. A restore onto another user name had the same effect. **Who is affected:** anyone who has
+  moved Chat Storage on a canary or dev build, for the chats that existed at the move; chats made after it are fine. **The fix:** at the start of
+  `loadSessions`, before rows are read, one query returns only rows whose stored path lies outside the current root, and with none nothing else happens
+  (no file check, no log line); a row is rebased onto `<current root>/<its id>/<same file>` only when neither the stored file nor its archive exists and
+  the session exists at the current root, the native-transcript path being rebased by root prefix for a home inside the session directory and for one
+  under `.control-homes`; tombstones, placeholders, other layouts and rows with no storage anywhere are left alone; a stored root on a volume that is
+  merely not mounted is left alone; every rebase is written to `session-path-repair.jsonl` in the data root before the row changes, and if that cannot
+  be written nothing is rebased; the update is a compare-and-set in one transaction; the file checks run off the main actor against a 2 second deadline,
+  and on timeout launch goes on and the next launch tries again; and the integrity scan no longer re-creates a sessions root that is missing. **Its
+  limits:** someone who moved storage off a drive and then got rid of the drive keeps rows that are refused at every launch (a storage-settings action to
+  repoint them is a follow-up); a mount point that stays behind as an empty directory is not recognised as absent; a file check that never returns pins
+  one thread per call; and a failed database write leaves journal lines for rebases that did not happen.- **The host git finding** (plan `6f3773ca3`; found on 2026-11-15 during the H2 design, confirmed by an independent verification). **What an agent in a container
+  can do today with no permission from the user,** in the builds the owner runs: containers can write a repository's git metadata, and the app runs host `git`
+  in those repositories with no protection, so programs that the repository's config, hooks or attributes name run on the Mac as the user. Some run with
+  no user action: at every turn end (the status and diff-statistics reads in the session worktree), on every agent edit in an nvrsion project (the per-edit
+  commit), on the snapshot cadence of an enrolled project, while file locks are reconciled, and at every autoship. Separately, the `linux_container` tool,
+  which agents call with no approval, mounts read-write, as root, whatever directory an agent-written git pointer names, and the scratch container's worktree
+  mount can be swapped for a link before the container is created. Both cross the container boundary without any permission, both exist in the builds the owner
+  runs today, and both apply to sessions that another member device starts on this Mac. The daemon does not run host git on session folders today. For a
+  sandboxed project that is not a Control project the same planted settings also fire in the user's own git tools outside the app, which this plan does not
+  close. **Nothing of it is fixed yet.** **Where the plan is:** H3, written after an analysis, a verification, a design draft and two critics, in two landings and
+  an option: landing 1 was 23.0 engineer-days (28.75 with the app-owned git directory for the turn-end reads), landing 2 is 10.0, all of H3 was 38.75; with the owner's answers of the same day landing 1 is 29.25 (23.0 + 5.75 + 0.5), the approval sheet H3-1 adds 2.5, and all of H3 is 41.75. Landing 1
+  starts host git by one rule in both runners (two copies kept identical by a parity test, no new public declaration), pins the keys that name a program, takes
+  the work tree and git directory explicitly, has a rule for git pointers and for links below agent-writable roots, allows only listed transports, turns hooks
+  off, takes scratch mounts only from the parent container's recorded roots, and stages the app's own commits through a checked copy of the index; it closes
+  the mount finding and the chains whose program is named by a fixed key or file, with no check-then-run window. Landing 2 adds a closed-list check of
+  repository config, which is check-then-run and says so. What the critics changed includes: git 2.54 and later run hooks named in repository config, which a
+  hooks-path pin does not stop; refs follow the admin directory's `commondir` file, so a pointer swapped after the check still redirects ref writes; a link at the
+  work tree points host git at another repository; a crafted index entry makes staging copy a file from outside the work tree into objects that autoship then
+  pushes; a submodule's own config runs a program from a child git during a full diff; the merge tool runs merge drivers; and the first design would have broken
+  token-mode Managed Git, new Control projects and 'Convert to control'. **The order is settled:** the owner chose 'first landing before H2' on 2026-11-16 on
+  sizes the supervisor gave wrongly (the Decisions table, 'Host git hardening before H2'); the plan put it back as question 0 with four options, and later the same day the owner
+  answered it and the other seven questions at the recommended options with the true sizes in front of them (sixth set of answers): H3 landing 1 with option R before H2.
+- **H2's breakdown and what two critics changed** (plan `ea2b3de6e`, answers applied in `4e0537fae`). H2 stops the shared control container from mounting the whole
+  sessions root: control sessions' homes move to `<root>/.control-homes/<id>/` and the container mounts only that. Not built. Two critics changed it: (1) which
+  home is real is decided by a marker in the session's own directory and is signed with a key kept outside every mount, because in today's builds any agent in the
+  shared container can create `.control-homes/<id>` and the marker itself before the update; a marker that fails the check counts as absent, and no trust is placed
+  in which directories exist; (2) a foreign home found in the shared area is set aside inside that area, through one descriptor, never moved into a session's own
+  directory, and the move goes one way only; (3) two release channels can run at once on one Mac against the same data, each with its own shared container, and an
+  older build running at the same time still mounts the whole root, so only a data-root format bump stops that, which the owner then decided (H2-Q1); (4) a spec-drift
+  tripwire in the hydrangea package was cut (its premise was wrong), so H2 edits no file under `hydrangea/Sources`; (5) the frozen interfaces were checked against the
+  tree and a Windows branch is specified with its weaker guarantees stated. The owner's three answers of 2026-11-16 (the bump, the login folders in the mount guard,
+  the one-time scan) took landing 1 from 18.5 to 20.0 engineer-days and H2 from 25.5 to 27.0 (the first draft said 15.5). The plan has no open question left;
+  H2-D39 to H2-D42 are supervisor decisions the owner may overturn (one trust domain in the shared container for now; after a downgrade the shared home wins and the
+  older copy is kept; a chat in another root on the same volume works and one on another volume is refused with a notice; one shared area for all backend families).
+  After H2 an agent in the shared container can still read and write every control session's home, so H2 does not make that container safe by itself.
+- **An incident of the working process.** On 2026-11-16 a service authentication error ended a long supervising turn. The worktree's `.build` folder was wiped at the
+  turn boundary, and with it thirteen working notes (three drafts or designs, four critics' reports, three exposure or fact-finding notes and three reviews). They were rebuilt exactly, 13 of 13,
+  by replaying the Write and Edit calls recorded in the workers' own transcripts; line and byte counts matched where a count had been reported. Working notes now live
+  outside `.build` and are mirrored. Four workers that were running had to be replaced.- **Load-sensitive tests** seen failing only under load in these runs, each passing alone. macOS: `HydrangeaServiceTests.anElapsedBudgetRefusalRetriesWithoutARefChange`,
+  `SyncHostBudgetSoakTests.reservingLaneProducersHoldASlowLinkUnderItsLimitWithoutAShed`, `TraceVMEndpointSecurityWiringTests.aLeasedVMsEnvironmentGoesToTheTapNotTheLocalTrace`,
+  and the headless-runner materialization test 'a headless cloud runner reloads its sealed key after restart and materializes exactly'
+  (`HydrangeaMaterializationMacVerticalSliceTests.headlessRunnerReloadsVaultAfterRestartAndMaterializes`, on the list of the entry before this one), which fails about three times in four
+  under CPU contention and passes on a quiet machine. Its mechanism, from a working note: the node's dispatch ranks hosts once from one snapshot of facts, and finding no
+  host it parks the chat; a parked chat is retried only on a peer or presence change, and in the test no such event comes, so a first attempt that ran before a fact became
+  true never recovers (about 53 s per failing run against 4 s). **[Corrected later on 2026-11-16: the fact had been true, on the old runner's card, and a stale card made it false
+  about a second before the send; see 'The load-sensitive test, corrected' in the bullets at the end of this entry.]** None of H1-0, the app half or R1 is on the path between the runner's rejoin and the failing dispatch;
+  no baseline was run, so 'pre-existing' is the reading the evidence leans to and is not shown. Linux: the known list plus
+  `theStreamedTailSweepsExactlyWhatTheListingTailSwept`, which touches none of the changed files.
+- **The build Mac's disk.** Free space was about 55 to 64 GiB during the day, against the lane-mirror floor of about 46 GiB (`HydrangeaNodeLanes.volumeStrain`), with deleted
+  files pinned by local snapshots. It is above the floor, but a baseline build in a scratch copy for the materialization diagnosis (about 9 GiB) was not run for that reason.
+- **Open follow-ups found on the way** (each closes with the change named):
+  - A storage-settings action that repoints chats on a drive that was removed for good (from R1's review): it would run the same planner without the volume test and
+    write the same journal.
+  - A parked dispatch is not retried when a host's readiness flips (the materialization test's mechanism above). The test fix proposed: after the restart peer is applied,
+    require its result and wait until the dispatch outlook names the runner before starting the dispatch; the product side would drain parked dispatches when a projection's
+    readiness flips. Not applied.
+  - The dashboard's stale-cache repair still saves an activity cache with zero messages at the current sequence for a chat whose restore was refused, so the entry
+    looks fresh after the root is fixed (final review of the app half). The smallest fix is a guard on the restore's refusal before the save.
+  - Tests that leave directories in the temporary folder (`hydrangea-materialization-runner-restart-*`).
+  - The daemon mounts whatever folder a remote client names and checks only that it exists (from the host git verification; the daemon runs no host git on session
+    folders today, and T7 must bring the plan's rules with it).
+  - nvrsion's pre-land hook runs on the host in a tree the agent can write (host git plan, owner question 8.2.e asks only for labelling).
+  - From the final reviews, deferrable: the importer's and resuscitator's cleanup removals by path and their redundant recursive removal before a copy; whole-file reads in
+    the header rewrite and lane staging; no test for the lanes' staged write; the snapshotter's windowed read does not report to the streaming instrumentation.
+  - Added later on 2026-11-16 (H2-G0, the presence finding and the storage plan's fact-finding step):
+    - The read-only gate's test pins the scratch container tools' call sites one by one; the pin is to be loosened to the whole file when host git hardening edits
+      that file (`48790c6b7`, review suggestion).
+    - The writes that happen without a turn on a read-only root are not gated: the trunk commit at launch, container and VM cleanup, transfer arrival and
+      resuscitation, the mirror store, standby lane staging. None of them mounts the sessions root in a container. Two rare places show the refusal in its debug form.
+    - A catch-up reset batch that is split over two frames, whose second half is dropped. Older than P1 and not fixed by it.
+    - The sparse-file cost in the snapshotter under its 8 GiB guard: a sparse native transcript below the guard still has its holes read, so the guard bounds that
+      cost and does not remove it.
+  - Added later on 2026-11-16 (the presence fix's three rounds and the host git plan's second fact-finding step):
+    - A dispatch drain and a rebalance sweep can still run after a node's `stop()`; the stop fix covers presence publication only.
+    - A member leaving the mesh and a superseded identity do not reach the node's forget of an origin (the app removes their casts without calling the node).
+    - A store epoch on casts, for an origin whose cast store was re-created while a mirror still serves the old rows; a wire change (see 'The re-created cast store case' below).
+    - A batch buffered in a cancelled link's loop can land after a revoke's last forget (the peer client cancels a dropped link's loop without waiting for it).
+    - The store's tombstone for a key removed by the origin's own reset sits at the removed row's own sequence, so a mirror's row between that sequence and the tip can bring a typing draft back.
+    - The merge is reached through a cast to the concrete store type, because the store protocol is a public declaration of the hydrangea package (a public change needs the owner).
+    - The launch seed can overwrite a newer card in the app's presence view; older than this change, not made worse by it.
+    - The host git drills O27 to O31 (five checks that need Apple's git), added by step 0b; they are not run (this document's earlier drills for Apple's git stand as well).
+- **Two fact-finding steps, and what each overturned** (plans `898e235e8` and `72c43604a`). Each plan was checked against real tools before any part of it was written.
+  **Host git** (step 0, run with seven git versions built from source, read-only): it contradicted the plan in six places, two of them security claims.
+  (1) On git 2.55 and later a repository key defeats the per-event hook switch the plan relied on, and git has no other off switch: from 2.54 on, a hook
+  named in repository config runs for any call that fires its event, whatever the app pins. (2) The turn-end diffs rewrite the index even without optional
+  locks, and every index write fires an event, so a 'read' could run a program. Smaller: materialisation and safe-move run git before the project is recorded and
+  would have been refused; the runner is also used with programs that are not git; the index check could not report a split index; on an unsupported git the SDK's
+  calls would have stopped. **The plan was rebuilt around one design:** every app git call that can run a program runs in a profile the app owns (the real admin
+  directory stays the git directory; the common directory is a folder under the app's data root with a config written from a closed list of carried data keys,
+  linked into the real repository for objects and refs; the repository's own config, hooks and attribute files are never read for those calls, on any git
+  version; if the profile cannot be built the call is refused, with no fallback). Nothing is refused by version any more, and the racy config check of landing 2 is
+  not built. Two critics worked on real gits (one was cut off by a service error after writing a complete report, and a second built on it): commits, merges, stashes
+  and checkouts through the layout are byte-identical to plain git across nineteen kinds of repository, given preconditions the plan now states; sixteen
+  things to change, all applied (among them: the profile's HEAD must be a link, or git loses its guard against checking out another worktree's branch; links among the
+  git directory's children are refused, and host worktree prune and repair are replaced by app code that works through descriptors, because those two holes exist
+  in today's app; the app-written config is escaped and read back before use, since a newline in a carried value could inject a program key; an excludes file outside
+  the repository is copied or staging is refused, because dropping it would commit and push an ignored file). A checker then verified that each item landed.
+  **Sizes: landing 1 47.0 engineer-days (it was 29.5 in the plan and 29.25 here), landing 2 1.0 (it was 10.0), H3 48.0 in the plan's figure (39.5 before step 0), 50.5 with
+  H3-1.** Of the growth, 1.75 days are fixes every option needs. Not established, left as drills for a Mac: the version of Apple's git on the macOS the app
+  requires, and nine checks that need Apple's git. Supervisor decisions H3-D54 to D85; the two questions h and i went to the owner and are answered (Decisions table,
+  seventh set). **H2** (read-only, before any part was written): it contradicted the plan in six places. (1) The read-only guard does not stop every turn: a build that
+  knows only format 1 on a root at format 2 refuses new messages and new chats, but about fifteen automatic or indirect entry points never check the verdict, and each
+  starts a turn in a shared container that mounts the whole sessions root; the owner had been told, when he chose the bump, that such a build 'starts no turn and no
+  container' (the correction and the supervisor's judgement that the choice stands, H2-D49, are in the storage plan's section 5 and in the Decisions table). (2) The
+  container image's agent versions are not pinned: the agents are installed at their latest version and two can be upgraded in place, so a version cannot be read from
+  the image definition. Codex's recovery from a stale recorded path is established for 0.167.0 from its source; Claude needs none; Grok and the ACP agents could not
+  be checked and stay as drills. (3) The mount guard sees session containers only: session VMs are added to what it checks, scratch containers depend on the host git
+  slice's part that takes their mounts from the parent's recorded roots, and leased workspaces, the daemon and VM provisioning are stated as out of H2. Also changed:
+  paths are compared after resolving the longest existing prefix; five existing tests that rely on a file at claude-home refusing a control turn and twelve sites
+  missing from the inventory of code that builds a session path are assigned to parts. Landing 1 is 20.75 engineer-days (it was 20.0), landing 2 7.0, and H2-G0 1.0
+  outside both; supervisor decisions H2-D48 to D55. The storage plan's preamble still gives the old figure and is corrected with its next pass. **The working rule
+  both steps confirm: a fact-finding step with real tools before any part is written.** Each step overturned something the plan had stated as fact, including two
+  security claims, before any code existed to be wrong.
+- **H2-G0 as built** (`48790c6b7`; storage plan sections 3.3.13, 3.3.15 and 3.5.0; built on its own, ahead of H2). A build that finds its data root stamped by a newer
+  build opens it read-only; until now that only refused new messages and new chats at a few entry points of the store, and about fifteen automatic or indirect callers
+  reached existing chats without the check (an interrupted Orchestra run recovered at launch, the Monitor and Obsidian event sinks, messages from other devices, the
+  lock-wait recovery, the context switch, the step handoff, standby prewarm). The check now sits where every turn and container start passes: first in the controller's
+  prepared container spec, first in turn preparation (before the parent branch is merged into the worktree), in `sendInput` before the queue and both of its branches, and
+  at the top of the store's standby preparation. **One review round found a path the first version missed, before commit: the standby prewarm,** whose transcript lies in a
+  temporary folder outside the registered root, where the controller's lookup answers 'writable'; the standby preparation needed its own line, and the test that had claimed
+  to cover it passed only because its rig differed from production. A refused turn ends through the existing refusal path with the read-only text; a refused step handoff
+  is returned to its caller; after a refusal the Codex and Grok login read-back does not run. On a writable root nothing changes (a lock and a lookup). **What it does not
+  do:** builds that already exist cannot be changed (Canary 1042 and earlier still start turns on a newer root through those paths), and the writes that happen without a
+  turn on a read-only root are not gated (follow-up above). Ten tests in a new suite, among them every kind of entry on a read-only and on a writable root, the standby
+  prewarm and the event sinks through a real store, and source pins that fail when a new ungated backend call or container start is added. Two reviews (the change and its
+  fix). macOS: the new suite four times; the app's full suite, 4,998 Swift Testing tests and 136 XCTest tests, with the one known issue and one known load-sensitive test
+  that passes alone. **Not compiled on Linux** (the disk, below); the change uses Foundation only, and the next Linux pass compiles it. Every build cut from this commit on
+  honours a newer data-root format completely, so the format bump in H2's first landing now makes later builds go fully read-only.
+- **The presence defect: a chat sent to the other Mac stays waiting although that Mac is connected** (a finding of its own; found by a test, diagnosed by reading the code,
+  not reproduced by running it outside the test). **What a user sees:** after a brief link drop between two Macs, a chat sent 'to the mesh' sits as waiting (parked), or the
+  composer stops offering the other Mac as the place to materialise it, although that Mac is up and connected; it comes right when something changes the other Mac's card
+  (starting or finishing a chat there, toggling mesh dispatch in its Settings), on another link drop, or when the other Mac's app is relaunched. **The mechanism, in three
+  sentences.** A catch-up batch marked as a reset replaces what the node holds for that Mac and accepts whatever the batch carries, with no comparison to the card it replaces
+  (the app does the same to its stored row). Live casts are switched on at the sending Mac before it reads the snapshot for the batch, so a newer card can reach the
+  other Mac first and then be overwritten by the older card in the batch. The publisher suppresses a card equal to the one it last published, so the sending Mac never sends
+  the newer card again and the stale one stays; a forced publication returns at the same check. (A second sequence, two overlapping publications on the sending Mac whose
+  durable writes land in the other order, fits as well; which one ran cannot be told from code.) **How it was found:** the headless-runner materialization test ('a headless
+  cloud runner reloads its sealed key after restart and materializes exactly') failed about three times in four under CPU contention; the mechanism written up earlier in
+  this entry (a parked chat is retried only on a peer or presence change) is the second half of it, and the stale card is the first. **[Corrected later on 2026-11-16: the test's failure had a different cause, a second defect; the reset handling described here is a real defect, found by reading, but it is not the one the test hit. See 'The load-sensitive test, corrected' in the bullets at the end of this entry.]** `ab2b70756` made the test wait until the
+  projection lists the runner, the runner is ready and the dispatch outlook reports a materializer, and require that result; on a quiet machine 10 of 10 runs pass, and it is
+  not meant to pass under contention while the defect is there, but to fail faster and say why. **The fix, P1** (about 2 engineer-days, no wire change, no new public
+  declaration): a host's card or tombstone is replaced only by a cast for that host with a higher sequence; a reset never lowers a cursor and never removes a host whose held
+  sequence is above the batch's tip; publication is single-flight, so the order of what was published equals the order of the durable sequence; and the app's reset keeps held
+  rows above the batch's tip. **It is written on both sides, is in review and is not committed.** **[Committed on 2026-11-18, after a fourth round; see the entry of 2026-11-18.]** The same reset path can regress the other state channel (`composer.typing`;
+  harmless). Still open after P1: a parked dispatch is not retried when a host's readiness flips (follow-up above); its smallest fix is in the diagnosis note.
+- **Service authentication errors, three more times.** During the day a service authentication error cut off workers three more times (after the one in the incident
+  above). One of them, a critic of the host git plan, had written a complete report before it died; it was found in its notes file, and a second critic built on it, so
+  that work was not redone.
+- **The disk on the build Mac.** About 52 GiB free during these runs, against the floor of about 46 GiB (`HydrangeaNodeLanes.volumeStrain`). That is why the read-only
+  gate was committed without a Linux compile (a scratch image does not fit above the floor) and why the presence fix's node tests waited for the owner's decision on the
+  seven local snapshots (Decisions table, seventh set, (d)). **Done later on 2026-11-16:** six of the seven snapshots existed and were deleted with `tmutil deletelocalsnapshots` (the one of 2026-11-14 no longer existed); a newer local snapshot (2026-11-15-232901) and the three `com.apple.os.update` snapshots were left untouched; free space on the data volume went from 52 GiB to 90 GiB.
+- **Decided by the owner (2026-11-16, sixth set).** The order of H3 against H2 (host git plan question 0) and the rest of that plan's section 8.2 (a, b, c, d, e1 to e7, f, g),
+  each at the recommended option: H3 landing 1 with option R before H2; hooks and repository programs on an explicit ship, push or commit never in H3, a per-project
+  approval sheet H3-1 (2.5) after landing 2; the checked index copy in landing 1; repository-local ssh command, credential helpers and signing kept for projects never sandboxed
+  and not Control projects (0.5 more in landing 1); submodule working-tree edits no longer count as changes; quarantine until restart; strict mode for hook-firing calls only;
+  and the six smaller effects accepted (the Decisions table). **Open for the owner.** The drills of the
+  vault plan 4.1.9 for E1 and the drills of the storage plan for H2, not yet run. Still standing from the earlier entries: tenancy TQ3, TQ6, TQ9 and TQ10 (all of T5b); vault
+  V4-Q1, V4-Q2 and V4-Q3; MCP servers' secrets stay an open exposure until E3, and the daemon's containers until the proxy-secret wave.
+- **Owner steps once a build contains these commits.** The checks are in watch item 23 below.
+- **Shipping.** Nothing committed on this branch since Canary 1042 is on `dev` until the owner squashes the branch again; `dev` receives it as single-parent squashes
+  made by the owner. The running Canary builds contain none of E1, H1-0 or R1, so every exposure above is live in them.
+- **Next.** H3 landing 1 (29.25 engineer-days, with option R), then H2, then H3 landing 2 with the rest of H1, then H3-1; the rest of H1 and H1b are not broken down. Tenancy T5a
+  and vault V4 follow the hardening (the order of 2026-11-15, as extended on 2026-11-16).
+- **Watch items 21 to 23** are added to the list above (the log lines a soak can see from H1-0 and R1, which of them mean that something in a container planted a link or a
+  FIFO, and what to check on the two Macs).
+- **Updated later on 2026-11-16.** The sizes in the bullets above are superseded by the plan's rebuilt figures: H3 landing 1 is 47.0 engineer-days (not 29.25) and landing 2 is 1.0
+  (not 10.0), H2's landing 1 is 20.75, and H2-G0 (1.0) is built; the Track H table and the note 'Revised 2026-11-16' carry the new totals (Track H 83.25, the platform 528.25
+  excluding M6). **Next:** H3 landing 1 (47.0, the app-owned profile), then H2, then H3 landing 2 with the rest of H1, then H3-1; P1 is committed when its review is done. **[Committed on 2026-11-18, after a fourth round; see the entry of 2026-11-18.]** The owner's
+  four answers of the seventh set (the profile, the stash refusal, the format bump confirmed, the seven snapshots) are in the Decisions table. **Watch item 24** is added
+  to the list above (the log lines that identify the presence defect, and what to check once a build with P1 is installed).
+- **The owner's eighth set and the host git plan's second fact-finding step (later on 2026-11-16; plan `c02d1dbdb`, answers `276fb0896`).** The owner answered the two questions
+  of the host git plan's section 8.4, each at the recommended option: the app checks a chat's worktree itself and then removes it with `--force` ('App checks, then force'; edits that
+  exist only inside a submodule of a chat worktree are removed with it), and landing 1 is built at 53.10 engineer-days ('Proceed as revised'; H3 54.10 in the plan's figure, 56.6 with the
+  approval sheet). The question showed him a correction first, recorded with the row in the Decisions table: the commit form of the submodule chain had been reported to him as closed at
+  no cost, and it was not. **Step 0b** (the second fact-finding step, run with real gits: 2.39.5 and 2.56.1 built from source, and 2.47.3; nothing of H3 built) confirmed most
+  of the plan and overturned four things that would have been expensive to find after the freeze of declarations. (1) **One profile per repository mixed the settings of its worktrees:**
+  a merge in a sparse linked worktree wrote files outside its cone. The profile is now one per git directory (the main checkout and each linked worktree), carrying that worktree's own
+  keys through the same closed list, built on first use, refreshed by stamps, removed with its admin directory or by a sweep. (2) **A config key with no value reads true; written with an
+  empty value it reads false:** the declared value becomes optional and the writer emits a bare name. (3) **The app's per-edit commit with nothing to commit still started a submodule's
+  filter:** nvrsion's commit names its paths, the check covered only a commit without paths, and git started a second git in the submodule, which runs that submodule's own filter at an
+  agent edit with no user action. Closed by `--allow-empty` on every app commit after a check that found something to commit (a race lost against the agent makes an empty commit,
+  never a program run); about a quarter of a day, no loss for users. (4) **The key lists:** 507 documented keys were in neither list and several never-carried patterns matched nothing;
+  the matcher is now defined exactly, the never-carried list is completed, and twelve keys whose absence would change what is committed or merged are decided one by one. A checker then
+  corrected nine things in the revision (among them a replay rule that asked git config to write what it cannot write, a commit-form test that would have refused every app commit, and a false
+  claim about `transfer.credentialsInUrl`), and four open points it found were decided by the supervisor as recommended (H3-D98 to D101). **Landing 1 went from 47.0 to 53.10** (44.85
+  writing, 3.25 freeze and integration, 5.0 review); landing 2 stays 1.0; no new part and no new wave; `AppStore.swift` keeps one writer, last. **Five more checks need Apple's git and
+  are added as drills O27 to O31** (not run). **The working rule it confirms for the third time: a fact-finding step with real tools before any declaration is frozen** (the first host
+  git step, the H2 step and this one each overturned something the plan had stated as fact). Next is the freeze of declarations, dispatched from the commit that contains the presence
+  fix, because the freeze re-reads every edit region at that commit.
+- **The load-sensitive test, corrected** (the headless-runner materialization test; this corrects the entry's earlier text, marked in place above). The earlier text says that a test
+  failing only under CPU contention exposed the presence defect and that the stale card was the first half of its mechanism. Tracing the data on a private copy of the tree showed that the
+  test fails for a different reason, **a second defect.** In the fixture the headless runner is restarted over the same storage. After the old node's `stop()` returned, the old app's
+  durability fold asked it to publish; the stopped node scheduled the publication and two seconds later wrote a card saying it cannot materialize, with a higher sequence than the
+  restarted node's good card. The restarted node never republishes a card that equals the one it last published. Under load the other machine's link returns late (about ten seconds,
+  against about 50 ms on a quiet machine), correctly takes the origin's newest card, which is the stale one, and the dispatch parks (`presenceNotReady`); without load the link returns
+  before that card exists and the dispatch goes out. Said plainly: **the first diagnosis, made by reading, found a real defect in the reset handling, but not the one the test hit**; the
+  test's readiness checks had passed on the old runner's card, which hid the difference. The lesson recorded is to trace the data before fixing. `stop()` promises that no write of the
+  node's lands after it returns, and moving the storage location relies on that promise; the fix makes presence publication keep it. No product path with two node instances over one
+  store was found (the search was not exhaustive); the shipping app builds one node per store, and a daemon restart is a new process.
+- **The presence fix's course (a method note; still P1, still not committed).** **[Committed on 2026-11-18, after a fourth round; see the entry of 2026-11-18.]** The first version protected cards applied live since the latest cursor hand-out; its review found a
+  three-machine sequence it missed. The first fix round built a window per link. That round's review wrote an exhaustive model of the rule (two links, 10.6 billion interleavings,
+  counting those that end on a wrong card at the node): the committed code ends on a wrong card in 3.2 billion of them, the first version in 576 million, the windowed rule in 11 million,
+  and the rule 'the highest sequence seen by any route wins, and a reset never lowers it' in none. The supervisor reversed his earlier rule (not 'the higher sequence') on that evidence.
+  The second round built it, together with the stop fix: in the node a record per host; in the app the stored rows are the record and a reset is a per-key merge; the node's events are the
+  only writer of peer cards in the app's presence view. It compiled without a change and passed the whole hydrangea package (6,607 Swift Testing tests and 43 XCTest tests), the app's
+  targeted suites, and the load test 10 of 10 under CPU burn. Its review found no must-fix and five smaller items, among them that a mirror's catch-up could remove a key it had merely never
+  received, now limited to the origin's own complete reset. **The third round, which applies those five, is in final verification; nothing of it is committed.** **[Committed on 2026-11-18, after a fourth round; see the entry of 2026-11-18.]**
+- **The re-created cast store case.** The model also showed that no sequence-based rule converges when an origin's cast store was re-created (its sequences start again) and a mirror still
+  serves the old rows: the rule keeps the old, higher sequence. It needs a store epoch on casts, which is a wire change and therefore the owner's; listed as a follow-up above.
+
+**2026-11-18: the presence fix committed, the host git plan made dispatchable, an incident and the disk (`18e89e855`, `e3a1888e4`, `8361d07e5`).**
+No build was cut. Three commits on `nucleic/tidy-coral-lynx-jkxd`: the presence fix, P1, in two commits (`18e89e855`, the hydrangea node's side; `e3a1888e4`, the app's side) and
+the host git plan made dispatchable (`8361d07e5`, a document). Nothing of it is on `dev`. Two merges of `dev` into the branch on 2026-11-17 (another session's landing: the model catalogue and
+routing) are not described here. The items are in [Track H](#track-h-session-directory-and-host-git-hardening-owner-decisions-2026-11-15-and-2026-11-16); the entry of 2026-11-16 carries the diagnosis
+and the first three rounds, and its sentences that say P1 is not committed are marked in place.
+- **The presence fix, as committed.** It closes two defects. **Defect 1, a catch-up lowered a card.** A catch-up batch marked as a reset removed every card the node held from that origin, set
+  the origin's cursor to zero and folded whatever the batch carried, so a newer card seen just before (live, or over another link) was replaced by the older snapshot. The publisher suppresses an
+  unchanged card, so nothing corrected it, and dispatches to that peer stayed parked (`presenceNotReady`). The node now records, per host, the highest-sequence presence cast it has seen by any
+  route (live, before the cursor check, or as a row of any catch-up batch). On a reset that record wins when it is at or above the batch's row, or above the batch's tip when the batch has no row
+  for the host; otherwise the row applies. The cursor is the maximum of its old value, the tip and the origin's highest record, and falls only when the origin is forgotten. A host the batch lacks
+  is removed only when the reset comes from the origin itself in one complete batch (a mirror can simply never have received it), and the record then becomes a tombstone at the tip, so that only a
+  later cast brings the host back. The seed skips hosts that are held or recorded. An origin is forgotten (cards, cursor, records) when its device is revoked and at an identity reset, never for the
+  machine's own id. The app's half: the store replaced every row of an origin's state channel on a reset, deleting rows newer than the batch, and the in-memory presence view was overwritten from the
+  cast path with no sequence check, so the composer's dispatch outlook (which reads the view) and the real placement (which reads the node's copy) could disagree. Now the stored rows are the record: a
+  reset is a merge per key in one write transaction (`GRDBMetadataStore.mergeStateCastReset`), a row kept only when it is above the stored one, a stored key the batch lacks removed only by the
+  origin's own complete reset and then marked as a tombstone in place; the cast path no longer writes peer cards into the view (the node's change events are its only writer for peer cards; the
+  launch seed and the machine's own card still do); the typing view moves only by rows the store kept. A reviewer modelled the rule exhaustively: with two links and a mirror the code before the change
+  ends on a wrong card in 3.2 of 10.6 billion interleavings, and on one link in about a third; the rule in none where sequences only grow. **Defect 2, a stopped node still published.** After
+  `stop()` returned, a publish request from the app scheduled a delayed publication on the stopped node, which wrote a card two seconds later, although `stop()` documents that no write lands after it
+  returns and moving the storage location relies on it. This, not defect 1, is what made the headless-runner materialization test fail nine times in ten under CPU load (the old instance's late card
+  outranked the restarted one's). Now `stop()` sets a flag once its own departure-clearing card is out; while it is set nothing is scheduled and a publication checks it on entry and again before
+  the write; a request dropped while stopped is republished at the next `start()`; `stop()` waits up to two seconds for a publication already in flight and logs one line if the bound runs out;
+  publications are single-flight, so the last-published card always matches the highest sequence written. Also: a drain of parked dispatches requested while a drain runs is no longer dropped. The
+  app's headless-runner test now proves the restarted runner's card (a sequence above the tip captured before the restart, ready, the expected key generation, the view equal to it); before, it passed
+  on the old runner's card. Nothing is added to the package's public surface; no wire or storage format changes. **Size:** the diagnosis figure of about 2 engineer-days stands in the totals; it was a
+  diagnosis figure and not a breakdown, and the change took four fix rounds, each with its own review.
+  **Verified on the branch before the two merges:** hydrangea on macOS, the whole package (6,617 Swift Testing tests and 43 XCTest tests; one load-sensitive lane test failed in the full run and passed
+  alone three times); the formerly failing test ten of ten under load, on the state before the last small round; hydrangea on Linux, 6,764 tests (one timing-sensitive test of an untouched suite
+  failed once); the convergence, purity and fixture gates unchanged. The app on macOS, the full suite (5,031 Swift Testing tests in 466 suites and 136 XCTest tests; the one known issue; one test
+  known to fail under load, which passes alone); the iOS app builds; NucleicCore compiles on Linux, which is also the first Linux compile of the read-only gate committed in `48790c6b7`. New tests: a
+  suite of 36 in the node and a suite of 29 for the app's merge, each paired with the node test of the same meaning, and one that drives a real node and checks the view.
+  **Not closed** (follow-ups, below): overlapping `stop()` calls are not serialised (now P2); a write still in flight after the two-second bound; a dispatch drain and a rebalance sweep can still run
+  after `stop()`; an origin whose cast store was re-created under the same identity converges under no rule based on sequences and needs a store epoch on casts (a wire change, the owner's); a member
+  leaving the mesh and a superseded identity do not reach the forget; a batch buffered in a cancelled link's loop can land after a revoke's last forget; the app store's tombstone sits at the removed row's
+  own sequence, not at the batch's tip, so a mirror's row between the two can bring a typing draft back; the launch seed can overwrite a newer card in the view (older than this change).
+- **The third and fourth fix rounds.** The second round's review (see the entry of 2026-11-16) found a mirror's catch-up removing a key it had merely never received, now limited to the origin's
+  own complete reset, on both sides; a late write after `stop()`, now the bounded wait; that the forget at a device's revoke ran before the link was closed, so a batch already in flight put the card and
+  cursor back (it now forgets again at the end and requests a drain only while running); a keyed read for the typing view in place of the origin's whole snapshot; and a test that could not tell two
+  republications apart. The third round applied those. **The third round's review** (it modelled the rule again and found no must-fix; the rule itself was right) found a second concurrent
+  `stop()` skipping the wait, comments that claimed more than the code did (that no card lands after `stop()` returns, which is false once the bound runs out; a pointer to the wrong function; a record
+  said to hold only real casts), test comments that named review notes which are not in the repository, and an unbounded wait in the revoke test. The fourth round applied those. **The fourth round's
+  review** found that a second `stop()` that enters while the first is still in its awaits, before the flag is set, can return before the first has finished stopping: **overlapping `stop()` calls are
+  not serialised at all.** That is older than this change (`stop()`'s documented contract that no write lands after it returns holds only for the first caller; the callers that can overlap are a
+  storage relocation and a Remote Access restart, and the daemons on two signals), and it is not presence's alone (the vault, lanes, leases and teardown are awaited the same way). It was not fixed in
+  the commit; it is taken as **P2** (Track H table), and the commit message lists it.
+- **The host git plan made dispatchable** (`8361d07e5`; plan `hydrangea/docs/HYDRANGEA_HOST_GIT_HARDENING_PLAN.md`; nothing of H3 is built). Before dispatch a worker read the plan against the tree as
+  a writer would, part by part. Every file, function and region the plan names exists and no region belongs to two parts, but it found: **a declaration that contradicted a decision** (the profile's folder
+  was declared a pure function, but its name must be taken from a directory listing by identity; the path arithmetic stays pure and a separate resolver reads the listing, and the clean-up after
+  `worktree remove --force` takes the name before the removal); **decided work without signatures** (the launch recovery, with a repository lock; the launch sweep and its caller; the SDK's two functions
+  for lock files); **a fixture without owner or consistent counts** (git's documented config keys now have one owner, part R6, one path and a stated way of producing it, from git's own listing of the newest
+  supported git built in a container; step 0b's counts did not add up and are withdrawn); **two parts of one wave needing each other's declarations**; and **one write by path inside an agent-writable
+  directory with no owner** (the exclude file written when a worktree is created, now part R7). **Decisions taken** (supervisor decisions **H3-D102 to D117**, each one the owner may overturn): the freeze
+  lands as code, one worker re-reading every edit region at the commit the landing is dispatched from and writing every new declaration (54 types, 4 extensions and 2 functions, in 19 files) as compiling
+  stubs on both sides, committed on their own before wave 1, so that no wave needs another's declarations; the launch sweep clears only the app's own profile folders and never the SDK's folders, so unused
+  SDK folders stay on disk (open point 10.28); after a crash the launch fix-up does not repeat the copy of a worktree's own config keys (data only); the Mac drills on valueless keys and on the pathspec
+  commit are the owner's and no longer gate the freeze, since their outcome changes function bodies and not declarations; stale text from before 'nothing is refused by version' is corrected in four
+  parts' test lists. **A checker then found a deadlock in the plan's replay probe** (it ran inside the repository while holding the repository lock that its own location read would wait for; it now runs in
+  an empty working directory) **and a rule that would have run suites against unwritten stubs** (five parts ran their suites at once although those suites call other parts' unwritten stubs, where one trap
+  ends the test process), and a test that compared the two sides' key lists across a package boundary it cannot see through. **Size:** landing 1 is 54.20 engineer-days (45.45 writing, 3.75 freeze and
+  integration, 5.0 review), 1.10 above the 53.10 the owner approved on 2026-11-16; the freeze lands as compiling code (+0.5) and three small additions to parts (+0.6); H3 is 55.20 in the plan's figure and
+  57.7 with H3-1; the owner set no threshold and the growth is reported to him; about twenty working days counting the freeze. The plan's header still gives the decision range as D102 to D116; the freeze's
+  first step corrects such hints. **Next is the freeze,** dispatched from the commit that contains the presence fix, `e3a1888e4` or later.
+- **Incident: eight processes burned CPU on the build Mac for about 29 hours.** A verification worker on the build Mac was cut off after the owner declined its command for a load test. The command had
+  already started: the test runs finished, but eight CPU-burning processes it had started ran on, for about 29 hours, until the owner pointed at the worker; it was resumed and killed them. **Cause:** the
+  clean-up step depended on the worker surviving to run it. The supervisor could not notice it himself, because a stopped worker produces no event. **Rules adopted:** every background process a worker
+  starts on the Mac carries its own hard time limit in the command that starts it; and no artificial CPU load on the owner's Mac without asking him.
+- **The disk on the build Mac again.** Free space fell from 62 to 46 GiB during the presence fix's final verification, while the Linux pass was starting; the floor for lane mirrors is about 46 GiB
+  (`HydrangeaNodeLanes.volumeStrain`). Eleven Time Machine local snapshots of 16 and 17 November held the space of files deleted since; the owner approved their deletion on 2026-11-18 ('Delete the
+  eleven', Decisions table) and free space went from 46 to 84 GiB. **Rules adopted:** measure free space before dispatching a Linux pass or a long Mac run; an iOS build of a temporary copy leaves about
+  1.4 GB of Xcode build data per copy path, to be kept inside the worker's own folder and deleted with it.
+- **`dev` merged into this branch twice on 2026-11-17** (another session's landing; eight files of model catalogue and routing, none of the presence fix's). The fix's full suites ran before those
+  merges; after them both packages build and its suites pass. **The next full run is with the host git freeze.**
+- **Tests seen failing under load or timing and passing alone, to keep an eye on:** `aLaneMovedToASessionPlacesNoNativeFileUntilACheckpointSinceCoversIt` (hydrangea, macOS, once in a full
+  run); `theDefaultPathReadsTheCacheAndNeverCallsTheReaderInlineOrTwiceWithinTheAge` (hydrangea core, on Linux; it failed once in the run and once in three runs alone, so it is a real flake and not
+  load); `aLeasedVMsEnvironmentGoesToTheTapNotTheLocalTrace` (the app; known).
+- **Follow-ups**, one line each:
+  - P2: overlapping `stop()` calls are serialised (Track H table; about 0.5; being written).
+  - The flake in `theDefaultPathReadsTheCacheAndNeverCallsTheReaderInlineOrTwiceWithinTheAge` on Linux: find its cause (a real flake, not load).
+  - A write still in flight after `stop()`'s two-second bound; a dispatch drain and a rebalance sweep that can run after `stop()`.
+  - A store epoch on casts, for an origin whose cast store was re-created while a mirror still serves the old rows (a wire change; the owner's).
+  - A member leaving the mesh and a superseded identity do not reach the node's forget; a batch buffered in a cancelled link's loop can land after a revoke's last forget.
+  - The app store's tombstone at the removed row's own sequence, not the batch's tip (a typing draft can come back); the launch seed that can overwrite a newer card in the view.
+  - The merge is reached through a cast to the concrete store type, because the store protocol is a public declaration of the hydrangea package; if the cast ever failed the old replacement would run,
+    with an assertion in debug builds and an error in the log.
+- **Shipping.** The fix ships only after the owner squashes this branch into `dev` (watch item 24); the running Canary builds do not contain it. (2026-11-24: the branch is squashed into `dev`; see the next entry.)
+
+**2026-11-24: host git landing 1 merged into `dev` as it stands, what was verified and what is open (recovery refs `h3-int-6b-built` `edc19655a0`, `h3-inflight-23` `030830107a`, `h3-inflight-24` `73cfefe9dc`, `h3-sdk-r9-verified`).**
+No build was cut. On the owner's instruction of this day ('finish any active work, merge it into dev, update the tracker, hand the next round to another session') the branch
+`nucleic/tidy-coral-lynx-jkxd` is folded into `dev` as one single-parent squash, the project's convention; the squash commit's id is not written here. `dev` had not moved since 2026-11-17
+(`b1094a9e6b`) and is an ancestor of the branch. Everything on the branch goes with the squash: the hardening slices H1-0, R1 and H2-G0, the presence fix P1 and P2 (`597911d89`), the host git plan, the freeze
+(`15cb31b1a`) and landing 1 as built. `Package.resolved` differs from the branch head only by build drift (a dropped Sparkle pin, a URL suffix) and is not part of the merge. **Round 6i is not started.** The items
+are in [Track H](#track-h-session-directory-and-host-git-hardening-owner-decisions-2026-11-15-and-2026-11-16). The totals are not recomputed (see landing 1's size cell).
+- **What the merge contains.** H3 landing 1 as it stands after app round 6h and package round 9. Round 6h as written is 60 files, +11,274 / -1,008 against the state integration 6b verified; the package's hand-over
+  list names 86 package files that differed from the branch head (59 modified, 27 new). **In the app:** every program-capable git call runs in a profile the app owns, checked on every call (the repository's own
+  config, hooks and attribute files are never read for it, on any git version); the trust snapshot of agent-writable roots, with its index; the location resolver that decides, from a held look at the repository's
+  folders, whether a call may run and in which spelling of its path; checked copies of the index for staging; folders opened link-free from `/` and kept as descriptors; clone and init staged outside the roots and
+  moved in by one exclusive rename; integrations, merges and rebases that name commit ids, not branch names, after their check; a limit on what the runner keeps of a call's output; the recovery list of interrupted git
+  operations with its actions (Acknowledge, End Rebase, and the move and repair texts); and the rule that no text advises a git or shell command for a folder an agent can write (the decisions of rounds 6a to 6h are H3-D124 to H3-D172). **In the package:** the same rules for the
+  lane and follower code, with the Linux case rule and the musl branches written; the static musl build of the daemon is not proven and is broken (below).
+- **How it was verified, and what was not.**
+  - **The app through round 6g, with its proof table (integration 6b, `h3-int-6b.md`; the last state verified with one).** Round 6g's 59 files compiled with 1 compile fix (a test). **Proofs: 60 rows, all 60 bite** (57 in
+    their group, 3 only alone). Landing suites 137 of 137 (1,353 tests), on the frozen round-6 package and again on package round 7. The single-process full suite did not complete (two starts stopped as too slow for the 3-hour
+    limit, the third killed by the 900-second stall rule at 2,291 tests), so the whole suite ran in 15 groups, each its own process: **6,162 Swift Testing tests in 598 suites and 136 XCTest tests, every test once**; 9 failures,
+    each classified (E33, known and not from this landing; 6 autoship tests that fail inside the long `AppStoreTests` process and pass alone, a performance finding grown since 4b; 2 stale pins from rounds 6d and 6f). Facts 6b-M1 to M14
+    with Apple git 2.54.0; two product corrections.
+  - **The app, round 6h on package round 9 (integration 6c, `h3-int-6c.md`; verified).** **State verified:** the app as in the working tree (1,140 files under `Sources/`, `Tests/` and `scripts/`, equal to the staging copy) with the head's `Package.resolved`,
+    and package round 9 at aggregate `a4738abe82f374c55cc2dcf56f69c1b0d51a5ca22982914660dcb4dcd630558e`. Compiled together: **no compile fix was needed** (final build 161 s after a cold one of 505 s). The twelve new test files and the neighbouring suites found nine
+    test problems (T1 to T9: stale pins and a test hook that wrote into a 0500 folder) and one product defect, and one approved log line was added (the listing's failure). The defect (P-a): the store's answer to
+    'is this folder inside an agent-writable root' was wrong for every folder below `/private/var`, `/private/tmp` and `/private/etc`, which would have kept 'Open in Terminal' from asking; fixed with the supervisor's approval, one
+    test added. **What the integration itself changed: 11 files**: the one approved product fix (P-a: the check asks in both path spellings), the one approved log line, and ten test fixes (T1 to T10) with every expectation kept.
+    - **The WHOLE app suite in ONE process: 6,301 Swift Testing tests in 628 suites, one failure, the known older one (E33, `ClaudeStepBoundaryTests.stepResumeIsRefusedWhenOffAndFailsTypedWhenOn`), and XCTest 136 tests with 0 failures.** Against
+      integration 6b (6,162 tests in 598 suites, run in 15 groups because its single-process runs never finished): 139 more tests and 30 more suites; this time the single-process run finished (3,204 seconds, no stall).
+    - **The landing-suite list: 148 of 149 runs pass (1,492 tests).** The one failure is a resolver test whose own fixture file vanished (`HostGitRoundSixEResolverTests.worktreeVerbsRefuseALinkBelowWorktrees`); no assertion of the product failed, and it passes in the whole suite. The twelve new test files, three runs each: 36 of 36.
+    - **Performance: the per-call cost no longer grows with the number of open chats.** `AppStoreTests` in one long process: 146 of 146 in 201 seconds (integration 6b: six failures, 1,444 seconds). One hardened `status`: about 23 ms with 1 trust owner and with 200 (697 folds per call in both; before: 21.5 ms against 349 ms).
+    - **Proofs: the two rows that were run both bite.** `wb-settle`: an `integrate` whose rebase throws after git stopped IS aborted by the outer `catch` (the reviewers' disagreement is settled in favour of the writer); `i8-pa`. **The other 161 prepared proof rows of round 6h were NOT run**
+      (the owner's instruction of 2026-11-24 to finish and merge) and move into the next round's integration.
+    - **The squash-rollback test is not an open failure:** `GitJournalSquashMessageRoundSixHWiringTests.theSquashRollbackRemovesOnlyAnEntry` failed because of the test's own stand-in shell pattern (it could never match adjacent words); fixed as a test fix (T10), every expectation kept; it passes 3 of 3.
+    - **One intermittent test, not caused by round 6h:** `AppStoreProjectMaterializationTests.aTransientReceiverRefusalIsReAttemptedByTheNodeAndLands` (the Hydrangea node's re-delivery; no host git on its path) failed in 2 of 7 runs and passes in the whole suite; whether it also fails without round 6h was not measured.
+    - **Not run:** MF-Z7 (the runner's log of the owners walk), MF-Z8 (needs the shared Control container) and the LFS clone form (6b-M8).
+    - Facts with Apple git 2.54.0 include MF-X1 (the carried patch is written through an untracked link: critical finding 1 below) and M5 (git prints `/private/tmp/…` and never the `/System/Volumes/Data` spelling, which the app's two path functions each can differ from).
+  - **Package round 9 on the Mac (integration 7, `h3-sdk-int-7.md`; verified).** Compiled at the first build, 0 errors; one class-P fix in `LaneReplica.swift` (+9 / -3, a held digest-only path keeps round 8's
+    reason); proofs: 12 rounds, 26 named one-edit reverts, all fail as required; facts (a) to (f) confirmed with Apple git 2.54.0, including two real disk images without `RENAME_EXCL` and a full disk. **The whole package: 6,939 Swift
+    Testing tests in 698 suites, 2 issues (S1 and F7, both environmental and known), XCTest 43 tests with 0 failures.** Gates unchanged: convergence 553 PASS and 0 DRIFT, ABI 545 of 545, purity 186 hits with 8 unclassified and 0 stale,
+    fixture digest `bf006cc5…c491`. **Final aggregate of the package's `Sources`, `Tests` and `Plugins`: `a4738abe82f374c55cc2dcf56f69c1b0d51a5ca22982914660dcb4dcd630558e`**, equal in the worktree and the staging folder. After
+    the restart the Mac's build copy lost files to the system's `/tmp` clean-up and the closing hygiene steps (re-sync, rebuild, three runs of S1) were not run, by the supervisor's decision.
+  - **Package round 9 on Linux (pass 5, `h3-sdk-linux-5.md`; verified).** **Round 9 at the same aggregate is sound on Linux with glibc.** Cold build 0 errors (629 seconds), no fix of any class. **45 of 45 filters pass on git 2.47.3; 19 of 19 host-git filters on 2.39.5 and on 2.56.1** (still the newest release tag);
+    the Linux-only items (the redirected counting copy and the size checks) hold on all three versions. Per target: **7,080 Swift Testing tests in 727 suites plus 36 XCTest with 0 failures** (pass 4: 7,059 in 725; the difference is the round). **21 issues in 13 tests, every one a wall-clock bound under load; every suite
+    passes alone, three times.** Gates unchanged (convergence 553 PASS and 0 DRIFT, ABI 545 of 545, purity 186 hits with 8 unclassified and 0 stale, fixture digest `bf006cc5…c491`).
+  - **The Linux daemon (a finding of pass 5).** The Linux daemon `nucleicd` is meant to ship as a static musl build (`scripts/build-nucleicd-linux.sh`). **That build is ALREADY broken on `dev`, independent of this landing:** breakers came into `dev` on 2026-09-18 (`HydrangeaCore/Support/SecretFile.swift`, `Glibc.write`),
+    on 2026-10-14 and 2026-10-21 (`HydrangeaHostSensing/Linux/LinuxInotifyTreeChangeSource.swift`, `import Glibc` and `Glibc.close`) and on 2026-11-08 (`HydrangeaNode/Convergence/HydrangeaLaneSessionDirectories.swift`, `Glibc.rename`); the pass met two more in `dev` (`ControlSocketTelemetry.swift`, `SOCK_STREAM.rawValue`; the root package's `GrokAuthFile.swift`).
+    **This branch adds more:** one package file (`HydrangeaProtocol/Support/SpawnSignalMask.swift`, and the root package's copy of it) and **one NEW APP FILE OF THIS LANDING, `Sources/NucleicCore/Git/HostGitPlumbingCommit.swift`, which does not compile on ANY Linux, glibc included** (a missing import; one line). The app side of this landing was never built on Linux before this pass.
+    With all fixes applied in a scratch copy the daemon compiles and links for aarch64 and x86_64 musl (debug builds; not run on x86_64). The diffs are in `/Users/blakeslee/.nucleic/control/nucleic/.git/nucleic-scratch/h3-sdk-linux-5-musl/`. **Fixing them is the first item of round 6i and of the package's round 10.**
+    Whether the GitHub workflow that builds the daemon still runs after the move to Gitea CI is for the owner to confirm.
+- **What is known to be open on `dev` after this merge.** Not a clean bill. Four reviews of round 6h (X runner, descriptors and the carried patch; Y hardening, resolver and profile; Z call sites, merges, moves and persistence; T the texts, the
+  recovery list and the interface) and two audits (the trust spelling; the app's own file operations) found what follows; the round-6i plan places about 110 findings in all (`.orchestra-notes/h3-6i-plan.md`, section 1). The reviews' own counts:
+  critical 4, high 6, medium 16, low 24 (X 1 / 0 / 3 / 4, Y 0 / 0 / 1 / 5, Z 1 / 1 / 2 / 6, T 2 / 5 / 10 / 9); the spelling audit adds 2 critical or conditionally critical, 2 high, 2 medium and 1 low; the audit of the app's own file operations
+  8 critical or high entries at 7 sites and 7 medium. **Critical (six findings):**
+  1. **The carried changes are written through an untracked link (X6h-1).** `git apply --3way` (also `--index`, also the app's form on standard input with a copied index) creates and replaces files through an untracked symbolic link in the work
+     tree; confirmed with Apple git 2.54.0 on 2026-11-20. An agent chooses the bytes, so `~/.zshenv` or a LaunchAgent can be written. **Older exposure** (`applyCarriedPatch` with `apply --3way` is on `dev`); round 6h reworked the call and its
+     reports claimed the opposite.
+  2. **A convert into Nucleic Control copies by path into a folder the shared Control container can write (Z6h-1).** A running Control agent can swap the reserved folder for a link to a user folder; confirmed in part (the metadata step follows a link, 2026-11-20).
+     **Older exposure, and a gap in the protection this landing adds:** before this landing the app honoured every repository's own git settings and copied by path everywhere, so the copy by path is on `dev`; the round-6h guard against moving a project into an agent-writable folder makes an exception for the control base, which leaves this case open. Round 6i removes the exception.
+  3. **`copy_artifact` creates a file anywhere through a swapped worktree (audit S2).** The tool follows links in the worktree path itself and trusts the result; reproduced in a stand-in folder on the first try; it cannot overwrite but can create a new file.
+     Critical in an Auto chat whose project has host execution off, high elsewhere. **Older exposure** (`ArtifactCopier` is on `dev`).
+  4. **The in-app Terminal panel (T6h-1) and Build/Run (T6h-2) run in an agent-writable folder with no warning.** The panel starts the user's login shell in a chat's worktree as soon as it appears (paired devices can open and type into it); Build runs
+     agent-defined `make`, `npm`, `swift`, `cargo` or `go` on the Mac with one click, with the managed Git key in the environment. **Both older exposures** (the files are on `dev`); found outside the diff.
+  5. **A wrong 'exempt' decision through macOS's two names of one folder (spelling audit F1).** `/Users/u/A` and `/System/Volumes/Data/Users/u/A` are one folder; `realpath` keeps the long name (measured); a non-sandboxed project nested in a
+     sandboxed one under the other name is made exempt, so its git runs unprotected. Conditional on that nesting. **A gap in the protection this landing adds, not a new exposure:** the exemption rule compares path strings and misses the second name; on `dev` no project is protected, and every repository's own git settings are honoured.
+  **None of the critical findings is a regression against `dev` before the merge:** findings 1, 3 and 4 are older exposures; findings 2 and 5 are each a gap in the protection this landing adds (2 also rests on an older copy by path).
+  **New with this landing, and a reader must know it:** (a) the Linux compile error above (`HostGitPlumbingCommit.swift` breaks every Linux build of the app's core, `nucleicd` included); (b) the texts and the End Rebase action that review T found wrong, by the 6i plan's ids: T6h-3 (the sentence 'nothing on your Mac is at stake'
+  printed after agent commands is false), T6h-4 (End Rebase acts on any checkout of the repository, on a journal record the agent can write), T6h-5 (the Trash texts after a move), T6h-6 (End Rebase reports the wrong state in three cases) and T6h-7 (error banners print raw Swift dumps).
+  **High:** the sentence 'nothing on your Mac is at stake' printed after agent commands is false (T6h-3); End Rebase acts on any checkout of the repository, on a journal record the agent can write (T6h-4), and reports the wrong state in three cases (T6h-6);
+  the Trash texts after a move send the user to trash the folder that holds the chats' work (T6h-5); error banners print raw Swift dumps with git's output (T6h-7); the integrate rebase lands a chat tip read by name after its check (Z6h-2); the move guard's
+  and staging checks' spelling gaps (spelling audit S2, S16) and the control base registered by its lexical name when it did not yet exist (R1, high in effect); and from the audit of file operations: `copy_artifact` registered for every run although the Settings text says
+  host execution off removes it (S2b), the login written back to the host (S3), the parked-edit Discard writing by path (S4; low today, high when implicit locks are switched on), the storage sweep's recursive delete (S7). **Medium and low:** as counted above;
+  the plan's findings table gives each its id, its evidence and its fix. **Not closed even by round 6i**: section 9 of the plan lists every stated limit; the largest is that git, run by the app, can still write through a link an agent swaps in while the call runs
+  (landing 1b), and that the shared Control container still mounts the whole sessions folder. **The supervisor's recommendation: no build for other people is cut from `dev` before round 6i has landed.**
+- **What comes next, in order.** (1) **Round 6i** (`/Users/blakeslee/.nucleic/control/nucleic/.git/nucleic-scratch/notes/h3-6i-plan.md`, 1,582 lines; part K, the app's own file operations, is `h3-6i-partk-plan.md` there): nine writers (K-W0 and 6i-W0 first, then K-W1, K-W2, K-W3,
+  6i-W1 to W4), decisions H3-D173 to D187, about 66 writer-hours, **about 5 to 5.5 working days** with its integration and review; its first item is the Linux compile fixes above (with the package's round 10); its integration must also run round 6h's other 161 rows, the round's own rows (about 80) and the facts MF-6i-1 to 8 and MF-K1 to K6, and the whole
+  app suite. (2) **The package's round 10:** the list in the plan's section 10 (the forwarded branch name scan, the order of `update-index --force-remove`, the bundle-source classification, the parked-edit Discard, writes cut at the capture limit, the removal walk, no-location
+  calls without the advice and trace2 variables, the firmlink name) plus the musl diffs that Linux pass 5 writes down. (3) **The decision on landing 1b:** the owner chose on 2026-11-18 to do it right after landing 1 as a shadow admin directory of about 11.5 days; the design
+  study of 2026-11-20 argues for operating-system confinement of every host git process plus an origin pin, about 34.5 days, and the audit of 2026-11-20 adds that confinement of git does not cover the app's OWN file operations, which part K starts to close. (4) **Then the order the
+  owner set:** H2, landing 2 with the rest of H1, the approval sheet, T5a, V4, the proxy-secret wave with E4, T5b. **Also pending and not started:** the as-built pass of the host git plan document (rounds 6a to 6h are not in it; its status block says where they live); the parity tests of
+  app and package (part F); the app-side Linux pass.
+- **Decisions waiting for the owner** (each planned at the default in force; none blocks writing):
+  - Part K's three answers: `copy_artifact` keeps its card in Auto when host execution is off, also in a worker's chat; a vault inside an agent folder is served only through the Obsidian bridge; one spelling function everywhere. Default: yes to all three.
+  - The Terminal panel asks before its first shell in an agent's folder, once per chat per launch (D174); Build/Run asks first inside an agent folder. Default: yes.
+  - The agent route (the git command to give an agent) is withheld for a project whose chats run on the Mac (D175). Default: withheld.
+  - A write that floods its output runs to its time limit instead of being killed part-done (D178). Default: yes.
+  - The shared Control container's sessions-folder mount: narrow it in the storage landing. Default: unchanged until then, recorded for H2; recommended to narrow it next after 1b.
+  - Paired devices: refuse remote Build and remote terminals for chats in agent folders (about 0.5 day together) as a small round. Default: unchanged, stated.
+  - Landing 1b: the shadow (11.5) or confinement plus the pin (34.5), all before H2 or only the Mac part and the pin; the study's section 9 has its five questions. Default: the owner's choice of 2026-11-18 stands until he decides again.
+  - The login written back to the host stays with H1 (pin the account id); the storage sweep stays with H2; implicit locks stay off until S4's fix lands. Default: as stated.
+  - Questions of rounds 6f and 6h kept at their defaults: no terminal advice for sandboxed projects; the swap-while-git-runs race (AU-1) accepted as a stated limit until 1b; 'Open in Terminal' asks for sandboxed chats; the identity on signed commits (M45); a URL change on a multi-URL remote removes its other URLs;
+    a clone across disks inside a sandboxed folder is refused; pushes in sandboxed projects ignore the repository's own push address; commits are refused while the user's settings cannot be read; nested sandboxed projects unchanged. The SDK's public delegate change for the importer is not
+    made without his approval.
+- **Incidents and housekeeping since the entry of 2026-11-18.**
+  - The app restarted in the middle of the work on 2026-11-20 at about 16:24 UTC and stopped every running worker; the worktree's git-ignored `.orchestra-notes/` folder was removed in the same minute (cause unknown) and two running reports were lost (integration 6c's and
+    package integration 7's), rebuilt from the run's logs on the Mac; the copy under `.git/nucleic-scratch/notes` survived and was restored. On 2026-11-24 the running workers were cut twice (about 00:07 UTC when the owner interrupted the supervisor's turn, and about 00:51 UTC by another
+    restart of the app); notes, reports and the mirror were intact both times and both workers were resumed.
+  - **The build Mac itself rebooted** on 2026-11-24 at about 00:54 UTC (16:54 PST on 2026-11-23 by the Mac's clock; uptime 5 minutes when looked at, load average 339 right after boot): this, not only the app's restart at about 00:51 UTC, is what stopped the app and the workers that time. `/private/tmp` was emptied: integration 6c lost its Mac copy, its build and the logs written since the backup of the day before, and rebuilt both; the results had been recorded in its report before the reboot.
+  - During the Linux pass a probe started the daemon binary (`nucleicd`) for about a second inside the scratch container (it was run with `--help`, which it does not have); the state it created there (a local store and a container-generated sealing secret) was deleted unread, and no process was left.
+  - macOS's daily clean-up of `/tmp` thinned the build copies on the Mac during the pause (integration 6c's build p3 failed on a missing `Sparkle` module for that reason, not a compile error; the package copy was damaged); both were re-synced from staging and rebuilt cold.
+  - One slow day on the build Mac (2026-11-19 to 20): an anti-malware system extension at about 100 percent CPU and Time Machine; the same suites ran 3.08 times slower.
+  - **Thirty Time Machine local snapshots deleted under the owner's standing rule for this landing** (each `com.apple.TimeMachine.<date>.local`; to stay above 60 GiB free). The fourteen in the supervisor's log: `2026-11-17-194812`, `2026-11-17-233839`, `2026-11-18-054006`, `2026-11-18-104212`, `2026-11-18-120533`, `2026-11-18-144355`, `2026-11-18-190832`, `2026-11-18-192938`, `2026-11-19-010625`,
+    `2026-11-19-020522`, `2026-11-19-063542`, `2026-11-19-113622`, `2026-11-19-160601`, `2026-11-19-203719`. The sixteen in integration 6c's report: `2026-11-20-010619`; `2026-11-22-143642`, `2026-11-22-160548`, `2026-11-22-173513`, `2026-11-22-190555`; and, on 2026-11-24 after the build Mac's reboot (free space 40 GiB), `2026-11-22-203533`, `2026-11-22-223500`, `2026-11-23-003708`, `2026-11-23-023720`,
+    `2026-11-23-043545`, `2026-11-23-063539`, `2026-11-23-083724`, `2026-11-23-103528`, `2026-11-23-123604`, `2026-11-23-143628`, `2026-11-23-162735` (free space 106 GiB after the last two). 14 + 16 = 30. The system's own `os.update-*` snapshots were left alone.
+  - 918 leftover `nucleic-tests-*` folders in the real control base, from older test runs, untouched (a guard count taken before and after every batch; not created by this work).
+- **Where things are.** The working notes: `.orchestra-notes/` in the worktree (git-ignored, lost once) and, durably, `/Users/blakeslee/.nucleic/control/nucleic/.git/nucleic-scratch/notes/` (same names; the plan of round 6i, the reports of integrations 6b, 6c and 7, the four reviews,
+  both audits, the study of landing 1b). Recovery refs: `refs/nucleic-recovery/h3-int-6b-built` (`edc19655a0`, the app through round 6g), `h3-inflight-23` (`030830107a`, round 6h as written), `h3-inflight-24` (`73cfefe9dc`, the tree on 2026-11-23), `h3-sdk-r9-verified` (the same commit; its `hydrangea/`
+  is the verified aggregate). Staging folders under `/Users/blakeslee/.nucleic/control/nucleic/.git/nucleic-scratch/`: `h3-int-src` (the app), `h3-int-sdk-src-r9` (package round 9), `h3-int-sdk-src-r8`, `h3-int-sdk-src-r6-verified`, `h3-int-sdk-src` (round 7), the hand-over list
+  `h3-sdk-int7-handover.sha256`, `h4-tools` (the integration helpers), `h8-backup` (logs and proof diffs of integration 6c) and the Linux pass's scratch image `h3-sdk-linux-5.img`.
+
 ---
 
 ## Order and milestones
@@ -4749,13 +6498,14 @@ F1 ─┬─ F2 (cutover) ──┬─ A1→A2→A3 [+V3 → vault E1], A4→A5 
     └─ C2 (in app)    │   B5 ───────────────────────────────┘
                       │   B9 W4 drill, 1036 soak [+T0, V0];  rest of B9 W3 [+V7]
                       ├─ C1 → C3 [A5 DNS wiring +vault E4, gateway G3's trace part] → C4 → C5 [+V5 → V6];  recipe 21 base build [+V5b];  C6 research in parallel
-                      └─ D1 open items [+T1 → T2 → T3 [+G0];  T8 after T1 [+G1]] → D2 [+T5 with gateway G4's Mac half, G4, T7 (= D2 runner), V4]
+                      └─ D1 open items [+T1 → T2 → T3 [+G0];  T8 after T1 [+G1]] → D2 [+vault E1 → hardening H (the H line below) → T5a → V4 → (proxy-secret wave, E4: placed by the supervisor) → T5b with gateway G4's Mac half, G4, T7 (= D2 runner); order of 2026-11-15]
                             → D2 acceptance with C5's VM lease (M4, M5) [+T9, V8];  D3 when needed (Phase 12 → B8)
                             D2 + T1-T3 → T10 … T14 in the conversion's owner-step tail [+G5, G6, G9 parts] → T15 after the conversion [+G7, G8, G9]
                                     E-a with B1, E-b with B8;  E1–E4 last
 S:  S5 presence follow-up [+V1] → S1 mcp-secret-bundle [+V2 after T2, T6 → G2 after T3];  S2/S3 follow-ups [+T4 → G3];  S3 held UI [+V7]
 G:  G0 → G1 → G2 → G3 (M-G1) → G4 → G5 → G6 (M-G2);  G7 (M-G3);  G8 (M-G4);  G9 at each milestone
-[+X]: Track T, V or G wave X rides with that item (T 96 + V 52 + G 61 + vault E1 and E4 8, with 3 counted once with D2; V was 49 before 2026-11-10; see each track's Placement).
+H:  H1-0 (built) → R1 (built) → H3 landing 1 with option R (before H2; owner, 2026-11-16, sixth set; MERGED INTO `dev` 2026-11-24, not closed) → round 6i + package round 10 → decision on landing 1b (open again) → H2 landing 1 → H2 landing 2 → H3 landing 2 + rest of H1 → H1b → H3-1 → T5a
+[+X]: Track T, V or G wave X rides with that item (T 126 + V 75 + G 74.5 + vault E1 and E4 11.5, with 3 counted once with D2: on 2026-11-15, second set, the owner accepted T5 at 23.25 against 9.5 with T7 at 11.5 against 10, V4 at 15 against 3 and E1 at 5.5 against 2, and G4 shrank by about 3, so T was 110.75, V 63, G 77.5 and E1 and E4 8 until then; earlier on 2026-11-15 the owner accepted T4 at about 9.75 against 4, V3 at 16 against 6 and G-W12's about 7 more, so T was 101.5, V 52 and G 74 until then; dates not recomputed; T was 96 before the T3 breakdown and G was 61 before the G0 spike, both on 2026-11-11, G was 69.5 after the spike and became 74 on the owner's decisions of 2026-11-12, and V was 49 before 2026-11-10; see each track's Placement). G-W9's 1.5 (gateway plan section 6.9) would add to G if it is approved as specified; not in the total.
 Optional, not in the total: vault E2 with Open question 8, vault E3 with the S5 follow-up;  V9 (6) after V8.
 ```
 
@@ -4842,6 +6592,186 @@ use 39. Not re-sampled against throughput, and the gateway's 61 is rough until G
 - Check of the split: G0 to G4 31 + G5 5 + G6 6 + G7 8 + G8 5 + G9 (4 + 2) = 61.
 - The optional remainder is V9 6 + vault E2 4 + vault E3 5 = 15 eng-days (2.5 days if taken), outside the total; M6's
   30 follow as before.
+
+*Revised 2026-11-11 (after the G0 spike).* Wave G0 ran on 2026-11-11 and re-estimated Track G from 61 to 69.5 eng-days
+(`docs/spikes/GATEWAY_G0_RESULTS.md`; G1 7 to 14, G2 7 to 8, G4 9 to 9.5; the others unchanged). The sums are redone with the
+same method as the note above (6 eng-days per calendar day, the dates above as the base, the conversion moving by the
+added pre-conversion eng-days divided by 6, dates rounded to the nearest day), starting from that note's figures: remaining
+total 375 (405 with M6), engineering before the conversion 301, done about 2026-12-19, conversion about 2026-12-29 (best
+about 2026-12-21), completion about 2027-01-01, an owner-step tail of 9 days (about 54 eng-days). Not re-sampled against
+throughput, and the G0 estimates are scaled from the prototype's sizes, not measured.
+- Added: Track G 69.5 + vault E1 2 + vault E4 6 = **77.5 eng-days** (it was 69), so the remaining total is 306 + 77.5 =
+  **383.5 eng-days excluding M6** (336 + 77.5 = 413.5 with M6; it was 375 and 405).
+- Before the conversion: G0 3 + G1 14 + G2 8 + G3 5 + G4 9.5 = 39.5, plus E1 2 and E4 6 = **47.5 eng-days** (it was 39).
+  Engineering before the conversion is 262 + 47.5 = **309.5 eng-days** (it was 301), done about 2026-12-21 (309.5 / 6 = 51.6
+  days from 2026-10-30; it was 50.2 days, 2026-12-19). The conversion moves by 47.5 / 6 = 7.9 days: **2026-12-22 + 7.9 days =
+  about 2026-12-30** (best 2026-12-14 + 7.9 days = about 2026-12-22).
+- The owner-step tail is unchanged (9 days, about 54 eng-days): T10 to T14 (39), G5 5, G6 6 and the M-G1 and M-G2 drill parts of
+  G9 (4): 39 + 5 + 6 + 4 = 54.
+- After the conversion: T15 5 + G7 8 + G8 5 + the rest of G9 2 = 20 eng-days, or 3.3 days (20 / 6), unchanged. **Completion
+  (excluding M6): 2026-12-30 + 3.3 days = about 2027-01-02** (it was about 2027-01-01), plus T15's one canary soak. The best case
+  is bound by engineering: the 74 eng-days left after 2026-12-21 (T10 to T15 44, G5 5, G6 6, G7 8, G8 5, G9 6) take 12.3 days,
+  which is also about 2027-01-02 (309.5 + 74 = 383.5 eng-days, 383.5 / 6 = 63.9 days from 2026-10-30).
+- Old and new dates side by side (excluding M6):
+
+  | | Before G0 (note above) | After G0 |
+  |---|---|---|
+  | Track G | 61 | 69.5 |
+  | Added with vault E1 and E4 | 69 | 77.5 |
+  | Remaining total | 375 | 383.5 |
+  | Before the conversion, eng-days | 39 | 47.5 |
+  | Engineering before the conversion | 301, done about 2026-12-19 | 309.5, done about 2026-12-21 |
+  | Conversion (best) | about 2026-12-29 (2026-12-21) | about 2026-12-30 (2026-12-22) |
+  | Completion | about 2027-01-01 | about 2027-01-02 |
+
+- For comparison, appending Track G and the two vault items after everything would leave the conversion at about
+  2026-12-22 and put completion at 2026-12-22 + (5 + 77.5) / 6 = 13.8 days, about 2027-01-05 (it was about 2027-01-03).
+- Check of the split: G0 to G4 39.5 + G5 5 + G6 6 + G7 8 + G8 5 + G9 (4 + 2) = 69.5.
+
+*Revised 2026-11-11 (after the T3 work breakdown).* The T3 breakdown (tenancy plan section 7.1.4) raised T3 from 6 to about 11.5, so Track T is
+about 101.5 eng-days (it was 96) and Stage 1 is about 57.5 (it was 52); Stage 2 stays 44 and Track G stays 69.5. The sums are redone with the
+same method as the notes above (6 eng-days per calendar day, the dates above as the base, the conversion moving by the added pre-conversion
+eng-days divided by 6, dates rounded to the nearest day) and no new assumption. Not re-sampled against throughput.
+- Added: T 101.5 + V 52 = 153.5, less 3 counted once with D2 = 150.5 (it was 145). With Track G and vault E1 and E4 (77.5) the remaining total is
+  161 + 150.5 + 77.5 = **389 eng-days excluding M6** (419 with M6; it was 383.5 and 413.5).
+- Before the conversion: Stage 1 57.5 + V core 52 - 3 = 106.5 (it was 101); with G0 to G4 39.5 and E1 and E4 8 that is 154 (it was 148.5).
+  Engineering before the conversion is 161 + 154 = **315 eng-days** (it was 309.5), done about 2026-12-22 (315 / 6 = 52.5 days from 2026-10-30).
+  The conversion moves by 154 / 6 = 25.7 days from the 161-day base 2026-12-05 (best 2026-11-27): **about 2026-12-31** (it was 2026-12-30),
+  best about 2026-12-23 (it was 2026-12-22).
+- The owner-step tail is unchanged (9 days, about 54 eng-days: T10 to T14 39, G5 5, G6 6, M-G1 and M-G2 drill parts of G9 4), and still fits
+  between engineering done (about 2026-12-22) and the conversion (about 2026-12-31).
+- After the conversion: T15 5 + G7 8 + G8 5 + the rest of G9 2 = 20 eng-days, or 3.3 days, unchanged. **Completion (excluding M6): 2026-12-31 +
+  3.3 days = about 2027-01-03** (it was about 2027-01-02), plus T15's one canary soak. The best case, bound by engineering, is 389 / 6 = 64.8
+  days from 2026-10-30, also about 2027-01-03.
+- If the seven proposed gateway wire items are approved as specified, Track G becomes 74 and the totals above grow by 4.5 eng-days (G2 8 to 9.5,
+  G3 5 to 6.5, G7 8 to 9.5; of the 4.5, G2 and G3 carry 3 before the conversion and G7 1.5 after it). The dates are not recomputed for that
+  case: it is a proposal, not approved.
+- Old and new (excluding M6): Track T 96 to 101.5; Stage 1 52 to 57.5; remaining total 383.5 to 389; engineering before the conversion 309.5 to
+  315, done about 2026-12-21 to 2026-12-22; conversion about 2026-12-30 to 2026-12-31 (best 2026-12-22 to 2026-12-23); completion about
+  2027-01-02 to 2027-01-03.
+
+*Revised 2026-11-12 (after the owner's gateway decisions).* The owner approved the stage-one gateway wire items and answered WQ1
+to WQ4 (gateway plan decisions D10 to D14). The decided additions are now in the gateway plan's section 7, so Track G is **74
+eng-days** (it was 69.5): G2 +1.5 (G-W5 0.5, G-W8 1), G7 +1.5 (the project checkout of a lent workspace, WQ2), and +1.5 for the
+card proof (WQ3), which the specification puts in G4 and G5 without a split. G-W9's 1.5 (G3) is not decided and is not counted. The
+sums are redone with the same method as the notes above (6 eng-days per calendar day, the dates above as the base, the conversion
+moving by the added pre-conversion eng-days divided by 6, dates rounded to the nearest day), starting from the figures of the T3
+note. This note replaces that note's last-but-one bullet about the seven proposed items. Not re-sampled against throughput, and the
+gateway estimates are engineering estimates, not measured.
+- Added: Track G 74 + vault E1 2 + vault E4 6 = **82 eng-days** (it was 77.5), so the remaining total is 161 + 150.5 + 82 = **393.5
+  eng-days excluding M6** (423.5 with M6; it was 389 and 419).
+- One figure rests on something the plan does not state: how WQ3's 1.5 splits between G4 (before the conversion) and G5 (in the
+  owner-step tail). No split is assumed here. Calling x the days that fall in G4 (0 to 1.5), both ends are computed:
+  - Before the conversion: G0 3 + G1 14 + G2 9.5 + G3 5 + G4 9.5 = 41, plus E1 2 and E4 6, plus x = 49 + x eng-days (it was 47.5);
+    with Stage 1 57.5 and V's core 52 less 3, that is 106.5 + 49 + x = 155.5 + x (it was 154). Engineering before the conversion is
+    161 + 155.5 + x = **316.5 + x** (it was 315), done 52.75 to 53 days after 2026-10-30: **about 2026-12-22** at both ends (unchanged).
+  - The conversion moves by (155.5 + x) / 6 = 25.9 to 26.2 days from the 161-day base 2026-12-05 (best 2026-11-27): **about
+    2026-12-31** at both ends (2026-12-30.9 to 2026-12-31.2; unchanged), best **about 2026-12-23** at both ends (unchanged).
+  - The owner-step tail: T10 to T14 39 + G5 (5 + 1.5 - x) + G6 6 + the M-G1 and M-G2 drill parts of G9 4 = 55.5 - x, so 54 to 55.5
+    eng-days (9 to 9.25 days; it was 54 and 9). At x = 0 the tail is about 0.1 day longer than the gap between engineering done and
+    the conversion, which is inside the rounding of those dates; it is not treated as a change.
+- After the conversion: T15 5 + G7 9.5 + G8 5 + the rest of G9 2 = 21.5 eng-days (it was 20), or 3.6 days (21.5 / 6; it was 3.3).
+  **Completion (excluding M6): 2026-12-31 + 3.6 days = about 2027-01-04** (it was about 2027-01-03), plus T15's one canary soak. It does
+  not depend on the split. The best case, bound by engineering, is 393.5 / 6 = 65.6 days from 2026-10-30, also about 2027-01-04.
+- If G-W9 is approved as specified, G3 grows by 1.5 before the conversion: the remaining total is 395 (425 with M6) and the dates
+  above round to the same days (conversion 2026-12-31, best 2026-12-23, completion 2027-01-04). That case is conditional and not
+  in the figures above.
+- Check of the split: G0 to G4 41 + G5 5 + G6 6 + G7 9.5 + G8 5 + G9 (4 + 2) = 72.5, plus WQ3's 1.5 = 74.
+- Old and new (excluding M6): Track G 69.5 to 74; added with vault E1 and E4 77.5 to 82; remaining total 389 to 393.5; engineering
+  before the conversion 315 to 316.5-318, done about 2026-12-22 (unchanged); conversion about 2026-12-31 (unchanged), best about
+  2026-12-23 (unchanged); completion about 2027-01-03 to 2027-01-04.
+
+*Revised 2026-11-15 (the owner accepted three sizes).* The owner accepted T4 at about 9.75 eng-days against 4, V3 at 16 against 6
+(the vault core 52 to 63) and G-W12 at about 7 more (T5 +3.5, Track G +3.5), 'Accept; size at breakdown' (Decisions table, 'Sizes
+accepted'). Only the sizes and the totals they change are updated here; nothing else is re-estimated, and each later wave is sized
+when its breakdown is written. **The dates and the completion estimate are not recomputed; the estimate has not been re-sampled
+against throughput since the 2026-10-30 baseline.**
+- Old and new (eng-days, excluding M6): Track T 101.5 to 110.75 (T4 4 to 9.75, T5 6 to 9.5; Stage 1 57.5 to 66.75, Stage 2 44 as
+  before); Track V's core 52 to 63 (V3 6 to 16, V5 7 to 7.5, V6 4 to 4.5); Track G 74 to 77.5 (G4 9.5 plus a share of 1.5 to 13, G5 5,
+  G6 6 to 6.5, G7 9.5 to 10.5); added with vault E1 and E4 82 to 85.5; M-G2 about 22 to about 24.5.
+- Remaining total: 161 + (110.75 + 63 - 3) + 85.5 = 161 + 170.75 + 85.5 = **417.25 excluding M6** (447.25 with M6; it was 393.5 and
+  423.5; the 3 is still counted once with D2). With G-W9's 1.5 it would be 418.75 (448.75 with M6). The Order and milestones
+  diagram above carries the new track figures.
+- Not recomputed, and still the figures of the 2026-11-12 note: engineering before the conversion (316.5 plus the days of G4 that
+  fall in it), the conversion and completion dates (about 2026-12-31 and 2027-01-04), the owner-step tail (54 to 55.5 eng-days) and
+  the days after the conversion (21.5). With T4 and V3 landed and the added days in T5, G4, G6, G7 and V5 and V6, they would move;
+  how much is for the next re-sampling.
+
+*Revised 2026-11-15, second set (three breakdowns accepted at their sizes).* The owner's standing decision 'Accept; size at
+breakdown' applies to the breakdowns of V4 (vault plan section 6.3.8), T5 (tenancy plan section 7.3.12) and E1 (vault plan section
+4.1.12), all written the same day (Decisions table, 'Sizes accepted at breakdown'). Only the sizes and the totals they change are
+updated; nothing else is re-estimated. **The dates and the completion estimate are not recomputed; the estimate has not been
+re-sampled against throughput since the 2026-10-30 baseline.**
+- Old and new (eng-days, excluding M6): Track T 110.75 to 126 (T5 9.5 to 23.25 as T5a 6.5 and T5b 16.75, +13.75; T7 10 to 11.5, +1.5;
+  Stage 1 66.75 to 82, 66.75 + 13.75 + 1.5 = 82, and 3 + 5 + 7 + 11.5 + 9.75 + 23.25 + 5 + 11.5 + 3 + 3 = 82; Stage 2 44 as before;
+  82 + 44 = 126). Track V's core 63 to 75 (V4 3 to 15, +12; 2 + 5 + 6 + 16 + 15 + 7.5 + 5 + 4.5 + 8 + 6 = 75). Track G 77.5 to 74.5
+  (G4 13 to about 10, -3; 3 + 14 + 9.5 + 5 + 10 + 5 + 6.5 + 10.5 + 5 + 6 = 74.5). Vault E1 and E4 8 to 11.5 (E1 2 to 5.5, +3.5; E1 to
+  E4 17 to 20.5). Added with vault E1 and E4 85.5 to 86 (74.5 + 11.5). M-G2 about 24.5 to about 21.5 (10 + 5 + 6.5).
+- Remaining total: 161 + (126 + 75 - 3) + 86 = 161 + 198 + 86 = **445 excluding M6** (475 with M6; it was 417.25 and 447.25; the
+  change is +15.25 in T, +12 in V, -3 in G and +3.5 in E1, 27.75 in all; the 3 is still counted once with D2). With G-W9's 1.5 it
+  would be 446.5 (476.5 with M6). V4b (lease renewal, 4 to 5) is proposed and not added: with it the total would be 449 to 450.
+  The proxy-secret wave, which carries the proxy's inbound authentication and, by the answer to E1-Q1, the daemon's model proxy (Part D,
+  about 2.5), has no size in any total; it is sized at its breakdown. The Order and milestones diagram above carries the new track
+  figures.
+- Not recomputed, and still the figures of the 2026-11-12 note: engineering before the conversion (316.5 plus the days of G4 that
+  fall in it), the conversion and completion dates (about 2026-12-31 and 2027-01-04), the owner-step tail (54 to 55.5 eng-days) and
+  the days after the conversion (21.5). With T5a, V4, E1 and T5b ahead of the conversion and G4 shrunk by about 3, they would move;
+  how much is for the next re-sampling.
+
+*Revised 2026-11-16 (the hardening slices, Track H).* The session-directory and host git hardening work is new since the last totals: no
+earlier total held any of it. The owner placed all of H1 ahead of tenancy T5a, vault V4 and tenancy T5b (Decisions table, 2026-11-15, third
+set), so these days fall before the conversion. Only the sizes the plans give are added; nothing else is re-estimated. **The dates and the
+completion estimate are not recomputed, and the estimate has not been re-sampled against throughput since the 2026-10-30 baseline.**
+- Added (eng-days, excluding M6), **as recomputed later on 2026-11-16 after the two fact-finding steps and the owner's seventh set:** R1 2 (the plan's design figure; built) +
+  H2 27.75 (landing 1 20.75 + landing 2 7.0) + H2-G0 1.0 (built) + H3 50.5 (landing 1 47.0 = 39.25 + 3.0 + 4.75, landing 2 1.0, H3-1 2.5; 47.0 + 1.0 + 2.5 = 50.5) + P1 2
+  (about; written, in review) = 2 + 27.75 + 1.0 + 50.5 + 2 = **83.25**. H3 is counted here with H3-1; the host git plan's own figure for H3, 48.0, is landing 1 + landing 2
+  and leaves H3-1 out. (Earlier the same day the figures were H3 38.75 and 67.75, then, with the owner's sixth-set answers, which added 0.5 and 2.5 = 3.0, H3 41.75 = 29.25 + 10.0 + 2.5
+  and R1 2 + H2 27.0 + H3 41.75 = 70.75. The change from 70.75 to 83.25 is +12.5: H3 +8.75 (landing 1 +17.75, landing 2 -9.0), H2 +0.75, H2-G0 +1.0, P1 +2.0.)
+- Remaining total: 445 + 83.25 = **528.25 excluding M6** (558.25 with M6; it was 445 and 475, then 515.75 and 545.75). With G-W9's 1.5 the first figure would be 529.75
+  (559.75 with M6). V4b's 4 to 5 is still not added.
+- **Not counted.** H1-0 (built; it was not sized in advance, so its days are not in any total). The rest of H1 (not broken down; the earlier
+  estimate was 15 to 18, which would make the total 543.25 to 546.25 excluding M6; H3 landing 2 (now 1.0) is built together with it and no overlap
+  between the two is assumed, because none is sized). H1b (not broken down; no figure). The proxy-secret wave (still no size of its own). P1 is counted at its diagnosis
+  figure, not at a breakdown. Growth in review: the two plans say it themselves (H2's cites E1 at about twice its estimate), and H3's landing 1 has already grown from
+  29.25 to 47.0 in its fact-finding step, so 47.0 is the figure after that step and not a floor either; its Apple-git drills are not run.
+- The order inside the 83.25 is decided and **unchanged** (owner, 2026-11-16, sixth set; host git plan section 8.2): H1-0 (built), H3 landing 1 goes before H2,
+  H3 landing 2 after H2 with the rest of H1, H3-1 after that, then T5a, V4, the proxy-secret wave with E4, and T5b. H2-G0 is built and goes ahead of H2; P1 is committed on its own
+  when its review is done. The sizes above are the ones the owner's seventh set answered with (Decisions table). The Order and
+  milestones diagram carries the H line.
+- Not recomputed, and still the figures of the 2026-11-12 note: engineering before the conversion, the conversion and completion dates
+  (about 2026-12-31 and 2027-01-04), the owner-step tail and the days after the conversion. At the document's 6 engineer-days per calendar day
+  the 83.25 added days are about 13.9 calendar days (83.25 / 6 = 13.875; it was 11.8 for 70.75); because the hardening sits ahead of the conversion, the conversion and
+  completion would move by about that much if applied. That is arithmetic, not a new date.
+- Old and new (excluding M6): remaining total 445 to 528.25 (515.75 earlier on 2026-11-16); Track H sized 0 to 83.25 (70.75 earlier on 2026-11-16). **Superseded by the update below.**
+- **Updated later on 2026-11-16 (the host git plan's second fact-finding step and the owner's eighth set; the figures above and in the bullets before this one are the earlier ones).**
+  H3 landing 1 is 53.10 (44.85 writing, 3.25 freeze and integration, 5.0 review; it was 47.0), landing 2 stays 1.0 and H3-1 2.5, so H3 is 53.10 + 1.0 + 2.5 = **56.6** (the plan's own
+  figure, 54.10, leaves H3-1 out; it was 50.5). H2 is unchanged (27.75, with H2-G0's 1.0 built outside it); R1 stays 2; P1 stays at about 2, a diagnosis figure, although it has had three fix
+  rounds and now also holds the stop fix. Track H: 2 + 27.75 + 1.0 + 56.6 + 2 = 2 + 27.75 = 29.75; 29.75 + 1.0 = 30.75; 30.75 + 56.6 = 87.35; 87.35 + 2 = **89.35** (it was 83.25; the change is
+  landing 1 +6.10, and 83.25 + 6.10 = 89.35). Remaining total: 445 + 89.35 = **534.35 excluding M6** (564.35 with M6; it was 528.25 and 558.25); with G-W9's 1.5 the first figure would be
+  535.85 (565.85 with M6); V4b's 4 to 5 is still not added. Not counted, as before: H1-0 (built, not sized in advance), the rest of H1 (not broken down; with the earlier estimate of 15 to 18 the
+  total would be 549.35 to 552.35 excluding M6), H1b (not broken down), the proxy-secret wave (no size of its own), and P1's growth beyond its diagnosis figure. 47.0 was not a floor and 53.10
+  is not either: the five drills O27 to O31 and the earlier drills for Apple's git are not run. **The order of work is unchanged:** H3 landing 1 is next, after the presence fix (P1) is
+  committed, because the freeze of declarations is dispatched from that commit and re-reads every edit region at it; then H2, then H3 landing 2 with the rest of H1, then H3-1, then T5a, V4, the
+  proxy-secret wave with E4, and T5b. The dates are not recomputed; at 6 engineer-days per calendar day the 89.35 added days are about 14.9 calendar days (89.35 / 6 = 14.89; it was 13.9 for
+  83.25), arithmetic and not a new date. Old and new (excluding M6): remaining total 445 to 534.35 (528.25 and 515.75 earlier on 2026-11-16); Track H sized 0 to 89.35 (83.25 and 70.75 earlier on
+  2026-11-16).
+- **Updated 2026-11-18 (the host git plan made dispatchable, commit `8361d07e5`, and the presence fix committed; the figures above are the earlier ones).** H3 landing 1 is 54.20 (45.45 writing,
+  3.75 freeze and integration, 5.0 review; it was 53.10, which the owner approved on 2026-11-16 and for which he set no threshold; the growth of 1.10 is reported to him: the freeze lands as
+  compiling code, +0.5, and three small additions to parts, +0.6), landing 2 stays 1.0, and the approval sheet H3-1 2.5, so H3 is 54.20 + 1.0 + 2.5 = **57.7** (the plan's own figure, 55.20, leaves H3-1 out;
+  it was 56.6). The presence fix P1 is committed (`18e89e855`, `e3a1888e4`) and stays at its diagnosis figure of about 2, although it took four fix rounds; the new row P2 (overlapping `stop()`
+  calls serialised, a follow-up of P1's last review) is about 0.5. H2 (27.75, with H2-G0's 1.0 built outside it) and R1 (2) are unchanged. Track H: 2 + 27.75 + 1.0 + 57.7 + 2 + 0.5 =
+  2 + 27.75 = 29.75; 29.75 + 1.0 = 30.75; 30.75 + 57.7 = 88.45; 88.45 + 2 = 90.45; 90.45 + 0.5 = **90.95** (it was 89.35; the change is H3 +1.10 and P2 +0.5, 89.35 + 1.60 = 90.95). Remaining total:
+  445 + 90.95 = **535.95 excluding M6** (565.95 with M6; it was 534.35 and 564.35); with G-W9's 1.5 the first figure would be 537.45 (567.45 with M6); V4b's 4 to 5 is still not added. Not counted, as
+  before: H1-0 (built, not sized in advance), the rest of H1 (not broken down; with the earlier estimate of 15 to 18 the total would be 550.95 to 553.95 excluding M6), H1b (not broken down), the proxy-secret
+  wave (no size of its own), and P1's growth beyond its diagnosis figure; 54.20 is not a floor either (the drills O27 to O31 are not run). **The order of work is unchanged:** H3 landing 1 is next,
+  starting with the freeze of declarations from `e3a1888e4` or later (the presence fix is committed, so nothing now waits for it), then H2, then H3 landing 2 with the rest of H1, then H3-1, then T5a, V4, the
+  proxy-secret wave with E4, and T5b. P2 is a small separate change and gates nothing in that order. The dates are not recomputed; at 6 engineer-days per calendar day the 90.95 added days are about 15.2
+  calendar days (90.95 / 6 = 15.16; it was 14.9 for 89.35), arithmetic and not a new date. Old and new (excluding M6): remaining total 445 to 535.95 (534.35 and 528.25 earlier); Track H sized 0 to 90.95
+  (89.35 and 83.25 earlier).
+- **Updated 2026-11-24 (host git landing 1 merged into `dev`; the figures above are the earlier ones and are not recomputed).** H3 landing 1 was folded into `dev` on 2026-11-24 as one single-parent squash, as it stands after app round 6h and package round 9 (the entry of this day): it is built and merged, **not closed**;
+  six critical findings are open on `dev` (none a regression against `dev` before the merge), and the supervisor recommends that no build for other people is cut from `dev` before round 6i has landed. **The order of work is changed only at its front:** next is round 6i (nine writers, about 5 to 5.5 working days by its own plan, with the Linux compile fixes
+  as its first item), then the package's round 10, then the owner's decision on landing 1b (the shadow directory chosen on 2026-11-18, about 11.5, or confinement with a pin, about 34.5; pending, not in any total); after that the order above stands: H2 landing 1, H2 landing 2, H3 landing 2 with the rest of H1, H3-1, then T5a, V4, the proxy-secret wave with E4, and T5b.
+  **The totals, the dates and the calendar estimate are not recomputed**: the 90.95 and 535.95 above are the figures of 2026-11-18; they hold no figure for the spend of rounds 6a to 6h and 7 to 9 beyond landing 1's 54.20, none for round 6i (about 66 writer-hours in its own plan), none for the package's round 10 and none for landing 1b.
 
 ## Validation (applies to every item)
 
@@ -4946,9 +6876,21 @@ use 39. Not re-sampled against throughput, and the gateway's 61 is rough until G
     its shape is decided by D6, its exact semantics return), G-W4 (the `gateway-connector/v1` and `gateway-mandate/v1`
     corpora), G-W5 (the `gateway.audit` channel), G-W8 (guest-to-Mac request path for cards and the Mac's signed answer), G-W9
     (Mac-served diff and result view for guest-started sessions), G-W10 (streamable-HTTP MCP transport with OAuth on
-    `HydrangeaToolServer`) and G-W11 (guest admission to the `org.hydrangea.workspace.lease` grantor).
-14. **G0 owner steps (OPEN, 2026-11-11):** a domain, and a DNS-provider token scoped to one TXT record, before G0's ACME round
-    trip. A VPS for the `hydrangead edge` forwarder is optional.
+    `HydrangeaToolServer`) and G-W11 (guest admission to the `org.hydrangea.workspace.lease` grantor). *G0 is done
+    (2026-11-11): the write-ups are now due, and G-W6's specification, already approved as an item, grew (see Track G).*
+14. **G0 owner steps (PARTLY ANSWERED, 2026-11-11):** a domain, and a DNS-provider token scoped to one TXT record, before G0's
+    ACME round trip. The spike ran without them, against a local ACME test CA, so they are no longer a precondition of G0
+    itself. They are still needed for the round trip against a public CA's staging endpoint (the kit's README gives the
+    command) and for G1's acceptance. TLS-ALPN-01 needs no DNS token. A VPS for the `hydrangead edge` forwarder is optional.
 15. **Does the first lending version include a project checkout? (OPEN, 2026-11-11; decided by G0's finding):** the design lends
     a project's published branch with no lane and no write-back. If the G0 spike finds that too costly, the first version
-    lends without a project.
+    lends without a project. *The G0 results did not examine this cost (2026-11-11); it is still open.*
+16. **Facts only a live vendor account can settle (OPEN, 2026-11-11; the owner step "one vendor account per agent", for G9):**
+    G0 read the vendors' own pages and ran no vendor account, so fifteen questions remain, listed as L1 to L15 in
+    `docs/spikes/GATEWAY_G0_RESULTS.md`, 'Open questions for a live test': client TLS versions and the MCP revision each client
+    speaks; how Grok Bot registers an OAuth client with no Client ID, and its transport, timeouts and limits; whether a dot can
+    use a custom MCP plugin and on which plan; ChatGPT's choice of CIMD `client_id` and redirect URI when `iss` is advertised;
+    Duet's hosted-surface CIMD URL and whether its scheduled checks call custom connectors; whether any vendor retries a refresh
+    with a rotated token, calls an endpoint on disconnect, or abandons a slow authorize page; whether an IP-literal URL is
+    accepted; Anthropic's retention of connector data; and (L15, settled by the staging round trip rather than an account)
+    whether the CA's TLS-ALPN-01 validator negotiates TLS 1.3.

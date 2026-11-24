@@ -257,8 +257,9 @@ struct HydrangeaGCBesideActivityTests {
         #expect(stats.tailWaitMs >= 150)
         #expect(stats.manifests == total)
         #expect(stats.decodedThisPass == total)
-        #expect(stats.line.hasSuffix(
-            " decodedThisPass=\(total) peakPhase=\(stats.peakPhase) graphNodes=\(total) cacheSeeded=0 abortedAt=tail"))
+        #expect(stats.line.contains(
+            " decodedThisPass=\(total) peakPhase=\(stats.peakPhase) graphNodes=\(total) cacheSeeded=0 "))
+        #expect(stats.line.hasSuffix(" abortedAt=tail"))
         #expect(await store.cachedManifestGraph(project: projectUUID)?.presentCount == total)
         let warm = try #require(await store.garbageCollectionWarmState(project: projectUUID))
         #expect(!warm.walked.isEmpty)
@@ -731,8 +732,81 @@ struct HydrangeaGCBesideActivityTests {
         let fanoutsNow = try manifestFanoutCount(root)
         #expect(delta.tailFanoutsListed == 1)
         #expect(delta.tailFanoutsReused == fanoutsNow - 1)
+        // The same on the line, read by name (1043): one fan-out listed, the rest named from the graph.
+        #expect(Self.field("tailFanouts", in: delta.line) == "1/\(fanoutsNow - 1)")
+        expectTailBreakdown(delta)
         #expect(await store.cachedManifestGraph(project: projectUUID)?.presentNode(late.id) != nil)
         try await waitForLeasesToClose(store)
         await store.setGarbageCollectionWarmHook(nil)
+    }
+
+    // MARK: - The tail's breakdown (1043)
+
+    /// A field of a `gc pass` line, by name: tests read the line this way, never by position.
+    private static func field(_ name: String, in line: String) -> String? {
+        for part in line.split(separator: " ") {
+            let pieces = part.split(separator: "=", maxSplits: 1)
+            if pieces.count == 2, pieces[0] == name { return String(pieces[1]) }
+        }
+        return nil
+    }
+
+    /// The breakdown's fields are on the line and agree with the figures, and the five parts of
+    /// the tail never add up to more than the tail.
+    private func expectTailBreakdown(
+        _ stats: HydrangeaGCPassStats, sourceLocation: SourceLocation = #_sourceLocation
+    ) {
+        let line = stats.line
+        for name in [
+            "seedDeltaBytes", "graphBytesAtPeak", "tailMs", "tailStatMs", "tailListMs",
+            "tailSweepMs", "tailMarkMs", "tailDecodeMs",
+        ] {
+            #expect(
+                Int(Self.field(name, in: line) ?? "") != nil, "\(name) is not on the line",
+                sourceLocation: sourceLocation)
+        }
+        #expect(
+            Self.field("tailFanouts", in: line)
+                == "\(stats.tailFanoutsListed)/\(stats.tailFanoutsReused)",
+            sourceLocation: sourceLocation)
+        #expect(Int(Self.field("tailMs", in: line) ?? "") == stats.tailMs, sourceLocation: sourceLocation)
+        #expect(
+            stats.tailStatMs + stats.tailListMs + stats.tailDecodeMs + stats.tailMarkMs
+                + stats.tailSweepMs <= stats.tailMs,
+            "the parts \(line) add up to more than the tail", sourceLocation: sourceLocation)
+        // The new block follows `cacheSeeded=` (before any closing `abortedAt=`).
+        if let seeded = line.range(of: " cacheSeeded="), let tail = line.range(of: " tailMs=") {
+            #expect(seeded.upperBound <= tail.lowerBound, sourceLocation: sourceLocation)
+        } else {
+            Issue.record("cacheSeeded= or tailMs= missing from \(line)", sourceLocation: sourceLocation)
+        }
+    }
+
+    /// A pass that mark-checks shards and sweeps reports each phase of its tail, and the phases
+    /// are parts of the tail: no more, summed, than the time the tail took.
+    @Test func theTailBreakdownIsOnTheLineAndItsPartsStayWithinTheTail() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = await makeStore(root: root)
+        _ = try await buildSweepFixture(store, root: root)
+        let report = await store.collectGarbage(
+            project: projectUUID,
+            policy: HydrangeaRetention(sweepMinAge: 3600, quarantineMinAge: 3600),
+            mode: .orphanOnly, now: Date())
+        #expect(report.outcome == .completed)
+        let stats = try #require(await store.garbageCollectionPassStats(project: projectUUID))
+        expectTailBreakdown(stats)
+        // Cold, with every stamp settled: the warm phase read everything, so the tail reads nothing
+        // and names each fan-out from the graph.
+        #expect(stats.tailDecodeMs == 0)
+        #expect(stats.tailFanoutsListed == 0)
+        #expect(stats.tailFanoutsReused > 0)
+        #expect(stats.seedDeltaBytes == 0)
+
+        // A pass turned away before its tail has nothing to break down, and says so.
+        var away = HydrangeaGCPassStats(projectUUID: projectUUID, outcome: .skippedBusy)
+        away.abortedAt = "entry"
+        #expect(away.line.contains(" tailMs=0 tailFanouts=0/0 tailStatMs=0 tailListMs=0 tailSweepMs=0"))
+        #expect(away.line.hasSuffix(" abortedAt=entry"))
     }
 }

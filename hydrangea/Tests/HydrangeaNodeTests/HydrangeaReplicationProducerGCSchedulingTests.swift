@@ -154,6 +154,39 @@ struct HydrangeaReplicationProducerGCSchedulingTests {
         await harness.node.stop()
     }
 
+    /// 1043: the trace store defers its usage measures from construction, and `usage(project:)`
+    /// answers an empty usage for a project whose paced walk has not landed — "unknown", not
+    /// "holds nothing". The trace pass is gated on the trace root holding the project at all, so
+    /// an unmeasured project with trace content is still collected.
+    @Test("The trace root's pass runs over a project it holds whose usage is not yet measured")
+    func theTracePassRunsForAnUnmeasuredTraceProject() async throws {
+        let project = UUID()
+        let harness = try await makeHarness(projects: [project], outcomes: [.completed])
+        let traceStore = harness.node.traceReplication.store
+        defer {
+            try? FileManager.default.removeItem(
+                at: traceStore.root.appendingPathComponent(project.uuidString, isDirectory: true))
+        }
+        // Deferred (as the node already set it), and the paced walk held off for the whole test.
+        traceStore.shards.setUsageMeasurementDeferred(true)
+        await traceStore.shards.setUsageVerificationDelay(.seconds(3600))
+        let segment = Data("trace segment of \(project.uuidString)".utf8)
+        try await traceStore.shards.putShard(
+            ciphertext: segment, expectedID: HydrangeaCrypto.blobID(segment),
+            projectUUID: project)
+
+        // The precondition that matters: the project's usage is unmeasured, so it reads as empty.
+        #expect(await traceStore.shards.usage(project: project).isEmpty)
+        await #expect(throws: (any Error).self) {
+            try await traceStore.shards.strictTotalUsage()
+        }
+
+        await turn(harness, at: harness.firstDue)
+        #expect(await harness.durability.garbageCollectionCalls().map(\.projectUUID) == [project])
+        #expect(await traceStore.shards.garbageCollectionPassStats(project: project) != nil)
+        await harness.node.stop()
+    }
+
     @Test("The GC run is off the producer pass: passes keep their cadence while it is parked")
     func theGarbageCollectionRunNeverHoldsAProducerPassUp() async throws {
         let project = UUID()

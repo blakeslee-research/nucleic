@@ -82,6 +82,16 @@ public actor ContainerWorkspaceManager {
     // D2 Phase-1 error-surfacing policy. These values are named and intentionally tunable here.
     nonisolated static let crossSessionSilenceQuorum = 3
     nonisolated static let crossSessionSilenceWindowNanos: UInt64 = 10_000_000_000
+    /// A run that was part of a cross-session silence incident the fresh-channel probe found
+    /// healthy is not stopped by correlation, so it gets one much longer bound of its own: silence
+    /// from its onset past this surfaces the recoverable stall error for that run alone. Single runs
+    /// in the 2026-11-11 data stayed silent for up to 7 minutes and resumed normally.
+    nonisolated static let probedHealthySilenceBoundNanos: UInt64 = 20 * 60 * 1_000_000_000
+    /// The longest the cross-session verdict waits for the fresh-channel probe. The probe bounds
+    /// itself (three attempts of two seconds, a second apart: about eight seconds), but its per-attempt
+    /// timeout waits for a child that ignores cancellation; a probe wedged inside a stalled guest must
+    /// not hold the verdict, so past this it reads as failed and the stall is surfaced.
+    nonisolated static let crossSessionSilenceProbeVerdictDeadline: Duration = .seconds(20)
 
     // D4 Phase-1 interim protocol. All policy values are named and intentionally tunable here.
     nonisolated static let emergencyFreshPingFailureQuorum = 3
@@ -120,11 +130,20 @@ public actor ContainerWorkspaceManager {
         let isCurrentEpoch: @Sendable () -> Bool
     }
 
+    /// Where a cross-session silence incident stands. `probing`: the verdict is waiting for the
+    /// fresh-channel probe. `probedHealthy`: the probe answered, nothing was delivered. `surfaced`:
+    /// the stall outcome went to the affected runs.
+    private enum SilenceIncidentPhase: Sendable { case probing, probedHealthy, surfaced }
+
     private var attachedRuns: [GenerationKey: [UUID: AttachedRun]] = [:]
     private var leaseExhaustions: [GenerationKey: [UUID: LeaseExhaustion]] = [:]
     private var silenceSuspectGenerations: Set<GenerationKey> = []
     private var silenceIncidentWindows: [GenerationKey: ClosedRange<UInt64>] = [:]
+    private var silenceIncidentPhases: [GenerationKey: SilenceIncidentPhase] = [:]
+    private var silenceProbedHealthyRuns: [GenerationKey: Set<UUID>] = [:]
+    private var silenceLongBoundTasks: [UUID: Task<Void, Never>] = [:]
     private var silenceOutcomeDeliveredRuns: [GenerationKey: Set<UUID>] = [:]
+    private var freshProbeTasks: [GenerationKey: Task<FreshChannelPingResult, Never>] = [:]
     private var interimQuorum: [GenerationKey: InterimQuorumState] = [:]
     private var freshProbeInFlight: Set<GenerationKey> = []
     private var replacementInFlight: Set<GenerationKey> = []
@@ -468,11 +487,22 @@ public actor ContainerWorkspaceManager {
         attachedRuns[key]?[registration.id] = nil
         leaseExhaustions[key]?[registration.id] = nil
         silenceOutcomeDeliveredRuns[key]?.remove(registration.id)
+        silenceProbedHealthyRuns[key]?.remove(registration.id)
+        silenceLongBoundTasks.removeValue(forKey: registration.id)?.cancel()
+        // The last remembered run of a probed-healthy incident leaving ends it, as a resume does.
+        if silenceIncidentPhases[key] == .probedHealthy,
+           silenceProbedHealthyRuns[key]?.isEmpty ?? true {
+            clearSilenceIncident(for: key)
+            log.notice(
+                "generation_health event=cross_session_silence_resolved container=\(key.containerName, privacy: .public) generation=\(key.generation.generation, privacy: .public) action=none")
+        }
         if attachedRuns[key]?.isEmpty == true {
             attachedRuns[key] = nil
             leaseExhaustions[key] = nil
             silenceSuspectGenerations.remove(key)
             silenceIncidentWindows[key] = nil
+            silenceIncidentPhases[key] = nil
+            silenceProbedHealthyRuns[key] = nil
             silenceOutcomeDeliveredRuns[key] = nil
         }
     }
@@ -504,6 +534,30 @@ public actor ContainerWorkspaceManager {
             let lower = min(incident.lowerBound, activity.silenceOnsetNanos)
             let upper = max(incident.upperBound, activity.silenceOnsetNanos)
             if upper - lower <= Self.crossSessionSilenceWindowNanos {
+                switch silenceIncidentPhases[key] {
+                case .probing:
+                    // The verdict is still waiting for the probe. Widen the window; the verdict
+                    // collects every exhausted run inside it when the probe settles.
+                    silenceIncidentWindows[key] = lower...upper
+                    log.info(
+                        "activity_correlation decision=late_affected_run_awaiting_probe container=\(key.containerName, privacy: .public) generation=\(key.generation.generation, privacy: .public) session=\(run.sessionID.rawValue, privacy: .public)")
+                    return
+                case .probedHealthy:
+                    // The probe found the generation healthy: note the run, stop nothing, and
+                    // hold it to the long per-run bound.
+                    if silenceProbedHealthyRuns[key, default: []].insert(run.id).inserted {
+                        silenceIncidentWindows[key] = lower...upper
+                        log.notice(
+                            "activity_correlation decision=late_affected_run_probed_healthy container=\(key.containerName, privacy: .public) generation=\(key.generation.generation, privacy: .public) session=\(run.sessionID.rawValue, privacy: .public) last_event=\(activity.lastEvent.rawValue, privacy: .public) expected=\(activity.expectedActivity.rawValue, privacy: .public) action=none")
+                        armSilenceLongBound(
+                            for: key,
+                            item: LeaseExhaustion(
+                                run: run, activity: activity, isCurrentEpoch: isCurrentEpoch))
+                    }
+                    return
+                case .surfaced, nil:
+                    break
+                }
                 var delivered = silenceOutcomeDeliveredRuns[key] ?? []
                 if delivered.insert(run.id).inserted {
                     silenceOutcomeDeliveredRuns[key] = delivered
@@ -524,14 +578,25 @@ public actor ContainerWorkspaceManager {
                 "activity_correlation decision=insufficient_attached_sessions container=\(key.containerName, privacy: .public) generation=\(key.generation.generation, privacy: .public) attached_sessions=\(attachedCount, privacy: .public) required=\(Self.crossSessionSilenceQuorum, privacy: .public)")
             return
         }
+        await correlateSilence(for: key, afterProbe: false)
+    }
 
+    /// Correlate the generation's exhausted runs and act on any cluster: open (and probe) a new
+    /// incident, or add runs to a surfaced one. Runs again once a probe settles (`afterProbe`), so a
+    /// cluster that formed outside the incident while its probe was in flight is not left waiting
+    /// for some later exhaustion that may never come.
+    private func correlateSilence(for key: GenerationKey, afterProbe: Bool) async {
         leaseExhaustions[key] = leaseExhaustions[key]?.filter { _, item in
             item.isCurrentEpoch()
                 && attachedRuns[key]?[item.run.id] != nil
         }
-        let sorted = (leaseExhaustions[key] ?? [:]).values.sorted {
-            $0.activity.silenceOnsetNanos < $1.activity.silenceOnsetNanos
-        }
+        // Runs already probed healthy belong to the incident that was probed; they must not
+        // re-correlate into a new one when an unrelated run exhausts later.
+        let alreadyProbed = silenceIncidentPhases[key] == .probedHealthy
+            ? (silenceProbedHealthyRuns[key] ?? []) : []
+        let sorted = (leaseExhaustions[key] ?? [:]).values
+            .filter { !alreadyProbed.contains($0.run.id) }
+            .sorted { $0.activity.silenceOnsetNanos < $1.activity.silenceOnsetNanos }
         var left = 0
         var correlatedIDs: Set<UUID> = []
         for right in sorted.indices {
@@ -547,18 +612,59 @@ public actor ContainerWorkspaceManager {
             }
         }
         guard !correlatedIDs.isEmpty else {
+            guard !afterProbe else { return }
             log.info(
                 "activity_correlation decision=onsets_outside_window container=\(key.containerName, privacy: .public) generation=\(key.generation.generation, privacy: .public) exhausted_sessions=\(sorted.count, privacy: .public) window_seconds=\(Self.crossSessionSilenceWindowNanos / 1_000_000_000, privacy: .public)")
             return
         }
         let correlated = sorted.filter { correlatedIDs.contains($0.run.id) }
 
-        let firstHealthEvent = silenceSuspectGenerations.insert(key).inserted
-        if firstHealthEvent,
+        // A new incident opens when nothing is filed for this generation, or when the previous
+        // incident was probed healthy and these onsets fall outside its window (the window check
+        // above already absorbed the ones inside it). A surfaced incident keeps today's behavior:
+        // further runs are added without another probe.
+        let startsIncident: Bool
+        switch silenceIncidentPhases[key] {
+        case nil:
+            silenceSuspectGenerations.insert(key)
+            startsIncident = true
+        case .probedHealthy:
+            startsIncident = true
+        case .surfaced:
+            startsIncident = false
+        case .probing:
+            // Another cluster outside the window of the incident still waiting for its probe. Its
+            // exhaustions are recorded and judged once that probe settles (see the startsIncident
+            // branch below), under whatever phase it settles to.
+            log.info(
+                "activity_correlation decision=onsets_outside_probing_incident container=\(key.containerName, privacy: .public) generation=\(key.generation.generation, privacy: .public) exhausted_sessions=\(correlated.count, privacy: .public)")
+            return
+        }
+        if startsIncident,
            let first = correlated.first?.activity.silenceOnsetNanos,
            let last = correlated.last?.activity.silenceOnsetNanos {
             silenceIncidentWindows[key] = first...last
         }
+        let diagnostics = correlated.map {
+            "\($0.run.sessionID.rawValue):last=\($0.activity.lastEvent.rawValue),expected=\($0.activity.expectedActivity.rawValue)"
+        }.joined(separator: ";")
+
+        if startsIncident {
+            silenceIncidentPhases[key] = .probing
+            log.fault(
+                "generation_health event=cross_session_silence container=\(key.containerName, privacy: .public) generation=\(key.generation.generation, privacy: .public) affected_sessions=\(correlated.count, privacy: .public) activity=\(diagnostics, privacy: .public) action=surface_errors_and_probe_no_restart")
+            // Correlation is evidence, not proof of a dead guest: the probe answers first. D2
+            // still cannot authorize replacement; this entry point records neither ping nor spawn
+            // evidence beyond what the probe itself records.
+            let verdict = await crossSessionSilenceProbeVerdict(for: key)
+            guard await settleSilenceIncident(for: key, verdict: verdict) else { return }
+            // Exhaustions that correlated outside this incident while the probe ran were only
+            // recorded; judge them now under the settled phase. Each pass either adds its cluster
+            // to the probed-healthy set, which excludes it from the next, or surfaces it.
+            await correlateSilence(for: key, afterProbe: true)
+            return
+        }
+
         var delivered = silenceOutcomeDeliveredRuns[key] ?? []
         let affected = correlated.filter {
             $0.isCurrentEpoch() && attachedRuns[key]?[$0.run.id] != nil
@@ -566,30 +672,161 @@ public actor ContainerWorkspaceManager {
         }
         silenceOutcomeDeliveredRuns[key] = delivered
         guard !affected.isEmpty else { return }
+        log.error(
+            "activity_correlation decision=additional_affected_runs container=\(key.containerName, privacy: .public) generation=\(key.generation.generation, privacy: .public) affected_sessions=\(affected.count, privacy: .public) activity=\(diagnostics, privacy: .public)")
+        await deliverSharedContainerStallOutcome(for: key, affected: Array(affected))
+    }
 
-        let diagnostics = correlated.map {
-            "\($0.run.sessionID.rawValue):last=\($0.activity.lastEvent.rawValue),expected=\($0.activity.expectedActivity.rawValue)"
-        }.joined(separator: ";")
-        if firstHealthEvent {
-            log.fault(
-                "generation_health event=cross_session_silence container=\(key.containerName, privacy: .public) generation=\(key.generation.generation, privacy: .public) affected_sessions=\(correlated.count, privacy: .public) activity=\(diagnostics, privacy: .public) action=surface_errors_and_probe_no_restart")
-        } else {
+    /// Run (or join) the fresh-channel probe for a correlated-silence incident and wait for its
+    /// result, at most ``crossSessionSilenceProbeVerdictDeadline``. No probe could be started (no
+    /// emergency lane, generation retired) or no answer in time reads as a failed probe, which is
+    /// what leaves today's behavior of surfacing the errors.
+    private func crossSessionSilenceProbeVerdict(for key: GenerationKey) async -> FreshChannelPingResult {
+        let task = await startEvidenceProbe(.crossSessionSilence(
+            containerName: key.containerName, generation: key.generation.generation))
+        guard let task else { return .failed("no fresh channel probe could be started") }
+        // Unstructured on purpose: waiting on `task.value` directly would inherit a wedged probe.
+        let answered = ContainerOutcomeDeliveryBarrier(count: 1)
+        Task {
+            _ = await task.value
+            answered.acknowledge()
+        }
+        let deadline = ContinuousClock.now.advanced(by: Self.crossSessionSilenceProbeVerdictDeadline)
+        guard await answered.wait(until: deadline) else {
             log.error(
-                "activity_correlation decision=additional_affected_runs container=\(key.containerName, privacy: .public) generation=\(key.generation.generation, privacy: .public) affected_sessions=\(affected.count, privacy: .public) activity=\(diagnostics, privacy: .public)")
+                "activity_correlation decision=probe_verdict_deadline container=\(key.containerName, privacy: .public) generation=\(key.generation.generation, privacy: .public) deadline_seconds=\(Self.crossSessionSilenceProbeVerdictDeadline.components.seconds, privacy: .public) action=surface_errors")
+            return .failed("fresh channel probe gave no answer within the verdict deadline")
+        }
+        return await task.value
+    }
+
+    /// Apply the probe's answer to the incident that was waiting for it. A responsive probe files the
+    /// probed-healthy line and delivers nothing; any other answer surfaces the stall outcome to every
+    /// run of the incident that is still exhausted, exactly as the verdict did before the probe was
+    /// consulted, and to every run an earlier probe had found healthy that is still silent: the
+    /// guest has now failed the probe those runs were spared by. `false` when the incident was no
+    /// longer waiting (the generation retired or its state was dropped meanwhile).
+    @discardableResult
+    private func settleSilenceIncident(
+        for key: GenerationKey, verdict: FreshChannelPingResult
+    ) async -> Bool {
+        guard !retiringGenerations.contains(key), silenceIncidentPhases[key] == .probing else {
+            return false
+        }
+        let window = silenceIncidentWindows[key]
+        let members = (leaseExhaustions[key] ?? [:]).values.filter { item in
+            item.isCurrentEpoch() && attachedRuns[key]?[item.run.id] != nil
+                && (window?.contains(item.activity.silenceOnsetNanos) ?? true)
+        }.sorted { $0.activity.silenceOnsetNanos < $1.activity.silenceOnsetNanos }
+
+        guard !members.isEmpty else {
+            // Every affected run made progress while the probe ran: nothing is left to stop. Runs an
+            // earlier probe found healthy and that are still silent stay held to their long bound.
+            log.info(
+                "activity_correlation decision=resumed_during_probe container=\(key.containerName, privacy: .public) generation=\(key.generation.generation, privacy: .public)")
+            if silenceProbedHealthyRuns[key]?.isEmpty ?? true {
+                clearSilenceIncident(for: key)
+            } else {
+                silenceIncidentPhases[key] = .probedHealthy
+                silenceIncidentWindows[key] = nil
+            }
+            return true
         }
 
-        await deliverSharedContainerStallOutcome(for: key, affected: Array(affected))
+        if case .responsive = verdict {
+            silenceIncidentPhases[key] = .probedHealthy
+            silenceProbedHealthyRuns[key, default: []].formUnion(members.map(\.run.id))
+            log.notice(
+                "generation_health event=cross_session_silence_probed_healthy container=\(key.containerName, privacy: .public) generation=\(key.generation.generation, privacy: .public) affected_sessions=\(members.count, privacy: .public) action=none")
+            for item in members { armSilenceLongBound(for: key, item: item) }
+            return true
+        }
 
-        // D2 is evidence only in Phase 1. This existing D4 entry point starts independent probes;
-        // it deliberately records neither ping nor spawn evidence and cannot authorize replacement.
-        if firstHealthEvent {
-            await generationEvidence(.crossSessionSilence(
-                containerName: key.containerName, generation: key.generation.generation))
+        let memberIDs = Set(members.map(\.run.id))
+        let remembered = (silenceProbedHealthyRuns[key] ?? []).compactMap { id -> LeaseExhaustion? in
+            guard !memberIDs.contains(id), let item = leaseExhaustions[key]?[id],
+                  item.isCurrentEpoch(), attachedRuns[key]?[id] != nil
+            else { return nil }
+            return item
+        }
+        for item in remembered {
+            silenceProbedHealthyRuns[key]?.remove(item.run.id)
+            silenceLongBoundTasks.removeValue(forKey: item.run.id)?.cancel()
+        }
+        if !remembered.isEmpty {
+            log.error(
+                "activity_correlation decision=probed_healthy_runs_surfaced container=\(key.containerName, privacy: .public) generation=\(key.generation.generation, privacy: .public) affected_sessions=\(remembered.count, privacy: .public)")
+        }
+        silenceIncidentPhases[key] = .surfaced
+        var delivered = silenceOutcomeDeliveredRuns[key] ?? []
+        let affected = (members + remembered).filter { delivered.insert($0.run.id).inserted }
+        silenceOutcomeDeliveredRuns[key] = delivered
+        guard !affected.isEmpty else { return true }
+        await deliverSharedContainerStallOutcome(for: key, affected: affected)
+        return true
+    }
+
+    /// Drop every piece of cross-session incident state for a generation that has no run left in
+    /// it (all resumed, or all left).
+    private func clearSilenceIncident(for key: GenerationKey) {
+        silenceSuspectGenerations.remove(key)
+        silenceIncidentWindows[key] = nil
+        silenceIncidentPhases[key] = nil
+        silenceProbedHealthyRuns[key] = nil
+    }
+
+    /// Hold one run of a probed-healthy incident to the long per-run bound (the correlation that
+    /// would have stopped it was set aside because the guest answered). If it is still silent from
+    /// the same onset when the bound passes, it alone gets the recoverable stall error.
+    private func armSilenceLongBound(for key: GenerationKey, item: LeaseExhaustion) {
+        let runID = item.run.id
+        silenceLongBoundTasks[runID]?.cancel()
+        let now = DispatchTime.now().uptimeNanoseconds
+        let deadline = item.activity.silenceOnsetNanos &+ Self.probedHealthySilenceBoundNanos
+        let remaining = deadline > now ? deadline - now : 0
+        silenceLongBoundTasks[runID] = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: remaining)
+            guard !Task.isCancelled else { return }
+            await self?.silenceLongBoundElapsed(for: key, item: item)
         }
     }
 
+    private func silenceLongBoundElapsed(for key: GenerationKey, item: LeaseExhaustion) async {
+        // Only the bound of the silence it was armed for: a bound that lost a race with a resume
+        // must not touch the task or the record of a later exhaustion of the same run.
+        guard leaseExhaustions[key]?[item.run.id]?.activity.activityEpoch
+                == item.activity.activityEpoch
+        else { return }
+        silenceLongBoundTasks[item.run.id] = nil
+        guard !retiringGenerations.contains(key), item.isCurrentEpoch(),
+              attachedRuns[key]?[item.run.id] != nil,
+              silenceProbedHealthyRuns[key]?.remove(item.run.id) != nil
+        else { return }
+        // A run stopped here is done with correlation: left in the exhaustion records, its old
+        // onset could re-form the incident with siblings and probe it again.
+        leaseExhaustions[key]?[item.run.id] = nil
+        if silenceProbedHealthyRuns[key]?.isEmpty == true, silenceIncidentPhases[key] == .probedHealthy {
+            clearSilenceIncident(for: key)
+        }
+        var delivered = silenceOutcomeDeliveredRuns[key] ?? []
+        guard delivered.insert(item.run.id).inserted else { return }
+        silenceOutcomeDeliveredRuns[key] = delivered
+        log.error(
+            "activity_lease long_bound_elapsed container=\(key.containerName, privacy: .public) generation=\(key.generation.generation, privacy: .public) session=\(item.run.sessionID.rawValue, privacy: .public) run=\(item.run.id.uuidString, privacy: .public) bound_seconds=\(Self.probedHealthySilenceBoundNanos / 1_000_000_000, privacy: .public) action=surface_error_for_run")
+        await deliverSharedContainerStallOutcome(
+            for: key, affected: [item],
+            message: "This turn received no agent activity for over "
+                + "\(Self.probedHealthySilenceBoundNanos / 60_000_000_000) minutes while the shared "
+                + "container still answered a health probe. It was stopped with a recoverable "
+                + "container-stall error and is safe to retry. The container was not automatically "
+                + "restarted.")
+    }
+
     private func deliverSharedContainerStallOutcome(
-        for key: GenerationKey, affected: [LeaseExhaustion]
+        for key: GenerationKey, affected: [LeaseExhaustion],
+        message: String = "Several sessions in this shared container stopped receiving expected activity. "
+            + "This turn was stopped with a recoverable container-stall error and is safe to retry. "
+            + "The container was not automatically restarted."
     ) async {
         await withTaskGroup(of: Void.self) { group in
             for item in affected {
@@ -600,9 +837,7 @@ public actor ContainerWorkspaceManager {
                     handleID: key.generation.handleID,
                     registrationID: item.run.id,
                     activityEpoch: item.activity.activityEpoch,
-                    message: "Several sessions in this shared container stopped receiving expected activity. "
-                        + "This turn was stopped with a recoverable container-stall error and is safe to retry. "
-                        + "The container was not automatically restarted.")
+                    message: message)
                 group.addTask {
                     guard item.isCurrentEpoch() else { return }
                     await item.run.deliverRestartOutcome(outcome)
@@ -626,6 +861,17 @@ public actor ContainerWorkspaceManager {
         silenceOutcomeDeliveredRuns[key]?.remove(registration.id)
         log.notice(
             "activity_lease resumed container=\(key.containerName, privacy: .public) generation=\(key.generation.generation, privacy: .public) run=\(registration.id.uuidString, privacy: .public)")
+        // A run of a probed-healthy incident that made progress is no longer part of it; the
+        // incident ends with its last silent run, so a later correlated silence is a new incident
+        // and is probed again.
+        silenceLongBoundTasks.removeValue(forKey: registration.id)?.cancel()
+        silenceProbedHealthyRuns[key]?.remove(registration.id)
+        if silenceIncidentPhases[key] == .probedHealthy,
+           silenceProbedHealthyRuns[key]?.isEmpty ?? true {
+            clearSilenceIncident(for: key)
+            log.notice(
+                "generation_health event=cross_session_silence_resolved container=\(key.containerName, privacy: .public) generation=\(key.generation.generation, privacy: .public) action=none")
+        }
     }
 
     /// Keep the session's containers alive across a **background wait** — it armed a monitor
@@ -1014,16 +1260,25 @@ public actor ContainerWorkspaceManager {
     /// Cross-session detectors call this to start independent probes. This API deliberately does
     /// not record ping or spawn evidence itself, so correlation cannot satisfy either quorum half.
     public func generationEvidence(_ evidence: ContainerGenerationEvidence) async {
+        _ = await startEvidenceProbe(evidence)
+    }
+
+    /// Start (or join) the probe a piece of evidence calls for and hand back its in-flight result, so
+    /// a caller that needs the answer (the cross-session silence verdict) can wait for it. `nil`
+    /// when no probe can run for that generation.
+    private func startEvidenceProbe(
+        _ evidence: ContainerGenerationEvidence
+    ) async -> Task<FreshChannelPingResult, Never>? {
         await startSpawnTimeoutObservationIfNeeded()
         switch evidence {
         case .crossSessionSilence(let containerName, let reportedGeneration):
             guard let generation = await emergencyGeneration(for: containerName),
                   reportedGeneration == nil || reportedGeneration == generation.generation
-            else { return }
+            else { return nil }
             let key = GenerationKey(containerName: containerName, generation: generation)
             log.notice(
                 "quorum probe_trigger source=cross_session_silence container=\(containerName, privacy: .public) generation=\(generation.generation, privacy: .public)")
-            startFreshChannelProbe(for: key)
+            return startFreshChannelProbe(for: key)
         }
     }
 
@@ -1075,6 +1330,9 @@ public actor ContainerWorkspaceManager {
         leaseExhaustions[key] = nil
         silenceSuspectGenerations.remove(key)
         silenceIncidentWindows[key] = nil
+        silenceIncidentPhases[key] = nil
+        silenceProbedHealthyRuns[key] = nil
+        for run in runs { silenceLongBoundTasks.removeValue(forKey: run.id)?.cancel() }
         silenceOutcomeDeliveredRuns[key] = nil
         interimQuorum[key] = nil
         log.fault(
@@ -1135,16 +1393,20 @@ public actor ContainerWorkspaceManager {
         startFreshChannelProbe(for: key)
     }
 
-    private func startFreshChannelProbe(for key: GenerationKey) {
-        guard !retiringGenerations.contains(key), freshProbeInFlight.insert(key).inserted else {
-            return
-        }
-        guard let engine = emergencyLane else {
-            freshProbeInFlight.remove(key)
-            return
-        }
+    /// Start the fresh-channel probe for a generation, or join the one already in flight. The
+    /// returned task settles with the probe's final answer: responsive on any attempt, stale, or the
+    /// last failure once every attempt failed. `nil` when no probe can run.
+    @discardableResult
+    private func startFreshChannelProbe(
+        for key: GenerationKey
+    ) -> Task<FreshChannelPingResult, Never>? {
+        guard !retiringGenerations.contains(key) else { return nil }
+        if freshProbeInFlight.contains(key) { return freshProbeTasks[key] }
+        guard let engine = emergencyLane else { return nil }
+        freshProbeInFlight.insert(key)
         let physicalName = physical(key.containerName)
-        Task { [weak self] in
+        let task = Task { [weak self] () -> FreshChannelPingResult in
+            var lastFailure = "fresh channel probe did not run"
             for attempt in 1...Self.emergencyFreshPingFailureQuorum {
                 let deadline = ContinuousClock.now.advanced(by: Self.emergencyFreshPingDeadline)
                 let result = await withCancellingTimeout(until: deadline) {
@@ -1156,11 +1418,12 @@ public actor ContainerWorkspaceManager {
                 case .responsive:
                     await self?.recordFreshChannelPingSuccess(for: key, attempt: attempt)
                     await self?.finishFreshChannelProbe(for: key)
-                    return
+                    return .responsive
                 case .staleGeneration:
                     await self?.finishFreshChannelProbe(for: key)
-                    return
+                    return .staleGeneration
                 case .failed(let detail):
+                    lastFailure = detail
                     await self?.recordFreshChannelPingFailure(
                         for: key, attempt: attempt, detail: detail)
                 }
@@ -1169,7 +1432,10 @@ public actor ContainerWorkspaceManager {
                 }
             }
             await self?.finishFreshChannelProbe(for: key)
+            return .failed(lastFailure)
         }
+        freshProbeTasks[key] = task
+        return task
     }
 
     private func recordFreshChannelPingSuccess(for key: GenerationKey, attempt: Int) {
@@ -1195,6 +1461,7 @@ public actor ContainerWorkspaceManager {
 
     private func finishFreshChannelProbe(for key: GenerationKey) {
         freshProbeInFlight.remove(key)
+        freshProbeTasks[key] = nil
     }
 
     private func evaluateInterimQuorum(for key: GenerationKey, quorumObservedAt: Date) async {

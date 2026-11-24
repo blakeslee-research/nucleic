@@ -66,7 +66,10 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
             let storageAdvertisement = await storageAdvertisementProvider()
             // The lease channel is a live view (C5 §2.1), so serving leases forces live views on.
             let leasesServed = await node?.servesWorkspaceLeases ?? false
-            let liveViewsServed: Bool? = liveViews == nil && !leasesServed ? nil : true
+            // The fill view (credential vault plan §6.2, P6) is a live view too: a node that hosts executors serves live views
+            // whether or not it has a live-view delegate, as one that serves leases does.
+            let fillServed = await node?.advertisesCanHostVaultExecutors ?? false
+            let liveViewsServed: Bool? = liveViews == nil && !leasesServed && !fillServed ? nil : true
             let lanesServed = await node?.servesLanes ?? false
             // B9: the host's mirror switch, read each time a Welcome is built.
             var laneMirrorsServed = false
@@ -80,6 +83,9 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
             // Tenancy plan §3.5: every node of this build applies the guest roster rules, so it
             // says so; the node's flag is a test seam and is true everywhere else.
             let holdsGuests = await node?.advertisesCanHoldGuests ?? true
+            // Tenancy plan §7.1 (decision s): this build enforces the guest rules at every serving
+            // site, so it says so; the node's flag is a test seam standing in for build 1042.
+            let enforcesGuests = await node?.advertisesCanEnforceGuests ?? true
             guard let enabled = await node?.directPathEnabled(generationID: generationID) else {
                 return base.replacingTransferEnabled(
                     transferPayloadsAvailable,
@@ -87,7 +93,10 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
                     liveViewsServed: liveViewsServed, lanesServed: lanesServed,
                     leasesServed: leasesServed, laneMirrorsServed: laneMirrorsServed,
                     shareStateServed: shareStateServed,
-                    canHoldGuests: holdsGuests)
+                    canHoldGuests: holdsGuests,
+                    canEnforceGuests: enforcesGuests,
+                    canHoldVaultEntries: await node?.advertisesCanHoldVaultEntries ?? false,
+                    canHostVaultExecutors: await node?.advertisesCanHostVaultExecutors ?? false)
             }
             return base.replacingNodeCapabilities(
                 directPathEnabled: enabled,
@@ -96,7 +105,10 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
                 liveViewsServed: liveViewsServed, lanesServed: lanesServed,
                 leasesServed: leasesServed, laneMirrorsServed: laneMirrorsServed,
                 shareStateServed: shareStateServed,
-                canHoldGuests: holdsGuests)
+                canHoldGuests: holdsGuests,
+                canEnforceGuests: enforcesGuests,
+                canHoldVaultEntries: await node?.advertisesCanHoldVaultEntries ?? false,
+                canHostVaultExecutors: await node?.advertisesCanHostVaultExecutors ?? false)
         }
     }
     var hostKind: PeerKind { get async { await hostBridge.hostKind } }
@@ -149,14 +161,50 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
     }
     func releaseLocks(_ id: SessionID) async throws { try await hostBridge.releaseLocks(id) }
     func handleAppRequest(_ message: SyncAppMessage, from peer: SyncAppMessagePeer) async throws {
+        if await refusesGuestSender(peer.deviceID, verb: "appRequest") {
+            throw WireError(code: .unauthorized, message: Self.guestRefusal)
+        }
         try await hostBridge.handleAppRequest(message, from: peer)
     }
+    /// Synchronous by the protocol. The host bridge's stream is asked for here, synchronously, as
+    /// before the guest backstop existed (T3, finding 6): a phone's request sent right after its
+    /// `Welcome` may be answered at once, and a subscription made two actor hops later would miss
+    /// that reply. The pin is resolved in the relay task, which buffers nothing itself: the host's
+    /// stream holds what arrives meanwhile, and the relay forwards it only once the sender is known
+    /// to be a member. For a guest (which `ConnectionHandler` never starts this stream for anyway)
+    /// the relay finishes without forwarding anything and drops the host's stream.
     func appEvents(for peer: SyncAppMessagePeer) -> AsyncStream<SyncAppMessage> {
-        hostBridge.appEvents(for: peer)
+        let hostStream = hostBridge.appEvents(for: peer)
+        let (stream, continuation) = AsyncStream<SyncAppMessage>.makeStream()
+        let relay = Task { [weak self] in
+            guard let self,
+                  await !self.refusesGuestSender(peer.deviceID, verb: "appEvents")
+            else {
+                continuation.finish()
+                return
+            }
+            for await message in hostStream {
+                continuation.yield(message)
+            }
+            continuation.finish()
+        }
+        continuation.onTermination = { _ in relay.cancel() }
+        return stream
     }
     func openLiveView(
         _ request: SyncLiveViewRequest, sink: SyncLiveViewSink
     ) async throws -> any SyncLiveViewProducer {
+        // T3 (tenancy plan §7.1.2 table D): a guest is refused at every namespace, the node's and
+        // the host's, before the SDK router and before the live-view delegate are asked.
+        if let pin = await guestSenderPin(request.peer.deviceID),
+           !GuestServingPolicy.admitsLiveView(namespace: request.namespace, grant: pin.grant)
+        {
+            await node?.logGuestRefused(
+                deviceID: request.peer.deviceID,
+                verb: "view \(request.namespace)",
+                reason: "no live view is served to guests on this build")
+            throw LiveViewTerminated(reason: .forbidden)
+        }
         // `org.hydrangea.*` is the node's own (C5 decision 11): routed before the host is asked.
         if let node, let routed = try await node.openSDKLiveView(request, sink: sink) {
             return routed
@@ -171,7 +219,12 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
         _ request: LaneFollowRequest, from peer: SyncLanePeer,
         sink: @escaping @Sendable (LaneFrame) async -> Bool
     ) async {
-        guard let node else {
+        // T3 (tenancy plan §3.5 item 6): a guest is never served a lane, for any subject
+        // (`.session`, `.projectRoot` and `.lease` alike), and is answered as a follower this
+        // host does not designate.
+        guard let node,
+              await !refusesGuestSender(peer.deviceID, verb: "laneFollow")
+        else {
             if !request.stop {
                 _ = await sink(LaneFrame(
                     subject: request.subject, epoch: 0, frameSeq: 0,
@@ -182,10 +235,12 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
         await node.serveLaneFollow(request, from: peer, sink: sink)
     }
     func laneAck(_ ack: LaneAck, from peer: SyncLanePeer) async {
+        guard await !refusesGuestSender(peer.deviceID, verb: "laneAck") else { return }
         await node?.receiveLaneAck(ack, from: peer)
     }
     /// B9 W4: a follower's in-place role switch, node-owned like the other lane verbs.
     func laneRoleSwitch(_ roleSwitch: LaneRoleSwitch, from peer: SyncLanePeer) async {
+        guard await !refusesGuestSender(peer.deviceID, verb: "laneRoleSwitch") else { return }
         await node?.receiveLaneRoleSwitch(roleSwitch, from: peer)
     }
     func cancelQueuedMessage(_ id: SessionID, _ messageID: UUID) async throws {
@@ -205,7 +260,10 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
     func startChatDirect(
         _ request: StartChatRequest, requestID: String, from requestingDeviceID: String
     ) async -> WireChatStarted {
-        await hostBridge.startChatDirect(
+        if await refusesGuestSender(requestingDeviceID, verb: "startChatDirect") {
+            return WireChatStarted(requestID: requestID, error: Self.guestStartRefusal)
+        }
+        return await hostBridge.startChatDirect(
             request, requestID: requestID, from: requestingDeviceID)
     }
     func captureTodo(_ request: CaptureTodoRequest) async throws {
@@ -317,17 +375,21 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
     func hydrangeaLockWouldBlock(
         _ request: HydrangeaLockRequest, from deviceID: String
     ) async -> Bool {
-        await node?.lockWouldBlock(request, from: deviceID) ?? true
+        // T3: a guest neither acquires nor releases a lock; for it every lock would block.
+        if await refusesGuestSender(deviceID, verb: "hydrangeaLockAcquire") { return true }
+        return await node?.lockWouldBlock(request, from: deviceID) ?? true
     }
     func hydrangeaLockAcquire(
         _ request: HydrangeaLockRequest, from deviceID: String
     ) async -> HydrangeaLockDecisionMsg.Outcome {
-        await node?.lockAcquire(request, from: deviceID) ?? .cancelled
+        if await refusesGuestSender(deviceID, verb: "hydrangeaLockAcquire") { return .refused }
+        return await node?.lockAcquire(request, from: deviceID) ?? .cancelled
     }
     func hydrangeaLockRelease(
         _ request: HydrangeaLockRequest, from deviceID: String
     ) async -> Bool {
-        await node?.lockRelease(request, from: deviceID) ?? false
+        if await refusesGuestSender(deviceID, verb: "hydrangeaLockRelease") { return false }
+        return await node?.lockRelease(request, from: deviceID) ?? false
     }
 
     func broadcasts() async -> AsyncStream<HostBroadcast> {
@@ -418,6 +480,9 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
         return await hostBridge.meshRoster()
     }
     func mergeMeshRoster(_ push: MeshRosterPush, from deviceID: String) async {
+        // Rule 1 (tenancy plan §3.5): a guest never introduces. `MeshRosterMerge.apply` ignores a
+        // guest sender on the node route; this also keeps the host bridge's route from seeing it.
+        guard await !refusesGuestSender(deviceID, verb: "meshRoster") else { return }
         if await node?.clientGenerationIsNodeOwned(generationID) == true {
             await node?.mergeClientMeshRoster(
                 push,
@@ -448,7 +513,11 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
     func receiveTransferOffer(
         _ offer: TransferOffer, from deviceID: String
     ) async -> [HostMsg] {
-        await node?.receiveTransferOffer(offer, from: deviceID) ?? []
+        // T3: a guest is never a transfer source, whatever kind it declares; nothing is staged.
+        if await refusesGuestSender(deviceID, verb: "transferOffer") {
+            return [.error(WireError(code: .unauthorized, message: Self.guestRefusal))]
+        }
+        return await node?.receiveTransferOffer(offer, from: deviceID) ?? []
     }
     func receiveTransferChunk(_ chunk: TransferChunk) async -> [HostMsg] {
         await node?.receiveTransferChunk(chunk) ?? []
@@ -460,12 +529,24 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
         await node?.receiveTransferCancel(transferID)
     }
     func transferSession(_ id: SessionID, to destinationDeviceID: String) async throws {
+        // T3 (finding 7): this call carries a destination, not a sender. A device pinned as a guest
+        // is never a transfer destination, whatever kind it declares (a guest is not dialed, so this
+        // is unreachable today; refused here so a later change to the dial rule cannot open it).
+        if await guestSenderPin(destinationDeviceID) != nil {
+            await node?.logGuestRefused(
+                deviceID: destinationDeviceID, verb: "transferSession",
+                reason: "a guest is never a transfer destination")
+            throw SessionTransferError.rejected(
+                .internalError, message: "This device can't receive session transfers.")
+        }
         _ = try await node?.transferSession(TransferRequest(
             sessionID: id, destinationDeviceID: destinationDeviceID))
     }
     func receiveIntelligenceResult(
         _ result: WireIntelligenceResult, from deviceID: String
     ) async {
+        // A guest is never enrolled as a worker, so it has no result to give.
+        guard await !refusesGuestSender(deviceID, verb: "intelligenceResult") else { return }
         await hostBridge.receiveIntelligenceResult(result, from: deviceID)
     }
     func intelligenceWorkerConnected(
@@ -474,6 +555,8 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
         profile: IntelligenceWorkerProfile,
         send: @escaping @Sendable (WireIntelligenceRequest) async -> Void
     ) async {
+        // T3 (N1): a guest is never enrolled; a worker receives digests of the user's sessions.
+        guard await !refusesGuestSender(deviceID, verb: "intelligenceWorker") else { return }
         await hostBridge.intelligenceWorkerConnected(
             deviceID: deviceID,
             connectionID: connectionID,
@@ -487,13 +570,44 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
     func receiveCredentialManifest(
         _ manifest: CredentialManifest, from deviceID: String
     ) async {
-        await hostBridge.receiveCredentialManifest(manifest, from: deviceID)
+        // Track S: a guest sender is refused (T6 revisits the manifest for `credentials.receive`).
+        guard await !refusesGuestSender(deviceID, verb: "credentialManifest") else { return }
+        // Credential vault plan §6.1 (W4, path 8): on the node branch the vault's tombstones go
+        // through the node's revocation path with this sender (table T), then the replicator takes
+        // the vault descriptors and the sealing key; on either branch the app is handed the
+        // manifest without any vault descriptor, lease or tombstone.
+        if let node, await node.clientGenerationIsNodeOwned(generationID) {
+            let vaultTombstones = manifest.tombstones.filter { $0.kind.isVaultEntry }
+            if !vaultTombstones.isEmpty {
+                await node.landCredentialRevocation(
+                    vaultTombstones, excluding: deviceID, generationID: generationID,
+                    vaultFromHost: false)
+            }
+            await node.vaultPeerManifest(manifest, from: deviceID)
+        }
+        await hostBridge.receiveCredentialManifest(
+            manifest.removingVaultEntryKinds(), from: deviceID)
     }
     func receiveCredentialProvision(
         _ envelope: SealedCredentialEnvelope, from deviceID: String
     ) async {
+        // Track S: a credential from a guest is dropped, whatever kind it declares (G9).
+        if let guest = await guestSenderPin(deviceID) {
+            await node?.logGuestCredentialsDropped(
+                deviceID: guest.deviceID, count: envelope.records.count)
+            return
+        }
         guard await node?.clientGenerationIsNodeOwned(generationID) == true else {
-            await hostBridge.receiveCredentialProvision(envelope, from: deviceID)
+            // W4 (path 9): no vault here, and no vault kind reaches the host bridge.
+            let records = envelope.records.filter { !$0.kind.isVaultEntry }
+            if records.count != envelope.records.count {
+                await node?.logVaultDropped(
+                    "\(envelope.records.count - records.count) record(s)", from: deviceID,
+                    reason: "notNodeOwned")
+                guard !records.isEmpty else { return }
+            }
+            await hostBridge.receiveCredentialProvision(
+                SealedCredentialEnvelope(records: records), from: deviceID)
             return
         }
         await node?.hostLandCredentialProvision(
@@ -503,25 +617,42 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
     }
     func credentialNeed() async -> WireCredentialNeed? {
         guard await node?.clientGenerationIsNodeOwned(generationID) == true else {
-            return await hostBridge.credentialNeed()
+            // W4: no vault kind comes back from the host bridge either.
+            guard let need = await hostBridge.credentialNeed() else { return nil }
+            let kinds = need.kinds.filter { !$0.isVaultEntry }
+            guard kinds.count != need.kinds.count else { return need }
+            return WireCredentialNeed(kinds: kinds, sealingPublicKey: need.sealingPublicKey)
         }
         return await node?.hostCredentialNeed(generationID: generationID)
     }
     func receiveCredentialRevocation(
         _ tombstones: [CredentialTombstone], from deviceID: String
     ) async {
+        // Track S: a guest cannot revoke the user's credentials. Refused before the node records
+        // a tombstone, deletes material or re-broadcasts to the mesh.
+        guard await !refusesGuestSender(deviceID, verb: "credentialRevoke") else { return }
         guard await node?.clientGenerationIsNodeOwned(generationID) == true else {
-            await hostBridge.receiveCredentialRevocation(tombstones, from: deviceID)
+            // W4 (path 10): no vault here, and no vault tombstone reaches the host bridge.
+            let rest = tombstones.filter { !$0.kind.isVaultEntry }
+            if rest.count != tombstones.count {
+                await node?.logVaultDropped(
+                    "\(tombstones.count - rest.count) tombstone(s)", from: deviceID,
+                    reason: "notNodeOwned")
+                guard !rest.isEmpty else { return }
+            }
+            await hostBridge.receiveCredentialRevocation(rest, from: deviceID)
             return
         }
         await node?.landCredentialRevocation(
             tombstones,
             excluding: deviceID,
-            generationID: generationID)
+            generationID: generationID,
+            vaultFromHost: false)
     }
     func credentialTombstones() async -> [CredentialTombstone]? {
         guard await node?.clientGenerationIsNodeOwned(generationID) == true else {
-            return await hostBridge.credentialTombstones()
+            // W4: no vault tombstone comes back from the host bridge.
+            return await hostBridge.credentialTombstones()?.filter { !$0.kind.isVaultEntry }
         }
         return await node?.hostCredentialTombstones(generationID: generationID)
     }
@@ -542,6 +673,11 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
     func createProject(
         _ request: WireCreateProjectRequest, from sourceDeviceID: String
     ) async throws -> WireProjectCreated {
+        // T3: a guest creates no project on either arm. Refused before materialization, which
+        // would bind a namespace to the sender and fetch from it.
+        if await refusesGuestSender(sourceDeviceID, verb: "createProject") {
+            return WireProjectCreated(requestID: request.requestID, error: Self.guestRefusal)
+        }
         guard request.materialize != nil else {
             return try await hostBridge.createProject(request, from: sourceDeviceID)
         }
@@ -558,12 +694,17 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
             origin: origin, channel: channel, afterSeq: afterSeq)
     }
     func receiveComposerTyping(_ typing: WireComposerTyping, from deviceID: String) async {
+        guard await !refusesGuestSender(deviceID, verb: "composerTyping") else { return }
         await hostBridge.receiveComposerTyping(typing, from: deviceID)
     }
     func startChatAcknowledged(
         _ request: StartChatRequest, requestID: String, from sourceDeviceID: String
     ) async -> WireChatStarted {
-        await node?.dispatch(chat: request, requestID: requestID, from: sourceDeviceID)
+        // T3-1: guest starts wait for T5's start gate and taint.
+        if await refusesGuestSender(sourceDeviceID, verb: "startChat") {
+            return WireChatStarted(requestID: requestID, error: Self.guestStartRefusal)
+        }
+        return await node?.dispatch(chat: request, requestID: requestID, from: sourceDeviceID)
             ?? WireChatStarted(
                 requestID: requestID,
                 error: "This host can't accept mesh dispatches.")
@@ -573,6 +714,11 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
         from deviceID: String,
         send: @escaping @Sendable (HostMsg) async -> Void
     ) async {
+        // T3: a guest brokers no agent login on this host.
+        if await refusesGuestSender(deviceID, verb: "agentLoginBegin") {
+            await send(.error(WireError(code: .unauthorized, message: Self.guestRefusal)))
+            return
+        }
         guard await node?.clientGenerationIsNodeOwned(generationID) == true else {
             await hostBridge.beginAgentLogin(request, from: deviceID, send: send)
             return
@@ -617,6 +763,47 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
     var syncedSettings: SyncedSettings { get async { await hostBridge.syncedSettings } }
     func updateSyncedSettings(_ settings: SyncedSettings) async {
         await hostBridge.updateSyncedSettings(settings)
+    }
+    /// The host's projects a guest grant can name (tenancy plan §7.1.3, owner decision t): the
+    /// embedder's mapping, unchanged. A host bridge that does not implement it answers none, so a
+    /// project-scoped guest is served nothing.
+    func guestProjectKeys() async -> [GuestProjectKey] {
+        await hostBridge.guestProjectKeys()
+    }
+
+    // MARK: - Guest backstop (tenancy plan §7.1.2 table F, critic row)
+    //
+    // `ConnectionHandler` is the gate: it refuses a guest before any of the forwards above is
+    // called. Each forward that carries the sender repeats the check here, because on the node
+    // route (a committed server, every production Mac) these land in node code the app's own
+    // backstops never see. Verbs whose bridge call carries no sender (approvals, input, session
+    // control, todo verbs, transfer chunk, commit and cancel, `respondToMacPairing`, settings, the
+    // lock verbs) cannot be checked here; `ConnectionHandler` is their only gate.
+
+    /// The answer table A gives a guest for a refused verb.
+    static let guestRefusal = "not available to guests on this build"
+    /// The answer table A gives a guest's start (T3-1; T5 opens it with the gate and taint).
+    static let guestStartRefusal = "guest starts are not accepted on this build"
+
+    /// The sender's pin when it is pinned here as a guest, resolved by device ID from the committed
+    /// server's store; nil for a member, an unpaired device, or a node with no committed server
+    /// (the forward then runs as it always did, behind `ConnectionHandler`'s own gate).
+    private func guestSenderPin(_ deviceID: String) async -> PairedDevice? {
+        guard let node, let pin = await node.committedPin(deviceID), pin.isGuest else {
+            return nil
+        }
+        return pin
+    }
+
+    /// Whether `deviceID` is a guest, logging G2 for `verb` when it is. The forward returns the
+    /// refusal of table A instead of calling the node or the host bridge.
+    private func refusesGuestSender(
+        _ deviceID: String, verb: String,
+        reason: String = HydrangeaServerBridgeAdapter.guestRefusal
+    ) async -> Bool {
+        guard await guestSenderPin(deviceID) != nil else { return false }
+        await node?.logGuestRefused(deviceID: deviceID, verb: verb, reason: reason)
+        return true
     }
 }
 
@@ -684,7 +871,10 @@ extension WireCapabilities {
         leasesServed: Bool = false,
         laneMirrorsServed: Bool = false,
         shareStateServed: Bool = false,
-        canHoldGuests: Bool = true
+        canHoldGuests: Bool = true,
+        canEnforceGuests: Bool = true,
+        canHoldVaultEntries: Bool = false,
+        canHostVaultExecutors: Bool = false
     ) -> WireCapabilities {
         replacingNodeCapabilities(
             directPathEnabled: canDirectConnect,
@@ -695,7 +885,10 @@ extension WireCapabilities {
             leasesServed: leasesServed,
             laneMirrorsServed: laneMirrorsServed,
             shareStateServed: shareStateServed,
-            canHoldGuests: canHoldGuests)
+            canHoldGuests: canHoldGuests,
+            canEnforceGuests: canEnforceGuests,
+            canHoldVaultEntries: canHoldVaultEntries,
+            canHostVaultExecutors: canHostVaultExecutors)
     }
 
     func replacingNodeCapabilities(
@@ -707,7 +900,10 @@ extension WireCapabilities {
         leasesServed: Bool = false,
         laneMirrorsServed: Bool = false,
         shareStateServed: Bool = false,
-        canHoldGuests: Bool = true
+        canHoldGuests: Bool = true,
+        canEnforceGuests: Bool = true,
+        canHoldVaultEntries: Bool = false,
+        canHostVaultExecutors: Bool = false
     ) -> WireCapabilities {
         let hydrangeaStorage = hydrangeaStorage.applied(to: self.hydrangeaStorage)
         return WireCapabilities(
@@ -808,7 +1004,21 @@ extension WireCapabilities {
             // pushes, guest pins at the grant's floor) are node and mesh code, not something an
             // embedder's bridge can promise. Defaults true; only a test passes false, to stand in
             // for a build that predates guests.
-            canHoldGuests: canHoldGuests)
+            canHoldGuests: canHoldGuests,
+            // Forced from the node, like `canHoldGuests` (tenancy plan §7.1, decision s): the
+            // guest rules are enforced by mesh and node code at every serving site, which no
+            // embedder's bridge can promise. Defaults true; only a test passes false, to stand in
+            // for a build that holds guests without enforcing them (1042). The bit implies
+            // `canHoldGuests`, so it is never advertised without it.
+            canEnforceGuests: canHoldGuests && canEnforceGuests,
+            // Forced from the node, like `canHoldGuests` (credential vault plan §6.1, W4): the
+            // vault replicator is node code behind `Delegates.vault`, which no embedder's bridge can
+            // promise. True exactly when the node's vault resolved; false keeps the key off.
+            canHoldVaultEntries: canHoldVaultEntries,
+            // Forced from the node, like `canHoldVaultEntries` (credential vault plan §6.2, P6): the fill view is node
+            // code, which no embedder's bridge can promise. True whenever the vault is on and this build serves the
+            // view, whether or not an executor is registered (the bit travels in `Welcome`; nothing refreshes it).
+            canHostVaultExecutors: canHostVaultExecutors)
     }
 }
 

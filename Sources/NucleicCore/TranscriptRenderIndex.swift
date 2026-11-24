@@ -794,10 +794,9 @@ public enum TranscriptRenderIndex {
     public func validate(
       expectedLastSequence: UInt64? = nil, allowingCanonicalGrowth: Bool = false
     ) throws -> Validation {
-      guard FileManager.default.fileExists(atPath: indexURL.path) else {
-        throw IndexError.missing
-      }
-      let data = try Data(contentsOf: indexURL, options: .mappedIfSafe)
+      // A missing file is `.missing`; a link, FIFO, directory or oversized file at the name is
+      // refused by the open itself (`mapSideFile`), never read through.
+      let data = try TranscriptRenderIndex.mapSideFile(indexURL, what: "render index")
       guard !data.isEmpty, let firstLF = data.firstIndex(of: 0x0A) else {
         throw IndexError.corrupt("missing header line")
       }
@@ -881,7 +880,7 @@ public enum TranscriptRenderIndex {
     ) throws -> ReverseBatch {
       let recordLimit = max(1, maximumRecords)
       let byteLimit = max(1, maximumEncodedBytes)
-      let data = try Data(contentsOf: indexURL, options: .mappedIfSafe)
+      let data = try TranscriptRenderIndex.mapSideFile(indexURL, what: "render index")
       guard let headerLF = data.firstIndex(of: 0x0A) else {
         throw IndexError.corrupt("missing header line")
       }
@@ -930,7 +929,7 @@ public enum TranscriptRenderIndex {
     ) throws -> ForwardBatch {
       let recordLimit = max(1, maximumRecords)
       let byteLimit = max(1, maximumEncodedBytes)
-      let data = try Data(contentsOf: indexURL, options: .mappedIfSafe)
+      let data = try TranscriptRenderIndex.mapSideFile(indexURL, what: "render index")
       guard let headerLF = data.firstIndex(of: 0x0A) else {
         throw IndexError.corrupt("missing header line")
       }
@@ -999,8 +998,15 @@ public enum TranscriptRenderIndex {
     ) throws -> SettledChunkRead? {
       guard TranscriptRenderIndex.settledHistoryEnabled else { return nil }
       let settledURL = TranscriptRenderIndex.settledHistoryURL(for: transcriptURL)
-      guard FileManager.default.fileExists(atPath: settledURL.path) else { return nil }
-      let data = try Data(contentsOf: settledURL, options: .mappedIfSafe)
+      // Absent is an ordinary cache miss (nil); a link, FIFO, directory or oversized file at the
+      // name is refused by the open (a thrown `corrupt`, which the callers treat as a damaged
+      // seed and repair by rebuilding: the rebuild renames over the entry, never through it).
+      let data: Data
+      do {
+        data = try TranscriptRenderIndex.mapSideFile(settledURL, what: "settled history")
+      } catch let error as IndexError where error == .missing {
+        return nil
+      }
       guard !data.isEmpty, let firstLF = data.firstIndex(of: 0x0A) else {
         throw IndexError.corrupt("settled history is missing its header")
       }
@@ -1235,7 +1241,9 @@ public enum TranscriptRenderIndex {
           == settled.canonicalByteOffset
       else { throw IndexError.stale("settled watermark does not match its render-index record") }
 
-      let handle = try FileHandle(forReadingFrom: transcriptURL)
+      let handle = FileHandle(
+        fileDescriptor: try SessionFileOpen.openExisting(transcriptURL.path, .read),
+        closeOnDealloc: true)
       defer { try? handle.close() }
       try handle.seek(toOffset: settled.canonicalByteOffset - 1)
       guard try handle.read(upToCount: 1)?.first == 0x0A else {
@@ -1307,7 +1315,9 @@ public enum TranscriptRenderIndex {
     /// still names the indexed sequence/kind. This is the primitive used by disclosure, copy,
     /// export, debug detail, and any future controller-demand hydration.
     public func hydrate(_ record: Record) throws -> AgentEvent {
-      let handle = try FileHandle(forReadingFrom: transcriptURL)
+      let handle = FileHandle(
+        fileDescriptor: try SessionFileOpen.openExisting(transcriptURL.path, .read),
+        closeOnDealloc: true)
       defer { try? handle.close() }
       return try hydrate(
         record, from: handle, canonicalFileSize: try canonicalFileSize(),
@@ -1322,7 +1332,9 @@ public enum TranscriptRenderIndex {
       for records: [Record], validation: Validation,
       maximumStructuralEventBytes: Int = 64 * 1024
     ) throws -> [AgentEvent] {
-      let handle = try FileHandle(forReadingFrom: transcriptURL)
+      let handle = FileHandle(
+        fileDescriptor: try SessionFileOpen.openExisting(transcriptURL.path, .read),
+        closeOnDealloc: true)
       defer { try? handle.close() }
       let lineDecoder = TranscriptLineDecoder()
       var result: [AgentEvent] = []
@@ -1428,7 +1440,11 @@ public enum TranscriptRenderIndex {
   private static func runIndexRebuild(
     transcriptURL: URL, events knownEvents: [AgentEvent]?, report: TranscriptReadReport?
   ) throws {
-    let canonical = try Data(contentsOf: transcriptURL, options: .mappedIfSafe)
+    // The canonical transcript, mapped where the volume allows (else read), from a descriptor
+    // opened without following a link at the final name or blocking on a FIFO (a link, FIFO or
+    // directory at the name is refused).
+    let canonical = try SessionFileOpen.mapRegularFile(
+      transcriptURL.path, limit: maximumCanonicalTranscriptBytes)
     guard let headerLF = canonical.firstIndex(of: 0x0A) else {
       throw IndexError.corrupt("canonical transcript has no header line")
     }
@@ -1452,14 +1468,15 @@ public enum TranscriptRenderIndex {
     let destination = url(for: transcriptURL)
     try FileManager.default.createDirectory(
       at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-    let temporary = destination.deletingLastPathComponent().appendingPathComponent(
-      ".\(destination.lastPathComponent).\(UUID().uuidString).tmp")
-    FileManager.default.createFile(atPath: temporary.path, contents: nil)
-    let handle = try FileHandle(forWritingTo: temporary)
+    // An exclusive temp file with an unpredictable name next to the destination (never a name a
+    // hostile container could have planted a link at), renamed over the final name below.
+    let temporary = URL(fileURLWithPath: SessionFileOpen.temporaryPath(besides: destination.path))
+    let handle = FileHandle(
+      fileDescriptor: try SessionFileOpen.createExclusive(temporary.path), closeOnDealloc: true)
     var installed = false
     defer {
       try? handle.close()
-      if !installed { try? FileManager.default.removeItem(at: temporary) }
+      if !installed { try? SessionFileOpen.removeEntry(temporary.path) }
     }
 
     let encoder = makeEncoder()
@@ -1546,12 +1563,10 @@ public enum TranscriptRenderIndex {
     guard currentSize == UInt64(canonical.count) else {
       throw IndexError.stale("canonical transcript changed during rebuild")
     }
-    let manager = FileManager.default
-    if manager.fileExists(atPath: destination.path) {
-      _ = try manager.replaceItemAt(destination, withItemAt: temporary)
-    } else {
-      try manager.moveItem(at: temporary, to: destination)
-    }
+    // A plain `rename`: it replaces whatever entry holds the final name (a link included) without
+    // following it, and refuses a directory there (the rebuild then fails and the directory is
+    // left alone). `replaceItemAt` / `moveItem` resolve the destination.
+    try SessionFileOpen.replaceEntry(from: temporary.path, to: destination.path)
     installed = true
     // Settled checkpoints are optional and must never make a valid render-index rebuild fail.
     // Rebuild them only when the caller already owns canonical events; a no-events rebuild keeps
@@ -1564,18 +1579,54 @@ public enum TranscriptRenderIndex {
   }
 
   /// Delete only the rebuildable sidecar. Canonical transcript bytes are never touched.
+  ///
+  /// Each side file is removed as the ENTRY at its name with `unlink` (a link is removed, never
+  /// its target; never a recursive removal). A directory at a name is left alone and makes this
+  /// throw: that side file is unusable and the callers' `try?` leaves it off. Both files are
+  /// attempted; the first failure is the one thrown.
   public static func invalidate(for transcriptURL: URL) throws {
-    let indexURL = url(for: transcriptURL)
-    if FileManager.default.fileExists(atPath: indexURL.path) {
-      try FileManager.default.removeItem(at: indexURL)
+    var failure: (any Error)?
+    do {
+      try SessionFileOpen.removeEntry(url(for: transcriptURL).path)
+    } catch {
+      failure = error
     }
-    try invalidateSettledHistory(for: transcriptURL)
+    do {
+      try invalidateSettledHistory(for: transcriptURL)
+    } catch {
+      failure = failure ?? error
+    }
+    if let failure { throw failure }
   }
 
   public static func invalidateSettledHistory(for transcriptURL: URL) throws {
-    let settledURL = settledHistoryURL(for: transcriptURL)
-    if FileManager.default.fileExists(atPath: settledURL.path) {
-      try FileManager.default.removeItem(at: settledURL)
+    try SessionFileOpen.removeEntry(settledHistoryURL(for: transcriptURL).path)
+  }
+
+  /// The largest side file (render index or settled history) the app reads. Both are read by
+  /// mapping where the volume allows (else read into memory), and a legitimate render index is about a kilobyte per
+  /// event at most, so 2 GiB is far beyond any real session; a larger file is refused (the side
+  /// file is an optional acceleration: the reader falls back to the canonical transcript).
+  static let maximumSideFileBytes = 2 << 30
+
+  /// The largest canonical transcript a rebuild maps. The transcript is the user's own data and
+  /// is legitimately large (multi-megabyte tool results), and on a local volume it is mapped, not
+  /// read into the heap, so this is only a sanity bound (64 GiB).
+  static let maximumCanonicalTranscriptBytes = 64 << 30
+
+  /// Maps the side file at `url`, or reads it where mapping is not safe (see
+  /// ``SessionFileOpen/mapRegularFile(_:limit:)``, which also says what exposure remains on a
+  /// local volume): opened without following a link at the final name or blocking, `fstat` of the descriptor decides it is a regular file
+  /// no larger than ``maximumSideFileBytes``. A missing file is ``IndexError/missing``; a link,
+  /// FIFO, directory or oversized file is ``IndexError/corrupt(_:)`` (and logged once per file).
+  fileprivate static func mapSideFile(_ url: URL, what: String) throws -> Data {
+    do {
+      return try SessionFileOpen.mapRegularFile(url.path, limit: maximumSideFileBytes)
+    } catch let failure as SessionFileOpen.Failure {
+      if failure.isMissing { throw IndexError.missing }
+      guard failure.isRefusal else { throw failure }
+      logSideFileRefusalOnce(url, operation: "read", failure)
+      throw IndexError.corrupt("\(what) is not a readable regular file (\(failure))")
     }
   }
 
@@ -1628,7 +1679,7 @@ public enum TranscriptRenderIndex {
     let started = ContinuousClock.now
     let reader = Reader(transcriptURL: transcriptURL)
     let validation = try reader.validate(expectedLastSequence: events.last?.seq ?? 0)
-    let indexData = try Data(contentsOf: reader.indexURL, options: .mappedIfSafe)
+    let indexData = try mapSideFile(reader.indexURL, what: "render index")
     guard let headerLF = indexData.firstIndex(of: 0x0A) else {
       throw IndexError.corrupt("missing render-index header")
     }
@@ -2136,6 +2187,39 @@ extension TranscriptRenderIndex.Record {
   }
 }
 
+/// The side files a refused open has already been logged for (bounded), so a hostile entry that is
+/// read on every page does not write a log line per read.
+private final class SideFileRefusalLog: @unchecked Sendable {
+  private let lock = NSLock()
+  private var logged = Set<String>()
+
+  /// True the first time `key` is seen.
+  func firstTime(_ key: String) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    if logged.count >= 512 { logged.removeAll() }
+    return logged.insert(key).inserted
+  }
+}
+
+private let sideFileRefusalLog = SideFileRefusalLog()
+
+/// One log line, once per file, when the app refused to open a side file because the entry at its
+/// name is a link, a FIFO, a directory or oversized (see ``SessionFileOpen``). The side file is
+/// then not used for that session (the callers treat it as an unopenable optional acceleration);
+/// the read paths leave the entry as it is. The appenders may later unlink the entry (never what
+/// a link points at) when the side file is invalidated.
+private func logSideFileRefusalOnce(
+  _ url: URL, operation: String, _ failure: SessionFileOpen.Failure
+) {
+  guard sideFileRefusalLog.firstTime("\(url.path)|\(operation)") else { return }
+  let file = url.lastPathComponent
+  let session = String(url.deletingLastPathComponent().lastPathComponent.prefix(8))
+  let code = failure.code
+  settledLog.error(
+    "side_file_refused file=\(file, privacy: .public) session=\(session, privacy: .public) op=\(operation, privacy: .public) errno=\(code)")
+}
+
 /// An append-only writer over an *existing* file that holds its descriptor only while it is being
 /// written. The derived render-index and settled-history sidecars were each pinning one descriptor
 /// per open chat for the life of the session; this lets them release it at their durability point.
@@ -2143,42 +2227,57 @@ extension TranscriptRenderIndex.Record {
 /// `open` deliberately omits `O_CREAT`: a sidecar that `invalidate`/`invalidateSettledHistory`
 /// deleted is never resurrected without its header — the open fails with `ENOENT`, which the
 /// callers already treat as "disable the derived file". Creation (with the header) stays with the
-/// callers' `Data.write(options: .atomic)`. `O_APPEND` replaces the old `seekToEnd`: nothing else
-/// writes these files, so end-of-file is the same position the in-memory offsets track.
+/// callers' `SessionFileOpen.writeNewFile` (an exclusive temp file renamed over the name).
+/// `O_APPEND` replaces the old `seekToEnd`: nothing else writes these files, so end-of-file is the
+/// same position the in-memory offsets track.
+///
+/// The file's own name is untrusted (a shared container mounts the sessions root read-write), so
+/// every open here is ``SessionFileOpen/openExisting(_:_:)``: it does not follow a link at the
+/// final name (`O_NOFOLLOW`), does not block on a FIFO and refuses anything but a regular file,
+/// so nothing is written through a planted entry at that name (a swapped parent directory is not
+/// covered, see ``SessionFileOpen``). This class itself never removes or replaces an entry; its
+/// owner (``TranscriptRenderIndexAppender``) invalidates the side file, which unlinks the
+/// entry, when an append fails. Every
+/// appender is PINNED to the identity (`st_dev`, `st_ino`) of the file it created or adopted, read
+/// by `fstat` of a descriptor, and every reopen after a `sync()` compares the reopened
+/// descriptor's identity with the pin. An appender with no pin refuses to append at all.
 ///
 /// Owned by a single serial executor (``TranscriptWriter``); not thread-safe.
 fileprivate final class AppendOnlyFile {
   let url: URL
   private var descriptor: Int32?
-  /// The file this handle was created to extend, when the caller pinned it (see `pinIdentity`).
-  /// Every reopen is checked against it, so a path the sidecar was atomically rebuilt over is
-  /// never appended to as if it were the stream the in-memory offsets describe.
+  /// The file this handle was created to extend (see `init(url:pinned:)`, `pin(_:)` and
+  /// `pinIdentity()`). Every reopen is checked against it, so a path the sidecar was rebuilt over
+  /// (or swapped for another file) is never appended to as if it were the stream the in-memory
+  /// offsets describe. Nil only until a pin is recorded: an unpinned file is never appended to.
   private var pinned: Identity?
 
-  /// Device + inode: an atomic `.atomic` write or `replaceItemAt` always lands a new inode while
-  /// the old one is still linked, so a replaced file never matches its predecessor.
-  struct Identity: Equatable {
-    let device: UInt64
-    let inode: UInt64
+  /// Device + inode: a rename always lands a new inode while the old one is still linked, so a
+  /// replaced file never matches its predecessor.
+  typealias Identity = SessionFileOpen.Identity
 
-    init(_ info: stat) {
-      device = UInt64(truncatingIfNeeded: info.st_dev)
-      inode = UInt64(truncatingIfNeeded: info.st_ino)
-    }
-  }
-
-  /// `append` found a different file at the path than the one `pinIdentity` recorded.
+  /// `append` found a different file at the path than the one pinned (or nothing was pinned).
   struct ReplacedError: Error {}
 
-  init(url: URL) { self.url = url }
+  init(url: URL, pinned: Identity? = nil) {
+    self.url = url
+    self.pinned = pinned
+  }
 
   deinit { release() }
 
-  /// Records the file currently at `url` as the one later appends must extend. A path that does
-  /// not exist (or cannot be stat'ed) pins nothing, which leaves the check off.
+  /// Pins the file `writeNewFile` just installed (the identity of the descriptor that wrote it).
+  func pin(_ identity: Identity) { pinned = identity }
+
+  /// Adopts the file currently at `url` as the one later appends must extend: opens it read-only
+  /// without following a link (`SessionFileOpen.openExisting`) and pins the `fstat` identity of
+  /// that descriptor; never a `stat` of the path. A path that is missing, a link, or not a
+  /// regular file pins nothing, and an unpinned file refuses every append.
   func pinIdentity() {
-    var info = stat()
-    pinned = stat(url.path, &info) == 0 ? Identity(info) : nil
+    pinned = nil
+    guard let descriptor = try? SessionFileOpen.openExisting(url.path, .read) else { return }
+    defer { _ = close(descriptor) }
+    pinned = SessionFileOpen.identity(ofDescriptor: descriptor)
   }
 
   /// Appends all of `data`, opening the file first if no descriptor is held.
@@ -2220,19 +2319,23 @@ fileprivate final class AppendOnlyFile {
 
   private func openIfNeeded() throws -> Int32 {
     if let descriptor { return descriptor }
-    var fd: Int32
-    repeat {
-      fd = open(url.path, O_WRONLY | O_APPEND | O_CLOEXEC)
-    } while fd < 0 && errno == EINTR
-    guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-    if let pinned {
-      // fstat on the descriptor just opened, not a stat of the path: nothing can swap the file
-      // between the identity check and the write that follows.
-      var info = stat()
-      guard fstat(fd, &info) == 0, Identity(info) == pinned else {
-        _ = close(fd)
-        throw ReplacedError()
-      }
+    // No pin, no write: nothing opens a name this appender did not create or adopt.
+    guard let pinned else { throw ReplacedError() }
+    let fd: Int32
+    do {
+      // No link followed, no FIFO blocked on, regular file only (decided by fstat of fd). A
+      // refusal is an open failure like the ENOENT of a deleted side file: the caller drops the
+      // appender for the session. It is logged once and the entry is left exactly as it is.
+      fd = try SessionFileOpen.openExisting(url.path, .append)
+    } catch let failure as SessionFileOpen.Failure {
+      if failure.isRefusal { logSideFileRefusalOnce(url, operation: "append", failure) }
+      throw failure
+    }
+    // fstat on the descriptor just opened, not a stat of the path: nothing can swap the file
+    // between the identity check and the write that follows.
+    guard SessionFileOpen.identity(ofDescriptor: fd) == pinned else {
+      _ = close(fd)
+      throw ReplacedError()
     }
     descriptor = fd
     return fd
@@ -2279,9 +2382,10 @@ final class TranscriptSettledHistoryAppender {
       canonicalHeaderByteLength: UInt64(canonicalHeaderBytes))
     var line = try encoder.encode(header)
     line.append(0x0A)
-    try line.write(to: url, options: .atomic)
-    self.file = AppendOnlyFile(url: url)
-    file.pinIdentity()
+    // Installed by an exclusive temp file renamed over the name (a link there is replaced, never
+    // written through) and pinned to the identity of the descriptor that wrote the header.
+    let identity = try SessionFileOpen.writeNewFile(url.path, contents: line)
+    self.file = AppendOnlyFile(url: url, pinned: identity)
   }
 
   init?(
@@ -2316,8 +2420,8 @@ final class TranscriptSettledHistoryAppender {
           canonicalHeaderByteLength: validation.header.canonicalHeaderByteLength)
         var line = try encoder.encode(header)
         line.append(0x0A)
-        try line.write(to: historyURL, options: .atomic)
-        file.pinIdentity()
+        // Exclusive temp file renamed over the name; pinned to the descriptor that wrote it.
+        file.pin(try SessionFileOpen.writeNewFile(historyURL.path, contents: line))
       }
 
       // A reconstructed local controller already owns canonical history. Prime the unfinished
@@ -2335,7 +2439,8 @@ final class TranscriptSettledHistoryAppender {
           if let settled {
             startingOffset = settled.renderIndexByteOffset
           } else {
-            let indexData = try Data(contentsOf: reader.indexURL, options: .mappedIfSafe)
+            let indexData = try TranscriptRenderIndex.mapSideFile(
+              reader.indexURL, what: "render index")
             guard let headerLF = indexData.firstIndex(of: 0x0A) else {
               throw TranscriptRenderIndex.IndexError.corrupt("missing render-index header")
             }
@@ -2554,9 +2659,11 @@ final class TranscriptRenderIndexAppender {
       canonicalHeaderByteLength: UInt64(canonicalHeaderBytes))
     var line = try encoder.encode(indexHeader)
     line.append(0x0A)
-    try line.write(to: indexURL, options: .atomic)
+    // Installed by an exclusive temp file renamed over the name (a link there is replaced, never
+    // written through) and pinned to the identity of the descriptor that wrote the header.
+    let identity = try SessionFileOpen.writeNewFile(indexURL.path, contents: line)
     self.indexOffset = line.count
-    self.indexFile = AppendOnlyFile(url: indexURL)
+    self.indexFile = AppendOnlyFile(url: indexURL, pinned: identity)
     if TranscriptRenderIndex.settledHistoryEnabled {
       self.settledAppender = try? TranscriptSettledHistoryAppender(
         newHistoryAt: TranscriptRenderIndex.settledHistoryURL(for: transcriptURL),
@@ -2575,9 +2682,16 @@ final class TranscriptRenderIndexAppender {
       self.indexURL = reader.indexURL
       self.encoder = TranscriptRenderIndex.makeEncoder()
       self.canonicalOffset = validation.canonicalFileSize
-      self.indexOffset = try Data(contentsOf: reader.indexURL, options: .mappedIfSafe).count
+      // Size and identity from one fstat of one no-follow descriptor (a link, FIFO, directory
+      // or oversized file at the name fails the init, which invalidates and leaves the index
+      // off); the appender is pinned to that identity.
+      let adopted = try SessionFileOpen.inspectRegularFile(reader.indexURL.path)
+      guard adopted.size <= UInt64(TranscriptRenderIndex.maximumSideFileBytes) else {
+        throw SessionFileOpen.Failure(code: EFBIG)
+      }
+      self.indexOffset = Int(adopted.size)
       self.settledAppender = nil
-      self.indexFile = AppendOnlyFile(url: reader.indexURL)
+      self.indexFile = AppendOnlyFile(url: reader.indexURL, pinned: adopted.identity)
       if TranscriptRenderIndex.settledHistoryEnabled {
         self.settledAppender = TranscriptSettledHistoryAppender(
           appendingTo: transcriptURL, validation: validation,

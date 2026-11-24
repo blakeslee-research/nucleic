@@ -17,7 +17,7 @@ import HydrangeaTestSupport
 /// `.error`/`.interrupted` are now treated as resumable and fall through to the content-verified
 /// landed check, with the idle backstop still reaping a genuinely abandoned chat.
 @MainActor
-@Suite("Lock lifecycle", .serialized, .isolatedContainerSettings)
+@Suite("Lock lifecycle", .serialized, .isolatedContainerSettings, .hostGitTestTrust)
 struct LockLifecycleLeakTests {
     private func waitForAsync(_ condition: @escaping () async -> Bool, timeoutMs: Int = 3000) async {
         var elapsed = 0
@@ -236,7 +236,7 @@ struct LockLifecycleLeakTests {
         try repo.write("tracked.txt", "original\n")
         try await repo.run(["add", "-A"])
         try await repo.run(["commit", "-m", "add tracked.txt"])
-        try await repo.run(["merge", "--no-edit", "main"], in: worktree)
+        try await repo.plain(["merge", "--no-edit", "main"], in: worktree)
         try repo.write("tracked.txt", "by agent\n", in: worktree)
         try await repo.run(["add", "-A"], in: worktree)
         try await repo.run(["commit", "-m", "agent edit"], in: worktree)
@@ -384,7 +384,7 @@ struct LockLifecycleLeakTests {
         store.openSessionID = doer
         await waitFor { store.openSession?.id == doer && store.openSession?.worktreePath != nil }
         let worktree = try #require(store.openSession?.worktreePath)
-        try await repo.run(["merge", "--no-edit", "main"], in: worktree)
+        try await repo.plain(["merge", "--no-edit", "main"], in: worktree)
 
         // The agent edits one line of Old.swift and takes the lock on it.
         try repo.write("Old.swift", body.replacingOccurrences(of: "let line7 = 7", with: "let line7 = 700"), in: worktree)

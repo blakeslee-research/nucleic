@@ -44,6 +44,90 @@ actor ConnectionHandler {
     /// plan §3.5.7). False ⇒ every roster pushed to it has its guest members removed
     /// (`MeshRosterFilter`).
     private var clientHoldsGuests = false
+    /// Whether the authenticated peer advertised `WireClientCapabilities.canEnforceGuests` (T3, owner decision s). False ⇒
+    /// no roster and no peer list sent to it names a guest (`MeshRosterFilter`, G5; `listPeers`, G12): a build that
+    /// holds guests without enforcing them (1042) must never learn one and serve it as a member.
+    private var clientEnforcesGuests = false
+    /// Whether the authenticated peer advertised `WireClientCapabilities.canHoldVaultEntries` on this connection's `Hello`
+    /// (credential vault plan §6.1). False ⇒ no `vault-entry/` record, need kind or tombstone and no `vault.audit` cast is
+    /// sent to it, whichever path builds the message.
+    private var clientHoldsVaultEntries = false
+    /// Whether this connection's pin is a guest (tenancy plan §7.1). Read from the pin at hello, never from the declared
+    /// kind; every inbound verb and outbound push for a guest goes through the guest verdicts below.
+    private var peerIsGuest = false
+    /// The guest's grant as its `Welcome` carried it; nil for a member.
+    private var peerGrant: GuestGrant?
+    /// The grant revision the `Welcome` carried; nil for a member (r0 in G3). `reauthorize()` closes the connection when
+    /// the pin's revision differs, so a guest learns a revised grant only from its next `Welcome`.
+    private var welcomedGrantRevision: UInt64?
+    /// G2: refusals per verb on this connection; the first of each is logged at once, the rest at close.
+    private var guestRefusalCounts: [String: Int] = [:]
+    /// G12 is logged once per connection.
+    private var loggedPeerListWithheld = false
+    /// T3-12: set while `helloWelcome` awaits the answer to a pairing ask. The joiner sends nothing between its `Hello`
+    /// and the `Welcome`, so the liveness watchdog skips the connection meanwhile; the bridge's deadline bounds the wait,
+    /// and `pairingAnswerCap` bounds it here whatever the bridge does.
+    private var awaitingPairingAnswer = false
+    /// Whether this connection authenticated with the pairing code (`HandshakePreamble.mode == .pair`), as opposed to
+    /// a reconnect. T3-13: a held device that pairs this way is asked about like a new device (`helloWelcome`).
+    private var pairingHandshake = false
+    /// The pairing secret this connection's handshake proved knowledge of, set only when it was the host's marked
+    /// local-renderer secret (`SyncHost.beginPairing(localRenderer: true)`) and the peer's address is a loopback one.
+    /// Decided from the handshake (the secret the responder keyed Noise with), never from anything the joiner declares.
+    /// `helloWelcome` still asks the host whether that secret is live before it relies on it.
+    private var localRendererPSK: Data?
+    /// T3 (finding 5): the longest `helloWelcome` waits for the answer to a pairing ask before it reads as declined. A
+    /// little above the node's own 120 s deadline on the ask, so a node always answers first; an embedder whose
+    /// `decideInboundPairing` never answers cannot hold the connection open for ever.
+    private let pairingAnswerCap: Duration
+    /// T3 (finding 4): the guest's view of this host's own sessions, so a broadcast to a guest holding `mesh.view` asks
+    /// the bridge for nothing. Session ID to project ID for every own session this guest may see, rebuilt from the
+    /// host's own list whenever a filtered `sessionList` is built for this connection (a reply, a fan-out copy, an owed
+    /// re-read, a refresh) and kept current by `sessionUpdated`. A session that is in neither this map nor
+    /// `guestHiddenSessionIDs` has unknown visibility and is never sent until a refresh (`refreshGuestVisibility`)
+    /// finds it in the host's own list and granted.
+    private var guestVisibleSessions: [SessionID: String] = [:]
+    /// Sessions a rebuild or refresh found not visible to this guest (not in the host's own list, a mirror or a
+    /// Scratch chat, say, or in a project its grant does not name). Their updates schedule no refresh until the next
+    /// rebuild or a change of the project keys clears this.
+    private var guestHiddenSessionIDs: Set<SessionID> = []
+    /// `bridge.guestProjectKeys()` as last fetched for this connection: fetched at most once per broadcast, and again
+    /// only after `noteGuestProjectSet` sees the dashboard's project set change. The grant needs no invalidation here:
+    /// a revised grant closes the connection (`reauthorize`).
+    private var guestProjectKeysCache: [GuestProjectKey]?
+    /// The project IDs of the last dashboard this guest connection saw, the signal that the host's projects changed.
+    private var guestDashboardProjectIDs: Set<String>?
+    /// The coalesced background refresh of `guestVisibleSessions`, off the fan-out path; at most one at a time.
+    private var guestVisibilityRefreshTask: Task<Void, Never>?
+    private var guestVisibilityRefreshAgain = false
+    /// The sessions of unknown visibility a refresh was scheduled for. One the refresh does not find visible (not in
+    /// the host's own list, or not granted) joins `guestHiddenSessionIDs`, so its later updates cost nothing.
+    private var guestVisibilityLookups: Set<SessionID> = []
+    /// T4: the coalesced resend of the guest's filtered `sessionList` (`scheduleGuestSessionListResend`): at most one task,
+    /// and whether another pass is owed.
+    private var guestListResendTask: Task<Void, Never>?
+    private var guestListResendAgain = false
+    /// T4: the sessions dropped from this guest's view since the last resend, for V13.
+    private var guestSessionsLeftView = 0
+    /// T4: set the moment a dashboard shows this connection's project set changed (`noteGuestProjectSet`), for a guest whose
+    /// grant names projects, and cleared only when the host's re-read keys arrive (`noteGuestProjectKeys`). While it is
+    /// set the keys in `guestProjectKeysCache` are known to be old: `cachedGuestProjectKeys()` answers none and
+    /// `guestBroadcast` sends this guest nothing that depends on them, so nothing is shown that the grant may no longer
+    /// allow. The periodic read never sets it.
+    ///
+    /// Which read clears it is decided by a generation fence (`SyncHost.requestGuestProjectKeysRefresh()` returns the
+    /// bumped generation; a read carries the generation current when it STARTED): the mark needs a read at or after
+    /// `guestKeysNeededGeneration`, and none can satisfy it while a request for that generation is still being made
+    /// (`guestKeysRequestsInFlight`, the window in which the generation is not known yet). Keys read before the project
+    /// set changed never clear it.
+    private var guestKeysStale = false
+    private var guestKeysNeededGeneration: UInt64 = 0
+    private var guestKeysRequestsInFlight = 0
+    /// The newest read, not yet applied, that arrived while the mark could not be cleared by it (a request for the
+    /// generation being in flight): applied when the generation is known if it satisfies the mark by then.
+    private var guestKeysDeferred: (generation: UInt64, keys: [GuestProjectKey])?
+    /// T4: the guest was served an empty or withheld dashboard while its keys were stale; the catch-up resend owes one.
+    private var guestDashboardOwed = false
     /// Whether the authenticated peer advertised `WireClientCapabilities.canCast` (mesh
     /// casting). An old client would `.unknown`-drop a cast anyway; the gate saves the metered
     /// relay bytes.
@@ -256,8 +340,10 @@ actor ConnectionHandler {
         bulkHighWater: Int = SyncHost.defaultBulkBacklogHighWater,
         budget: OutboundByteBudget = .process,
         bulkNoProgressDeadline: Duration = SyncHost.defaultBulkNoProgressDeadline,
+        pairingAnswerCap: Duration = ConnectionHandler.defaultPairingAnswerCap,
         now: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }
     ) {
+        self.pairingAnswerCap = pairingAnswerCap
         self.connection = connection
         self.budget = budget
         self.bulkNoProgressDeadline = bulkNoProgressDeadline
@@ -326,6 +412,10 @@ actor ConnectionHandler {
                 await host?.unregister(self, deviceID: deviceID)
                 throw SyncTransportError.connectionClosed
             }
+            // Tenancy plan §7.1 (critic): `helloWelcome` read the pin before the registration, and
+            // `SyncHost.reauthorizeGuests()` walks only registered handlers, so a revocation or a grant
+            // revision that landed in between is caught here, once.
+            if await reauthorize() { throw SyncTransportError.connectionClosed }
             startAppEventStreamIfNegotiated()
             registerIntelligenceWorkerIfOffered()
             try await messageLoop()
@@ -345,6 +435,9 @@ actor ConnectionHandler {
     func close() async {
         guard !closed else { return }
         closed = true
+        if peerIsGuest {
+            GuestServingPolicy.logRefusalCounts(deviceID: deviceID, counts: guestRefusalCounts)
+        }
         livenessTask?.cancel(); livenessTask = nil
         snapshotFlushTask?.cancel(); snapshotFlushTask = nil
         owedSnapshots.removeAll()
@@ -390,6 +483,9 @@ actor ConnectionHandler {
     /// Returns whether it was reaped (ends the watch loop).
     private func reapIfStale() async -> Bool {
         guard !closed else { return true }
+        // T3-12: a joiner waiting on the user's pairing answer sends nothing until its `Welcome`;
+        // the bridge's deadline bounds the wait, and the watchdog restarts from the answer.
+        guard !awaitingPairingAnswer else { return false }
         if let last = lastInboundAt, last.duration(to: ContinuousClock.now) > livenessDeadline {
             await close()
             return true
@@ -397,10 +493,62 @@ actor ConnectionHandler {
         return false
     }
 
+    /// T3-12: the pause starts before the bridge is asked (`decideInboundPairing`, or `approveMacPairing` for a kind
+    /// promotion) and ends when it answers, whatever the answer; the watchdog then counts from the answer.
+    private func beginAwaitingPairingAnswer() { awaitingPairingAnswer = true }
+
+    private func pairingAnswerReturned() {
+        awaitingPairingAnswer = false
+        lastInboundAt = ContinuousClock.now
+    }
+
+    /// T3 (finding 5): the default `pairingAnswerCap`, 135 s, a little above the node's 120 s deadline on the ask.
+    static let defaultPairingAnswerCap: Duration = .seconds(135)
+
+    /// Asks the bridge for a pairing answer under the T3-12 pause, bounded by `pairingAnswerCap`: when the cap passes
+    /// first the answer is `capped` (a decline) and the bridge's call is cancelled and left to finish on its own.
+    private func awaitPairingAnswer<Answer: Sendable>(
+        capped: Answer, _ ask: @escaping @Sendable () async -> Answer
+    ) async -> Answer {
+        beginAwaitingPairingAnswer()
+        let race = PairingAnswerRace<Answer>()
+        let asking = Task { race.settle(await ask(), capped: false) }
+        let cap = pairingAnswerCap
+        let timer = Task {
+            try? await Task.sleep(for: cap)
+            guard !Task.isCancelled else { return }
+            race.settle(capped, capped: true)
+        }
+        let (answer, wasCapped) = await race.value()
+        asking.cancel()
+        timer.cancel()
+        pairingAnswerReturned()
+        if wasCapped {
+            MeshRosterLog.notice(
+                "pairing: \(MeshRosterLog.shortID(deviceID)) not answered within "
+                    + "\(cap.components.seconds) s: declined")
+        }
+        return answer
+    }
+
+    /// Whether the joiner is gone: the connection was closed (liveness, a shed, `SyncHost.stop`) or its inbound side
+    /// ended (the joiner closed its socket, which `finishInbound` records while the watchdog is paused).
+    private var joinerLeft: Bool { closed || inboundFinished }
+
     // MARK: - Handshake routing (SYNC §4.2/§4.3)
+
+    /// The largest plaintext preamble frame decoded. The preamble is read before any authentication, and the parser
+    /// builds a tree of tens of bytes per input byte, so an unauthenticated frame of the transport's 16 MiB would cost
+    /// hundreds of megabytes. A real one is a three-key map: 103 bytes (`pair`) or 108 (`reconnect`) with a 64-character
+    /// hex device ID, 75 or 80 with a 36-character UUID, the same in both wire dialects and at protocol version 1 or 2.
+    /// 4 KiB leaves room for a device ID of several kilobytes.
+    static let maximumPreambleBytes = 4096
 
     private func handshake() async throws -> SecureSession {
         guard let preFrame = await nextFrame() else { throw SyncTransportError.connectionClosed }
+        guard preFrame.count <= Self.maximumPreambleBytes else {
+            throw WireError(code: .malformed, message: "handshake preamble too large")
+        }
         let preamble = try CBORDecoder().decode(HandshakePreamble.self, from: preFrame)
         guard let dialect = HydrangeaWireDialect(protocolVersion: preamble.protocolVersion) else {
             throw WireError(code: .protocolVersion, message: "handshake protocol mismatch")
@@ -421,6 +569,19 @@ actor ConnectionHandler {
         case .pair:
             guard let psk = await host?.activePairingSecret() else {
                 throw WireError(code: .unauthorized, message: "no pairing in progress")
+            }
+            pairingHandshake = true
+            // Owner decision z: the host's own local renderer pairs with a marked code over the loopback
+            // interface. Which code this handshake used is read here, from the secret the responder keys
+            // Noise with, so a joiner that completes the handshake has proven it holds exactly that secret.
+            if await host?.isLocalRendererSecret(psk) == true {
+                if Self.isLoopbackPeer(connection.peerDescription, transport: connection.transport) {
+                    localRendererPSK = psk
+                } else {
+                    MeshRosterLog.notice(
+                        "pairing: \(MeshRosterLog.shortID(deviceID)) used the local renderer code "
+                            + "from a non-loopback peer: asks like any other")
+                }
             }
             driver = NoiseSession.makeResponder(identity: identity, psk: psk)
         case .reconnect:
@@ -455,6 +616,64 @@ actor ConnectionHandler {
         return secure
     }
 
+    /// Whether a channel's `peerDescription` ("127.0.0.1:51900", "[::1]:51900", "::1:51900" or
+    /// "[::ffff:127.0.0.1]:51900") names a loopback address on a transport that can carry one. The transports expose
+    /// no structured peer address, only this log string, so the parse is strict and fails closed: anything it does not
+    /// recognise ("lan", "relay", a host name, a tailnet or LAN address) reads as not loopback. A relay or tailnet channel
+    /// never counts, whatever it says.
+    ///
+    /// SwiftNIO's own rendering of an accepted socket's address, which the Windows host daemon's loopback listener reports
+    /// (`String(describing: channel.remoteAddress)`), is accepted too, in exactly its documented form for an address with
+    /// no host name: `[IPv4]<dotted quad>:<port>` or `[IPv6]<inet_ntop form>:<port>`, the port 1 to 5 decimal digits up to
+    /// 65535. So `[IPv4]127.0.0.1:51900`, `[IPv6]::1:51900` and `[IPv6]::ffff:127.0.0.1:51900` are loopback; a named
+    /// form (`[IPv4]localhost/127.0.0.1:1`), `[UDS]…`, a scope, an empty or non-numeric port and trailing text are not.
+    static func isLoopbackPeer(_ description: String, transport: SyncTransportHint?) -> Bool {
+        if let transport, transport != .lan { return false }
+        for (tag, isV6) in [("[IPv4]", false), ("[IPv6]", true)] where description.hasPrefix(tag) {
+            let rest = description.dropFirst(tag.count)
+            guard let colon = rest.lastIndex(of: ":") else { return false }
+            let address = String(rest[rest.startIndex..<colon]).lowercased()
+            let port = rest[rest.index(after: colon)...]
+            guard (1...5).contains(port.count), port.allSatisfy({ $0 >= "0" && $0 <= "9" }),
+                  let number = Int(port), number <= 65_535,
+                  address.allSatisfy({ $0.isASCII && ($0.isHexDigit || $0 == "." || $0 == ":") })
+            else { return false }
+            if !isV6 { return !address.contains(":") && isLoopbackIPv4Address(address) }
+            if address == "::1" || address == "0:0:0:0:0:0:0:1" { return true }
+            guard address.hasPrefix("::ffff:") else { return false }
+            return isLoopbackIPv4Address(String(address.dropFirst("::ffff:".count)))
+        }
+        var host = Substring(description)
+        if host.hasPrefix("[") {
+            guard let close = host.firstIndex(of: "]") else { return false }
+            host = host[host.index(after: host.startIndex)..<close]
+        } else if let colon = host.lastIndex(of: ":") {
+            // "a.b.c.d:port", or an unbracketed IPv6 address followed by ":port" (Network.framework's rendering).
+            host = host[host.startIndex..<colon]
+        } else {
+            return false
+        }
+        if let scope = host.firstIndex(of: "%") { host = host[host.startIndex..<scope] }
+        let lowered = host.lowercased()
+        if lowered == "::1" || lowered == "0:0:0:0:0:0:0:1" { return true }
+        if lowered.hasPrefix("::ffff:") {
+            return isLoopbackIPv4Address(String(lowered.dropFirst("::ffff:".count)))
+        }
+        return isLoopbackIPv4Address(lowered)
+    }
+
+    /// A dotted quad (four decimal octets of one to three digits, each at most 255) in 127.0.0.0/8.
+    private static func isLoopbackIPv4Address(_ text: String) -> Bool {
+        let octets = text.split(separator: ".", omittingEmptySubsequences: false)
+        guard octets.count == 4 else { return false }
+        let values = octets.compactMap { part -> Int? in
+            guard !part.isEmpty, part.count <= 3, part.allSatisfy({ $0 >= "0" && $0 <= "9" }),
+                  let value = Int(part), value <= 255 else { return nil }
+            return value
+        }
+        return values.count == 4 && values[0] == 127
+    }
+
     // MARK: - hello / welcome
 
     private func helloWelcome() async throws {
@@ -482,6 +701,8 @@ actor ConnectionHandler {
         self.deviceName = hello.deviceLabel
         self.clientSyncsRoster = hello.clientCaps?.canSyncRoster ?? false
         self.clientHoldsGuests = hello.clientCaps?.canHoldGuests ?? false
+        self.clientEnforcesGuests = hello.clientCaps?.canEnforceGuests ?? false
+        self.clientHoldsVaultEntries = hello.clientCaps?.canHoldVaultEntries ?? false
         self.clientCasts = hello.clientCaps?.canCast ?? false
         self.clientMirrorsHydrangea = hello.clientCaps?.canMirrorHydrangea ?? false
         self.clientReadsHydrangeaWriterHeads =
@@ -526,10 +747,19 @@ actor ConnectionHandler {
             hydrangeaStorage: hello.clientCaps?.hydrangeaStorage,
             observedAt: now,
             // Live, not sticky: `MeshRosterMerge` reads it as the sender's bit (rule 7).
-            lastAdvertisedCanHoldGuests: clientHoldsGuests)
+            lastAdvertisedCanHoldGuests: clientHoldsGuests,
+            lastAdvertisedCanHoldVaultEntries: clientHoldsVaultEntries)
         // The signed grant this connection's `Welcome` carries: set only for a guest.
         var welcomeGrant: GuestGrant?
-        if let existing = await store.device(deviceID) {
+        let existingPin = await store.device(deviceID)
+        // T3-13: a hold (a grantless guest pinned from a roster, not by the user) met by a pairing
+        // handshake (the joiner holds this host's code) is answered as a fresh pairing: the user
+        // chooses member or guest. Refusing it as "awaiting confirmation" would leave a Mac that
+        // joined through a runner's code no way to become a member, since a member is made only by
+        // a pairing. Its static key must still be the held one (checked below).
+        let pairingAHold = pairingHandshake
+            && existingPin.map { $0.isGuest && $0.grant == nil } == true
+        if let existing = existingPin, !pairingAHold {
             // The deviceID is the client's plaintext preamble claim; only the pinned static key
             // is authenticated. A reconnect (IK) already proved key possession above, but a
             // *pairing* (XXpsk0) party may put any deviceID in the preamble — so before touching
@@ -554,21 +784,35 @@ actor ConnectionHandler {
                 }
                 welcomeGrant = grant
                 self.peerKind = existing.kind
+                self.peerIsGuest = true
+                self.peerGrant = grant
             }
             // A peer may not silently promote itself to a session-owning kind (mac/cloud) on a
             // later hello — that grant needs the same accepting-side confirm as a fresh mac
             // pairing (locked decision #4). A same-or-lower kind change is harmless. `headless`
             // counts as promoted from a phone (a member headless device may own sessions, §3.4),
-            // and a guest never changes kind, so it is never asked about.
+            // and a guest never changes kind, so it is never asked about. Any change to `mac`
+            // is a promotion too (T3, finding 3), `cloud` to `mac` included although both own
+            // sessions: a member Mac introduces members (`MeshRosterMerge`, T3-10) and signs
+            // grants other Macs accept, so a runner that reconnects as `mac` is asked about.
             let promotesKind = (peerKind.canOwnSessions && !existing.kind.canOwnSessions)
                 || (peerKind == .headless && !existing.kind.canOwnSessions
                     && existing.kind != .headless)
+                || (peerKind == .mac && existing.kind != .mac)
             if !existing.isGuest, promotesKind {
-                switch await bridge.approveMacPairing(
-                    deviceID: deviceID,
-                    label: hello.deviceLabel,
-                    staticPublicKey: session!.remoteStaticKey)
-                {
+                let bridge = self.bridge
+                let label = hello.deviceLabel
+                let staticKey = session!.remoteStaticKey
+                let promoted = deviceID
+                let promotion = await awaitPairingAnswer(
+                    capped: MacPairingApprovalOutcome.declined
+                ) {
+                    await bridge.approveMacPairing(
+                        deviceID: promoted, label: label, staticPublicKey: staticKey)
+                }
+                // A peer that left while the user decided is not re-pinned as the new kind.
+                guard !joinerLeft else { throw SyncTransportError.connectionClosed }
+                switch promotion {
                 case .approved:
                     break
                 case .declined:
@@ -582,7 +826,9 @@ actor ConnectionHandler {
             var updated = existing
             updated.signingPublicKey = existing.signingPublicKey ?? hello.signingPublicKey
             updated.label = hello.deviceLabel
-            updated.pushToken = hello.pushToken ?? existing.pushToken
+            // A guest's push token is neither stored nor forwarded (tenancy plan §7.1, table C):
+            // wakes and the Live Activity glance are the whole mesh's aggregate.
+            updated.pushToken = existing.isGuest ? nil : (hello.pushToken ?? existing.pushToken)
             updated.lastSeenAt = now
             // A guest's kind and capabilities are what was pinned; its hello cannot change them.
             if !existing.isGuest {
@@ -604,78 +850,152 @@ actor ConnectionHandler {
             await store.upsert(updated)
             grantedScope = existing.scope
         } else {
+            // A held device re-pairing must hold the key it was held under; the record is replaced
+            // only by the user's answer below.
+            if let held = existingPin, session!.remoteStaticKey != held.staticPublicKey {
+                throw WireError(code: .unauthorized, message: "device key mismatch")
+            }
             if let signingKey = hello.signingPublicKey, signingKey.count != 32 {
                 throw WireError(code: .unauthorized, message: "invalid device signing key")
             }
-            // Pairing a peer that can own sessions (a Mac) hands it control of this one —
-            // QR-secret possession alone isn't enough; the accepting Mac's user confirms
-            // (mesh P4 locked decision). A `headless` device takes the same path, where the user
-            // also chooses member or guest (tenancy plan §4). Phones keep the pure-TOFU flow.
+            // Pairing trust is chosen by the user for every new device, whatever kind it
+            // declares (tenancy plan §4, §7.1; T3-6, T3-7, owner decision u): a Mac, a `headless`
+            // device, a phone (a `Hello` with no `deviceKind` reads as `iphone`) and an unknown
+            // kind all go through `decideInboundPairing`, where the user chooses member or guest.
+            // There is no trust-on-first-use path. A node whose inbound policy auto-approves
+            // answers at once, as before. QR-secret possession alone is never enough.
             var guestGrant: GuestGrant?
-            if peerKind.canOwnSessions || peerKind == .headless {
-                if peerKind == .headless {
+            // The one exception (owner decision z, 2026-11-12): the host's own local renderer, pairing over
+            // the loopback interface with the code `SyncHost.beginPairing(localRenderer: true)` minted for
+            // it, is a member without a sheet. Only a device the host has no record of qualifies (a held
+            // or guest device pairing again is asked about like any other), and the code must still be
+            // the live, marked one now, not merely when this connection handshook. The renderer has no
+            // reason to request grants, so a hello that does is refused and nothing is pinned.
+            var usesLocalRendererCode = false
+            // The renderer declares `windows`. A kind that owns sessions (`mac`, `cloud`) or a `headless` node is
+            // not a renderer, so it is not pinned without a sheet: it goes to the ordinary pairing below, which asks.
+            let localRendererKindRefused = peerKind.canOwnSessions || peerKind == .headless
+            if existingPin == nil, let code = localRendererPSK, localRendererKindRefused {
+                if await host?.isLocalRendererSecret(code) == true {
                     MeshRosterLog.notice(
-                        "pairing: \(MeshRosterLog.shortID(deviceID)) (headless) awaits approval")
+                        "pairing: \(MeshRosterLog.shortID(deviceID)) (\(peerKind.rawValue)) used the local renderer "
+                            + "code with a kind that is not a renderer: asks like any other")
+                }
+            } else if existingPin == nil, let code = localRendererPSK,
+               await host?.isLocalRendererSecret(code) == true
+            {
+                guard (hello.requestedGrants ?? []).isEmpty else {
+                    MeshRosterLog.notice(
+                        "pairing: \(MeshRosterLog.shortID(deviceID)) (\(peerKind.rawValue)) requested grants "
+                            + "over the local renderer code: refused")
+                    throw WireError(
+                        code: .unauthorized, message: "the local renderer code carries no grants")
+                }
+                usesLocalRendererCode = true
+            }
+            let decision: InboundPairingDecision
+            if usesLocalRendererCode {
+                decision = .member
+            } else {
+                if peerKind != .mac {
+                    MeshRosterLog.notice(
+                        "pairing: \(MeshRosterLog.shortID(deviceID)) (\(peerKind.rawValue)) awaits approval")
                 }
                 let ask = InboundPairingAsk(
                     deviceID: deviceID, label: hello.deviceLabel,
                     staticPublicKey: session!.remoteStaticKey, kind: peerKind,
                     requestedGrants: hello.requestedGrants ?? [])
-                switch await bridge.decideInboundPairing(ask) {
-                case .member:
-                    break
-                case .guest(let grant):
-                    // Fail closed on a grant this host could not stand behind: it must name
-                    // this device and verify against this host's own signing key.
-                    guard grant.deviceID == deviceID, grant.grantedBy == identity.hostID,
-                          grant.verify(signingPublicKey: identity.signingPublicKey)
-                    else {
-                        throw WireError(code: .unauthorized, message: "invalid guest grant")
-                    }
-                    guestGrant = grant
-                case .declined:
-                    throw WireError(code: .unauthorized, message: MeshPairing.declinedMessage)
-                case .busy:
-                    throw WireError(
-                        code: .pairingBusy, message: WireError.pairingBusyMessage)
+                // T3-12: the joiner is silent until its `Welcome`; do not reap it while the user decides.
+                // Bounded here as well (T3, finding 5): an unanswered ask reads as declined.
+                let bridge = self.bridge
+                decision = await awaitPairingAnswer(capped: InboundPairingDecision.declined) {
+                    await bridge.decideInboundPairing(ask)
                 }
             }
-            // First pairing (TOFU): pin the peer static we just authenticated. The phone is
-            // a full control-scope client (parity with the Mac), so grant up to control. A
-            // guest is pinned at its grant's floor instead, never above it.
+            // A joiner that left while the user decided is not pinned and the code is not consumed,
+            // whatever the answer. `closed` alone misses it: while the watchdog is paused the only
+            // trace of a joiner closing its socket is the end of the inbound frames.
+            guard !joinerLeft else { throw SyncTransportError.connectionClosed }
+            switch decision {
+            case .member:
+                break
+            case .guest(let grant):
+                // Fail closed on a grant this host could not stand behind: it must name
+                // this device and verify against this host's own signing key.
+                guard grant.deviceID == deviceID, grant.grantedBy == identity.hostID,
+                      grant.verify(signingPublicKey: identity.signingPublicKey)
+                else {
+                    throw WireError(code: .unauthorized, message: "invalid guest grant")
+                }
+                guestGrant = grant
+            case .declined:
+                throw WireError(code: .unauthorized, message: MeshPairing.declinedMessage)
+            case .busy:
+                throw WireError(
+                    code: .pairingBusy, message: WireError.pairingBusyMessage)
+            }
+            // Checked again after the answer's own checks, before anything is stored: a connection
+            // the joiner closed while the user decided is not pinned and the code is not consumed.
+            guard !joinerLeft else { throw SyncTransportError.connectionClosed }
+            // The local renderer's code is single use: taken here, with no suspension between the check and
+            // the clear, so a second joiner that handshook with it meanwhile finds it gone and is refused.
+            if usesLocalRendererCode, let code = localRendererPSK {
+                guard await host?.claimLocalRendererSecret(code) == true else {
+                    throw WireError(code: .unauthorized, message: "no pairing in progress")
+                }
+                MeshRosterLog.notice(
+                    "pairing: \(MeshRosterLog.shortID(deviceID)) (\(peerKind.rawValue)) pinned as member: "
+                        + "local renderer code")
+            }
+            // First pairing: pin the peer static we just authenticated. A member is a full
+            // control-scope client (parity with the Mac), so grant up to control. A guest is
+            // pinned at its grant's floor instead, never above it.
             grantedScope = guestGrant?.scopeFloor ?? min(hello.scopeClaim, .control)
             welcomeGrant = guestGrant
+            if let guestGrant {
+                self.peerIsGuest = true
+                self.peerGrant = guestGrant
+            }
             await store.upsert(PairedDevice(
                 deviceID: deviceID, label: hello.deviceLabel,
                 staticPublicKey: session!.remoteStaticKey,
                 signingPublicKey: hello.signingPublicKey,
                 scope: grantedScope,
-                pushToken: hello.pushToken, pairedAt: now, lastSeenAt: now,
+                pushToken: guestGrant == nil ? hello.pushToken : nil,
+                pairedAt: now, lastSeenAt: now,
                 kind: peerKind, capabilities: peerCaps, addresses: hello.addresses,
                 wireObservation: peerObservation,
                 trust: guestGrant == nil ? nil : .guest, grant: guestGrant))
-            await host?.didPair()  // pairing consumed; host can drop the QR
+            // Pairing consumed; host can drop the QR. The local renderer's code was already taken above, and
+            // this must not clear a code minted since.
+            if !usesLocalRendererCode { await host?.didPair() }
         }
+        welcomedGrantRevision = welcomeGrant?.revision
         await bridge.meshPeersChanged()
 
         // Record this phone's APNs topic (its bundle id) before registering its token, so the
         // relay addresses wake + Live Activity pushes to the right per-channel topic. Stored
         // independently of the device token — a phone may run a Live Activity without having
         // granted notification permission (so no device token), and its glance still needs the
-        // topic. No-op when the relay isn't configured.
-        await host?.setPushTopic(deviceID: deviceID, topic: hello.pushTopic)
-        // Mirror a fresh APNS token to the relay's out-of-band wake path (no-op when the
-        // relay isn't configured).
-        if let token = hello.pushToken, !token.isEmpty {
-            await host?.didReceivePushToken(deviceID: deviceID, token: token)
+        // topic. No-op when the relay isn't configured. Never for a guest (tenancy plan §7.1,
+        // table C): it is woken by nothing and shown no glance.
+        if !peerIsGuest {
+            await host?.setPushTopic(deviceID: deviceID, topic: hello.pushTopic)
+            // Mirror a fresh APNS token to the relay's out-of-band wake path (no-op when the
+            // relay isn't configured).
+            if let token = hello.pushToken, !token.isEmpty {
+                await host?.didReceivePushToken(deviceID: deviceID, token: token)
+            }
         }
 
         let capabilities = await bridge.capabilities
-        self.clientRoutesIntelligence = capabilities.canRouteIntelligence
+        // A guest gets no Intelligence ladder, no tree approvals and no app-message channel
+        // (tenancy plan §7.1, tables A to C); its verbs for them are refused anyway.
+        self.clientRoutesIntelligence = capabilities.canRouteIntelligence && !peerIsGuest
         self.clientServesTreeApprovals = capabilities.canServeTreeApprovals
-            && hello.clientCaps?.canServeTreeApprovals == true
+            && hello.clientCaps?.canServeTreeApprovals == true && !peerIsGuest
         self.clientRoutesAppMessages = capabilities.canRouteAppMessages
-            && hello.clientCaps?.canRouteAppMessages == true
+            && hello.clientCaps?.canRouteAppMessages == true && !peerIsGuest
         self.clientServesUnifiedProjection = capabilities.canServeUnifiedProjection
             && hello.clientCaps?.canServeUnifiedProjection == true
         if capabilities.canServeLiveViews, hello.clientCaps?.canReceiveLiveViews == true {
@@ -693,23 +1013,29 @@ actor ConnectionHandler {
             capabilities: capabilities,
             modelCatalog: await bridge.modelCatalog,
             // Only when we actually route: an empty catalog is what tells a remote to keep its
-            // manual pickers, so projecting one we don't honor would show it a dead rail.
-            intelligence: capabilities.canRouteIntelligence
+            // manual pickers, so projecting one we don't honor would show it a dead rail. A guest
+            // gets none (tenancy plan §7.1, table C).
+            intelligence: clientRoutesIntelligence
                 ? await bridge.intelligenceCatalog : .empty,
             channel: hostChannel,
             addresses: await bridge.localAddresses,
             hostKind: (await bridge.hostKind).rawValue,
             // Stamp the account-level synced settings so a device starts from the host's truth
-            // without waiting for a `HostMsg.settings` broadcast. Only when we actually sync them.
-            settings: capabilities.canSyncSettings ? await bridge.syncedSettings : nil,
+            // without waiting for a `HostMsg.settings` broadcast. Only when we actually sync them,
+            // and never to a guest (N2).
+            settings: capabilities.canSyncSettings && !peerIsGuest
+                ? await bridge.syncedSettings : nil,
             // A guest learns its rights from the grant it was pinned under (tenancy plan §4).
             grant: welcomeGrant)
         send(.welcome(welcome))
+        if peerIsGuest, let peerGrant {
+            GuestServingPolicy.logServed(deviceID: deviceID, grant: peerGrant)  // G1
+        }
 
         // Mesh "join": push our roster right after the welcome so a device that scanned a
         // *different* member (or reconnected) converges to the whole group. Gated both ways —
         // only when we serve rosters and the client advertised it can merge them. Filtered for
-        // this recipient: a guest sees Macs only, a peer without `canHoldGuests` sees no guest.
+        // this recipient: a guest sees Macs only, a peer without `canEnforceGuests` sees no guest.
         if capabilities.canSyncRoster, clientSyncsRoster {
             send(.meshRoster(await rosterForPeer(await bridge.meshRoster())))
         }
@@ -740,12 +1066,33 @@ actor ConnectionHandler {
                 // the demux slot and the next inbound frame opens a fresh channel + handshake.
                 throw SyncTransportError.connectionClosed
             }
-            catch { send(.error(WireError(code: .malformed, message: "undecodable frame"))); continue }
+            catch {
+                noteUndecodableFrame(error)
+                send(.error(WireError(code: .malformed, message: "undecodable frame")))
+                continue
+            }
             await dispatch(msg)
         }
     }
 
     private func dispatch(_ msg: ClientMsg) async {
+        // Tenancy plan §7.1, table A: a guest's message meets its guest verdict before any arm
+        // below runs (so a refused `subscribe` records no subscription and a refused
+        // `fetchTranscript` is never deferred), and before any scope or kind check, which a guest
+        // pinned at `control` that declares `mac` would pass.
+        if peerIsGuest {
+            switch await guestVerdict(for: msg) {
+            case .serve:
+                break
+            case .refuse(let verb, let reason, let answers, let logs):
+                if logs { noteGuestRefusal(verb: verb, reason: reason) }
+                for answer in answers { send(answer) }
+                return
+            case .dropCredentialRecords(let count):
+                GuestServingPolicy.logDroppedRecords(count, deviceID: deviceID)  // G9
+                return
+            }
+        }
         switch msg {
         case .hello:
             break  // already handled; ignore duplicates
@@ -753,9 +1100,12 @@ actor ConnectionHandler {
             send(.pong)
         case .listSessions:
             // The viewer's chat list: answered at once whatever the backlog (see the outbound
-            // backpressure notes); only the host's own fan-out copies wait for it to drain.
+            // backpressure notes); only the host's own fan-out copies wait for it to drain. A
+            // guest's passes the guest filter (visible sessions only).
             sendSnapshot(
-                .sessionList, .sessionList(await bridge.sessionSummaries()), immediate: true)
+                .sessionList,
+                .sessionList(await sessionListForPeer(await bridge.sessionSummaries())),
+                immediate: true)
         case .subscribe(let sub):
             subscriptions[sub.sessionID] = sub.verbosity
             if let snapshot = await bridge.snapshot(
@@ -884,11 +1234,14 @@ actor ConnectionHandler {
                 try await self.bridge.resolveProcessStall(id, stallID: stallID, kill: kill)
             }
         case .listDashboard:
-            sendSnapshot(.dashboard, .dashboard(await bridge.dashboardSnapshot()))
+            sendSnapshot(
+                .dashboard, .dashboard(await dashboardForPeer(await bridge.dashboardSnapshot())))
         case .listPeers:
             // Read-only mesh presence (scope ≥ view). Gated client-side on
             // `WireCapabilities.canListPeers`; a client that predates the flag never sends it.
-            send(.peerList(await bridge.peerSummaries()))
+            // A member that does not enforce the guest rules (a phone, a 1042 Mac) is told of no
+            // guest (tenancy plan §7.1, critic; G12): its transfer picker would offer one.
+            send(.peerList(await peerListForPeer(await bridge.peerSummaries())))
         case .addressUpdate(let addresses):
             // The authenticated device refreshing where *it* can be dialed (mesh P4). Only
             // its own record changes, so no extra scope beyond authentication is needed.
@@ -941,7 +1294,7 @@ actor ConnectionHandler {
             if let diff = await bridge.sessionDiff(id) {
                 send(.sessionDiff(diff))
             } else {
-                send(.error(WireError(code: .unknownSession, message: "no diff for session", sessionID: id)))
+                send(.error(WireError(code: .unknownSession, message: Self.noDiffMessage, sessionID: id)))
             }
         case .fetchTranscript(let req):
             // Read-only full-transcript sync (scope ≥ view, like `fetchDiff`; a phone fetches
@@ -1897,6 +2250,12 @@ actor ConnectionHandler {
         for tip in await bridge.castTips() {
             if let castChannels, !castChannels.contains(tip.channel) { continue }
             guard grantedScope >= CastChannelRegistry.minimumScope(for: tip.channel) else { continue }
+            // Table E: a guest is served only the channels its grant admits by name.
+            guard mayReceiveCast(channel: tip.channel) else { continue }
+            // Vault plan §6.1: `vault.audit` only to a member that advertised `canHoldVaultEntries`; skipped whole.
+            guard CastChannelRegistry.vaultAdmits(
+                channel: tip.channel, isGuest: peerIsGuest, holdsVaultEntries: clientHoldsVaultEntries)
+            else { continue }
             // Never serve a peer its own casts back — it is the authority for them.
             guard tip.originHostID != deviceID else { continue }
             let after = cursors["\(tip.originHostID)\u{1}\(tip.channel)"] ?? 0
@@ -1952,6 +2311,14 @@ actor ConnectionHandler {
 
     func deliver(_ broadcast: HostBroadcast) async {
         guard session != nil else { return }
+        // Tenancy plan §7.1, table B: a guest receives a broadcast only as its guest verdict
+        // projects it (nil: never). The arms below then apply their own gates as for a member.
+        var broadcast = broadcast
+        if peerIsGuest {
+            guard let projected = await guestBroadcast(broadcast) else { return }
+            guard session != nil, !closed else { return }
+            broadcast = projected
+        }
         switch broadcast {
         case .events(let sid, let events):
             guard let verbosity = subscriptions[sid], verbosity != .statusOnly else {
@@ -2023,6 +2390,10 @@ actor ConnectionHandler {
                 cast.originHostID != deviceID
                     && (castChannels?.contains(cast.channel) ?? true)
                     && grantedScope >= CastChannelRegistry.minimumScope(for: cast.channel)
+                    && mayReceiveCast(channel: cast.channel)  // table E
+                    && CastChannelRegistry.vaultAdmits(  // vault plan §6.1
+                        channel: cast.channel, isGuest: peerIsGuest,
+                        holdsVaultEntries: clientHoldsVaultEntries)
             }
             if !filtered.isEmpty { send(.casts(CastBatch(casts: filtered))) }
         case .settings(let settings):
@@ -2355,7 +2726,8 @@ actor ConnectionHandler {
     /// only — the credential grants pool management (provision/stop/cap), the same trust tier
     /// as the other control verbs. Called by `SyncHost` after registration.
     func deliverRunnerPoolCredential(_ credential: WireRunnerPoolCredential) {
-        guard grantedScope >= .control, session != nil else { return }
+        // Never to a guest (tenancy plan §7.1, N1), whatever scope its grant implies.
+        guard !peerIsGuest, grantedScope >= .control, session != nil else { return }
         sendUnsolicited(.runnerPoolCredential(credential))
     }
 
@@ -2364,7 +2736,14 @@ actor ConnectionHandler {
     /// volunteer) credentials; the reply only ever carries boxes sealed to the runner's key.
     /// Called by `SyncHost` after registration.
     func deliverCredentialNeed(_ need: WireCredentialNeed) {
-        guard grantedScope >= .approve, session != nil else { return }
+        guard !peerIsGuest, grantedScope >= .approve, session != nil else { return }  // N1
+        // Vault plan §6.1: no vault kind is asked of a client that did not advertise `canHoldVaultEntries`.
+        var need = need
+        if !clientHoldsVaultEntries, need.kinds.contains(where: \.isVaultEntry) {
+            let kinds = need.kinds.filter { !$0.isVaultEntry }
+            guard !kinds.isEmpty else { return }
+            need = WireCredentialNeed(kinds: kinds, sealingPublicKey: need.sealingPublicKey)
+        }
         sendUnsolicited(.credentialNeeded(need))
     }
 
@@ -2374,7 +2753,10 @@ actor ConnectionHandler {
     /// hello and the message loop; `withdrawIntelligenceWorker` (from `close()`) awaits the
     /// enrollment before withdrawing, so the pair is ordered even against an immediate drop.
     private func registerIntelligenceWorkerIfOffered() {
-        guard !closed, intelligenceWorkerRegistration == nil, grantedScope >= .approve,
+        // A guest is never enrolled (tenancy plan §7.1, N1): a request's inputs are digests of
+        // the user's sessions.
+        guard !closed, !peerIsGuest, intelligenceWorkerRegistration == nil,
+              grantedScope >= .approve,
               let profile = clientIntelligenceProfile, !deviceID.isEmpty
         else { return }
         let deviceID = self.deviceID
@@ -2406,15 +2788,26 @@ actor ConnectionHandler {
     /// Push one delegated intelligence job at this device (HYDRANGEA_RUNNER §5) — the mesh
     /// AFM queue's send leg. The device answers `ClientMsg.intelligenceResult` with the same id.
     func deliverIntelligenceRequest(_ request: WireIntelligenceRequest) {
-        guard grantedScope >= .approve, session != nil else { return }
+        guard !peerIsGuest, grantedScope >= .approve, session != nil else { return }  // N1
         send(.intelligenceRequest(request))
     }
+
+    /// Whether this live connection's `Hello` advertised `canHoldVaultEntries` (vault plan §6.1); read by
+    /// `SyncHost.clientAdvertisesVaultEntries`. False once the connection has closed.
+    var advertisesVaultEntries: Bool { session != nil && !closed && clientHoldsVaultEntries }
 
     /// Mirror a rotated credential back to this device (HYDRANGEA_RUNNER §6), sealed to that
     /// device's own sealing key — the cloud analogue of `syncClaudeLoginBack`. Approve scope,
     /// same as the need push. Called by `SyncHost` when the runner's credential changed.
     func deliverCredentialUpdate(_ envelope: SealedCredentialEnvelope) {
-        guard grantedScope >= .approve, session != nil else { return }
+        guard !peerIsGuest, grantedScope >= .approve, session != nil else { return }  // N1
+        // Vault plan §6.1: no vault record is sent to a client that did not advertise `canHoldVaultEntries`.
+        var envelope = envelope
+        if !clientHoldsVaultEntries, envelope.records.contains(where: { $0.kind.isVaultEntry }) {
+            let records = envelope.records.filter { !$0.kind.isVaultEntry }
+            guard !records.isEmpty else { return }
+            envelope = SealedCredentialEnvelope(records: records)
+        }
         send(.credentialUpdate(envelope))
     }
 
@@ -2423,8 +2816,12 @@ actor ConnectionHandler {
     /// as `credentialUpdate` (it names kinds and stamps, never secret bytes, but it *acts* on
     /// the receiver's stores).
     func deliverCredentialRevocation(_ tombstones: [CredentialTombstone]) {
-        guard grantedScope >= .approve, session != nil, !tombstones.isEmpty else { return }
-        sendUnsolicited(.credentialRevoked(tombstones))
+        guard !peerIsGuest, grantedScope >= .approve, session != nil, !tombstones.isEmpty
+        else { return }  // N1
+        // Vault plan §6.1: no vault tombstone is sent to a client that did not advertise `canHoldVaultEntries`.
+        let sent = clientHoldsVaultEntries ? tombstones : tombstones.filter { !$0.kind.isVaultEntry }
+        guard !sent.isEmpty else { return }
+        sendUnsolicited(.credentialRevoked(sent))
     }
 
     /// Push the host's per-provider auth state (remote agent sign-in) — the wire projection of
@@ -2432,7 +2829,8 @@ actor ConnectionHandler {
     /// carries install/auth flags and an account label, never secret bytes. Called by
     /// `SyncHost` after registration and on every change.
     func deliverAgentAuthStatus(_ statuses: [WireProviderAuthStatus]) {
-        guard session != nil else { return }
+        // Never to a guest (N1): the statuses name the user's provider accounts.
+        guard !peerIsGuest, session != nil else { return }
         sendUnsolicited(.agentAuthStatus(statuses))
     }
 
@@ -2447,13 +2845,13 @@ actor ConnectionHandler {
         send(.meshRoster(filtered))
     }
 
-    /// `push` as this connection's peer may receive it (tenancy plan §3.5, rules 4 and 7),
-    /// keyed on the peer's pin and the `canHoldGuests` bit its hello advertised. Unchanged when
-    /// the push holds no guest and the peer is not one.
+    /// `push` as this connection's peer may receive it (tenancy plan §3.5, rules 4 and 7; §7.1),
+    /// keyed on the peer's pin and the `canEnforceGuests` bit its hello advertised (G5). Unchanged
+    /// when the push holds no guest and the peer is not one.
     private func rosterForPeer(_ push: MeshRosterPush) async -> MeshRosterPush {
         MeshRosterFilter.outbound(
             push, to: deviceID, recipient: await store.device(deviceID),
-            recipientHoldsGuests: clientHoldsGuests)
+            recipientEnforcesGuests: clientEnforcesGuests)
     }
 
     private func isPartialDelta(_ event: AgentEvent) -> Bool {
@@ -2478,7 +2876,8 @@ actor ConnectionHandler {
     /// `.control` scope. An observation-scope peer never opens the stream — otherwise a viewer
     /// that is refused every inbound app request would still receive the app's outbound ones.
     private func startAppEventStreamIfNegotiated() {
-        guard clientRoutesAppMessages, grantedScope >= .control else { return }
+        // Never for a guest (tenancy plan §7.1, table C).
+        guard !peerIsGuest, clientRoutesAppMessages, grantedScope >= .control else { return }
         let stream = bridge.appEvents(for: appMessagePeer)
         appEventTask = Task { [weak self] in
             for await message in stream {
@@ -2497,12 +2896,24 @@ actor ConnectionHandler {
         let bridge = self.bridge
         let transport = self.transport
         let muxChannel = self.muxChannel
+        // Tenancy plan §7.1, table D: a guest's open is refused before the bridge unless the
+        // namespace is admitted by name (none in T3). `dispatch` refuses it first (G2); this is
+        // the backstop for any path that reaches the mux.
+        let isGuest = peerIsGuest
+        let guestGrant = peerGrant
         return LiveViewMux(
             peer: appMessagePeer,
             // The mux re-reads this at every tick, so a relay→direct upgrade (or a failback)
             // re-tiers open views without anyone owning `onPathChanged`.
             transport: { muxChannel?.activePath ?? transport },
-            opener: { request, sink in try await bridge.openLiveView(request, sink: sink) },
+            opener: { request, sink in
+                if isGuest,
+                    !GuestServingPolicy.admitsLiveView(namespace: request.namespace, grant: guestGrant)
+                {
+                    throw LiveViewTerminated(reason: .forbidden)
+                }
+                return try await bridge.openLiveView(request, sink: sink)
+            },
             send: { [weak self] message in await self?.sendLiveViewMessage(message) })
     }
 
@@ -2546,7 +2957,10 @@ actor ConnectionHandler {
                 logFrameSize("\(line)\(Self.headsFrameDetail(msg)) for \(logPeer)")
             }
             return .refusedOverCap
+        } catch is WithheldApprovalNotSent {
+            return .notSent  // logged by `outboundMessage`
         } catch {
+            noteRefusedSend(msg, error)
             return .notSent
         }
         if frame.count > WireFraming.largeFrameNoticeSize,
@@ -2822,9 +3236,13 @@ actor ConnectionHandler {
         for kind in WholesaleSnapshot.allCases where owedSnapshots.contains(kind) {
             let revision = snapshotRevisions[kind]
             let message: HostMsg
+            // The re-read passes the same guest filter as a reply or a fan-out copy (tenancy plan
+            // §7.1, table B, critic): a guest that drains slowly must not force the whole list.
             switch kind {
-            case .sessionList: message = .sessionList(await bridge.sessionSummaries())
-            case .dashboard: message = .dashboard(await bridge.dashboardSnapshot())
+            case .sessionList:
+                message = .sessionList(await sessionListForPeer(await bridge.sessionSummaries()))
+            case .dashboard:
+                message = .dashboard(await dashboardForPeer(await bridge.dashboardSnapshot()))
             }
             // A snapshot sent or owed during the read supersedes this copy; one the connect cap
             // refuses stays owed.
@@ -2841,9 +3259,20 @@ actor ConnectionHandler {
         return true
     }
 
-    private func outboundMessage(_ message: HostMsg) -> HostMsg {
-        let message = clientReceivesStepEvents
-            ? message : Self.downconvertingStepEvents(in: message)
+    /// Every frame this connection sends is built here (`sendChecked`, and `connectPushSize`
+    /// measuring one). Display content nested past the wire's limit is bounded for every message
+    /// kind (`HostMsg.boundingDisplayContent`), so one deep tool result no longer makes its batch,
+    /// snapshot or transcript chunk unencodable; an approval too deep to offer unaltered is
+    /// withheld: its `approvalRequested` throws `WithheldApprovalNotSent` (logged here, and not sent).
+    private func outboundMessage(_ original: HostMsg) throws -> HostMsg {
+        if let withheld = original.withheldApproval() {
+            noteWithheldApproval(withheld, kind: Self.kindName(original))
+            throw WithheldApprovalNotSent()
+        }
+        let stepped = clientReceivesStepEvents
+            ? original : Self.downconvertingStepEvents(in: original)
+        let (message, report) = stepped.boundingDisplayContent()
+        if !report.isEmpty { noteDisplayBounding(report, of: message) }
         guard !clientServesUnifiedProjection else { return message }
         switch message {
         case .sessionList(let summaries): return .sessionList(summaries.map(downconvertQueued))
@@ -2856,6 +3285,82 @@ actor ConnectionHandler {
         case .sessionUpdated(let summary): return .sessionUpdated(downconvertQueued(summary))
         default: return message
         }
+    }
+
+    /// An `approvalRequested` withheld by `outboundMessage`; `sendChecked` answers `.notSent`.
+    private struct WithheldApprovalNotSent: Error {}
+
+    /// Refused sends, withheld approvals, bounded content and undecodable frames: one line per
+    /// distinct kind, subject and reason on this connection, capped (`WireRefusalLog`). Kinds,
+    /// ids and reasons only, never content.
+    private var refusalLog = WireRefusalLog()
+    /// The last such line this connection logged. Read by tests.
+    private(set) var lastRefusalLine: String?
+    /// How many such lines this connection logged. Read by tests.
+    var refusalLineCount: Int { refusalLog.admittedCount }
+
+    private func logRefusal(_ line: String, key: String) {
+        guard let admitted = refusalLog.admit(line, key: key) else { return }
+        lastRefusalLine = admitted
+        backlogLog.notice("\(admitted, privacy: .public)")
+    }
+
+    private func noteWithheldApproval(_ withheld: ApprovalRequest.Withheld, kind: String) {
+        let subject = WireRefusalLog.subject(session: withheld.sessionID, approval: withheld.id)
+        logRefusal(
+            "\(logPeer) did not offer an approval (\(kind))\(subject): "
+                + ApprovalRequest.withheldReason,
+            key: "withheld \(withheld.id.rawValue)")
+    }
+
+    private func noteDisplayBounding(_ report: DisplayContentReport, of message: HostMsg) {
+        let kind = Self.kindName(message)
+        for withheld in report.withheldApprovals { noteWithheldApproval(withheld, kind: kind) }
+        for id in report.strippedResolutions {
+            logRefusal(
+                "\(logPeer) sent the resolution of approval \(id.rawValue) (\(kind)) without its "
+                    + "updated input: nested deeper than \(JSONValue.displayNestingLimit) levels",
+                key: "stripped \(id.rawValue)")
+        }
+        if report.replacedSubtrees > 0 {
+            let subject = message.refusalSubject
+            logRefusal(
+                "\(logPeer) sent \(kind)\(subject) with content nested deeper than "
+                    + "\(JSONValue.displayNestingLimit) levels shown as text",
+                key: "bounded \(kind)\(subject)")
+        }
+        if report.reducedPrivateResults > 0 {
+            let subject = message.refusalSubject
+            logRefusal(
+                "\(logPeer) sent \(kind)\(subject) with \(report.reducedPrivateResults) private tool "
+                    + "result(s) reduced to their outcome",
+                key: "private \(kind)\(subject)")
+        }
+        if report.reducedPrivateCallInputs > 0 {
+            let subject = message.refusalSubject
+            logRefusal(
+                "\(logPeer) sent \(kind)\(subject) with \(report.reducedPrivateCallInputs) private tool "
+                    + "call input(s) reduced to the tool name",
+                key: "private input \(kind)\(subject)")
+        }
+    }
+
+    /// `sendChecked`'s encode or seal failure, other than the frame cap and a withheld approval.
+    private func noteRefusedSend(_ msg: HostMsg, _ error: any Error) {
+        let kind = Self.kindName(msg)
+        let subject = msg.refusalSubject
+        let reason = WireRefusalLog.encodeReason(error)
+        logRefusal(
+            "\(logPeer) did not send \(kind)\(subject): \(reason); the message was dropped",
+            key: "send \(kind)\(subject) \(reason)")
+    }
+
+    /// An inbound frame that did not open or decode (answered `malformed`).
+    private func noteUndecodableFrame(_ error: any Error) {
+        let reason = WireRefusalLog.decodeReason(error)
+        logRefusal(
+            "\(logPeer) sent a frame this host could not decode: \(reason); answered malformed",
+            key: "decode \(reason)")
     }
 
     /// The A4 step-marker gate for a client that did not advertise `canReceiveStepEvents`: every
@@ -2908,9 +3413,694 @@ actor ConnectionHandler {
     }
 }
 
+// MARK: - Guest serving (tenancy plan §7.1, part T-A)
+
+extension ConnectionHandler {
+    /// The guest verdict for one inbound message (table A).
+    private enum GuestInboundVerdict {
+        /// Served by its arm in `dispatch` as for a member; any guest filter is applied where the answer is built
+        /// (`sessionListForPeer`, `dashboardForPeer`, `mayReceiveCast`).
+        case serve
+        /// Refused: `answers` are sent in order (none: dropped silently), and G2 is logged under `verb` unless `logs`
+        /// is false.
+        case refuse(verb: String, reason: String, answers: [HostMsg], logs: Bool)
+        /// A credential provision from a guest: dropped, logged G9 with its record count.
+        case dropCredentialRecords(Int)
+    }
+
+    private static let guestNotVisible = "not visible to this guest"
+    /// T4: the message of a refused `fetchDiff`, on the member path (`dispatch(_:)`) and in `guestVerdict(for:)`. The request
+    /// carries no id, so `PeerClient` tells a diff refusal from a refused `.subscribe` (same code and session, message
+    /// "no such session") by this string alone; the bytes must not change without changing that match.
+    package static let noDiffMessage = "no diff for session"
+    private static let guestNotOnThisBuild = "not available to guests on this build"
+    private static let guestMemberOnly = "member-only"
+    private static let guestRosterOnly = "a guest's roster already names the Macs it may dial"
+    private static let guestDurability = "durability is not served to guests"
+    private static let guestLanes = "lanes are not served to guests"
+    private static let guestLiveView = "live view not admitted for guests"
+    private static let guestPairing = "only the user's own devices admit devices"
+    private static let guestCredentials = "credentials from a guest are refused"
+    private static let guestGlance = "the glance is the whole mesh's aggregate"
+    private static let guestRoster = "a guest never introduces"
+    private static let guestStarts = "guest starts are not accepted on this build"
+    /// The most distinct verbs one connection counts for G2 (a guest can name any number of live-view namespaces).
+    private static let guestRefusalVerbLimit = 128
+
+    /// Table A as one exhaustive switch over `ClientMsg`, with no `default`: a case added later does not compile until
+    /// it has a guest rule. Runs before the message's arm, so nothing a refusal answers ever reaches the bridge.
+    private func guestVerdict(for msg: ClientMsg) async -> GuestInboundVerdict {
+        let verb = Self.verbName(msg)
+        func refuse(
+            _ reason: String, _ answers: [HostMsg] = [], logs: Bool = true
+        ) -> GuestInboundVerdict {
+            .refuse(verb: verb, reason: reason, answers: answers, logs: logs)
+        }
+        func unauthorized(_ message: String, _ sessionID: SessionID? = nil) -> HostMsg {
+            .error(WireError(code: .unauthorized, message: message, sessionID: sessionID))
+        }
+        switch msg {
+        // Unchanged for a guest.
+        case .hello, .ping, .unsubscribe, .addressUpdate, .directOffer, .directSelect:
+            return .serve
+        // Served through the guest filter where they are answered.
+        case .listSessions, .listDashboard, .castSubscribe:
+            return .serve
+        // Inert: a guest has no open view, since every `viewOpen` is refused below.
+        case .viewUpdate, .viewInput, .viewAck, .viewClose:
+            return .serve
+        // `mesh.view` and a visible session; existence is not disclosed.
+        case .subscribe(let sub):
+            guard await guestMayView(sessionID: sub.sessionID) else {
+                return refuse(Self.guestNotVisible, [.error(WireError(
+                    code: .unknownSession, message: "no such session", sessionID: sub.sessionID))])
+            }
+            return .serve
+        case .fetchDiff(let id):
+            guard await guestMayView(sessionID: id) else {
+                return refuse(Self.guestNotVisible, [.error(WireError(
+                    code: .unknownSession, message: Self.noDiffMessage, sessionID: id))])
+            }
+            return .serve
+        case .fetchTranscript(let req):
+            // Any mirrored session included: only this host's own visible sessions are served.
+            guard await guestMayView(sessionID: req.sessionID) else {
+                return refuse(Self.guestNotVisible, [.transcriptUnavailable(TranscriptUnavailable(
+                    requestID: req.requestID, sessionID: req.sessionID, reason: .notHeld))])
+            }
+            return .serve
+        case .listPeers:
+            return refuse(Self.guestRosterOnly, [.peerList([])])
+        // T5 opens these for `mesh.dispatch` on sessions the guest started.
+        case .approvalRespond:
+            return refuse(Self.guestNotOnThisBuild, [unauthorized(Self.guestNotOnThisBuild)])
+        case .sendInput(let id, _), .interrupt(let id, _):
+            return refuse(Self.guestNotOnThisBuild, [unauthorized(Self.guestNotOnThisBuild, id)])
+        case .startChat(let request), .startChatDirect(let request):
+            if let requestID = request.requestID {
+                return refuse(Self.guestStarts, [.chatStarted(WireChatStarted(
+                    requestID: requestID, error: Self.guestStarts))])
+            }
+            return refuse(Self.guestStarts, [unauthorized(Self.guestStarts)])
+        // Member-only session control; no T wave opens these.
+        case .skipToolCall(let id, _), .revert(let id, _), .stopBackgroundWatches(let id),
+             .releaseLocks(let id), .resolveProcessStall(let id, _, _), .renameSession(let id, _),
+             .setFavorite(let id, _), .setArchived(let id, _), .markSessionDone(let id),
+             .deleteSession(let id), .integrate(let id, _), .discard(let id),
+             .setSessionModel(let id, _), .setSessionEffort(let id, _),
+             .setSessionIntelligence(let id, _), .setSessionAuto(let id, _),
+             .setSessionAutoShip(let id, _), .setSessionShipBranch(let id, _),
+             .cancelQueuedMessage(let id, _):
+            return refuse(Self.guestMemberOnly, [unauthorized(Self.guestMemberOnly, id)])
+        case .composerTyping(let typing):
+            return refuse(
+                Self.guestMemberOnly, [unauthorized(Self.guestMemberOnly, typing.sessionID)])
+        case .captureTodo, .dispatchTodo, .setTodoStatus, .deleteTodo:
+            return refuse(Self.guestMemberOnly, [unauthorized(Self.guestMemberOnly)])
+        case .createProject(let request):
+            return refuse(Self.guestMemberOnly, [.projectCreated(WireProjectCreated(
+                requestID: request.requestID, error: "not available to guests"))])
+        // Checked before `requireTransferPeer`, which reads the declared kind.
+        case .transferOffer, .transferChunk, .transferCommit, .transferCancel:
+            return refuse(Self.guestMemberOnly, [unauthorized(Self.guestMemberOnly)])
+        case .requestSessionTransfer(let id, _):
+            return refuse(Self.guestMemberOnly, [unauthorized(Self.guestMemberOnly, id)])
+        // Durability (decision 15): an empty heads reply settles the fetch as "holds nothing".
+        case .fetchHydrangeaHeads(let req):
+            return refuse(Self.guestDurability, [.hydrangeaHeads(HydrangeaHeadsReply(
+                requestID: req.requestID, heads: []))])
+        case .fetchHydrangeaManifests(let req):
+            return refuse(
+                Self.guestDurability,
+                req.ids.prefix(HydrangeaBlobsFetch.maxManifestIDs).map {
+                    HostMsg.hydrangeaManifestUnavailable(HydrangeaBlobUnavailable(
+                        requestID: req.requestID, id: $0, reason: .notHeld))
+                })
+        case .fetchHydrangeaShards(let req):
+            return refuse(
+                Self.guestDurability,
+                req.ids.prefix(HydrangeaBlobsFetch.maxShardIDs).map {
+                    HostMsg.hydrangeaShardUnavailable(HydrangeaBlobUnavailable(
+                        requestID: req.requestID, id: $0, reason: .notHeld))
+                })
+        case .hydrangeaShardAck:
+            return refuse(Self.guestDurability)
+        case .hydrangeaLockAcquire(let req), .hydrangeaLockRelease(let req):
+            return refuse(Self.guestMemberOnly, [.hydrangeaLockDecision(HydrangeaLockDecisionMsg(
+                requestID: req.requestID, projectUUID: req.projectUUID,
+                domainRef: req.domainRef, sessionID: req.sessionID, outcome: .refused))])
+        // Lanes (§3.5 item 6), every subject: `.session`, `.projectRoot` and `.lease` alike.
+        case .laneFollow(let request):
+            return refuse(
+                Self.guestLanes,
+                request.stop ? [] : [.laneFrame(LaneFrame(
+                    subject: request.subject, epoch: 0, frameSeq: 0,
+                    end: LaneEnd(reason: .notDesignated)))])
+        case .laneAck, .laneRoleSwitch:
+            return refuse(Self.guestLanes)
+        // Table D: nothing is admitted in T3.
+        case .viewOpen(let open):
+            if GuestServingPolicy.admitsLiveView(namespace: open.namespace, grant: peerGrant) {
+                return .serve
+            }
+            return .refuse(
+                verb: "view \(String(open.namespace.prefix(SyncAppMessage.namespaceByteLimit)))",
+                reason: Self.guestLiveView,
+                answers: open.viewID.isEmpty
+                    ? [] : [.viewClosed(LiveViewClosed(viewID: open.viewID, reason: .forbidden))],
+                logs: true)
+        case .requestPairingCode, .cancelPairingCode, .respondMacPair:
+            return refuse(Self.guestPairing, [unauthorized(Self.guestPairing)])
+        // Track S: credentials from a guest sender are refused (T6 revisits the manifest for
+        // `credentials.receive`).
+        case .credentialManifest, .credentialRevoke:
+            return refuse(Self.guestCredentials)
+        case .credentialProvision(let envelope):
+            return .dropCredentialRecords(envelope.records.count)
+        case .agentLoginBegin, .agentLoginCallback, .agentLoginCancel:
+            return refuse(Self.guestMemberOnly, [unauthorized(Self.guestMemberOnly)])
+        case .appRequest, .updateSettings:
+            return refuse(Self.guestMemberOnly, [unauthorized(Self.guestMemberOnly)])
+        case .registerLiveActivity, .endLiveActivity, .registerPushToStartToken, .setForeground:
+            return refuse(Self.guestGlance)
+        // A guest is never enrolled, so it has no request to answer.
+        case .intelligenceResult:
+            return refuse("never enrolled", logs: false)
+        // `MeshRosterMerge.apply` ignores a guest sender too (rule 1); dropped before the bridge.
+        case .meshRoster:
+            return refuse(Self.guestRoster)
+        }
+    }
+
+    /// Table B as one exhaustive switch over `HostBroadcast`, with no `default`: the broadcast as this guest may
+    /// receive it, or nil for never. The `deliver` arm it falls into then applies its own gates as for a member.
+    ///
+    /// `SyncHost.fanout` delivers to connections one after another, so this runs on every member's path (T3,
+    /// finding 4): it never asks the bridge for the session list, and asks for the project keys at most once (when this
+    /// connection holds none, or the dashboard's project set changed). Visibility comes from the summary in hand and
+    /// the per-connection `guestVisibleSessions`; a session whose visibility is unknown is not sent, and is looked up
+    /// off this path by `scheduleGuestVisibilityRefresh`.
+    private func guestBroadcast(_ broadcast: HostBroadcast) async -> HostBroadcast? {
+        // T4: while the project keys are known to be old (a changed project set, `guestKeysStale`), the guest is sent
+        // nothing that depends on them (`guestBroadcastWhileKeysStale`); a dashboard still reports its project set.
+        if guestKeysStale {
+            if case .dashboard(let snapshot) = broadcast { await noteGuestProjectSet(snapshot) }
+            return guestBroadcastWhileKeysStale(broadcast)
+        }
+        switch broadcast {
+        // Only for subscriptions, which exist only for visible sessions (the `subscribe` verdict), and never by the
+        // tree path (`clientServesTreeApprovals` is false for a guest).
+        case .events, .toolSummaries, .approvalRequested:
+            return broadcast
+        case .sessionUpdated(let summary):
+            guard peerGrant?.holds(.meshView) == true else { return nil }
+            let keys = await cachedGuestProjectKeys()
+            let visibleNow = isGuestVisible(summary, projectKeys: keys)
+            if guestVisibleSessions[summary.sessionID] != nil {
+                guard visibleNow else {
+                    // Moved to another device, or its project left the grant: no longer shown, and an open
+                    // subscription to it ends.
+                    forgetGuestVisibleSession(summary.sessionID)
+                    return nil
+                }
+                guestVisibleSessions[summary.sessionID] = summary.projectID
+                return broadcast
+            }
+            // Unknown: never sent from here. A granted one is looked up in the host's own list off the fan-out path.
+            if visibleNow, !guestHiddenSessionIDs.contains(summary.sessionID) {
+                scheduleGuestVisibilityRefresh(for: summary.sessionID)
+            }
+            return nil
+        case .transcriptReverted(let sessionID, _, _):
+            return guestVisibleSessions[sessionID] != nil ? broadcast : nil
+        case .sessionList(let list):
+            guard peerGrant?.holds(.meshView) == true else { return nil }
+            return .sessionList(await sessionListForPeer(list))
+        case .dashboard(let snapshot):
+            await noteGuestProjectSet(snapshot)
+            // T4: this very dashboard changed the project set, so the keys it would be filtered by are old.
+            if guestKeysStale { return guestBroadcastWhileKeysStale(broadcast) }
+            return .dashboard(await dashboardForPeer(snapshot))
+        // Table E, per cast, in the `.casts` arm (`mayReceiveCast`).
+        case .casts:
+            return broadcast
+        // Never in T3: `approvalResolved` names no session (T5 revisits); the Mac-pair prompt (N7); the account
+        // settings and the Intelligence catalog (N2); durability and lock pushes (N3).
+        case .approvalResolved, .macPairRequested, .macPairResolved, .settings,
+             .intelligenceCatalog, .hydrangeaHeadAdvanced, .hydrangeaStorageChanged,
+             .hydrangeaLockLedgerAdvanced:
+            return nil
+        }
+    }
+
+    /// Whether `summary` may be shown to this guest: its project is granted (`GuestServingPolicy.mayView`) and the
+    /// session has not moved to another device.
+    private func isGuestVisible(_ summary: WireSessionSummary, projectKeys: [GuestProjectKey]) -> Bool {
+        summary.movedTo == nil
+            && GuestServingPolicy.mayView(
+                projectID: summary.projectID, grant: peerGrant, projectKeys: projectKeys)
+    }
+
+    /// "Visible" (tenancy plan §7.1.2): the session is in this host's own `sessionSummaries()` and its project is
+    /// granted. A session this host only mirrors is never visible. The inbound verdicts (`subscribe`, `fetchDiff`,
+    /// `fetchTranscript`) read the list afresh, since the guest asked; the answer also updates `guestVisibleSessions`.
+    private func guestMayView(sessionID: SessionID) async -> Bool {
+        guard peerIsGuest, peerGrant?.holds(.meshView) == true else { return false }
+        guard let summary = await bridge.sessionSummaries().first(where: { $0.sessionID == sessionID })
+        else { return false }
+        let visible = isGuestVisible(summary, projectKeys: await cachedGuestProjectKeys())
+        if visible {
+            guestVisibleSessions[sessionID] = summary.projectID
+            guestHiddenSessionIDs.remove(sessionID)
+        } else if guestVisibleSessions[sessionID] != nil {
+            forgetGuestVisibleSession(sessionID)
+        }
+        return visible
+    }
+
+    /// The one session-list filter: every `sessionList` this connection sends (a reply, a fan-out copy, an owed
+    /// re-read) passes it. A member's list is unchanged; a guest's holds its visible sessions, or none without
+    /// `mesh.view`. `list` is always the host's own list: the reply and the owed re-read read `sessionSummaries()`,
+    /// and every producer of the `sessionList` broadcast sends that same list (the app's `broadcastSessionListChanged`,
+    /// the node's `.sessionListChanged`). Rebuilds `guestVisibleSessions` from it, which also ends any subscription to
+    /// a session no longer visible.
+    private func sessionListForPeer(_ list: [WireSessionSummary]) async -> [WireSessionSummary] {
+        guard peerIsGuest else { return list }
+        guard peerGrant?.holds(.meshView) == true else { return [] }
+        return rebuildGuestVisibility(fromOwnList: list, projectKeys: await cachedGuestProjectKeys())
+    }
+
+    /// The one dashboard filter, as `sessionListForPeer` (`GuestServingPolicy.dashboard`).
+    private func dashboardForPeer(_ snapshot: DashboardSnapshot) async -> DashboardSnapshot {
+        guard peerIsGuest else { return snapshot }
+        return GuestServingPolicy.dashboard(
+            snapshot, grant: peerGrant, projectKeys: await cachedGuestProjectKeys())
+    }
+
+    /// T4: the host's latest project keys for this connection. `SyncHost` reads `bridge.guestProjectKeys()` once for all
+    /// guest connections every `guestProjectKeysInterval` and pushes the result (`noteGuestProjectKeys`), so a send or a
+    /// broadcast finds them here and reads nothing. The bridge is read here only on a connection that has been pushed no
+    /// keys yet (it opened before the host's first read finished), once: in practice the guest's first request. While they
+    /// are known to be old (`guestKeysStale`) it answers none: every project-scoped decision then fails closed, and the
+    /// answers withheld meanwhile are caught up when the re-read keys arrive.
+    private func cachedGuestProjectKeys() async -> [GuestProjectKey] {
+        if guestKeysStale {
+            guestDashboardOwed = true
+            return []
+        }
+        if let guestProjectKeysCache { return guestProjectKeysCache }
+        let keys = await bridge.guestProjectKeys()
+        guestProjectKeysCache = keys
+        return keys
+    }
+
+    /// T4: whether this connection's peer is a guest (`peerIsGuest`); the host's key task reads the bridge only while one is.
+    package var servesGuest: Bool { peerIsGuest }
+
+    /// What `noteGuestProjectKeys` did with one push, for the host's single V9 line per pass.
+    package struct GuestProjectKeysApplied: Sendable, Equatable {
+        /// The connection took the keys: it is a guest, it is open, and no stale mark held them back.
+        package var applied = false
+        /// The keys differ from the ones it held, by project id and key (a rename alone is not a change).
+        package var changed = false
+        /// How many keys it held before.
+        package var before = 0
+        /// How many visible sessions the change dropped from its view.
+        package var dropped = 0
+    }
+
+    private struct GuestKeyIdentity: Hashable {
+        let projectID: String
+        let key: String
+    }
+
+    /// A key set as sets compare it: by project id and key, in any order; the display name is not part of it.
+    private static func guestKeyIdentities(_ keys: [GuestProjectKey]) -> Set<GuestKeyIdentity> {
+        Set(keys.map { GuestKeyIdentity(projectID: $0.projectID, key: $0.key) })
+    }
+
+    /// Whether a read that started at `readGeneration` ends the stale mark: no request for the generation the mark needs is
+    /// still being made (its number is not known yet), and the read started at or after it.
+    private func guestKeysSatisfied(by readGeneration: UInt64) -> Bool {
+        guestKeysRequestsInFlight == 0 && readGeneration >= guestKeysNeededGeneration
+    }
+
+    /// T4: the host's latest keys (`SyncHost`'s task, every `guestProjectKeysInterval` and on request), read by a read that
+    /// started at `readGeneration` (`SyncHost.requestGuestProjectKeysRefresh()`'s numbering). The first keys this
+    /// connection holds are taken as they are.
+    ///
+    /// A connection that is not stale takes them whatever the generation. A stale one (`guestKeysStale`) takes them only
+    /// if the read started at or after the generation its mark needs; a read that started earlier may predate the project
+    /// set change, so it leaves the mark set, sends nothing, shows nothing and replaces nothing (it is remembered only
+    /// while the mark's generation is still being requested, `guestKeysDeferred`).
+    ///
+    /// Taking keys that differ (by project id and key, `guestKeyIdentities`) replaces the cache, re-checks every visible
+    /// session against it (an open subscription to one that is no longer visible ends, and the guest is sent a filtered
+    /// `sessionList`, V13), clears the hidden set so a session in a newly mapped project is looked up again, and owes the
+    /// guest a dashboard (its projects, todos and `repoKey`s are filtered by the keys too): the catch-up `sessionList` and
+    /// dashboard follow (`resendGuestSessionList`). A stale period that ends does the same whether or not the keys differ.
+    /// Nothing withheld in the meantime is replayed. V9 is logged by the host, once per pass, from the results.
+    @discardableResult
+    package func noteGuestProjectKeys(
+        _ keys: [GuestProjectKey], readGeneration: UInt64
+    ) async -> GuestProjectKeysApplied {
+        guard peerIsGuest, !closed else { return GuestProjectKeysApplied() }
+        if guestKeysStale, !guestKeysSatisfied(by: readGeneration) {
+            if guestKeysRequestsInFlight > 0, readGeneration >= (guestKeysDeferred?.generation ?? 0) {
+                guestKeysDeferred = (readGeneration, keys)
+            }
+            return GuestProjectKeysApplied()
+        }
+        return applyGuestProjectKeys(keys)
+    }
+
+    @discardableResult
+    private func applyGuestProjectKeys(_ keys: [GuestProjectKey]) -> GuestProjectKeysApplied {
+        let wasStale = guestKeysStale
+        guestKeysStale = false
+        guestKeysDeferred = nil
+        let before = guestProjectKeysCache
+        // Compared as sets, by id and key: the bridge may list the same keys in another order, and a rename is not a
+        // change of what the grant covers.
+        let changed = before.map { Self.guestKeyIdentities($0) != Self.guestKeyIdentities(keys) } ?? false
+        guestProjectKeysCache = keys
+        var result = GuestProjectKeysApplied(
+            applied: true, changed: changed, before: before?.count ?? 0, dropped: 0)
+        guard changed || wasStale else { return result }
+        guestHiddenSessionIDs.removeAll()
+        for (sessionID, projectID) in guestVisibleSessions
+            where !GuestServingPolicy.mayView(projectID: projectID, grant: peerGrant, projectKeys: keys)
+        {
+            forgetGuestVisibleSession(sessionID)
+            result.dropped += 1
+        }
+        // The dashboard is filtered by the keys as well: a project the grant no longer covers must leave the guest's
+        // dashboard (its row, todos and `repoKey`) even when no visible session of it left the list.
+        guestDashboardOwed = true
+        scheduleGuestSessionListResend()
+        return result
+    }
+
+    /// A dashboard is the host's signal that its projects changed (it is broadcast on every add, removal and rename).
+    /// When its project set differs from the last one this connection saw, the host is asked to re-read the project keys
+    /// now, in its own task (`requestGuestProjectKeysRefresh`; never read here, on the fan-out path). For a guest whose
+    /// grant names projects, the connection is stale from this moment (`guestKeysStale`) until `noteGuestProjectKeys`
+    /// brings keys read after this request (the generation the request returns, `guestKeysNeededGeneration`): it fails
+    /// closed, so a project that has just appeared has no key and is not shown, and a project whose key just changed is not
+    /// shown under the old one. It stays stale if the re-read never comes (the host's task is not running); the guest is
+    /// then held at nothing, never at the old keys, and the next read clears it.
+    private func noteGuestProjectSet(_ snapshot: DashboardSnapshot) async {
+        let ids = Set(snapshot.projects.map(\.id.rawValue))
+        defer { guestDashboardProjectIDs = ids }
+        guard let previous = guestDashboardProjectIDs, previous != ids else { return }
+        let scoped = peerGrant?.holds(.meshView) == true && peerGrant?.coversAllProjects != true
+        guard scoped else {
+            _ = await host?.requestGuestProjectKeysRefresh()
+            return
+        }
+        if !guestKeysStale {
+            guestKeysStale = true
+            // V14 (a line of this part, not in the plan's list): once per stale period.
+            MeshRosterLog.notice(
+                "mesh: guest \(GuestServingPolicy.short(deviceID)) view held until its project keys are re-read: "
+                    + "the project set changed")
+        }
+        // Until the host names the generation, no read can end the mark: it needs "any later read" than the ones that
+        // may already be on their way here.
+        guestKeysRequestsInFlight += 1
+        let requested = await host?.requestGuestProjectKeysRefresh()
+        guestKeysRequestsInFlight -= 1
+        // A host that is gone reads nothing more: the mark is not ended by anything.
+        guestKeysNeededGeneration = max(guestKeysNeededGeneration, requested ?? UInt64.max)
+        // A read that started after the request may have arrived (deferred) while its number was in flight.
+        if guestKeysStale, !closed, let deferred = guestKeysDeferred, guestKeysSatisfied(by: deferred.generation) {
+            applyGuestProjectKeys(deferred.keys)
+        }
+    }
+
+    /// Table B, `guestBroadcast`, for a connection whose project keys are known to be old: the same exhaustive switch over
+    /// `HostBroadcast`, with no `default`. Whatever is shown depends on which sessions and projects the keys grant, so it
+    /// is withheld (nil) and not replayed: the catch-up `sessionList` and dashboard follow the re-read
+    /// (`noteGuestProjectKeys`). Casts depend on the grant alone (`mayReceiveCast`), and the cases a guest never receives
+    /// stay refused.
+    private func guestBroadcastWhileKeysStale(_ broadcast: HostBroadcast) -> HostBroadcast? {
+        switch broadcast {
+        // For subscriptions to sessions that were visible by the old keys.
+        case .events, .toolSummaries, .approvalRequested:
+            return nil
+        // Visibility, or whether to look a session up, is decided by the keys.
+        case .sessionUpdated, .transcriptReverted:
+            return nil
+        // Filtered by the keys: the catch-up resend sends the list once they are re-read.
+        case .sessionList:
+            return nil
+        // Filtered by the keys, and `repoKey` is read from them: owed as a dashboard once they are re-read.
+        case .dashboard:
+            guestDashboardOwed = true
+            return nil
+        case .casts:
+            return broadcast
+        // Never, as in `guestBroadcast`.
+        case .approvalResolved, .macPairRequested, .macPairResolved, .settings,
+             .intelligenceCatalog, .hydrangeaHeadAdvanced, .hydrangeaStorageChanged,
+             .hydrangeaLockLedgerAdvanced:
+            return nil
+        }
+    }
+
+    /// Replaces `guestVisibleSessions` and `guestHiddenSessionIDs` from the host's own `list` and returns the visible
+    /// part. A subscription to a session that is not visible any more ends here (fail closed).
+    private func rebuildGuestVisibility(
+        fromOwnList list: [WireSessionSummary], projectKeys keys: [GuestProjectKey]
+    ) -> [WireSessionSummary] {
+        let visible = list.filter { isGuestVisible($0, projectKeys: keys) }
+        guestVisibleSessions = Dictionary(
+            visible.map { ($0.sessionID, $0.projectID) }, uniquingKeysWith: { _, latest in latest })
+        guestHiddenSessionIDs = Set(list.map(\.sessionID)).subtracting(guestVisibleSessions.keys)
+        for sessionID in Array(subscriptions.keys) where guestVisibleSessions[sessionID] == nil {
+            subscriptions[sessionID] = nil
+        }
+        return visible
+    }
+
+    /// One session is no longer visible to this guest: it moves to the hidden set and its subscription ends, and (T4) the
+    /// guest is sent a filtered `sessionList` so it learns the session left its view (`scheduleGuestSessionListResend`).
+    private func forgetGuestVisibleSession(_ sessionID: SessionID) {
+        guestVisibleSessions[sessionID] = nil
+        guestHiddenSessionIDs.insert(sessionID)
+        subscriptions[sessionID] = nil
+        guestSessionsLeftView += 1
+        scheduleGuestSessionListResend()
+    }
+
+    /// T4: the coalesced resend of the guest's filtered `sessionList`, off the fan-out path: one task at a time, one more
+    /// pass if another session left meanwhile. Without it a session that stops being visible (a key refresh, a project
+    /// set change, a move to another device) would stay in the guest's `MeshPeer.sessions` and its follow would go silent.
+    /// (Its state, `guestListResendTask`, `guestListResendAgain` and `guestSessionsLeftView`, is declared with the guest
+    /// visibility state at the top of the type: an extension holds no stored properties.)
+    private func scheduleGuestSessionListResend() {
+        guard !closed else { return }
+        guard guestListResendTask == nil else {
+            guestListResendAgain = true
+            return
+        }
+        guestListResendTask = Task { [weak self] in
+            await self?.resendGuestSessionList()
+        }
+    }
+
+    /// Reads the host's own list and sends it through the one filter (`sessionListForPeer`, which also rebuilds the
+    /// visible and hidden sets), at once, as a `listSessions` reply is sent. While the keys are known to be old
+    /// (`guestKeysStale`) it sends nothing: `noteGuestProjectKeys` schedules it again when they are re-read. After the
+    /// list it sends the dashboard the guest is owed (`guestDashboardOwed`), filtered by the same keys.
+    private func resendGuestSessionList() async {
+        defer { guestListResendTask = nil }
+        repeat {
+            guestListResendAgain = false
+            guard !closed, peerIsGuest, peerGrant?.holds(.meshView) == true, !guestKeysStale else { return }
+            let own = await bridge.sessionSummaries()
+            guard !closed, session != nil, !guestKeysStale else { return }
+            let left = guestSessionsLeftView
+            guestSessionsLeftView = 0
+            let filtered = await sessionListForPeer(own)
+            guard !closed, session != nil, !guestKeysStale else { return }
+            sendSnapshot(.sessionList, .sessionList(filtered), immediate: true)
+            if left > 0 {
+                // V13.
+                MeshRosterLog.notice(
+                    "mesh: guest \(GuestServingPolicy.short(deviceID)) sent a filtered session list: "
+                        + "\(left) session(s) left its view")
+            }
+            if guestDashboardOwed {
+                guestDashboardOwed = false
+                let snapshot = await dashboardForPeer(await bridge.dashboardSnapshot())
+                guard !closed, session != nil, !guestKeysStale else {
+                    guestDashboardOwed = true
+                    return
+                }
+                sendSnapshot(.dashboard, .dashboard(snapshot), immediate: true)
+            }
+        } while guestListResendAgain && !closed
+    }
+
+    /// Looks up sessions of unknown visibility in the host's own list, off the fan-out path: one refresh at a time, and
+    /// one more if another unknown update arrived meanwhile. A session found visible gets its current summary sent as a
+    /// `sessionUpdated`, so a new session in a granted project reaches the guest without a list broadcast. One it does
+    /// not find visible is hidden until the next rebuild, so a mirror or a Scratch chat costs one lookup, not one per
+    /// update.
+    private func scheduleGuestVisibilityRefresh(for sessionID: SessionID) {
+        guard !closed, guestVisibilityLookups.insert(sessionID).inserted else { return }
+        guard guestVisibilityRefreshTask == nil else {
+            guestVisibilityRefreshAgain = true
+            return
+        }
+        guestVisibilityRefreshTask = Task { [weak self] in
+            await self?.refreshGuestVisibility()
+        }
+    }
+
+    private func refreshGuestVisibility() async {
+        defer {
+            guestVisibilityRefreshTask = nil
+            guestVisibilityLookups.removeAll()
+        }
+        repeat {
+            guestVisibilityRefreshAgain = false
+            let asked = guestVisibilityLookups
+            guard !closed, peerIsGuest, peerGrant?.holds(.meshView) == true else { return }
+            let own = await bridge.sessionSummaries()
+            let keys = await cachedGuestProjectKeys()
+            guard !closed, session != nil else { return }
+            let before = Set(guestVisibleSessions.keys)
+            for summary in rebuildGuestVisibility(fromOwnList: own, projectKeys: keys)
+            where !before.contains(summary.sessionID) {
+                send(.sessionUpdated(summary))
+            }
+            guestHiddenSessionIDs.formUnion(asked.subtracting(guestVisibleSessions.keys))
+            guestVisibilityLookups.subtract(asked)
+        } while guestVisibilityRefreshAgain && !closed
+    }
+
+    /// A `peerList` answer: unchanged for a member that enforces the guest rules; with every guest pin removed for
+    /// one that does not (G12, once per connection); empty for a guest.
+    private func peerListForPeer(_ peers: [PeerSummary]) async -> [PeerSummary] {
+        guard !peerIsGuest else { return [] }
+        guard !clientEnforcesGuests else { return peers }
+        let guests = Set(await store.all().filter(\.isGuest).map(\.deviceID))
+        let kept = peers.filter { !guests.contains($0.deviceID) }
+        if kept.count < peers.count, !loggedPeerListWithheld {
+            loggedPeerListWithheld = true
+            GuestServingPolicy.logPeerListWithheld(
+                deviceID: deviceID, count: peers.count - kept.count)
+        }
+        return kept
+    }
+
+    /// Table E for this connection: every channel for a member, the admitted ones for a guest.
+    private func mayReceiveCast(channel: String) -> Bool {
+        !peerIsGuest || GuestServingPolicy.admitsCastChannel(channel, grant: peerGrant)
+    }
+
+    /// G2: the first refusal of each verb on this connection is logged at once; later ones are counted and logged at
+    /// close.
+    private func noteGuestRefusal(verb: String, reason: String) {
+        var key = verb
+        if guestRefusalCounts[key] == nil, guestRefusalCounts.count >= Self.guestRefusalVerbLimit {
+            key = "other"
+        }
+        let count = (guestRefusalCounts[key] ?? 0) + 1
+        guestRefusalCounts[key] = count
+        if count == 1 {
+            GuestServingPolicy.logRefused(deviceID: deviceID, verb: verb, reason: reason)
+        }
+    }
+
+    /// A message's case name, the verb in G2.
+    private static func verbName(_ msg: ClientMsg) -> String {
+        Mirror(reflecting: msg).children.first?.label ?? String(describing: msg)
+    }
+
+    /// Re-reads this connection's pin once and closes the connection (G3) when the pin is gone or carries another key
+    /// (`revoked`), is a guest with no grant naming it (`no verified grant`), or carries a grant revision other than the
+    /// one the `Welcome` carried (`grant revised r<old> to r<new>`; a connection welcomed as a member whose pin is now
+    /// a guest, T3-9, reads as r0). A connection welcomed as a member is closed when its pin carries another key or has
+    /// become a guest, but not merely because its pin is gone: as before T3, a tombstoned member's connection stays
+    /// open until the peer disconnects, so the roster carrying the tombstone can still be gossiped to it (the mesh
+    /// leave depends on that), and the device cannot reconnect. Returns whether it closed.
+    /// Called by `SyncHost.reauthorizeGuests()` and by `run` once registration returns.
+    func reauthorize() async -> Bool {
+        guard !closed, let remoteKey = session?.remoteStaticKey, !deviceID.isEmpty else {
+            return false
+        }
+        let pin = await store.device(deviceID)
+        guard !closed else { return false }
+        // A member's pin that is gone (tombstoned) keeps its connection; see the doc comment.
+        if pin == nil, !peerIsGuest { return false }
+        let welcomed = welcomedGrantRevision ?? 0
+        let reason: String?
+        if let pin, pin.staticPublicKey == remoteKey {
+            if pin.isGuest {
+                if let grant = pin.grant, grant.deviceID == deviceID {
+                    reason = peerIsGuest && grant.revision == welcomed
+                        ? nil : "grant revised r\(welcomed) to r\(grant.revision)"
+                } else {
+                    reason = "no verified grant"
+                }
+            } else if peerIsGuest {
+                // A guest's pin that is now a member (re-paired): its rights changed, so it learns
+                // them from a fresh `Welcome`.
+                reason = "grant revised r\(welcomed) to r0"
+            } else {
+                reason = nil
+            }
+        } else {
+            reason = "revoked"
+        }
+        guard let reason else { return false }
+        if peerIsGuest || pin?.isGuest == true {
+            GuestServingPolicy.logClosed(deviceID: deviceID, reason: reason)  // G3
+        } else {
+            GuestServingPolicy.logMemberClosed(deviceID: deviceID)
+        }
+        await close()
+        return true
+    }
+}
+
 extension ConnectionHandler: Equatable, Hashable {
     nonisolated static func == (lhs: ConnectionHandler, rhs: ConnectionHandler) -> Bool { lhs.id == rhs.id }
     nonisolated func hash(into hasher: inout Hasher) { hasher.combine(id) }
+}
+
+/// T3 (finding 5): settles a pairing answer once, from whichever of the bridge's answer and the cap comes first
+/// (`ConnectionHandler.awaitPairingAnswer`). The loser's settle is ignored.
+private final class PairingAnswerRace<Answer: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var outcome: (answer: Answer, capped: Bool)?
+    private var waiter: CheckedContinuation<(Answer, Bool), Never>?
+
+    func settle(_ answer: Answer, capped: Bool) {
+        lock.lock()
+        guard outcome == nil else { lock.unlock(); return }
+        outcome = (answer, capped)
+        let waiter = self.waiter
+        self.waiter = nil
+        lock.unlock()
+        waiter?.resume(returning: (answer, capped))
+    }
+
+    func value() async -> (Answer, Bool) {
+        await withCheckedContinuation { (continuation: CheckedContinuation<(Answer, Bool), Never>) in
+            lock.lock()
+            if let outcome {
+                lock.unlock()
+                continuation.resume(returning: (outcome.answer, outcome.capped))
+                return
+            }
+            waiter = continuation
+            lock.unlock()
+        }
+    }
 }
 
 /// One connection's outbound queue as the footprint line sees it: read-only, built from the

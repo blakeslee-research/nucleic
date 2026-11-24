@@ -210,17 +210,52 @@ public enum AgentHookPassthrough {
     /// the passthrough runs on the Mac does not also run (and fail, or double-fire) inside the
     /// container. Only the `hooks` key goes; the rest of the copy is left as the session has it.
     /// Called per turn while the passthrough is on, which also clears a copy seeded before it was.
-    public static func stripUserHooks(fromSessionHome home: String, agent: Agent) {
+    ///
+    /// The session home is a directory the container can write, so a settings name in it may be a
+    /// link or a special file the container planted. Each file is looked at with `lstat` before it
+    /// is read: only a regular file (under real directories) is read, with a no-follow, bounded
+    /// read; a link or special file is skipped untouched (the scrub that runs afterwards removes
+    /// it) and is never opened.
+    ///
+    /// `confirm` is called directly before each file's read and directly before each write; when it
+    /// answers false the function stops with no further effect and returns false (the caller
+    /// refuses the turn). Returns true when every file was handled. The default (nil) never stops.
+    @discardableResult
+    public static func stripUserHooks(
+        fromSessionHome home: String, agent: Agent, confirm: (() -> Bool)? = nil
+    ) -> Bool {
         for relative in agent.sessionConfigFiles {
             let path = (home as NSString).appendingPathComponent(relative)
-            guard let data = FileManager.default.contents(atPath: path),
+            guard confirm?() ?? true else { return false }
+            guard isPlainFile(relative, in: home),
+                let data = ClaudeSessionHomeScrub.readRegularFile(atPath: path),
                 var object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
                 object.removeValue(forKey: "hooks") != nil,
                 let rewritten = try? JSONSerialization.data(
                     withJSONObject: object, options: [.prettyPrinted, .sortedKeys])
             else { continue }
+            guard confirm?() ?? true else { return false }
             try? rewritten.write(to: URL(fileURLWithPath: path), options: .atomic)
         }
+        return true
+    }
+
+    /// Whether `relative` under `home` is a regular file reached through real directories only
+    /// (each directory component of `relative` is a directory, not a link), by `lstat`; nothing
+    /// is opened.
+    private static func isPlainFile(_ relative: String, in home: String) -> Bool {
+        var directory = home
+        let components = relative.split(separator: "/").map(String.init)
+        for component in components.dropLast() {
+            directory = (directory as NSString).appendingPathComponent(component)
+            var isDirectory: ObjCBool = false
+            guard ClaudeSessionHomeScrub.entryKind(atPath: directory) == .other,
+                FileManager.default.fileExists(atPath: directory, isDirectory: &isDirectory),
+                isDirectory.boolValue
+            else { return false }
+        }
+        return ClaudeSessionHomeScrub.entryKind(
+            atPath: (home as NSString).appendingPathComponent(relative)) == .regularFile
     }
 
     // MARK: - Running host hooks
@@ -375,7 +410,13 @@ public enum AgentHookPassthrough {
                 lines.append(handle.availableData)
             }
             do {
+                #if os(Linux)
+                // The stand-in (and the hooks it starts) would inherit this queue thread's mask with
+                // SIGTERM blocked, so the timeout's `kill(child, SIGTERM)` would do nothing.
+                try SpawnSignalMask.withEmptyMaskForSpawn { try process.run() }
+                #else
                 try process.run()
+                #endif
             } catch {
                 hookPassthroughLog.error(
                     "agent hook stand-in could not start: \(error.localizedDescription, privacy: .public)")

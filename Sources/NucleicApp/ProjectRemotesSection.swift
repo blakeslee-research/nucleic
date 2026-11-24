@@ -22,6 +22,12 @@ struct ProjectRemotesSection: View {
     /// The project's "SSH over cloudflared" flag. Bound rather than applied inline like the remote
     /// edits above: it's a field of the project record, so it lands with the sheet's Save.
     @Binding var sshOverCloudflared: Bool
+    /// Round 6f (RC-12): whether the project's sandbox is on (or the project is a Control project, always sandboxed). The
+    /// tunnel runs in the sandbox container, so the switch above is locked while this is false.
+    let cloudflaredAvailable: Bool
+    /// Round 6g (decision l, H3-D149, M48): whether Nucleic's own git ignores the repository's own push address and
+    /// address rewrites for this project (a sandboxed, non-exempt project), so the card says so.
+    let repositoryRoutesIgnored: Bool
 
     /// Which field of a row is being edited inline. Editing happens in place rather than in a
     /// nested sheet — this card already lives inside `ProjectSettingsSheet`, and sheet-on-sheet
@@ -61,6 +67,12 @@ struct ProjectRemotesSection: View {
                 ScrollView { rows }.frame(height: 168)
             } else {
                 rows
+            }
+
+            if repositoryRoutesIgnored {
+                Text(HostGitSettingsCaption.repositoryRoutes)
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             if let error {
@@ -274,27 +286,38 @@ struct ProjectRemotesSection: View {
     /// because the destination is whatever `origin` points at right now — the caption names the host
     /// so the effect isn't a guess.
     private var cloudflaredSection: some View {
-        Toggle(isOn: $sshOverCloudflared) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("SSH over cloudflared")
-                Group {
-                    if let host = originSSHHost {
-                        Text("Sessions reach `\(host)` through a Cloudflare tunnel: both git and the "
-                            + "agent's own `ssh` get `ProxyCommand cloudflared access ssh`. "
-                            + "cloudflared is installed in the sandbox container the first time a "
-                            + "chat runs; your Mac isn't touched. Travels with the chat: dispatch "
-                            + "to another Mac or a cloud runner and that host tunnels too.")
-                    } else if loaded {
-                        Text("Nothing to tunnel to yet — this needs an SSH `origin` "
-                            + "(`git@host:org/repo.git`). Turn it on now and it applies as soon as "
-                            + "`origin` is an SSH URL.")
-                    } else {
-                        Text("Routes this project's SSH through a Cloudflare tunnel.")
+        // Round 6f (RC-12, M41): the tunnel is installed in the sandbox container, so the switch is locked while the
+        // sandbox is off (and the project is not a Control project, whose sandbox is always on); the reason sits under
+        // it, outside the dimmed label, where it stays readable.
+        VStack(alignment: .leading, spacing: 4) {
+            Toggle(isOn: $sshOverCloudflared) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("SSH over cloudflared")
+                    Group {
+                        if let host = originSSHHost {
+                            Text("Sessions reach `\(host)` through a Cloudflare tunnel: both git and the "
+                                + "agent's own `ssh` get `ProxyCommand cloudflared access ssh`. "
+                                + "cloudflared is installed in the sandbox container the first time a "
+                                + "chat runs; your Mac isn't touched. Travels with the chat: dispatch "
+                                + "to another Mac or a cloud runner and that host tunnels too.")
+                        } else if loaded {
+                            Text("Nothing to tunnel to yet — this needs an SSH `origin` "
+                                + "(`git@host:org/repo.git`). Turn it on now and it applies as soon as "
+                                + "`origin` is an SSH URL.")
+                        } else {
+                            Text("Routes this project's SSH through a Cloudflare tunnel.")
+                        }
                     }
+                    .font(.caption).foregroundStyle(.secondary)
                 }
-                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             }
-            .fixedSize(horizontal: false, vertical: true)
+            .disabled(!cloudflaredAvailable)
+            if !cloudflaredAvailable {
+                Text("SSH over cloudflared applies only to sandboxed projects; turn the sandbox on to use it.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 

@@ -240,13 +240,69 @@ public actor SyncClient {
         }
     }
 
-    public func send(_ msg: ClientMsg) {
-        guard let session else { return }
-        if case .ping = msg { notePingSent() }
-        if let frame = try? session.seal(msg, wireDialect: wireDialect) { channel.send(frame) }
+    /// What `send` did with a message. Callers that nobody waits on may ignore it; a caller whose
+    /// user is waiting for the outcome (a command, an approval answer) must not report success
+    /// for anything but `.sent`.
+    public enum SendResult: Sendable, Equatable {
+        /// The message was sealed and handed to a live channel. It is not acknowledged by the
+        /// peer: a connection that dies afterwards still loses it, and the peer may refuse it.
+        case sent
+        /// There is no session: the handshake has not completed yet, or the connection has
+        /// closed (the peer closed it, the keepalive found it dead, or `disconnect()` was
+        /// called). The message was dropped, and the caller should tell its user the device is
+        /// not connected to that host right now.
+        case noSession
+        /// The message could not be encoded or sealed (today, content nested deeper than the
+        /// wire's 64 levels): it was not sent and the refusal is logged. A message a receiver
+        /// acts on is never altered to make it fit, so retrying the same message cannot succeed
+        /// and the caller must tell its user it was not delivered (an approval answer has to be
+        /// given on the host itself).
+        case refused
     }
 
-    public func disconnect() { keepaliveTask?.cancel(); keepaliveTask = nil; channel.close() }
+    /// Seals `msg` and hands it to the channel, telling the caller whether it went out.
+    @discardableResult
+    public func send(_ msg: ClientMsg) -> SendResult {
+        guard let session, !connectionEnded else { return .noSession }
+        if case .ping = msg { notePingSent() }
+        let frame: Data
+        do {
+            frame = try session.seal(msg, wireDialect: wireDialect)
+        } catch {
+            let kind = WireRefusalLog.caseName(msg)
+            let subject = msg.refusalSubject
+            let reason = WireRefusalLog.encodeReason(error)
+            noteRefusal(
+                "sync client did not send \(kind)\(subject): \(reason); the message was dropped",
+                key: "send \(kind)\(subject) \(reason)")
+            return .refused
+        }
+        channel.send(frame)
+        return .sent
+    }
+
+    /// Set once the connection is over (`run()` ending, or `disconnect()`), after which `send`
+    /// answers `.noSession` instead of handing a frame to a dead channel. A client is dialled
+    /// once; it is never reused for a second `run()`.
+    private var connectionEnded = false
+
+    /// Refused sends and undecodable host frames on this connection, one line per distinct kind,
+    /// subject and reason, capped (`WireRefusalLog`). Never content.
+    private var refusalLog = WireRefusalLog()
+    /// The last such line logged. Read by tests.
+    package var lastRefusalLine: String? { refusalLog.lastLine }
+    /// How many such lines were logged. Read by tests.
+    package var refusalLineCount: Int { refusalLog.admittedCount }
+
+    private func noteRefusal(_ line: String, key: String) {
+        guard let admitted = refusalLog.admit(line, key: key) else { return }
+        WireRefusalLog.emitSyncClientLine(admitted)
+    }
+
+    public func disconnect() {
+        connectionEnded = true
+        keepaliveTask?.cancel(); keepaliveTask = nil; channel.close()
+    }
 
     // MARK: - Heartbeat sampling (platform plan B4 low-latency tier)
 
@@ -329,6 +385,8 @@ public actor SyncClient {
         // A sink outlives no connection: a later session installs its own.
         laneFrameSink?.finish()
         laneFrameSink = nil
+        // Before `.closed` is yielded, so a caller that reacts to it by sending sees `.noSession`.
+        connectionEnded = true
         emit?.yield(.closed)
         emit?.finish()
         channel.close()
@@ -366,6 +424,9 @@ public actor SyncClient {
     /// whether the link was torn down.
     private func probeLiveness() -> Bool {
         if let last = lastInboundAt, last.duration(to: ContinuousClock.now) > Self.livenessDeadline {
+            // Before the close, so a send in the window until the read loop ends is `.noSession`
+            // and not `.sent` on a channel that is already closed.
+            connectionEnded = true
             channel.close()
             return true
         }
@@ -458,7 +519,17 @@ public actor SyncClient {
     private func messageLoop() async throws {
         while let frame = await nextFrame() {
             guard let session else { break }
-            guard let msg = try? session.open(HostMsg.self, from: frame) else { continue }
+            let msg: HostMsg
+            do {
+                msg = try session.open(HostMsg.self, from: frame)
+            } catch {
+                // Skipped as before (an older client meets newer tags this way), but said once.
+                let reason = WireRefusalLog.decodeReason(error)
+                noteRefusal(
+                    "sync client skipped a host frame it could not decode: \(reason)",
+                    key: "decode \(reason)")
+                continue
+            }
             switch msg {
             case .welcome(let w):
                 liveViews.hostServes = w.capabilities.canServeLiveViews

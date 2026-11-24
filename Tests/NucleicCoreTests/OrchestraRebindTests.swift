@@ -7,7 +7,7 @@ import Testing
 /// in-memory coordinator. These tests exercise both restart boundaries: a new supervisor turn in
 /// one process and reconstruction from the database in a new AppStore.
 @MainActor
-@Suite("Orchestra worker chat rebinding", .serialized, .isolatedContainerSettings)
+@Suite("Orchestra worker chat rebinding", .serialized, .isolatedContainerSettings, .hostGitTestTrust)
 struct OrchestraRebindTests {
     private let now: @Sendable () -> Date = {
         Date(timeIntervalSince1970: 1_700_000_000)

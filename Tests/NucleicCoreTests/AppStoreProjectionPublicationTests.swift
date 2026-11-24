@@ -129,6 +129,13 @@ struct AppStoreProjectionPublicationTests {
         from peer: SyncAppMessagePeer
     ) async throws {
         let body = try NucleicAppRequest(requestID: requestID, command: command).jsonValue()
+        // An app command arrives on a pinned connection: the sending device is a paired member
+        // (the store refuses a sender it has no pin for). Its scope stays the peer's own.
+        if !store.pairedDevices.contains(where: { $0.deviceID == peer.deviceID }) {
+            store.pairedDevices.append(PairedDevice(
+                deviceID: peer.deviceID, label: peer.deviceName, staticPublicKey: Data(),
+                pairedAt: Date(timeIntervalSince1970: 1), kind: .iphone))
+        }
         try await store.handleAppRequest(
             SyncAppMessage(namespace: NucleicFacetNamespace.command, body: body), from: peer)
     }
