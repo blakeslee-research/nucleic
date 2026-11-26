@@ -1063,6 +1063,27 @@ public actor MCPApprovalServer {
     public static let orchestraPlanToolName = "nucleic_delegate_plan"
     public static let qualifiedOrchestraPlanToolName = "mcp__nucleic__nucleic_delegate_plan"
 
+    /// The cost-first opening of the supervisor's two dispatch tools (`nucleic_delegate_plan` and
+    /// the supervisor shape of `nucleic_worker`). Anthropic's Fable 5.2 guidance: a model whose
+    /// prompts invite delegation delegates readily, and the remedy is a spawn-tool description that
+    /// says what a worker adds to the session's cost, when delegating is worth it and when it isn't,
+    /// and how to brief one, with cost first (about a third fewer delegations at equal task success
+    /// in Anthropic's testing). After the Fable 5.1 to 5.2 move, the same supervisor chat dispatched
+    /// roughly three times as many workers per day at a similar cost per worker, so the worker
+    /// count, not the per-worker price, is what this text is meant to hold down.
+    static let orchestraDelegationCostLead =
+        "Cost first: each task you dispatch is a separate worker that rebuilds its context from "
+        + "scratch (re-reading the code it needs, often 100K+ tokens, then re-reading that whole "
+        + "context on every tool call) and bills separately, and you then read its report, so the "
+        + "number of workers is the main cost of an Orchestra run. Dispatch few, substantial tasks: "
+        + "give one worker a whole coherent piece of work end to end (find what it needs, change "
+        + "it, build and test it), put small related items in one worker together, and run workers "
+        + "in parallel only for genuinely independent, sizeable tracks. Do not add a worker whose "
+        + "only job is to explore for, re-check, review, or verify another worker's task unless an "
+        + "undetected mistake would be expensive (security, data loss, concurrency, a change much "
+        + "else builds on) or the user asked for it. Brief each worker completely the first time "
+        + "and use its report as given; do not re-dispatch work to re-derive what it found. "
+
     /// JSON Schema for a delegated task's `files` write scope, shared by `nucleic_delegate_plan`'s
     /// per-task object and the supervisor's `nucleic_worker` (LOCKING §11.2). Orchestra file locks
     /// belong to the supervisor, so sibling workers never block each other — this list is what keeps
@@ -3073,7 +3094,8 @@ public actor MCPApprovalServer {
             if orchestraWorkerHandlers[token] != nil {
                 let isSupervisor = orchestraSuperviseHandlers[token] != nil
                 let description = isSupervisor
-                    ? ("Spawn ONE Nucleic-managed worker for Orchestra — the single-task "
+                    ? (Self.orchestraDelegationCostLead
+                        + "Spawn ONE Nucleic-managed worker for Orchestra — the single-task "
                         + "sibling of `nucleic_delegate_plan` (prefer the plan tool to dispatch a "
                         + "whole decomposition at once; use this for a one-off follow-up worker). "
                         + "Use either instead of native Task/Agent tools: Nucleic creates an "
@@ -3224,7 +3246,8 @@ public actor MCPApprovalServer {
                     .object([
                         "name": .string(Self.orchestraPlanToolName),
                         "description": .string(
-                            "Submit your delegation plan and dispatch it in one call — the primary way "
+                            Self.orchestraDelegationCostLead
+                                + "Submit your delegation plan and dispatch it in one call — the primary way "
                                 + "to fan work out in Orchestra. Pass `plan` (your plan in prose, shown "
                                 + "to the user), plus `batches` for independent tasks and/or `sequences` "
                                 + "for ordered chains; both contain {name, purpose, tasks:[{task, prompt, "

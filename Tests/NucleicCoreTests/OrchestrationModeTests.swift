@@ -245,6 +245,30 @@ struct OrchestrationModeTests {
         #expect(consent.contains("no workers remain running"))
     }
 
+    /// Fable 5.2 follows delegation-inviting text closely, so the supervisor prompt prices a worker
+    /// before anything else about dispatch, asks for few end-to-end tasks, and makes verification
+    /// waves the exception rather than a pattern to "lean on". The never-implement rule stays.
+    @Test func consentPricesWorkersAndMakesVerificationWavesTheException() {
+        let consent = OrchestrationMode.consentPrompt.lowercased()
+        #expect(consent.contains("what a worker costs"))
+        #expect(consent.contains("the number of workers you start is the main cost of this session"))
+        #expect(consent.contains("plan the fewest workers the work allows"))
+        #expect(consent.contains("whole coherent piece of work end to end"))
+        #expect(consent.contains("verify where a mistake would be expensive, not by default"))
+        #expect(consent.contains("give small related items to one worker together"))
+        // The cost paragraph comes before the dispatch instructions it governs.
+        let costAt = consent.range(of: "what a worker costs")?.lowerBound
+        let planAt = consent.range(of: "then submit the plan with `nucleic_delegate_plan`")?.lowerBound
+        #expect(costAt != nil && planAt != nil && costAt! < planAt!)
+        // The old text that invited maximal fan-out and default verification waves is gone.
+        #expect(!consent.contains("most exhaustive"))
+        #expect(!consent.contains("lean on the quality patterns"))
+        #expect(!consent.contains("inspect → design → implement → review"))
+        // Delegation itself is unchanged: the supervisor still never does the work.
+        #expect(consent.contains("delegate all meaningful execution"))
+        #expect(consent.contains("there is no \"too trivial for a worker\" exception"))
+    }
+
     /// Re-binding a worker grows a chat that already holds its whole task, so even a same-task
     /// re-bind needs a strong reason; a freshly briefed worker is the default follow-up.
     @Test func consentDiscouragesRebindingWithoutStrongReason() {

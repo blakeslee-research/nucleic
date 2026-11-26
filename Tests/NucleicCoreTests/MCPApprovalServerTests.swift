@@ -491,6 +491,56 @@ import HydrangeaTestSupport
         #expect(text?.contains(#""depends_on_worker_id":"w4""#) == true)
     }
 
+    /// Fable 5.2 delegates as readily as its prompts invite, so both of the supervisor's dispatch
+    /// tools open with what a worker costs (Anthropic's recommended shape: cost first, then when
+    /// delegating pays, then how to brief). The blocking worker shape is spawned by a worker, not by
+    /// a supervisor planning a fan-out, and stays a plain Task drop-in.
+    @Test func supervisorDispatchToolsLeadWithWorkerCost() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        await server.register(token: "sup") { _ in .deny(message: "n/a") }
+        await server.registerOrchestraSupervise(token: "sup") { _ in
+            OrchestraSuperviseResult(events: [], remainingRunning: 0)
+        }
+        await server.registerOrchestraWorker(token: "sup") { _ in
+            .spawned(workerID: SessionID(rawValue: "w1"), title: "t", model: "m")
+        }
+        await server.registerOrchestraPlan(token: "sup") { _ in .dispatched(batches: []) }
+        await server.register(token: "blocking") { _ in .deny(message: "n/a") }
+        await server.registerOrchestraWorker(token: "blocking") { _ in
+            .spawned(workerID: SessionID(rawValue: "w2"), title: "t", model: "m")
+        }
+
+        func description(_ tool: String, token: String) async throws -> String? {
+            let tools = (try await post(
+                ["jsonrpc": "2.0", "id": 1, "method": "tools/list"], port: port, token: token)
+                .body?["result"]?["tools"]?.arrayValue ?? [])
+            return tools.first { $0["name"]?.stringValue == tool }?["description"]?.stringValue
+        }
+
+        let lead = MCPApprovalServer.orchestraDelegationCostLead
+        let plan = try await description("nucleic_delegate_plan", token: "sup")
+        let worker = try await description("nucleic_worker", token: "sup")
+        #expect(plan?.hasPrefix(lead) == true)
+        #expect(worker?.hasPrefix(lead) == true)
+        // The rest of each description is still there after the lead.
+        #expect(plan?.contains("Submit your delegation plan") == true)
+        #expect(worker?.contains("Spawn ONE Nucleic-managed worker") == true)
+        let blocking = try await description("nucleic_worker", token: "blocking")
+        #expect(blocking?.contains("BLOCKING") == true)
+        #expect(blocking?.contains(lead) == false)
+
+        // The lead prices a worker, asks for few end-to-end tasks, and makes verify-only workers
+        // the exception.
+        let text = lead.lowercased()
+        #expect(text.hasPrefix("cost first"))
+        #expect(text.contains("number of workers is the main cost"))
+        #expect(text.contains("few, substantial tasks"))
+        #expect(text.contains("only job is to explore for, re-check, review, or verify"))
+    }
+
     /// The write scope is the *only* thing separating two Orchestra workers editing one file (their
     /// locks are the supervisor's, LOCKING §11), so it has to survive the wire: declared on both
     /// dispatch tools, parsed per task, and tolerant of the bare-string form a model will inevitably
