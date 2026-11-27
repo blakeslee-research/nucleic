@@ -905,22 +905,62 @@ public actor NvrsionTrunk {
     /// or "" when none has been recorded yet. Read at promote time for the commit message, and
     /// before each fold so the next increment lays over the current text. A plain file read — no
     /// git, no index gate.
+    ///
+    /// Round 6i (part K, K-7): read link-free through the HELD sidecar folder (`SmallFileReads.readRegularFile`: the folder
+    /// is opened from `/` following no link below an agent-writable root, the file is opened `O_NOFOLLOW | O_NONBLOCK` and
+    /// must be a regular file of at most 1 MiB). A `.nucleic` folder that is a link, a summary that is a link, a FIFO or a
+    /// folder, a file over the limit, or a missing one all read as "" (no summary). Never `String(contentsOfFile:)`.
     public func changeSummary(trunkPath: String) -> String {
+        #if os(Windows)
         let text = (try? String(contentsOfFile: summaryFilePath(trunkPath: trunkPath), encoding: .utf8)) ?? ""
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
+        #else
+        let folder = summaryFolder(trunkPath: trunkPath)
+        let text = (try? SmallFileReads.readRegularFile(
+            named: Self.summaryFileName, inFolder: folder, limit: 1 << 20, finalLinkAllowed: false))
+            .flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+        #endif
     }
 
     /// Persist the trunk's running change summary, replacing any prior text; an empty/blank
     /// `summary` clears it (deletes the sidecar). Folds are serialized per project by the caller
     /// (`AppStore`), so this needn't take the index gate — it touches only the sidecar file.
+    ///
+    /// Round 6i (part K, K-7): through the held sidecar folder, never by path. The folder (the parent of the trunk's
+    /// folder: `<project>/.nucleic`) is opened with `HeldFolders.open(_, creatingMode: nil)` (nothing is made; a link
+    /// anywhere below an agent-writable root, or a missing folder, writes and removes nothing); a blank summary
+    /// `unlinkat`s the entry (a link there is removed as an entry, never followed); otherwise
+    /// `HostGitDescriptorFiles.replaceFile` writes a temporary beside it and renames it over the name (a link at the name
+    /// is replaced, not written through).
     public func recordChangeSummary(trunkPath: String, _ summary: String) {
-        let path = summaryFilePath(trunkPath: trunkPath)
         let trimmed = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        #if os(Windows)
+        let path = summaryFilePath(trunkPath: trunkPath)
         if trimmed.isEmpty {
             try? FileManager.default.removeItem(atPath: path)
         } else {
             try? trimmed.write(toFile: path, atomically: true, encoding: .utf8)
         }
+        #else
+        guard let held = try? HeldFolders.open(summaryFolder(trunkPath: trunkPath), creatingMode: nil) else { return }
+        withExtendedLifetime(held) {
+            if trimmed.isEmpty {
+                _ = unlinkat(held.descriptor, Self.summaryFileName, 0)
+            } else {
+                try? HostGitDescriptorFiles.replaceFile(
+                    named: Self.summaryFileName, in: held.descriptor, contents: Data(trimmed.utf8), newFileMode: 0o644)
+            }
+        }
+        #endif
+    }
+
+    /// Round 6i (K-7): the entry's name inside the sidecar folder.
+    private static let summaryFileName = "trunk-summary"
+
+    /// Round 6i (K-7): the folder that holds the sidecar (`summaryFilePath`'s parent).
+    private func summaryFolder(trunkPath: String) -> String {
+        (trunkPath as NSString).deletingLastPathComponent
     }
 
     // MARK: Promotion — trunk → base (NVRSION §6)
@@ -1005,8 +1045,10 @@ public actor NvrsionTrunk {
         // unread). The promotion's message is the app's own (below), so nothing else changes.
         let trunkCommit: String
         do {
+            // Round 6i (Z6h-5; H3-D182): `refs/heads/<trunk>^{commit}`, never the bare name (a tag of that name wins).
             trunkCommit = try await git.checked(
-                ["rev-parse", "--verify", "--end-of-options", "\(trunk)^{commit}"], in: dir)
+                ["rev-parse", "--verify", "--end-of-options", "refs/heads/\(trunk)^{commit}"], in: dir,
+                outputLimit: 4096)
         } catch let crash as GitOperationSimulatedCrash {
             throw crash
         } catch {
@@ -1089,6 +1131,16 @@ public actor NvrsionTrunk {
         return .promoted(sha: head)
     }
 
+    /// Round 6k (RJ2-3; H3-D225): whether a merge found in the trunk after the resync's own failed merge may be ended by
+    /// the resync: only when the look made right before that merge is KNOWN clean (the checkout's identity was read, no
+    /// blocker says `MERGE_HEAD` could not be read, and there was no `MERGE_HEAD`). A look that could not be made, or
+    /// could not read `MERGE_HEAD`, is not "no merge was there"; ending a merge on that is ending an agent's.
+    static func mayEndMerge(after look: GitOperationSafety.Probe) -> Bool {
+        look.identity != nil
+            && !look.blockers.contains(GitOperationSafety.mergeHeadUnreadable)
+            && look.mergeHead == nil
+    }
+
     /// Resync the trunk onto the new base so the next promotion squashes only NEW work (advances
     /// the merge-base). Transactional: a conflicting resync would leave MERGE_HEAD + markers in the
     /// trunk, and then every later per-edit `land` — a path-scoped (partial) commit — fails with
@@ -1119,12 +1171,14 @@ public actor NvrsionTrunk {
             return
         }
         // Round 6g (review RD, RD6f-4; H3-D143): the base's commit the merge must bring into the trunk, read before it.
+        // Round 6i (Z6h-5; H3-D182): that commit is `shipped`, the promotion commit the transaction published (the caller
+        // passes it in); the base's name is never read again after the promotion (a tag of that name, or a base an agent
+        // moved, would change what the trunk takes in). An id that cannot be an operand skips the resync.
         let baseCommit: String
         do {
-            baseCommit = try await git.checked(
-                ["rev-parse", "--verify", "--end-of-options", "\(try Self.operand(base))^{commit}"], in: trunkPath)
+            baseCommit = try Self.operand(shipped)
         } catch {
-            nvrsionLog.notice("nvrsion promote resync skipped (base unreadable) base=\(base, privacy: .public)")
+            nvrsionLog.notice("nvrsion promote resync skipped (shipped commit unusable) base=\(base, privacy: .public)")
             return
         }
         let (resyncFlags, resyncEnv, resyncCleanup) =
@@ -1134,6 +1188,15 @@ public actor NvrsionTrunk {
         // runs INSIDE the wrapper, after its lock (`check:`); its refusal skips the resync as before.
         // Round 6h (review Z, Z6g-10; H3-D161): the merge names `baseCommit`, the id read above, never the base's name;
         // the message is git's default wording for that name, given with `-m` (without git's " into <branch>" suffix).
+        // Round 6j (Z6i-7; as H3-D183 for `updateFromParent`): a merge already there right before this call's own is not
+        // this call's, so a failure below never ends it.
+        #if DEBUG
+        Self.testAfterResyncLook?(trunkPath)  // tests only (seam)
+        #endif
+        // Round 6k (RJ2-3; H3-D225): the whole look is kept, not only its `mergeHead`: a look that could not be made
+        // (no identity) or could not read `MERGE_HEAD` says nothing about a merge already there, so it never lets the
+        // failure path below end one.
+        let lookBefore = await GitOperationSafety.probe(trunkPath, git: git)
         var resync: GitCommandResult?
         do {
             resync = try await mergeOnCheckedIndex(
@@ -1164,7 +1227,7 @@ public actor NvrsionTrunk {
             }
         }
         if resync?.ok != true {
-            if await GitOperationSafety.probe(trunkPath, git: git).mergeHead != nil {
+            if Self.mayEndMerge(after: lookBefore), await GitOperationSafety.probe(trunkPath, git: git).mergeHead != nil {
                 // Round 6e (review B5): the merge this call started is ended with `reset --merge`: an autostash beside
                 // it (planted, say) is stored in the stash list and never applied, so the trunk is never left mid-merge
                 // for it (before: the runner refused `merge --abort`, and every landing failed until the user acted).
@@ -1173,6 +1236,8 @@ public actor NvrsionTrunk {
                 } catch {
                     nvrsionLog.error("nvrsion promote resync merge not ended base=\(base, privacy: .public) why=\(String(describing: error), privacy: .public)")
                 }
+            } else if !Self.mayEndMerge(after: lookBefore) {
+                nvrsionLog.notice("nvrsion promote resync left a merge it did not start, or could not look base=\(base, privacy: .public)")
             }
             nvrsionLog.notice("nvrsion promote resync skipped (trunk left clean at HEAD) base=\(base, privacy: .public) shipped=\(shipped, privacy: .public)")
         }
@@ -1327,7 +1392,11 @@ public actor NvrsionTrunk {
                            "--format=%x01%H %P%x01%(trailers:key=Nucleic-Session,valueonly,separator=%x2C)%x01",
                            "--end-of-options"] + range + ["--"]
             for batch in Self.specBatches(walked) {
-                guard let walk = try? await git.runSpliced(leading, batch, in: dir, env: GitNameList.literal),
+                // Round 6i (Z-(c) = C-3; X6h-3; H3-D178): the walk lists names and trailers of the trunk's own merges: 8 MiB
+                // in total is the maximum read (past it the call is refused and the per-file reads below answer, as for
+                // any failed batch); the runner's default would let an agent-made history cost 64 MiB.
+                guard let walk = try? await git.runSpliced(
+                          leading, batch, in: dir, env: GitNameList.literal, outputLimit: 8 << 20),
                       walk.ok
                 else { continue }
                 Self.readOwnerWalk(walk.stdout, into: &owners, unresolved: &unresolved)
@@ -2004,9 +2073,12 @@ public actor NvrsionTrunk {
                 added: count.added,
                 removed: count.removed)
         }.sorted { $0.path < $1.path }
+        // Round 6j (X6i-1): `outputLimit` is a total over every batch (see `runSpliced`): this is the diagnostic report's
+        // whole patch, an honest large read (the runner's default is 64 MiB), so it keeps up to 256 MiB; past it the call
+        // is refused (`outputTooLarge`), never cut.
         let patch = try await git.checkedSpliced(
             ["diff", "--no-renames", "--end-of-options", base, trunkBranch, "--"], mine,
-            in: root, env: GitNameList.literal)
+            in: root, env: GitNameList.literal, outputLimit: 256 << 20)
         return Diff(
             stat: DiffStat(
                 filesChanged: files.count,
@@ -2021,11 +2093,150 @@ public actor NvrsionTrunk {
     /// How long a pre-land hook may run before it's killed and the edit rejected.
     public static let prelandTimeoutSeconds: TimeInterval = 10
 
+    /// Round 6j (Z6i-2; H3-D197): how long the two output drains may keep reading after the hook exited or was terminated.
+    /// A background program the hook started (a watcher, a dev server) can keep the pipes open for ever; the drains stop
+    /// at this deadline so such a program cannot hold up the landing (it keeps running: stated limit L7-13).
+    static let prelandDrainGraceSeconds: TimeInterval = 2
+
+    /// Round 6k (RJ2-1; H3-D217): how long a hook gets to exit after SIGTERM before it is killed (SIGKILL), and again
+    /// how long the kill gets to be reaped. A hook that ignores SIGTERM (`trap '' TERM`) is ended by the kill.
+    static let prelandKillGraceSeconds: TimeInterval = 2
+
+    /// The kill grace in force: ``prelandKillGraceSeconds``, or (tests only) the value a test sets.
+    private static var effectivePrelandKillGrace: TimeInterval {
+        #if DEBUG
+        return testPrelandKillGrace ?? prelandKillGraceSeconds
+        #else
+        return prelandKillGraceSeconds
+        #endif
+    }
+
+    /// The time limit in force: ``prelandTimeoutSeconds``, or (tests only) the value a test sets.
+    private static var effectivePrelandTimeout: TimeInterval {
+        #if DEBUG
+        return testPrelandTimeout ?? prelandTimeoutSeconds
+        #else
+        return prelandTimeoutSeconds
+        #endif
+    }
+
+    /// The drain grace in force: ``prelandDrainGraceSeconds``, or (tests only) the value a test sets.
+    private static var effectivePrelandDrainGrace: TimeInterval {
+        #if DEBUG
+        return testPrelandDrainGrace ?? prelandDrainGraceSeconds
+        #else
+        return prelandDrainGraceSeconds
+        #endif
+    }
+
+    /// Round 6j (Z6i-2): the flag the two drains of one pre-land hook share. `set()` is the deadline: each drain ends at
+    /// its next poll.
+    final class PrelandDrainStop: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = false
+        var isSet: Bool { lock.lock(); defer { lock.unlock() }; return value }
+        func set() { lock.lock(); value = true; lock.unlock() }
+    }
+
+    /// Round 6k (RJ2-1; H3-D217): the one place a pre-land hook's exit and a time limit meet. The hook's
+    /// `terminationHandler` calls ``exited(_:)``; a caller awaits ``wait(upTo:)``, which answers the exit status at the
+    /// exit or `nil` at the deadline, whichever comes first. There is no task group here (a task group waits for ALL its
+    /// children, so a child that waits for the exit held the time-out back until the hook ended by itself: round 6j's
+    /// race never fired). Every waiter is resumed exactly once: whoever removes it from `waiters` under the lock (the
+    /// exit, or its own deadline timer) resumes it; the other finds it gone and does nothing. A waiter that comes after
+    /// the exit is answered at once. The deadline timer is a plain `DispatchQueue` item (it holds no thread), and its
+    /// delay is clamped so an absurd value (a test passing `greatestFiniteMagnitude`) waits for ever without overflowing
+    /// the clock. A cancelled caller is not woken early: the hook ends at its exit or at its limit (at most the limit
+    /// plus two grace periods), so nothing outlives the call.
+    final class PrelandExitLatch: @unchecked Sendable {
+        private struct Waiter {
+            let id: UInt64
+            let resume: (Int32?) -> Void
+        }
+
+        private let lock = NSLock()
+        private var status: Int32?
+        private var waiters: [Waiter] = []
+        private var nextID: UInt64 = 0
+
+        /// Whether the exit was seen (the process is reaped: its pid may be reused from here on, so no signal is sent).
+        var hasExited: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return status != nil
+        }
+
+        /// The hook ended with `status`: every waiter is resumed with it, and later waiters are answered at once.
+        func exited(_ newStatus: Int32) {
+            lock.lock()
+            if status == nil { status = newStatus }
+            let answer = status
+            let pending = waiters
+            waiters = []
+            lock.unlock()
+            for waiter in pending { waiter.resume(answer) }
+        }
+
+        /// The exit status when the hook ends within `seconds` (at once when it already ended), else `nil`.
+        func wait(upTo seconds: TimeInterval) async -> Int32? {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Int32?, Never>) in
+                lock.lock()
+                if let ended = status {
+                    lock.unlock()
+                    continuation.resume(returning: ended)
+                    return
+                }
+                let id = nextID
+                nextID += 1
+                waiters.append(Waiter(id: id, resume: { continuation.resume(returning: $0) }))
+                lock.unlock()
+                let milliseconds = Int(min(max(seconds, 0), 1_000_000) * 1000)
+                DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(milliseconds)) { [self] in
+                    lock.lock()
+                    guard let index = waiters.firstIndex(where: { $0.id == id }) else {
+                        lock.unlock()
+                        return
+                    }
+                    let waiter = waiters.remove(at: index)
+                    lock.unlock()
+                    waiter.resume(nil)
+                }
+            }
+        }
+    }
+
     private enum HookOutcome: Sendable { case exited(Int32); case spawnFailed; case timedOut }
+
+    #if !os(Windows)
+    /// Round 6l (RK2-4; H3-D217): sends `signal` to the pre-land hook whose shell has pid `pid`, at the moment of the call
+    /// (the caller has checked that the exit was not seen). When `getpgid(pid) == pid` (the hook leads its own process
+    /// group: measured on macOS for a Foundation `Process`) it goes to the group, `kill(-pid, signal)`; when the call
+    /// fails or the group is not the hook's own, to the pid alone (round 6k's behaviour). Never a pid of 0 or 1 (`-0`
+    /// and `-1` would signal the app's own group and every process), and never the app's own group
+    /// (`getpgid(pid) != getpgrp()`). A normal exit signals nothing: the callers reach this only after a time-out.
+    static func signalHook(pid: pid_t, _ signal: Int32) {
+        guard pid > 1 else { return }
+        let group = getpgid(pid)
+        if group == pid, group != getpgrp() {
+            _ = kill(-pid, signal)
+        } else {
+            _ = kill(pid, signal)
+        }
+    }
+    #endif
 
     /// Run `command` via `/bin/sh -c` on the host in the trunk dir, with the edited paths in
     /// `NUCLEIC_NVR_PATHS`. Returns whether it passed (exit 0 within the timeout) and its combined
     /// output (stderr+stdout) to feed back. A timeout or spawn failure counts as a failure.
+    ///
+    /// Round 6k (RJ2-1; H3-D217): at the time limit the hook is sent SIGTERM; one that is still running
+    /// ``prelandKillGraceSeconds`` later is sent SIGKILL (its exit is then awaited for the same grace), and only then do
+    /// the drains get their own grace. Round 6l (RK2-4; measured: Foundation's `Process` makes the hook the leader of its
+    /// own process group on macOS, group id = pid): both signals go to the hook's whole group when it leads one
+    /// (``signalHook(pid:_:)``), so a program the shell runs without `exec` (`sh -c 'make; sleep 100'`) ends with it;
+    /// when it does not (or the group cannot be read), only the shell's pid is signalled, as in round 6k. Stated limit
+    /// L8-4, as it now stands: a program that left the hook's process group (`setsid`, a daemon) can keep running, and
+    /// can still write into the trunk, after the landing is rejected.
     ///
     /// **Unsupported on Windows** (docs/WINDOWS_PORT.md §9.5): hook commands are `sh` one-liners,
     /// and there is no `sh` there — `cmd.exe` would run them with different semantics, silently, at
@@ -2062,43 +2273,70 @@ public actor NvrsionTrunk {
         process.standardError = errPipe
         process.standardInput = FileHandle.nullDevice
 
-        async let outData = Self.readToEnd(outPipe.fileHandleForReading)
-        async let errData = Self.readToEnd(errPipe.fileHandleForReading)
+        // Round 6i (X-§7a; H3-D178): each stream keeps at most `prelandOutputLimit` (1 MiB); the rest is read and thrown
+        // away, so a hook that prints a flood (or one an agent edited) neither fills this process's memory nor blocks
+        // on a full pipe, and the outcome text below is built from what was kept.
+        // Round 6j (Z6i-2; H3-D197): both drains share one `stop` (the deadline, set below), and each polls its descriptor,
+        // so a program that keeps a pipe open after the hook ended cannot hold this function (and the landing) up.
+        let stop = PrelandDrainStop()
+        let timeoutSeconds = Self.effectivePrelandTimeout
+        let graceSeconds = Self.effectivePrelandDrainGrace
+        let killGraceSeconds = Self.effectivePrelandKillGrace
+        async let outData = Self.readToEnd(outPipe.fileHandleForReading, keeping: Self.prelandOutputLimit, stop: stop)
+        async let errData = Self.readToEnd(errPipe.fileHandleForReading, keeping: Self.prelandOutputLimit, stop: stop)
 
-        // Wait for exit (handler set *before* run, GitRunner-style, so a fast exit isn't missed).
-        let exitWait = Task { () -> HookOutcome in
-            await withCheckedContinuation { (c: CheckedContinuation<HookOutcome, Never>) in
-                process.terminationHandler = { c.resume(returning: .exited($0.terminationStatus)) }
-                do {
-                    #if os(Linux)
-                    // An empty mask for the hook: with this pool thread's SIGTERM blocked, the
-                    // timeout's `process.terminate()` would never reach it.
-                    try SpawnSignalMask.withEmptyMaskForSpawn { try process.run() }
-                    #else
-                    try process.run()
-                    #endif
-                } catch {
-                    process.terminationHandler = nil
-                    c.resume(returning: .spawnFailed)
-                }
+        // Round 6k (RJ2-1; H3-D217): the hook's exit and its time limit are raced by `PrelandExitLatch`, never by a task
+        // group (a group waits for all its children, so the limit was seen only after the hook ended by itself). The
+        // handler is set *before* run, GitRunner-style, so a fast exit isn't missed.
+        let latch = PrelandExitLatch()
+        process.terminationHandler = { latch.exited($0.terminationStatus) }
+        var spawned = true
+        do {
+            #if os(Linux)
+            // An empty mask for the hook: with this pool thread's SIGTERM blocked, the
+            // timeout's SIGTERM (`signalHook`) would never reach it.
+            try SpawnSignalMask.withEmptyMaskForSpawn { try process.run() }
+            #else
+            try process.run()
+            #endif
+        } catch {
+            process.terminationHandler = nil
+            spawned = false
+        }
+        let outcome: HookOutcome
+        if !spawned {
+            outcome = .spawnFailed
+        } else if let status = await latch.wait(upTo: timeoutSeconds) {
+            outcome = .exited(status)
+        } else {
+            // The limit came first: SIGTERM while the hook runs; if it ignores that (or is stuck), SIGKILL after the
+            // kill grace; then the drains' grace below. Nothing is signalled once the exit was seen (the pid is free).
+            // Round 6l (RK2-4): when the hook leads its own process group (Foundation's `Process` makes it so on macOS:
+            // its group id is its pid), the signals go to the whole GROUP (`signalHook`), so a program the shell runs
+            // without `exec` goes with it; otherwise to the shell's pid only, as in round 6k. The remaining limit L8-4:
+            // a program that left the hook's group (`setsid`, a daemon) can outlive the time-out.
+            outcome = .timedOut
+            if !latch.hasExited, process.isRunning { Self.signalHook(pid: process.processIdentifier, SIGTERM) }
+            if await latch.wait(upTo: killGraceSeconds) == nil, !latch.hasExited, process.isRunning {
+                Self.signalHook(pid: process.processIdentifier, SIGKILL)
+                _ = await latch.wait(upTo: killGraceSeconds)
             }
         }
-        let outcome = await withTaskGroup(of: HookOutcome.self) { group -> HookOutcome in
-            group.addTask { await exitWait.value }
-            group.addTask {
-                try? await Task.sleep(for: .seconds(Self.prelandTimeoutSeconds)); return .timedOut
-            }
-            let first = await group.next() ?? .timedOut
-            group.cancelAll()
-            return first
+        // Round 6j (Z6i-2; H3-D197): the hook is terminated BEFORE the drains are awaited (they used to be awaited first,
+        // so the limit never took effect), and the drains stop `prelandDrainGraceSeconds` after the hook exited or was
+        // terminated (or at once when it never started).
+        let deadline = Task {
+            if case .spawnFailed = outcome { stop.set(); return }
+            try? await Task.sleep(for: .seconds(graceSeconds))
+            stop.set()
         }
         let out = (String(decoding: await errData, as: UTF8.self)
             + String(decoding: await outData, as: UTF8.self))
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        deadline.cancel()
         switch outcome {
         case .timedOut:
-            process.terminate()
-            return (false, "pre-land hook timed out after \(Int(Self.prelandTimeoutSeconds))s"
+            return (false, "pre-land hook timed out after \(Int(timeoutSeconds))s"
                 + (out.isEmpty ? "" : "\n\(out)"))
         case .spawnFailed:
             return (false, "could not start pre-land hook")
@@ -2108,10 +2346,55 @@ public actor NvrsionTrunk {
         #endif
     }
 
-    private static func readToEnd(_ handle: FileHandle) async -> Data {
+    /// Round 6i (X-§7a): how much of each of a pre-land hook's two streams is kept (1 MiB); internal for the test.
+    static let prelandOutputLimit = 1 << 20
+
+    /// Round 6i (X-§7a): reads `handle` to its end on a global queue and returns its FIRST `limit` bytes; whatever comes
+    /// after is read in 64 KiB pieces and discarded (the writer is never left blocked on a full pipe, and nothing past
+    /// the limit is held). A read that throws ends the drain with what was kept, as the unbounded `readToEnd` did.
+    private static func readToEnd(_ handle: FileHandle, keeping limit: Int, stop: PrelandDrainStop) async -> Data {
         await withCheckedContinuation { c in
-            DispatchQueue.global().async { c.resume(returning: (try? handle.readToEnd()) ?? Data()) }
+            DispatchQueue.global().async { c.resume(returning: readBounded(handle, keeping: limit, stop: stop)) }
         }
+    }
+
+    /// The synchronous body of ``readToEnd(_:keeping:stop:)`` (internal so a test can drive it with a pipe it fills).
+    /// Round 6j (Z6i-2; H3-D197): the descriptor is polled (100 ms), never read blocking, and the drain ends at the end
+    /// of the stream or, when `stop` is set, at its next turn; so the descriptor is in use only until this function
+    /// returns, and the caller (which awaits it) closes the `Pipe` afterwards. Windows: the hook is refused there, the
+    /// blocking loop is kept as it was.
+    static func readBounded(_ handle: FileHandle, keeping limit: Int, stop: PrelandDrainStop = PrelandDrainStop()) -> Data {
+        var kept = Data()
+        let wanted = max(0, limit)
+        #if os(Windows)
+        while true {
+            guard let piece = try? handle.read(upToCount: 64 * 1024), !piece.isEmpty else { break }
+            if kept.count < wanted { kept.append(piece.prefix(wanted - kept.count)) }
+        }
+        #else
+        let descriptor = handle.fileDescriptor
+        let flags = fcntl(descriptor, F_GETFL)
+        if flags >= 0 { _ = fcntl(descriptor, F_SETFL, flags | O_NONBLOCK) }
+        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+        while !stop.isSet {
+            var request = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+            let ready = poll(&request, 1, 100)
+            if ready < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if ready == 0 { continue }
+            let count = buffer.withUnsafeMutableBytes { read(descriptor, $0.baseAddress, $0.count) }
+            if count > 0 {
+                if kept.count < wanted { kept.append(contentsOf: buffer[0..<min(count, wanted - kept.count)]) }
+                continue
+            }
+            if count == 0 { break }
+            if errno == EINTR || errno == EAGAIN { continue }
+            break
+        }
+        #endif
+        return kept
     }
 
     // MARK: Helpers
@@ -2206,6 +2489,22 @@ extension NvrsionTrunk {
     /// per-session) fails as a git commit that exits 1 would, after the squash merge and before
     /// anything else is advanced. git is not run for it.
     @TaskLocal static var testFailsPromotionCommit: Bool = false
+
+    /// Round 6j (Z6i-2; H3-D197), tests only: the pre-land hook's time limit, in seconds, in place of
+    /// ``prelandTimeoutSeconds`` (what `prelandTimeoutSeconds` is read for in `runPrelandHook`).
+    @TaskLocal static var testPrelandTimeout: TimeInterval?
+
+    /// Round 6j (Z6i-2), tests only: the drain grace, in seconds, in place of ``prelandDrainGraceSeconds``. A test that
+    /// proves the hook is terminated BEFORE the drains are awaited sets it far above the test's time limit.
+    @TaskLocal static var testPrelandDrainGrace: TimeInterval?
+
+    /// Round 6k (RJ2-1; H3-D217), tests only: the kill grace, in seconds, in place of ``prelandKillGraceSeconds``.
+    @TaskLocal static var testPrelandKillGrace: TimeInterval?
+
+    /// Round 6j (Z6i-7), tests only: called with the trunk's path in `resyncTrunk` after its first look at the trunk
+    /// (the one that finds it settled) and before the look that precedes the merge: the place where an agent can start a
+    /// merge of its own in between.
+    @TaskLocal static var testAfterResyncLook: (@Sendable (String) -> Void)?
 
     /// What the runner returns for a `git commit` that exits 1.
     static let injectedPromotionCommitFailure = GitCommandResult(

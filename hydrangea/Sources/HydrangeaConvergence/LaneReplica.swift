@@ -333,7 +333,13 @@ public enum LaneGitSeeder {
         guard (try? Data(list.utf8).write(to: input)) != nil,
             let result = try? await git.runRedirected(
                 ["cat-file", "--batch"], in: repo, env: environment, stdinFile: input,
-                stdoutFile: file, timeout: exportTimeout),
+                stdoutFile: file, timeout: exportTimeout,
+                // h3-sdk-fix-10 (R9-7, H3-D237): the entries' own sizes plus git's header per object (under 100 bytes).
+                // An EMPTY batch is the one input line `\n`, for which git prints ` missing\n` (9 bytes) and exits 0, and
+                // the export returned true with that file before the bound: it gets one object's header allowance.
+                outputLimit: blobs.isEmpty
+                    ? 128
+                    : Int(clamping: blobs.reduce(UInt64(0)) { $0 &+ $1.size } &+ 128 &* UInt64(blobs.count))),
             result.ok
         else {
             try? fm.removeItem(at: file)
@@ -1650,8 +1656,16 @@ public final class LaneReplica: @unchecked Sendable {
     private func finishReset(_ pending: PendingReset, _ receipt: inout LaneReceipt) {
         var written = 0
         applyingOpSeq = pending.reset.opSeq
-        let removals = state.entries.keys.sorted().filter { pending.entries[$0] == nil }
+        // h3-sdk-fix-10 (R9-1, H3-D234): a path a rollback or an undo could not put back ("not restored") is dirty
+        // whatever the entries say: the owner's listing writes it, or removes it when the listing lacks it.
+        let notRestored = Set(
+            state.partialPaths.filter {
+                LaneReplica.PartialKind.of(
+                    $0, in: state.entries, held: state.pendingReconcile?.records[$0] != nil) == .notRestored
+            })
+        let removals = Set(state.entries.keys).union(notRestored).sorted().filter { pending.entries[$0] == nil }
         let writes = pending.entries.keys.sorted().filter { path in
+            if notRestored.contains(path) { return true }
             guard let current = state.entries[path] else { return true }
             let entry = pending.entries[path]!
             return !(current.sameContent(as: entry) && (current.chunks != nil || entry.chunks == nil))
@@ -1952,6 +1966,11 @@ public final class LaneReplica: @unchecked Sendable {
     /// version where the disk does not hold it. An adoption at the tip is then refused until a reset (which recomputes
     /// `partialPaths` and writes the owner's version) or an op at the path puts it right; a later rollback handles the
     /// path again (the tip's journal saved exactly the checkpoint's plan, so the path is in it).
+    ///
+    /// h3-sdk-fix-10 (R9-1, H3-D234): at a path left in place, `state.entries` takes the entry the ROLLBACK left there
+    /// (what the disk holds after the rollback; none when the rollback cleared the path), not the tip's: the tip was not
+    /// put back, so claiming it would claim content the disk does not hold. A reset then writes such a path (its kind is
+    /// `.notRestored`; `finishReset`).
     public func undo(_ rollback: LaneRollback) {
         let tipJournal = LaneUndoJournal(directory: rollback.redo)
         var left: [String: RestoreOutcome] = [:]
@@ -1959,8 +1978,10 @@ public final class LaneReplica: @unchecked Sendable {
             let outcome = restore(record, from: tipJournal, doing: "undo")
             if outcome != .restored { left[record.path] = outcome }
         }
+        let rolledBack = state.entries
         state = rollback.state
         for (path, outcome) in left where outcome == .clearedNotPutBack { state.entries[path] = nil }
+        for (path, outcome) in left where outcome == .leftInPlace { state.entries[path] = rolledBack[path] }
         if !left.isEmpty { state.partialPaths = Set(state.partialPaths).union(left.keys).sorted() }
         persist()
         try? FileManager.default.removeItem(at: rollback.redo)
@@ -4681,6 +4702,27 @@ package struct LaneFolder: Sendable {
 
     /// Removes the entry named by `bytes` directly in the folder, through descriptors.
     package func removeEntry(bytes name: [UInt8]) throws { try gate.removeChild(bytes: name) }
+
+    /// h3-sdk-fix-10 (P10-4, H3-D235): `contents` at `path` (relative, `/`-separated, validated as the gate validates)
+    /// below the folder, with exactly `permissions`, through the walk: missing folders made with `mkdirat`, an exclusive
+    /// temp beside the path, `fchmod`, `fsync`, `renameat` over the path. A link at any folder on the way refuses.
+    package func writeFile(_ path: String, contents: Data, permissions: UInt16) throws {
+        try gate.writeFile(path, contents: contents, permissions: permissions)
+    }
+
+    /// h3-sdk-fix-10 (P10-4): a link at `path` with `target` as its text (`symlinkat` beside it, `renameat` over it).
+    package func createSymbolicLink(_ path: String, target: String) throws {
+        try gate.createSymbolicLink(path, target: target)
+    }
+
+    /// h3-sdk-fix-10 (P10-4): removes what stands at `path` (a link as itself; a folder through descriptors, on the
+    /// parent's volume only). Nothing there is not a failure.
+    package func removeItem(_ path: String) throws { try gate.removeTree(path) }
+
+    /// h3-sdk-fix-10 (P10-4): the kind of what stands at `path` below the folder (nil: nothing), no link followed.
+    package func kind(at path: String) throws -> LaneFileStatus.Kind? {
+        do { return try gate.status(path).kind } catch let failure as LaneFileError where failure.code == ENOENT { return nil }
+    }
 
     /// h3-sdk-fix-5-q1 (review sdk-2, B-2): the folder's tree as a `LaneFileSystem` for a reader that takes full paths
     /// (`LaneCapturer`'s seed): a path below the folder is read through the walk (`lstat`, `readlink` and `open` by

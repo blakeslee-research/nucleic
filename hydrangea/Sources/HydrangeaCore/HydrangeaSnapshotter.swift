@@ -236,8 +236,9 @@ public actor HydrangeaSnapshotter {
         let crypto = HydrangeaCrypto(projectKey: key)
 
         // 1. Dirty check — cheap, always first.
+        // h3-sdk-fix-10 (R9-5): one line per changed path; 256 MiB (≈ 4 million paths)
         let porcelain = try await git.checked(
-            ["status", "--porcelain", "--no-renames"], in: wt)
+            ["status", "--porcelain", "--no-renames"], in: wt, outputLimit: 256 << 20)
 
         let streamKey = HydrangeaStreamKey(
             projectUUID: projectUUID, stream: .worktreeSnapshot, sessionID: context.sessionID)

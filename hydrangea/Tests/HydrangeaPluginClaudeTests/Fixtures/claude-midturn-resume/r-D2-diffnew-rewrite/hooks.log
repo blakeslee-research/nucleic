@@ -1,7 +1,0 @@
-1791499942.828635423	PreToolUse #1 tool=Write id=toolu_019aVfmJ2XHwBM4TV2DsoTw1 mode=rewrite
-1791499942.839803006	rewrite updatedInput={"file_path":"/tmp/f4-run/hostB-elsewhere/work/b.txt","content":"HYDRANGEA RESUME SPIKE ALPHA\n"}
-1791499942.902978089	PostToolUse #1 tool=Write mode=rewrite
-1791499945.618731007	PreToolUse #2 tool=Read id=toolu_01BdsmVskxRev6iE8Fes2Vpd mode=rewrite
-1791499945.635548007	rewrite updatedInput={"file_path":"/tmp/f4-run/hostB-elsewhere/work/b.txt"}
-1791499945.679452924	PostToolUse #2 tool=Read mode=rewrite
-1791499946.288703508	Stop #1 stop_hook_active=false mode=rewrite

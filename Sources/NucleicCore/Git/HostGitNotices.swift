@@ -214,13 +214,19 @@ enum HostGitNoticeTexts {
     /// `ownTools` is F3's sentence with its leading space for a project that is not Nucleic Control, else "".
     static func text(_ notice: HostGitNotice, subject: String, ownTools: String) -> String? {
         let detail = notice.detail ?? ""
+        // Round 6i (H3-D175): the repository's hash decides the agent route of every text that names a command for the
+        // chat's agent (the runner hashes the same canonical common directory it posts).
+        // Round 6j (H3-D188, S6i-1): with no common directory (every resolver failure) the route key of the notice's work
+        // tree stands in for it: a folder outside every agent-writable folder gets no command.
+        let repositoryHash = notice.commonDirectory.map { HostGitNotices.repositoryHash(commonDirectory: $0) }
+            ?? notice.workTree.flatMap { HostGitRefusal.routeKey(forWorkTree: $0) }
         switch notice.kind {
         case .locationRefused:
             // Part J's `init` and `clone` texts stand; so do M3 (`pointer-mismatch`) and the text for no or an unknown code.
             guard notice.verb != "init", notice.verb != "clone",
                   let refusal = HostGitLocationRefusal(detailCode: detail), refusal != .pointerMismatch
             else { return nil }
-            return location(refusal, subject: subject, ownTools: ownTools)
+            return location(refusal, subject: subject, ownTools: ownTools, repositoryHash: repositoryHash)
         case .unsupportedLayout:
             // M8, corrected (T3).
             return HostGitLocationRefusal.unsupportedLayout.text(subject: subject)
@@ -246,7 +252,8 @@ enum HostGitNoticeTexts {
         case .autostashPresent:
             // Round 6e (review B5): the folder to act in, the notice's work tree (the runner posts the call's work tree, or
             // its git directory without one); shown by `HostGitRefusal.autostashPlace` (last component, escaped, bounded).
-            return HostGitRefusal.autostashText(verb: notice.verb, subject: subject, folder: notice.workTree)
+            return HostGitRefusal.autostashText(
+                verb: notice.verb, subject: subject, folder: notice.workTree, repositoryHash: repositoryHash)
         case .operationInProgress:
             // Round 6e (review B5, B6): the worktree's folder (its last component, escaped and bounded) when the
             // notice carries it; M17b for the unexpected-HEAD refusal (verb `branch`, review B1).
@@ -291,8 +298,11 @@ enum HostGitNoticeTexts {
 
     /// M3's variants and the new location texts by cause (T1, T2, rules 1 and 5), with F3's sentence where the cause is
     /// something in the git folder that the user's own git would also read (as M3's variant had it).
-    static func location(_ refusal: HostGitLocationRefusal, subject: String, ownTools: String) -> String {
-        let text = refusal.text(subject: subject)
+    /// Round 6i (H3-D175): `repositoryHash` (defaulted, last) decides the agent route (`HostGitLocationRefusal.text`).
+    static func location(
+        _ refusal: HostGitLocationRefusal, subject: String, ownTools: String, repositoryHash: String? = nil
+    ) -> String {
+        let text = refusal.text(subject: subject, repositoryHash: repositoryHash)
         switch refusal {
         case .gitEntryNotRegular, .linkBelowRoot, .pointerMismatch:
             return text + ownTools
@@ -493,7 +503,9 @@ extension HostGitNoticeTexts {
 }
 
 /// Round 6d: texts of the git recovery view (`AppStore+GitRecovery.swift`) for records the app did not act on.
-enum HostGitRecoveryTexts {
+/// Round 6i: public only for the End Rebase confirmation (M72, M73), which the app target's view shows; every other member
+/// stays internal.
+public enum HostGitRecoveryTexts {
     /// M30 (delta review 7 F8, honest-use review H2-8): the action that deletes the rejected record.
     static let discardAction = "Discard"
 
@@ -527,19 +539,23 @@ enum HostGitRecoveryTexts {
     /// Round 6e (review B5): `folder`, when given (`HostGitRefusal.folderName(of:)`), names the worktree the merge is in,
     /// so the user runs the command there; nil keeps the round-6d text. The app's own merges are no longer left this way
     /// (`HostGitPlumbingCommit.endAppMerge`); this text remains for a caller that still aborts with `merge --abort`.
-    static func autostashKept(subject: String, folder: String? = nil) -> String {
+    /// Round 6i (T6h-14): the agent of the chat that works there (only that chat has the folder mounted); (H3-D175)
+    /// `repositoryHash` (defaulted, last; no caller today, so nil: the whole text, whose bytes the journal's settle
+    /// compares) decides the agent route.
+    static func autostashKept(subject: String, folder: String? = nil, repositoryHash: String? = nil) -> String {
         let place = folder.map { " (the folder \($0))" } ?? ""
         let there = folder == nil ? "" : ", in that folder,"
         // Round 6e (review B, B5; E1): `git merge --quit` first, which only stores the set-aside changes; `--continue`
         // and `--abort` would apply them.
         // Round 6h (H3-D159, replacing round 6f's and 6g's guarded commands for the user): the command is for the agent
         // of one of the project's chats, in its sandbox (no caller runs `merge --abort` today: a fallback text).
-        return "Nucleic didn't abort the interrupted merge in \(subject)\(place) by itself: git set changes aside there "
-            + "(an autostash), and aborting would bring them back in a repository agents can change. To end the merge "
-            + "without bringing them back, ask the agent of one of this project's chats\(there) "
+        let first = "Nucleic didn't abort the interrupted merge in \(subject)\(place) by itself: git set changes aside "
+            + "there (an autostash), and aborting would bring them back in a repository agents can change."
+        let rest = "To end the merge without bringing them back, ask the agent of the chat that works there\(there) "
             + "\(HostGitRefusal.agentCommandLead)`git merge --quit`. The changes then stay in the repository's stash "
             + "list, where the agent can show them or bring them back. \(HostGitRefusal.agentSandboxReason) Nucleic "
             + "checks again on the next launch."
+        return HostGitRefusal.withAgentRoute(first + " " + rest, whatHappened: first, repositoryHash: repositoryHash)
     }
 
     /// M16b for a rebase (round 6e, review B5): a stopped rebase of a ship has no abort that only stores its autostash,
@@ -551,16 +567,93 @@ enum HostGitRecoveryTexts {
         let place = folder.map { " (the folder \($0))" } ?? ""
         // Round 6h (H3-D159, H3-D170): the way out is the app's own action End Rebase on the recovery item that shows
         // this text (`rebase --quit` through the runner, then `symbolic-ref` of HEAD); no command for the user.
+        // Round 6i (M16b-rebase'): deferred records are listed at launch only, so the item may appear after the next start.
         return "Nucleic didn't abort the interrupted rebase in \(subject)\(place) by itself: git set changes aside there "
             + "(an autostash), and aborting would bring them back in a repository agents can change. Choose "
-            + "\(endRebaseAction) in the list of interrupted git operations: Nucleic then ends the rebase without "
-            + "bringing the changes back (they stay in the repository's stash list) and puts the folder back on its "
-            + "branch without changing any file. The files stay as the stopped rebase left them: the chat's agent can "
-            + "resolve or undo them in its sandbox, and the chat can't ship until it has."
+            + "\(endRebaseAction) on its item in the list of interrupted git operations (the item appears there after "
+            + "Nucleic's next start if it isn't there yet): Nucleic then ends the rebase without bringing the changes "
+            + "back (they stay in the repository's stash list) and puts the folder back on its branch without changing "
+            + "any file. The files stay as the stopped rebase left them: the chat's agent can resolve or undo them, and "
+            + "the chat can't ship until it has."
     }
 
     /// M52 (round 6h, H3-D170): the recovery action that ends a rebase stopped with an autostash.
     static let endRebaseAction = "End Rebase"
+
+    // MARK: Round 6i (H3-D180; T6h-4, T6h-6, T6h-12): End Rebase's confirmation, outcomes and rows
+
+    /// M72: the title of End Rebase's confirmation. `chat` is the chat's title as recorded (raw: it is bounded here by
+    /// `HostWriteTexts.boundedData(_:limit: 60)`). Public: the app target's view shows it. Round 6j (M72', T6i-S1): when
+    /// the bounded title is empty or only white space the title is "End the stopped rebase in this chat?".
+    public static func endRebaseConfirmTitle(chat: String) -> String {
+        let shown = HostWriteTexts.boundedData(chat, limit: 60)
+        guard !shown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return "End the stopped rebase in this chat?"
+        }
+        return "End the stopped rebase in the chat \u{201C}\(shown)\u{201D}?"
+    }
+
+    /// M73: the text of End Rebase's confirmation. `folder` is the recorded worktree path, raw (or its last component):
+    /// its last component is shown through `GitRecoveryText.name` (escaped, bounded). Its buttons: M52 "End Rebase" and
+    /// SwiftUI's "Cancel" (`role: .cancel`, the default action). Public: the app target's view shows it.
+    public static func endRebaseConfirmText(folder: String) -> String {
+        "Nucleic ends the rebase in the folder \u{201C}\(GitRecoveryText.name(HostPathBytes.lastComponent(folder)))"
+            + "\u{201D} without bringing back the changes git set aside (they stay in the repository's stash list) and "
+            + "points the folder back at its branch. No file in the folder changes; the chat's agent can then resolve or "
+            + "undo what the rebase left."
+    }
+
+    /// M74: End Rebase refused: not a chat worktree Nucleic set up for this branch, or not the rebase the item describes.
+    /// Round 6j (M74'; T6i-1, T6i-14): no "in its sandbox" (the chat may run on the Mac), and public: the recovery list's
+    /// view says it too when no target was found.
+    public static let endRebaseRefusedText = "Nucleic didn't end the rebase: the folder this item names is not a chat "
+        + "worktree Nucleic set up for this branch, or the rebase in progress there is no longer the one this item "
+        + "describes. Nothing was changed. Choose Acknowledge to remove the item; the chat's agent can end its own "
+        + "rebase."
+
+    /// M75: the rebase ended (`rebase --quit`) but HEAD was not put back on its branch. `reason` raw: escaped and bounded
+    /// here (`GitRecoveryText.escaped(_:limit: 2000)`). Round 6j (M75', T6i-1, T6i-7): the bound is 2000 (the app's own
+    /// refusal texts are never cut, so an agent command is never separated from its reason; git's words are bounded by
+    /// M83 already), and no "in its sandbox".
+    static func endRebaseHeadNotRestoredText(reason: String) -> String {
+        "Nucleic ended the rebase (the set-aside changes are in the repository's stash list), but couldn't put the folder "
+            + "back on its branch: \(GitRecoveryText.escaped(reason, limit: 2000)). The chat's agent can switch it back."
+    }
+
+    /// M76: the rebase ended but the item could not be marked settled.
+    static let endRebaseNotAcknowledgedText = "Nucleic ended the rebase, but couldn't mark this item as settled. Choose "
+        + "Acknowledge, or restart Nucleic."
+
+    /// M76b (round 6j, review T W-2, H3-D212): what M76 says after M75' (the one that follows "Nucleic ended the rebase"
+    /// already), with its leading space: appended to M75' when both apply. Public: the recovery list's store joins it.
+    public static let endRebaseAlsoNotAcknowledgedText = " Nucleic also couldn't mark this item as settled: choose "
+        + "Acknowledge, or restart Nucleic."
+
+    /// M77: the record names no usable branch; refused before anything runs. Round 6j (M77'): no "in its sandbox".
+    static let endRebaseNoBranchText = "Nucleic didn't end the rebase: this item names no branch Nucleic can point the "
+        + "folder back at, so ending it would leave the folder on no branch. Nothing was changed. The chat's agent can end "
+        + "the rebase."
+
+    /// M79: the row of an `endsRebase` item (its own short summary). `source` is the record's source branch, raw: shown
+    /// through `GitRecoveryText.escaped(_:limit: 60)` (round 6j, M79', review T W-5: was `GitRecoveryText.name`, 120), so
+    /// the row stays under 330 characters (round 6k, RJ5-10: up to 311 with a 60-character name and its "…").
+    static func endRebaseSummary(source: String) -> String {
+        "A ship's rebase of \(GitRecoveryText.escaped(source, limit: 60)) stopped in its chat's folder with changes set "
+            + "aside. End Rebase ends it without bringing them back (they stay in the repository's stash list) and puts the "
+            + "folder back on its branch; the files stay as they are for the chat's agent."
+    }
+
+    /// M90: the row of an `endsRebase` item whose folder no recorded chat has (End Rebase is not offered). `source` raw,
+    /// through `GitRecoveryText.escaped(_:limit: 60)`. Round 6j (M90', T6i-6): the folder may be the project's own (no
+    /// chat works there, and there is a way out), so it names no "chat that works in that folder" and says Acknowledge
+    /// removes the item. Round 6k (M90'', W6-4, the owner's choice): "the folder of one of this project's chats" in place
+    /// of "one of this project's chat worktrees".
+    static func endRebaseNoChatSummary(source: String) -> String {
+        "A ship's rebase of \(GitRecoveryText.escaped(source, limit: 60)) stopped with changes set aside in a folder that "
+            + "isn't the folder of one of this project's chats, so Nucleic offers no action for it. If it is the project's "
+            + "own folder, ask the agent of one of this project's chats to end the rebase there; then choose Acknowledge to "
+            + "remove the item."
+    }
 
     /// M49a (round 6g, review RD, RD6f-7; H3-D136 revised): the journal folder itself could not be read, so no store
     /// action can act on it safely; the text gives the way out. `reason` is escaped by the caller.
@@ -677,8 +770,11 @@ private enum HostGitLogLevel: String {
         let token = line.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true).first.map(String.init) ?? ""
         switch token {
         case "hostgit.executable", "hostgit.lfs.push", "hostgit.mount.ok", "hostgit.userPrograms",
-             "hostgit.capture.gated", "hostgit.index.staged":
+             "hostgit.capture.gated", "hostgit.index.staged", "hostgit.terminal.start":
             return .info
+        // Round 6i (C-7, X-(d)): the carried patch's and the staged convert's lines, explicit rows.
+        case "hostgit.carry.refused", "hostgit.carry.patch", "hostgit.carry.paths", "hostgit.convert.staged":
+            return .notice
         case "hostgit.read.profile":
             return fields(of: line)["event"] == "fallback" ? .notice : .info
         case "hostgit.profile.after":

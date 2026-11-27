@@ -1,6 +1,7 @@
 import Foundation
+import HydrangeaCore
 
-// os.Logger on Darwin; the stderr shim in LinuxSupport.swift elsewhere.
+// os.Logger on Darwin; HydrangeaCore's PortableLogging.swift shim elsewhere.
 #if canImport(os)
 import os
 #endif
@@ -703,20 +704,69 @@ extension HostGitPlumbingCommit {
     /// `git stash store`, never applies it). `--quit` leaves HEAD detached at the commit the rebase had reached, the files
     /// and the index as they are (unmerged entries included). The second call points HEAD back at the chat's branch
     /// without checking anything out; the branch itself is not moved (it still names the commit it named before the
-    /// rebase). A `branch` that is nil or not a usable name skips it: HEAD then stays detached, which the recovery list
-    /// and the next ship's checks show. Nothing else runs: no `--continue`, no `--abort`, no checkout, no stash apply.
-    /// A `--quit` that git refuses (no rebase in progress) throws `GitError.commandFailed` and nothing else runs; a
-    /// `symbolic-ref` that fails throws after the rebase was ended (its autostash is already in the stash list).
-    static func endRebaseKeepingChanges(git: GitRunner, in cwd: String, branch: String?) async throws {
+    /// rebase). A `branch` that is not a usable name skips it: HEAD then stays detached (round 6i: said so by the
+    /// outcome), which the recovery list and the next ship's checks show. Nothing else runs: no `--continue`, no `--abort`, no checkout, no stash apply.
+    /// A `--quit` that git refuses (no rebase in progress) throws `GitError.commandFailed` and nothing else runs.
+    ///
+    /// Round 6i (T6h-6; H3-D180): the branch is no longer optional (the caller refuses a missing or unusable one before
+    /// anything runs) and the result says how far the call got. A `--quit` that fails still throws, and nothing was ended.
+    /// Once the rebase IS ended, nothing throws any more: a `symbolic-ref` that fails (or a branch name that cannot be
+    /// used) returns ``EndRebaseOutcome/endedHeadNotRestored(reason:)``, because "couldn't end the rebase" would be false
+    /// (the rebase is over and its autostash is already in the stash list). Round 6j (Z6i-8): a cancellation after
+    /// `--quit` returns the outcome too (reason "the operation was cancelled"); only a cancellation before it throws.
+    static func endRebaseKeepingChanges(git: GitRunner, in cwd: String, branch: String) async throws -> EndRebaseOutcome {
         let quit = try await git.run(["rebase", "--quit"], in: cwd)
         guard quit.ok else {
             throw GitError.commandFailed(command: "git rebase --quit", status: quit.status, stderr: quit.stderr)
         }
-        guard let branch, isBranchName(branch) else {
+        guard isBranchName(branch) else {
             plumbingCommitLog.notice("rebase ended: HEAD left detached (no usable branch name)")
-            return
+            return .endedHeadNotRestored(reason: "the recorded branch name can't be used")
         }
-        try await git.checked(["symbolic-ref", "HEAD", "refs/heads/" + branch], in: cwd)
+        do {
+            try await git.checked(["symbolic-ref", "HEAD", "refs/heads/" + branch], in: cwd)
+        } catch is CancellationError {
+            // Round 6j (Z6i-8): the rebase IS over, so a cancellation here is reported as such, never thrown.
+            plumbingCommitLog.notice("rebase ended: HEAD not restored (cancelled)")
+            return .endedHeadNotRestored(reason: "the operation was cancelled")
+        } catch {
+            plumbingCommitLog.notice("rebase ended: HEAD not restored")
+            return .endedHeadNotRestored(reason: "\(error)")
+        }
+        return .ended
+    }
+
+    /// Round 6i (T6h-6; H3-D180): how far ``endRebaseKeepingChanges(git:in:branch:)`` got once `rebase --quit` succeeded.
+    enum EndRebaseOutcome: Sendable, Equatable {
+        /// The rebase ended and HEAD names the branch again.
+        case ended
+        /// The rebase ended (its autostash is in the stash list) but HEAD could not be pointed back at the branch;
+        /// `reason` is git's own words (``GitError`` describes itself without its command) or the app's fixed reason.
+        case endedHeadNotRestored(reason: String)
+    }
+
+    /// Round 6i (T6h-4; H3-D180): the branch a rebase stopped in the checkout at `workTree` was working on, as git recorded
+    /// it: the one line of `rebase-merge/head-name` (`refs/heads/<branch>`; a detached rebase records `detached HEAD`),
+    /// read through held descriptors only. The git folder is the one ``operationMarkers(workTree:)`` found (the location
+    /// rule's), opened by `WorktreeFolders.open(_, creating: false)` (no link at any component below a root, held), then
+    /// `rebase-merge` as a child (`O_NOFOLLOW` through the held descriptor: a link or a non-folder there is nil), then
+    /// `head-name` by `readRegularFile` (4096 bytes at most, `O_NOFOLLOW`, regular files only). One trailing line feed
+    /// is dropped. Nil on every failure, including a rebase that is not a merge-backend rebase (`rebase-apply`).
+    static func stoppedRebaseBranch(workTree: String) -> String? {
+        #if os(Windows)
+        return nil
+        #else
+        guard let found = operationMarkers(workTree: workTree),
+              let gitFolder = try? WorktreeFolders.open(found.location.gitDirectory, creating: false),
+              let rebaseFolder = try? gitFolder.openChild(named: "rebase-merge"),
+              let data = try? HostGitDescriptorFiles.readRegularFile(
+                  named: "head-name", in: rebaseFolder.descriptor, limit: 4096)
+        else { return nil }
+        var bytes = Array(data)
+        if bytes.last == 0x0A { bytes.removeLast() }
+        guard !bytes.isEmpty else { return nil }
+        return String(bytes: bytes, encoding: .utf8)
+        #endif
     }
 }
 

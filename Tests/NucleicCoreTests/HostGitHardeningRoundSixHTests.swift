@@ -89,6 +89,9 @@ struct HostGitHardeningRoundSixHTests {
     @Test func aShortOrAbbreviatedValueOptionKeepsTheScanGoing() {
         #expect(h6Refusal(["log", "--a", "--", "--ext-diff"]) == "log --ext-diff")
         #expect(h6Refusal(["log", "-qn", "--", "--ext-diff"]) == "log --ext-diff")
+        // Round 6i (review Y, Y-T1): a verb where git does not cut at `--` first: `-qx` takes the `--` as its exec value,
+        // so `--autostash` after it is an option (the cluster block's revert prepares it).
+        #expect(h6Refusal(["rebase", "-qx", "--", "--autostash"]) == "rebase --autostash")
         #expect(h6Refusal(["log", "-n5", "--", "--ext-diff"]) == nil)
         #expect(h6Refusal(["log", "--", "--ext-diff"]) == nil)
     }
@@ -118,8 +121,8 @@ struct HostGitHardeningRoundSixHTests {
 
     /// A located inert read of a repository that is not exempt (`rev-parse --git-dir`, and a probe-shaped `config` call
     /// that `GitRunner.makeProbe` sends as `.inertQuery`) runs with `GIT_TRACE2`, `GIT_TRACE2_EVENT` and `GIT_TRACE2_PERF`
-    /// at `0`, over the inherited AND the caller's values. A profiled call, an exempt repository's inert read and a call
-    /// with no location keep them.
+    /// at `0`, over the inherited AND the caller's values. A profiled call and an exempt repository's inert read keep them;
+    /// round 6i (class T, review Y §7 X2): a call with no location runs with them at `0` too.
     /// Revert (proof): HostGitHardening.swift `baseEnvironment`, the line `if !exempt, request.profileKind == .inertQuery
     /// { locked.merge(trace2Disabled) … }` removed.
     @Test func inertReadsInsideRootsRunWithoutTrace2() throws {
@@ -143,11 +146,12 @@ struct HostGitHardeningRoundSixHTests {
         let exempt = try h6Prepared(["rev-parse", "--git-dir"], exempt: true, inherited: inherited).environment
         #expect(exempt["GIT_TRACE2_EVENT"] == "/nucleic-tests-6h2/inherited-events")
         let nowhere = try h6Prepared(["version"], located: false, inherited: inherited).environment
-        #expect(nowhere["GIT_TRACE2"] == "1")
+        #expect(nowhere["GIT_TRACE2"] == "0")
     }
 
     /// Every located call of a repository that is not exempt, profiled or inert, runs with `GIT_ADVICE=0` over the
-    /// inherited and the caller's values; an exempt repository and a call with no location keep what they had.
+    /// inherited and the caller's values; an exempt repository keeps what it had. Round 6i (class T, review Y §7 X2): a
+    /// call with no location runs with `GIT_ADVICE=0` too.
     /// Revert (proof): HostGitHardening.swift `baseEnvironment`, the line `if !exempt { locked["GIT_ADVICE"] = "0" }`
     /// removed.
     @Test func adviceIsOffInsideRoots() throws {
@@ -157,19 +161,21 @@ struct HostGitHardeningRoundSixHTests {
             #expect(try h6Prepared(args, inherited: inherited, caller: caller).environment["GIT_ADVICE"] == "0", "\(args)")
         }
         #expect(try h6Prepared(["status"], exempt: true, inherited: inherited).environment["GIT_ADVICE"] == "1")
-        #expect(try h6Prepared(["version"], located: false, inherited: inherited).environment["GIT_ADVICE"] == "1")
+        #expect(try h6Prepared(["version"], located: false, inherited: inherited).environment["GIT_ADVICE"] == "0")
     }
 
     // MARK: Y6g-10: the pinned address
 
     /// The pin is the address git itself would use (`strbuf_addstr_without_crud`): crud dropped at both ends, `<`, `>` and
-    /// line feeds dropped inside, then wrapped; so `" me@x. "` pins `<me@x>`. M45's comparison cleans both sides the same
-    /// way (a repository address with a trailing space or dot is the same address; another one is still told).
+    /// line feeds dropped inside, then wrapped; so `" me@x. "` pins `<me@x.>` (round 6i, class T, fact Y-F4: git keeps a
+    /// trailing `.`; round 6h pinned `<me@x>`). M45's comparison cleans both sides the same way (a repository address with
+    /// a trailing space is the same address; one with a trailing dot is now another address, as it is for git; another one
+    /// is still told).
     /// Revert (proof): HostGitHardening.swift `exactAddressForm`, its body back to round 6g's (`<` + identity + `>`, an
     /// identity already in `<…>` kept): the first rows fail (`< me@example.invalid. >`).
     @Test func thePinUsesGitsCleanedAddress() {
         let rows: [(String, String)] = [
-            (" me@example.invalid. ", "<me@example.invalid>"), ("Me <me@example.invalid>", "<Me me@example.invalid>"),
+            (" me@example.invalid. ", "<me@example.invalid.>"), ("Me <me@example.invalid>", "<Me me@example.invalid>"),
             ("\"me@example.invalid\";", "<me@example.invalid>"), ("<me@example.invalid>", "<me@example.invalid>"),
             ("me@example.invalid", "<me@example.invalid>"),
         ]
@@ -179,7 +185,9 @@ struct HostGitHardeningRoundSixHTests {
             #expect(plan.decision == .signed(key: pin), "\(email)")
         }
         #expect(h6Plan(caller: ["GIT_COMMITTER_EMAIL": "'env@example.invalid'"]).pinnedKeyIdentity == "<env@example.invalid>")
-        #expect(h6Plan(repository: "me@example.invalid. ").noticeDetail == nil, "the same address as git uses it")
+        #expect(h6Plan(repository: " me@example.invalid ").noticeDetail == nil, "the same address as git uses it")
+        // Round 6i (class T, Y-F4): git keeps the trailing dot, so this is another address than the user's.
+        #expect(h6Plan(repository: "me@example.invalid. ").noticeDetail == "pinned-identity")
         #expect(h6Plan(repository: "<ME@example.invalid>").noticeDetail == nil)
         #expect(h6Plan(repository: "work@example.invalid").noticeDetail == "pinned-identity")
     }
@@ -201,12 +209,20 @@ struct HostGitHardeningRoundSixHTests {
             ["update-index", "f"], ["update-index", "--", "f"], ["update-index", "--stdin"], ["update-index", "--std"],
             ["update-index", "--again"], ["update-index", "-g"], ["update-index", "-qg"], ["update-index", "--ad", "f"],
             ["read-tree", "-mu", "HEAD"], ["-c", "core.quotePath=false", "apply", "--3way", "p"],
+            // Round 6i: the carried patch on standard input (C-8), `clean` with the exclude files (X §7c), and
+            // `update-index` paths outside `--force-remove` (Y6h-3).
+            ["apply", "--3way"], ["clean", "-ffdX", "--", "a"], ["clean", "-x", "-f"],
+            ["update-index", "f", "--force-remove"], ["update-index", "--force-remove", "--no-force-remove", "f"],
+            // Round 6j (Y6i-7; the package's R9-6): `bisect` checks out through the smudge filter (every form).
+            ["bisect", "start", "bad", "good"],
         ]
         for args in staging { #expect(HostGitHardening.isStagingCall(args), "\(args)") }
         let others: [[String]] = [
             ["update-index", "--force-remove", "--", "f"], ["update-index", "--refresh"], ["update-index", "-q", "--refresh"],
             ["update-index", "--really-refresh"], ["apply", "--check", "p"], ["apply", "--stat", "p"], ["apply", "p"],
             ["read-tree", "HEAD"], ["status"], ["worktree", "list"], ["log", "-1"], [],
+            // Round 6i: `clean` without the exclude files, and a path after `--force-remove`.
+            ["clean", "-fd", "--", "a"], ["update-index", "--force-remove", "f"],
         ]
         for args in others { #expect(!HostGitHardening.isStagingCall(args), "\(args)") }
     }
@@ -229,6 +245,8 @@ struct HostGitHardeningRoundSixHTests {
             ["worktree", "add", "-b", "trunk", "--end-of-options", "/w/trunk", "0123abcd"],
             ["worktree", "add", "--end-of-options", "/w/trunk", "trunk"], ["worktree", "remove", "--force", "/w/x"],
             ["update-index", "--force-remove", "--"], ["update-index", "--add", "f"], ["apply", "--index", "p"],
+            // Round 6i (C-8): the app now sends `apply --3way` reading the patch on standard input
+            // (`AppStore.applyCarriedPatch`); this path form stays as an edge row.
             ["apply", "--3way", "/w/.nucleic/carried-changes.patch"], ["read-tree", "-u", "-m", "HEAD"], ["read-tree", "HEAD"],
             ["-C", "/w", "add", "-A"], ["--git-dir", "/w/.git", "rm", "--cached", "f"], ["mv", "a", "b"],
             ["restore", "f"], ["switch", "main"], ["cherry-pick", "a"], ["revert", "a"], ["am", "p"],
@@ -300,8 +318,8 @@ extension HostGitHardeningRoundSixHTests {
     }
 
     /// S8-12 through the runner: with the profile's staging unavailable (the repository's `core.excludesFile` names a file
-    /// elsewhere in the agent root: M11b), `apply --3way <patch>` (the form `AppStore.applyCarriedPatch` sends) is refused
-    /// before git runs, as `add -A` is.
+    /// elsewhere in the agent root: M11b), `apply --3way <patch>` is refused before git runs, as `add -A` is. (Round 6i,
+    /// C-8: `AppStore.applyCarriedPatch` sends `apply --3way` reading the patch on standard input; the same staging form.)
     /// DEPENDS ON THE WIRING LINE in GitRunner.swift (the `stagingUnavailable` check, `HostGitArgs.matchesAny(
     /// HostGitHardening.stagingVerbs, args)` → `HostGitHardening.isStagingCall(args)`): fails until then (git runs the
     /// apply on the real index).

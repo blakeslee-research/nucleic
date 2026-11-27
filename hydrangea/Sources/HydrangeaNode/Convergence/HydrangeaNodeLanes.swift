@@ -2152,6 +2152,15 @@ actor HydrangeaNodeLanes {
     /// the parked set and removes its aside copies. The aside copy survives until the re-seat has
     /// succeeded, and the re-seat writes the version the capture's shadow already holds, so the
     /// watcher's next look finds no difference to stream or park.
+    ///
+    /// h3-sdk-fix-10 (P10-4, H3-D235): the checkout is reached only through the replica's descriptor gate
+    /// (`LaneFolder`: every component opened from a held folder descriptor without following a link, the
+    /// file made as a temp beside the path and renamed over it, a link made with `symlinkat`, a removal by
+    /// descriptors), never by path. A link standing on any folder of the path (an agent or the user
+    /// replaced `d` by a link while `d/f` was parked) is never followed: the file and link branches
+    /// answer `.laneVersionUnavailable` with nothing changed (the edit stays parked, its aside copy kept),
+    /// and the branch for a path the lane does not have skips its removal and goes on as a failed
+    /// removal always did.
     func discardParkedEdit(_ namespace: UUID, path: String) async -> DiscardOutcome {
         guard let locks = implicitLockSets[namespace], await locks.isParked(path),
             let subject = rootSubject(namespace), let stream = served[subject]
@@ -2159,22 +2168,27 @@ actor HydrangeaNodeLanes {
         let root = stream.path
         let capturer = stream.publisher.capturer
         let log = stream.publisher.log
-        let full = (root as NSString).appendingPathComponent(path)
-        let fm = FileManager.default
+        // h3-sdk-fix-10 (P10-4): a root lane's root, opened by its own path (its own anchor, as the replica's:
+        // `anchor: tree`); everything below it is reached from that descriptor, no link followed.
+        let folder = LaneFolder(root: URL(fileURLWithPath: root), anchor: nil)
         guard let entry = capturer.entries[path] else {
-            // Not in the lane: a file only this edit made. Gone with the edit.
-            try? fm.removeItem(atPath: full)
+            // Not in the lane: a file only this edit made. Gone with the edit (a link on the path's folders
+            // leaves it where it is: nothing is followed to remove it).
+            try? folder.removeItem(path)
             return await locks.discard(path) ? .discarded : .notParked
         }
         switch entry.kind {
         case .symlink:
             guard let target = entry.target else { return .laneVersionUnavailable }
-            try? fm.removeItem(atPath: full)
-            try? fm.createDirectory(
-                atPath: (full as NSString).deletingLastPathComponent,
-                withIntermediateDirectories: true)
-            guard (try? fm.createSymbolicLink(atPath: full, withDestinationPath: target)) != nil
-            else { return .laneVersionUnavailable }
+            // A folder at the path goes first (a link cannot be renamed over it); a file or a link there is
+            // replaced by the gate's rename. A link on the path's folders reads as "no folder" here and the
+            // creation below refuses.
+            if (try? folder.kind(at: path)) == .directory { try? folder.removeItem(path) }
+            do {
+                try folder.createSymbolicLink(path, target: target)
+            } catch {
+                return .laneVersionUnavailable
+            }
         case .file:
             var bytes: Data?
             if let ids = entry.chunks {
@@ -2191,21 +2205,12 @@ actor HydrangeaNodeLanes {
             }
             if bytes == nil { bytes = await Self.committedBlob(root: root, path: path, entry: entry) }
             guard let bytes else { return .laneVersionUnavailable }
-            let temp = full + ".hydrangea-reseat"
+            // The gate makes the temp beside the path (`LaneReplica.temporaryPrefix`, which the capture
+            // ignores), sets the mode, syncs, and renames it over the path in one step; on any failure
+            // (a link on the way, a folder at the path) the edited file is left alone.
             do {
-                try fm.createDirectory(
-                    atPath: (full as NSString).deletingLastPathComponent,
-                    withIntermediateDirectories: true)
-                try bytes.write(to: URL(fileURLWithPath: temp))
-                try fm.setAttributes(
-                    [.posixPermissions: entry.executable ? 0o755 : 0o644], ofItemAtPath: temp)
-                // rename(2) replaces the edited file in one step, and leaves it alone on failure.
-                guard rename(temp, full) == 0 else {
-                    try? fm.removeItem(atPath: temp)
-                    return .laneVersionUnavailable
-                }
+                try folder.writeFile(path, contents: bytes, permissions: entry.executable ? 0o755 : 0o644)
             } catch {
-                try? fm.removeItem(atPath: temp)
                 return .laneVersionUnavailable
             }
         }
@@ -9835,7 +9840,8 @@ actor HydrangeaNodeLanes {
             await backOut()
             return await fail("symbolic-ref", symbolic.error)
         }
-        let status = await transferGit(["status", "--porcelain"], in: tree.path)
+        // h3-sdk-fix-10 (R9-5, H3-D237): one line per changed path, so a long honest answer is read in full (256 MiB).
+        let status = await transferGit(["status", "--porcelain"], in: tree.path, outputLimit: 256 << 20)
         let changes = status.output.split(separator: "\n").count
         guard status.ok, changes == 0 else {
             await backOut()
@@ -9866,10 +9872,17 @@ actor HydrangeaNodeLanes {
     /// One git command of a transfer adoption: whether it succeeded, its stdout, and the first of
     /// its stderr on one line.
     private func transferGit(
-        _ arguments: [String], in directory: String
+        _ arguments: [String], in directory: String, outputLimit: Int? = nil
     ) async -> (ok: Bool, output: String, error: String) {
-        guard let result = try? await worktrees.git.run(arguments, in: directory, timeout: 120)
-        else { return (false, "", "git did not run") }
+        // h3-sdk-fix-10 (R9-5, H3-D237): a call whose honest output can be long passes its own limit; every other
+        // call keeps the runner's default.
+        let ran: GitCommandResult?
+        if let outputLimit {
+            ran = try? await worktrees.git.run(arguments, in: directory, timeout: 120, outputLimit: outputLimit)
+        } else {
+            ran = try? await worktrees.git.run(arguments, in: directory, timeout: 120)
+        }
+        guard let result = ran else { return (false, "", "git did not run") }
         let message = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "\n", with: " ")
         return (result.ok, result.stdout,

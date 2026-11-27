@@ -2,6 +2,8 @@ import Foundation
 import HydrangeaProtocol
 #if canImport(Glibc)
 import Glibc
+#elseif canImport(Musl)
+import Musl
 #elseif canImport(Darwin)
 import Darwin
 #endif
@@ -388,6 +390,8 @@ public final class ControlStreamSocket: @unchecked Sendable {
     public static func dial(path: String) throws -> ControlStreamSocket {
         #if canImport(Glibc)
         let fd = Glibc.socket(AF_UNIX, Int32(SOCK_STREAM.rawValue), 0)
+        #elseif canImport(Musl)
+        let fd = Musl.socket(AF_UNIX, SOCK_STREAM, 0)
         #else
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         #endif
@@ -408,6 +412,8 @@ public final class ControlStreamSocket: @unchecked Sendable {
             pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 #if canImport(Glibc)
                 Glibc.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+                #elseif canImport(Musl)
+                Musl.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
                 #else
                 Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
                 #endif
@@ -431,6 +437,8 @@ public final class ControlStreamSocket: @unchecked Sendable {
                 while offset < raw.count {
                     #if canImport(Glibc)
                     let written = Glibc.send(fd, base + offset, raw.count - offset, Int32(MSG_NOSIGNAL))
+                    #elseif canImport(Musl)
+                    let written = Musl.send(fd, base + offset, raw.count - offset, Int32(MSG_NOSIGNAL))
                     #else
                     let written = Darwin.send(fd, base + offset, raw.count - offset, 0)
                     #endif
@@ -451,6 +459,8 @@ public final class ControlStreamSocket: @unchecked Sendable {
             let count = buffer.withUnsafeMutableBytes { raw in
                 #if canImport(Glibc)
                 Glibc.read(fd, raw.baseAddress, raw.count)
+                #elseif canImport(Musl)
+                Musl.read(fd, raw.baseAddress, raw.count)
                 #else
                 Darwin.read(fd, raw.baseAddress, raw.count)
                 #endif
@@ -468,6 +478,8 @@ public final class ControlStreamSocket: @unchecked Sendable {
         if first {
             #if canImport(Glibc)
             _ = Glibc.shutdown(fd, Int32(SHUT_RDWR))
+            #elseif canImport(Musl)
+            _ = Musl.shutdown(fd, Int32(SHUT_RDWR))
             #else
             _ = Darwin.shutdown(fd, SHUT_RDWR)
             #endif
@@ -491,6 +503,8 @@ public final class ControlStreamSocket: @unchecked Sendable {
     private static func closeFD(_ fd: Int32) -> Int32 {
         #if canImport(Glibc)
         Glibc.close(fd)
+        #elseif canImport(Musl)
+        Musl.close(fd)
         #else
         Darwin.close(fd)
         #endif

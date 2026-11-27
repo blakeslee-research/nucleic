@@ -1292,7 +1292,9 @@ struct HostGitProfileAfterPartCTests {
             commonDirectory: repo.common, profileDirectory: repo.profile, dataRoot: repo.dataRoot)
         let replay = await HostGitLaunchRecovery.completePendingReplay(
             location: repo.mainLocation, identity: repo.identity, dataRoot: repo.dataRoot, probe: gitProbe)
-        #expect(replay == "ok")
+        // Round 6i (class T, review Y §7 X1): the refreshed URL is contradicted (`<C>/config` holds a later one), so the
+        // replay is `lost` although the upstream was applied (round 6h answered `ok`).
+        #expect(replay == "lost")
         let config = repo.common + "/config"
         #expect(try configValues(config, "remote.origin.url") == ["https://h.example/later.git"])
         #expect(try configValues(config, "branch.main.remote") == ["origin"])

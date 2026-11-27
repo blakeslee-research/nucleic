@@ -12,6 +12,15 @@ public struct GitCommandResult: Sendable {
     public var ok: Bool { status == 0 }
 }
 
+/// Round 6i (X-(f), H3-D176): the result of ``GitRunner/runBytes(_:in:env:timeout:outputLimit:)``: standard output as the
+/// bytes the program printed, never decoded; standard error decoded as in `GitCommandResult`.
+public struct GitBytesResult: Sendable {
+    public let status: Int32
+    public let stdout: Data
+    public let stderr: String
+    public var ok: Bool { status == 0 }
+}
+
 /// The write end of a running command's stdin, handed to ``GitRunner/runStreamingInput(_:in:env:timeout:produce:)``'s
 /// producer. Capacity one: `write` returns only once that chunk has been handed to the child in
 /// full, so the producer is paced by the child's own consumption and never buffers the stream.
@@ -213,7 +222,8 @@ public struct GitRunner: Sendable {
                     stderr: "fatal: not a git repository (or any of the parent directories): .git\n"))
             }
             HostGitRunnerLog.postLocationNotice(refusal, commonDirectory: nil, workTree: cwd, verb: logVerb)
-            throw HostGitRefusal.location(refusal, repositoryHash: nil)
+            // H3-D188: no repository is known here, so the route key of the work tree stands in the hash slot.
+            throw HostGitRefusal.location(refusal, repositoryHash: HostGitRefusal.routeKey(forWorkTree: cwd))
         }
         let location: HostGitLocation?
         switch HostGitLocationResolver.resolve(cwd: cwd, args: args, callerEnvironment: callerEnvironment, trust: trust) {
@@ -703,7 +713,7 @@ public struct GitRunner: Sendable {
                     HostGitRunnerLog.refused(hash: "-", verb: logVerb, code: HostGitRunnerLog.code(.pointerMismatch))
                     HostGitRunnerLog.postLocationNotice(
                         .pointerMismatch, commonDirectory: nil, workTree: HostGitArgs.join(parent, name), verb: logVerb)
-                    throw HostGitRefusal.location(.pointerMismatch, repositoryHash: nil)
+                    throw HostGitRefusal.location(.pointerMismatch, repositoryHash: HostGitRefusal.routeKey(forWorkTree: HostGitArgs.join(parent, name)))
                 } catch {
                     stage.removeCall(verb: HostGitSetupVerb.clone.rawValue)
                     let code = (error as? SessionFileOpen.Failure)?.code ?? EIO
@@ -871,11 +881,11 @@ public struct GitRunner: Sendable {
             location = found
         case .success(.none):
             HostGitRunnerLog.refused(hash: "-", verb: logVerb, code: HostGitRunnerLog.code(.noRepository))
-            throw HostGitRefusal.location(.noRepository, repositoryHash: nil)
+            throw HostGitRefusal.location(.noRepository, repositoryHash: HostGitRefusal.routeKey(forWorkTree: cwd))
         case .failure(let refusal):
             HostGitRunnerLog.refused(hash: "-", verb: logVerb, code: HostGitRunnerLog.code(refusal))
             HostGitRunnerLog.postLocationNotice(refusal, commonDirectory: nil, workTree: cwd, verb: logVerb)
-            throw HostGitRefusal.location(refusal, repositoryHash: nil)
+            throw HostGitRefusal.location(refusal, repositoryHash: HostGitRefusal.routeKey(forWorkTree: cwd))
         }
         let earlyIdentity = HostGitLocationResolver.identity(of: location, forCall: spliced)
         let hash = HostGitNotices.repositoryHash(commonDirectory: location.commonDirectory)
@@ -1054,7 +1064,8 @@ public struct GitRunner: Sendable {
             let location: HostGitLocation?
             switch HostGitLocationResolver.resolve(cwd: cwd, args: arguments, callerEnvironment: [:], trust: trust) {
             case .success(let found): location = found
-            case .failure(let refusal): throw HostGitRefusal.location(refusal, repositoryHash: nil)
+            case .failure(let refusal):
+                throw HostGitRefusal.location(refusal, repositoryHash: HostGitRefusal.routeKey(forWorkTree: cwd))
             }
             if let location,
                HostGitQuarantine.contains(
@@ -1096,7 +1107,7 @@ public struct GitRunner: Sendable {
             let result = try await GitRunner(executable: git.path, credentialPolicy: .inherit)
                 .collect(
                     command, cwd: cwd, timeout: bound, label: label,
-                    limit: GitRunner.effectiveOutputLimit(caller: nil, readWithoutProfile: true), logVerb: "probe")
+                    limit: GitRunner.effectiveOutputLimit(caller: nil, readWithoutProfile: true, isProbe: true), logVerb: "probe")
             if result.ok { return result.stdout }
             if result.status == 1, HostGitArgs.isConfigGetForm(arguments) { return "" }
             throw GitError.commandFailed(command: label, status: result.status, stderr: result.stderr)
@@ -1204,12 +1215,24 @@ public struct GitRunner: Sendable {
                 firstURLOnly: after.firstURLOnly, probe: probe)
             logUnattributed(
                 hash: hash, verb: logVerb, unattributed: outcome.alreadyPresent, contradicted: outcome.contradicted)
-            guard outcome.installed else { return ("lost", 0) }
-            if outcome.applied > 0 || !plan.renames.isEmpty || !plan.removals.isEmpty { return ("ok", outcome.applied) }
-            return (outcome.contradicted > 0 ? "lost" : "none", 0)
+            return replayAnswer(
+                installed: outcome.installed, applied: outcome.applied, contradicted: outcome.contradicted,
+                renamesOrRemovals: !plan.renames.isEmpty || !plan.removals.isEmpty)
         } catch {
             return ("lost", 0)
         }
+    }
+
+    /// LOG18's `replay=` and `replayed=` for an installed (or not) replay. Round 6i (review Y §7 X1): a change the replay
+    /// could not keep (`contradicted > 0`) makes the call's answer `lost` even when another change of the same call was
+    /// applied (then M51 for `remote`/`config`); round 6h answered `ok` there. Internal for tests; pure.
+    static func replayAnswer(
+        installed: Bool, applied: Int, contradicted: Int, renamesOrRemovals: Bool
+    ) -> (replay: String, replayed: Int) {
+        guard installed else { return ("lost", 0) }
+        if contradicted > 0 { return ("lost", applied) }
+        if applied > 0 || renamesOrRemovals { return ("ok", applied) }
+        return ("none", 0)
     }
 
     /// The line for what a journaled call's `S/config` shows that the call did not do (delta review 5, N4 and section 5):
@@ -1313,13 +1336,17 @@ public struct GitRunner: Sendable {
     /// The stash gate's and the merge gate's one requirement: `GIT_INDEX_FILE` is present, absolute, and names a direct
     /// child (one plain name) of `realpath(<dataRoot>/host-git/index)`, the folder of `HostGitStaging.withCheckedIndex`'s
     /// copies, which only the app writes and which lies outside every agent-writable root. The path, or nil.
+    /// Round 6i (SP-S16, H3-D187): "outside every root" is asked with EVERY spelling of the folder
+    /// (`AgentWritableFolders.contains`: lexical, link-free walk, Foundation's, `realpath`'s and the `/private` twins),
+    /// not with `realpath`'s alone; a spelling it cannot make counts as inside (no checked copy: the gate refuses).
     private static func checkedIndexCopy(
         callerEnvironment: [String: String], trust: HostGitTrustSnapshot, dataRoot: URL
     ) -> String? {
+        let lexical = HostGitArgs.join(HostGitArgs.join(dataRoot.path, "host-git"), "index")
         guard let copy = callerEnvironment["GIT_INDEX_FILE"], copy.utf8.first == HostPathBytes.slash,
-              let folder = HostGitPaths.realPath(
-                  HostGitArgs.join(HostGitArgs.join(dataRoot.path, "host-git"), "index")),
-              !trust.isInsideAgentWritableRoot(folder),
+              let folder = HostGitPaths.realPath(lexical),
+              !AgentWritableFolders.contains(lexical, trust: trust),
+              !AgentWritableFolders.contains(folder, trust: trust),
               HostGitPaths.isDirectChild(copy, of: folder)
         else { return nil }
         return copy
@@ -1413,6 +1440,16 @@ public struct GitRunner: Sendable {
         /// flood stays small.
         @TaskLocal static var capturedOutputLimit: Int? = nil
 
+        /// Round 6j (supervisor's addendum P6): while true, the forced `capturedOutputLimit` is not applied to the runner's
+        /// own probes (`makeProbe`), so a test can flood the CALL without flooding the config-listing probes. Default false:
+        /// the probes are bounded by the forced limit too (the one test that floods a probe on purpose relies on it).
+        @TaskLocal static var capturedOutputLimitSparesProbes: Bool = false
+
+        /// Round 6j (supervisor's addendum P5): called once for every git process the runner spawns (at the single
+        /// choke point that hands the argument list to the process, `pointAtExecutable`), with the arguments exactly as
+        /// they are handed to git (everything after the executable). No behaviour change.
+        @TaskLocal static var spawnedArguments: (@Sendable (_ arguments: [String]) -> Void)? = nil
+
         /// Round 6h (review X, X6g-6 and X-T4): runs right before a staged clone reserves its destination's name
         /// (`makeChild` in the held parent), with the parent's path and the name: what a test plants there, or how it
         /// locks the parent, is in place when the reservation runs.
@@ -1430,6 +1467,29 @@ public struct GitRunner: Sendable {
         static func probeAccepts(_ args: [String]) -> Bool {
             HostGitArgs.isProbeForm(args)
         }
+
+        #if !os(Windows)
+        /// Round 6i (SP-S16, H3-D187): whether the staging folder's own check (`HostGitSetupStaging.root`) refuses the
+        /// data root `dataRoot` as inside an agent-writable root of `trust` (true), before it opens or makes anything.
+        static func stagingRootIsRefusedInside(trust: HostGitTrustSnapshot, dataRoot: URL) -> Bool {
+            HostGitSetupStaging.isInsideRoot(trust: trust, dataRoot: dataRoot)
+        }
+
+        /// Round 6i (SP-S16): the stash and merge gates' requirement on `GIT_INDEX_FILE` (`checkedIndexCopy`).
+        static func checkedIndexCopy(indexFile: String, trust: HostGitTrustSnapshot, dataRoot: URL) -> String? {
+            GitRunner.checkedIndexCopy(callerEnvironment: ["GIT_INDEX_FILE": indexFile], trust: trust, dataRoot: dataRoot)
+        }
+
+        /// Round 6j (X6i-2, H3-D210): the streaming drain's loop in discard mode over `fd` (a regular file or a pipe the
+        /// test holds), with the abort signal already fired (`abortFired`) or not. Returns what the loop kept. The test
+        /// reads the file's offset afterwards: a loop that observes the abort stops within a chunk or two of the limit; one
+        /// that does not reads to the end.
+        static func discardingDrain(_ fd: Int32, limit: Int, abortFired: Bool) -> Data {
+            let abort = GitRunner.StreamingAbortSignal()
+            if abortFired { abort.fire() }
+            return GitRunner.readToEndOrAbort(fd, abort: abort, limit: limit, discardPastLimit: true, onOverflow: nil)
+        }
+        #endif
 
         /// The autostash gate's verb rule (`HostGitArgs.isAutostashGated`).
         static func autostashGated(_ args: [String]) -> Bool {
@@ -1502,7 +1562,7 @@ public struct GitRunner: Sendable {
             let logVerb = HostGitArgs.logVerb(after.verb)
             HostGitRunnerLog.refused(hash: "-", verb: logVerb, code: HostGitRunnerLog.code(.pointerMismatch))
             HostGitRunnerLog.postLocationNotice(.pointerMismatch, commonDirectory: nil, workTree: cwd, verb: logVerb)
-            throw HostGitRefusal.location(.pointerMismatch, repositoryHash: nil)
+            throw HostGitRefusal.location(.pointerMismatch, repositoryHash: HostGitRefusal.routeKey(forWorkTree: cwd))
         case .replaced:
             // Round 6d (delta review 7, F2): a folder the walk passed is no longer the same folder (swapped for a link,
             // or renamed and replaced): the would-be repository is quarantined and nothing is spawned.
@@ -2020,7 +2080,7 @@ public struct GitRunner: Sendable {
     /// no-location rule governs: `<realpath(data root)>/host-git/staging`. Only the data root itself is resolved (links
     /// above it are the user's); the rest is opened by a walk that follows no link, made 0700 where missing. The convert
     /// heartbeat (AppStore) watches this same path: keep the rule exactly so.
-    private enum HostGitSetupStaging {
+    enum HostGitSetupStaging {
         /// Why `root(trust:)` refused.
         enum Failure: Error, Equatable {
             /// The staging folder lies inside an agent-writable root (refused as `.dataRootExposed`).
@@ -2044,7 +2104,7 @@ public struct GitRunner: Sendable {
             trust: HostGitTrustSnapshot, dataRoot: URL = NucleicPaths.dataRoot, creating: Bool = true
         ) throws -> HostGitHeldDirectory {
             guard let path = path(dataRoot: dataRoot) else { throw Failure.unavailable }
-            if trust.isInsideAgentWritableRoot(path) { throw Failure.insideRoot }
+            if isInsideRoot(trust: trust, dataRoot: dataRoot) { throw Failure.insideRoot }
             let root: HostGitHeldDirectory
             do {
                 root = try HostGitHeldDirectory.open(walking: path, creatingMode: creating ? 0o700 : nil)
@@ -2056,6 +2116,18 @@ public struct GitRunner: Sendable {
             if (info.st_mode & 0o077) != 0, fchmod(root.descriptor, 0o700) != 0 { throw Failure.unavailable }
             sweepOnce(root)
             return root
+        }
+
+        /// Round 6i (SP-S16, H3-D187): whether the staging folder lies inside an agent-writable root, asked with the
+        /// data root's LEXICAL spelling and with its `realpath` spelling (`path(dataRoot:)`), each through
+        /// `AgentWritableFolders.contains` (every spelling of each, the `/private` twins included; a spelling it cannot
+        /// make counts as inside). Round 6h asked the `realpath` spelling alone: a root given as `/var/…` (or as a link)
+        /// held a data root whose `realpath` is `/private/var/…` (or the link's target) without the check seeing it.
+        static func isInsideRoot(trust: HostGitTrustSnapshot, dataRoot: URL) -> Bool {
+            let lexical = HostGitArgs.join(HostGitArgs.join(dataRoot.path, "host-git"), "staging")
+            if AgentWritableFolders.contains(lexical, trust: trust) { return true }
+            guard let resolved = path(dataRoot: dataRoot) else { return true }
+            return AgentWritableFolders.contains(resolved, trust: trust)
         }
 
         /// Whether the two held folders lie on one device (a rename between them can succeed). DEBUG: the task-local
@@ -3639,21 +3711,6 @@ public struct GitRunner: Sendable {
             return result
         }
 
-        /// A form of `HostGitHardening.stagingVerbs`, matched as part C matches it.
-        static func matchesAny(_ forms: [String], _ args: [String]) -> Bool {
-            guard let index = verbIndex(args) else { return false }
-            let verb = args[index]
-            let rest = Array(args[(index + 1)...])
-            let before = beforeDoubleDash(rest)
-            return forms.contains { form in
-                let words = form.split(separator: " ").map(String.init)
-                guard words.first == verb else { return false }
-                return words.dropFirst().allSatisfy { word in
-                    word.hasPrefix("-") ? before.contains(word) : rest.first == word
-                }
-            }
-        }
-
         /// Section 3.12.4 (M13): the verbs that write the work tree from objects.
         static func writesWorkTreeFromObjects(_ args: [String]) -> Bool {
             guard let index = verbIndex(args) else { return false }
@@ -4001,6 +4058,9 @@ public struct GitRunner: Sendable {
         }
         process.executableURL = URL(fileURLWithPath: command.executablePath)
         process.arguments = command.arguments
+        #if DEBUG
+        HostGitTestHooks.spawnedArguments?(command.arguments)
+        #endif
     }
 
     /// How many arguments one git invocation may carry: the hard ``maxSpawnArguments`` ceiling less
@@ -4035,19 +4095,30 @@ public struct GitRunner: Sendable {
     /// invocation would have produced for every format used here (NUL- and newline-delimited
     /// records, and concatenated patches). `status`/`stderr` come from the first failing batch, so
     /// `ok` still means "all of it succeeded" and existing error handling is unchanged.
+    ///
+    /// Round 6i (X6h-3, H3-D178): `outputLimit` (nil: `defaultOutputLimit`) bounds the batches' standard output IN TOTAL:
+    /// each batch may keep only what the earlier ones left (`room`), and a batch that finds no room left refuses the call
+    /// (`HostGitRefusal.outputTooLarge`, LOG2 `code=output-too-large`) before it is spawned.
     @discardableResult
     public func runSpliced(
         _ leading: [String], _ items: [String], in cwd: String, env: [String: String] = [:],
-        timeout: TimeInterval = GitRunner.defaultTimeout
+        timeout: TimeInterval = GitRunner.defaultTimeout, outputLimit: Int? = nil
     ) async throws -> GitCommandResult {
         // Empty input runs `leading` alone rather than nothing at all: for most git commands an
         // absent pathspec means "everything", so skipping the call would silently change meaning.
         let runs = Self.batches(items, leading: leading.count)
+        let total = outputLimit ?? Self.defaultOutputLimit
         var stdout = ""
         var failure: GitCommandResult?
         var last: GitCommandResult?
         for batch in (runs.isEmpty ? [[]] : runs) {
-            let result = try await run(leading + batch, in: cwd, env: env, timeout: timeout)
+            let room = total - stdout.utf8.count
+            guard room > 0 else {
+                let verb = HostGitArgs.verbIndex(leading).map { leading[$0] } ?? ""
+                HostGitRunnerLog.refused(hash: "-", verb: HostGitArgs.logVerb(verb), code: "output-too-large")
+                throw HostGitRefusal.outputTooLarge
+            }
+            let result = try await run(leading + batch, in: cwd, env: env, timeout: timeout, outputLimit: room)
             stdout += result.stdout
             if !result.ok, failure == nil { failure = result }
             last = result
@@ -4064,9 +4135,10 @@ public struct GitRunner: Sendable {
     @discardableResult
     public func checkedSpliced(
         _ leading: [String], _ items: [String], in cwd: String, env: [String: String] = [:],
-        acceptStatuses: Set<Int32> = [0], timeout: TimeInterval = GitRunner.defaultTimeout
+        acceptStatuses: Set<Int32> = [0], timeout: TimeInterval = GitRunner.defaultTimeout, outputLimit: Int? = nil
     ) async throws -> String {
-        let result = try await runSpliced(leading, items, in: cwd, env: env, timeout: timeout)
+        let result = try await runSpliced(
+            leading, items, in: cwd, env: env, timeout: timeout, outputLimit: outputLimit)
         guard acceptStatuses.contains(result.status) else {
             throw GitError.commandFailed(
                 command: "git " + leading.joined(separator: " ") + " (\(items.count) paths)",
@@ -4087,7 +4159,7 @@ public struct GitRunner: Sendable {
     @discardableResult
     public func runPathspecFile(
         _ args: [String], paths: [String], in cwd: String, env: [String: String] = [:],
-        timeout: TimeInterval = GitRunner.defaultTimeout
+        timeout: TimeInterval = GitRunner.defaultTimeout, outputLimit: Int? = nil
     ) async throws -> GitCommandResult {
         let file = FileManager.default.temporaryDirectory
             .appendingPathComponent("nucleic-pathspec-\(UUID().uuidString)")
@@ -4097,7 +4169,7 @@ public struct GitRunner: Sendable {
         defer { try? FileManager.default.removeItem(at: file) }
         return try await run(
             args + ["--pathspec-from-file=\(file.path)", "--pathspec-file-nul"],
-            in: cwd, env: env, timeout: timeout)
+            in: cwd, env: env, timeout: timeout, outputLimit: outputLimit)
     }
 
     /// Wall-clock bound for one invocation. Generous because it exists to catch the
@@ -4111,14 +4183,44 @@ public struct GitRunner: Sendable {
     public static let defaultTimeout: TimeInterval = 600
 
     /// Round 6h (supervisor's item to W1; the package's S8-1): every captured stream (standard output and standard error)
-    /// has a limit, counted as the bytes arrive: `outputLimit` bytes each (nil: `defaultOutputLimit`, 256 MiB), and never
-    /// more than `readOutputLimit` (8 MiB) for a read without the profile. Past it the child's whole process group is
-    /// killed and reaped as at a time-out, and the call throws `HostGitRefusal.outputTooLarge`: never a cut answer.
+    /// has a limit, counted as the bytes arrive: `outputLimit` bytes each (nil: `defaultOutputLimit`, 64 MiB since round
+    /// 6i), and never more than `readOutputLimit` (8 MiB) for a read without the profile. Past it the call throws
+    /// `HostGitRefusal.outputTooLarge`: never a cut answer.
+    /// Round 6i (X6h-4, H3-D178): a READ past its limit is killed (its whole process group, reaped as at a time-out). A
+    /// call that is not a read (a write, a hook-firing or a network call) with a location or a set-up target is NOT
+    /// killed: the runner stops keeping its output, drains the pipes to the end (still bounded by the call's time limit),
+    /// runs the after-call steps with git's real exit status, and only then throws (`drains`).
     @discardableResult
     public func run(
         _ args: [String], in cwd: String, env: [String: String] = [:],
         timeout: TimeInterval = GitRunner.defaultTimeout, outputLimit: Int? = nil
     ) async throws -> GitCommandResult {
+        let captured = try await runCaptured(args, in: cwd, env: env, timeout: timeout, outputLimit: outputLimit)
+        // Round 6i (X6h-3): standard output decoded once, here; standard error was decoded once by `runCaptured`.
+        return GitCommandResult(
+            status: captured.status, stdout: String(decoding: captured.out, as: UTF8.self), stderr: captured.err)
+    }
+
+    /// Round 6i (X-(f), H3-D176): `run` with standard output as the bytes git printed, never decoded (the carried patch: a
+    /// file that is not UTF-8 must reach `git apply` unchanged). Everything else is `run`'s: the rule, the limits, the
+    /// drain of a write past its limit, the refusals; standard error is decoded as in `run`.
+    @discardableResult
+    public func runBytes(
+        _ args: [String], in cwd: String, env: [String: String] = [:],
+        timeout: TimeInterval = GitRunner.defaultTimeout, outputLimit: Int? = nil
+    ) async throws -> GitBytesResult {
+        let captured = try await runCaptured(args, in: cwd, env: env, timeout: timeout, outputLimit: outputLimit)
+        return GitBytesResult(status: captured.status, stdout: captured.out, stderr: captured.err)
+    }
+
+    /// Round 6i (X-(f)): `run`'s body. Returns the exit status, standard output as bytes and standard error decoded once.
+    /// The M4/M28 mapping (`mapRefusedFileTransport`, which reads only the status and standard error) runs here, so both
+    /// `run` and `runBytes` get it; an answer the rule gives itself (`HostGitImmediateResult`) is returned as before,
+    /// without it.
+    private func runCaptured(
+        _ args: [String], in cwd: String, env: [String: String],
+        timeout: TimeInterval, outputLimit: Int?
+    ) async throws -> (status: Int32, out: Data, err: String) {
         // Deliberately NOT QoS-clamped (unlike ProcessHost's agent/build children): a git child
         // here runs under `run`'s hard wall-clock bound, and it is usually work a user or a
         // control loop is blocked on (worktree creation, ship's `add -A`, the landed-check
@@ -4137,7 +4239,7 @@ public struct GitRunner: Sendable {
         do {
             prepared = try await prepareSpawn(args, env, cwd: cwd)
         } catch let immediate as HostGitImmediateResult {
-            return immediate.result
+            return (immediate.result.status, Data(immediate.result.stdout.utf8), immediate.result.stderr)
         }
         defer { prepared.cleanup() }
         let after = prepared.after
@@ -4152,7 +4254,7 @@ public struct GitRunner: Sendable {
             try await lfsPushStep(
                 args, after: after, command: prepared.command, cwd: cwd, timeout: timeout, cleanup: prepared.cleanup)
         } catch let immediate as HostGitImmediateResult {
-            return immediate.result
+            return (immediate.result.status, Data(immediate.result.stdout.utf8), immediate.result.stderr)
         }
         try checkBeforeSpawn(after: after, cwd: cwd, cleanup: prepared.cleanup, target: prepared.target)
 
@@ -4189,14 +4291,23 @@ public struct GitRunner: Sendable {
 
         // Drain both pipes concurrently *before* awaiting exit: a command that fills
         // a 64KB pipe buffer would otherwise block on write and never terminate.
-        // Round 6h: each stream has its limit; past it the group is killed (`overflowed`) and the call refused below.
+        // Round 6h: each stream has its limit; past it the call is refused below (`overflowed`).
+        // Round 6i (X6h-4, H3-D178): a read is killed there; a call that `drains` is not: its readers stop keeping
+        // bytes and read on to the end, so git finishes and the after-call steps see its real status.
         let limit = Self.effectiveOutputLimit(caller: outputLimit, readWithoutProfile: Self.isReadWithoutProfile(after))
+        let drains = Self.drainsPastLimit(after, target: prepared.target)
         let overflowed = OverflowFlag()
         let onOverflow: @Sendable () -> Void = {
-            if overflowed.claim() { Self.terminateProcessGroup(child, afterGrace: Self.killGraceNanos) }
+            if overflowed.claim(), !drains { Self.terminateProcessGroup(child, afterGrace: Self.killGraceNanos) }
         }
-        let outTask = Task { await Self.readToEnd(outPipe.fileHandleForReading, limit: limit, onOverflow: onOverflow) }
-        let errTask = Task { await Self.readToEnd(errPipe.fileHandleForReading, limit: limit, onOverflow: onOverflow) }
+        let outTask = Task {
+            await Self.readToEnd(
+                outPipe.fileHandleForReading, limit: limit, discardPastLimit: drains, onOverflow: onOverflow)
+        }
+        let errTask = Task {
+            await Self.readToEnd(
+                errPipe.fileHandleForReading, limit: limit, discardPastLimit: drains, onOverflow: onOverflow)
+        }
 
         // Bounded, cancellation-aware wait. The spawn put the child in its own process group
         // before exec, so descendants remain targetable even after they reparent.
@@ -4223,11 +4334,12 @@ public struct GitRunner: Sendable {
         deadline?.cancel()
 
         // The after-call check and the profile's after-steps (3.1 step 9), killed or not. Round 6h: a call whose output
-        // passed its limit counts as killed (no exit status).
-        let cut = killed.isSet || overflowed.isSet
+        // passed its limit counts as killed (no exit status). Round 6i (X6h-4): unless it `drains`: it ran to its end,
+        // so the steps get its real status. Standard error is decoded once (X6h-3).
+        let cut = killed.isSet || (overflowed.isSet && !drains)
+        let errText = String(decoding: err, as: UTF8.self)
         try await finishAfterCall(
-            after, status: cut ? nil : child.terminationStatus,
-            stderr: cut ? "" : String(decoding: err, as: UTF8.self), cleanup: prepared.cleanup)
+            after, status: cut ? nil : child.terminationStatus, stderr: cut ? "" : errText, cleanup: prepared.cleanup)
         try finishNoLocationAfterCall(prepared.target, cwd: cwd, status: cut ? nil : child.terminationStatus)
 
         if cut {
@@ -4244,13 +4356,16 @@ public struct GitRunner: Sendable {
             if let read = prepared.unprofiledRead, read.capped(timeout) { throw read.timedOut() }
             throw GitError.timedOut(command: command, seconds: callTimeout)
         }
+        // Round 6i (X6h-4, H3-D178): a call that drained past its limit ran to its end and its after-steps ran; its output
+        // is still not an answer.
+        if overflowed.isSet {
+            if Task.isCancelled { throw CancellationError() }
+            throw Self.outputTooLarge(after)
+        }
 
-        let result = GitCommandResult(
-            status: child.terminationStatus,
-            stdout: String(decoding: out, as: UTF8.self),
-            stderr: String(decoding: err, as: UTF8.self))
-        mapRefusedFileTransport(result, after: after, args: args)
-        return result
+        let status = child.terminationStatus
+        mapRefusedFileTransport(GitCommandResult(status: status, stdout: "", stderr: errText), after: after, args: args)
+        return (status, out, errText)
     }
 
     /// How long a SIGTERMed tree gets to exit cleanly before the SIGKILL sweep.
@@ -4376,14 +4491,18 @@ public struct GitRunner: Sendable {
             try? outHandle?.close()
         }
 
-        // Round 6h: stderr has its limit, as in `run`.
+        // Round 6h: stderr has its limit, as in `run`. Round 6i (X6h-4): and `run`'s drain for a call that is not a read.
         let limit = Self.effectiveOutputLimit(
             caller: outputLimit, readWithoutProfile: Self.isReadWithoutProfile(prepared.after))
+        let drains = Self.drainsPastLimit(prepared.after, target: prepared.target)
         let overflowed = OverflowFlag()
         let onOverflow: @Sendable () -> Void = {
-            if overflowed.claim() { Self.terminateProcessGroup(child, afterGrace: Self.killGraceNanos) }
+            if overflowed.claim(), !drains { Self.terminateProcessGroup(child, afterGrace: Self.killGraceNanos) }
         }
-        let errTask = Task { await Self.readToEnd(errPipe.fileHandleForReading, limit: limit, onOverflow: onOverflow) }
+        let errTask = Task {
+            await Self.readToEnd(
+                errPipe.fileHandleForReading, limit: limit, discardPastLimit: drains, onOverflow: onOverflow)
+        }
 
         let command = "\(executable) \(args.joined(separator: " "))"
         let killed = KilledFlag()
@@ -4405,11 +4524,13 @@ public struct GitRunner: Sendable {
         }
         deadline?.cancel()
 
-        // The after-call check and the profile's after-steps (3.1 step 9), killed or not (round 6h: or cut).
-        let cut = killed.isSet || overflowed.isSet
+        // The after-call check and the profile's after-steps (3.1 step 9), killed or not (round 6h: or cut; round 6i: a
+        // call that drained ran to its end and gets its real status). Standard error decoded once (X6h-3).
+        let cut = killed.isSet || (overflowed.isSet && !drains)
+        let errText = String(decoding: err, as: UTF8.self)
         try await finishAfterCall(
-            prepared.after, status: cut ? nil : child.terminationStatus,
-            stderr: cut ? "" : String(decoding: err, as: UTF8.self), cleanup: prepared.cleanup)
+            prepared.after, status: cut ? nil : child.terminationStatus, stderr: cut ? "" : errText,
+            cleanup: prepared.cleanup)
         try finishNoLocationAfterCall(prepared.target, cwd: cwd, status: cut ? nil : child.terminationStatus)
 
         if cut {
@@ -4419,11 +4540,16 @@ public struct GitRunner: Sendable {
             if let read = prepared.unprofiledRead, read.capped(timeout) { throw read.timedOut() }
             throw GitError.timedOut(command: command, seconds: callTimeout)
         }
+        // Round 6i (X6h-4): drained past its limit: the after-steps ran; still refused.
+        if overflowed.isSet {
+            if Task.isCancelled { throw CancellationError() }
+            throw Self.outputTooLarge(prepared.after)
+        }
 
         return GitCommandResult(
             status: child.terminationStatus,
             stdout: "",
-            stderr: String(decoding: err, as: UTF8.self))
+            stderr: errText)
     }
 
     /// `spawn(_:)`'s sibling for file-redirected IO: only stderr gets a pipe, created on the same
@@ -4564,21 +4690,26 @@ public struct GitRunner: Sendable {
         // producer would then park forever on a chunk the child can never take.
         // Round 6h: each stream has its limit. Past it the group is killed and the shared abort fired, so the writer and
         // the other drain let go at once; the call is refused below.
+        // Round 6i (X6h-4, H3-D178): a call that drains is not torn down at its limit: the drains drop what passes it and
+        // read on, the pump keeps feeding, and the call is refused once it has run to its end and its after-steps ran.
         let limit = Self.effectiveOutputLimit(
             caller: outputLimit, readWithoutProfile: Self.isReadWithoutProfile(prepared.after))
+        let drains = Self.drainsPastLimit(prepared.after, target: prepared.target)
         let overflowed = OverflowFlag()
         let onOverflow: @Sendable () -> Void = {
-            guard overflowed.claim() else { return }
+            guard overflowed.claim(), !drains else { return }
             Self.terminateProcessGroup(child, afterGrace: Self.killGraceNanos)
             streamAbort.fire()
         }
         let outTask = Task {
             await Self.drainStreamingOutput(
-                outPipe.fileHandleForReading, abort: streamAbort, limit: limit, onOverflow: onOverflow)
+                outPipe.fileHandleForReading, abort: streamAbort, limit: limit, discardPastLimit: drains,
+                onOverflow: onOverflow)
         }
         let errTask = Task {
             await Self.drainStreamingOutput(
-                errPipe.fileHandleForReading, abort: streamAbort, limit: limit, onOverflow: onOverflow)
+                errPipe.fileHandleForReading, abort: streamAbort, limit: limit, discardPastLimit: drains,
+                onOverflow: onOverflow)
         }
 
         // The pump owns stdin's write end from here on — the only thing that writes it and the
@@ -4658,11 +4789,13 @@ public struct GitRunner: Sendable {
         }
 
         // The after-call check and the profile's after-steps (3.1 step 9). A killed child or a failed producer counts as
-        // no exit status: only the identity check runs. Round 6h: so does a call whose output passed its limit.
-        let completed = !killed.isSet && producerError == nil && !overflowed.isSet
+        // no exit status: only the identity check runs. Round 6h: so does a call whose output passed its limit. Round 6i
+        // (X6h-4): unless it drained (it ran to its end). Standard error decoded once (X6h-3).
+        let completed = !killed.isSet && producerError == nil && (!overflowed.isSet || drains)
+        let errText = String(decoding: err, as: UTF8.self)
         try await finishAfterCall(
             prepared.after, status: completed ? child.terminationStatus : nil,
-            stderr: completed ? String(decoding: err, as: UTF8.self) : "", cleanup: prepared.cleanup)
+            stderr: completed ? errText : "", cleanup: prepared.cleanup)
         try finishNoLocationAfterCall(prepared.target, cwd: cwd, status: completed ? child.terminationStatus : nil)
 
         if overflowed.isSet {
@@ -4680,7 +4813,7 @@ public struct GitRunner: Sendable {
         return GitCommandResult(
             status: child.terminationStatus,
             stdout: String(decoding: out, as: UTF8.self),
-            stderr: String(decoding: err, as: UTF8.self))
+            stderr: errText)
     }
 
     /// Start the dedicated blocking stdin writer for one streaming invocation and return the
@@ -4735,8 +4868,10 @@ public struct GitRunner: Sendable {
     /// what bounds that.
     /// Round 6h: `limit` bytes at most are kept; past it `onOverflow` runs once and the drain lets go (the caller refuses
     /// the call, so what was kept is never its answer).
+    /// Round 6i (X6h-4): with `discardPastLimit` the drain does not let go: it drops what passes the limit and reads on
+    /// to EOF (or the abort), so a draining call's child is never blocked on a full pipe.
     private static func drainStreamingOutput(
-        _ handle: FileHandle, abort: StreamingAbortSignal, limit: Int = .max,
+        _ handle: FileHandle, abort: StreamingAbortSignal, limit: Int = .max, discardPastLimit: Bool = false,
         onOverflow: (@Sendable () -> Void)? = nil
     ) async -> Data {
         await withCheckedContinuation { (continuation: CheckedContinuation<Data, Never>) in
@@ -4745,10 +4880,16 @@ public struct GitRunner: Sendable {
                 // Partial data on error is the honest answer, matching `readToEnd`.
                 #if os(Windows)
                 var data = Data()
+                var over = false
                 while true {
                     guard let chunk = try? box.handle.read(upToCount: 64 << 10), !chunk.isEmpty else { break }
+                    if over { continue }
                     if chunk.count > limit - data.count {
                         onOverflow?()
+                        if discardPastLimit {
+                            over = true
+                            continue
+                        }
                         break
                     }
                     data.append(chunk)
@@ -4757,7 +4898,8 @@ public struct GitRunner: Sendable {
                 continuation.resume(returning: data)
                 #else
                 let data = Self.readToEndOrAbort(
-                    box.handle.fileDescriptor, abort: abort, limit: limit, onOverflow: onOverflow)
+                    box.handle.fileDescriptor, abort: abort, limit: limit, discardPastLimit: discardPastLimit,
+                    onOverflow: onOverflow)
                 try? box.handle.close()
                 continuation.resume(returning: data)
                 #endif
@@ -4773,21 +4915,34 @@ public struct GitRunner: Sendable {
     /// hold the write end open forever, and partial output on a torn-down stream is the honest
     /// answer, matching `readToEnd`.
     /// Round 6h: at most `limit` bytes are kept; a read that would pass it runs `onOverflow` and returns what was kept.
+    /// Round 6i (X6h-4): with `discardPastLimit`, `onOverflow` runs once and the loop reads on into the same reused
+    /// buffer, appending nothing, until EOF or the abort.
     private static func readToEndOrAbort(
-        _ fd: Int32, abort: StreamingAbortSignal, limit: Int = .max, onOverflow: (@Sendable () -> Void)? = nil
+        _ fd: Int32, abort: StreamingAbortSignal, limit: Int = .max, discardPastLimit: Bool = false,
+        onOverflow: (@Sendable () -> Void)? = nil
     ) -> Data {
         guard fd >= 0 else { return Data() }
         setStreamingNonBlocking(fd)
         var data = Data()
         var buffer = [UInt8](repeating: 0, count: 64 << 10)
         var aborted = false
+        var discarding = false
         while true {
             let read = buffer.withUnsafeMutableBytes { raw -> Int in
                 Foundation.read(fd, raw.baseAddress, raw.count)
             }
             if read > 0 {
+                if discarding {
+                    // Round 6j (X6i-2, H3-D210): the abort is seen at once, not only on `EAGAIN`.
+                    if abort.hasFired { break }
+                    continue
+                }
                 if read > limit - data.count {
                     onOverflow?()
+                    if discardPastLimit {
+                        discarding = true
+                        continue
+                    }
                     return data
                 }
                 data.append(contentsOf: buffer[0..<read])
@@ -4917,6 +5072,14 @@ public struct GitRunner: Sendable {
             lock.lock()
             defer { lock.unlock() }
             return readEnd
+        }
+
+        /// Round 6j (X6i-2, H3-D210): whether `fire()` has run. A draining reader looks at it before it reads on, so a writer
+        /// that outlives git cannot keep a discarding drain going: the reader's loop reaches `poll(2)` only on `EAGAIN`.
+        var hasFired: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return fired
         }
 
         /// Safe from a cancellation handler and from any thread; repeated calls are no-ops.
@@ -5236,9 +5399,10 @@ public struct GitRunner: Sendable {
     @discardableResult
     public func checked(
         _ args: [String], in cwd: String, env: [String: String] = [:],
-        acceptStatuses: Set<Int32> = [0], timeout: TimeInterval = GitRunner.defaultTimeout
+        acceptStatuses: Set<Int32> = [0], timeout: TimeInterval = GitRunner.defaultTimeout, outputLimit: Int? = nil
     ) async throws -> String {
-        let result = try await run(args, in: cwd, env: env, timeout: timeout)
+        // Round 6i (X6h-3, H3-D178): the caller's own limit of each captured stream (nil: `defaultOutputLimit`).
+        let result = try await run(args, in: cwd, env: env, timeout: timeout, outputLimit: outputLimit)
         guard acceptStatuses.contains(result.status) else {
             throw GitError.commandFailed(
                 command: "git " + args.joined(separator: " "),
@@ -5469,8 +5633,13 @@ public struct GitRunner: Sendable {
     /// runs once (the caller marks the call and kills the child's process group), the read stops and this end of the pipe
     /// is closed (a writer then also gets `SIGPIPE`), and what was kept is returned: the caller never uses it as the
     /// call's answer. The same thread discipline as `readToEnd(_:)` (no pinned thread on POSIX).
+    ///
+    /// Round 6i (X6h-4, H3-D178): with `discardPastLimit` (a call that drains), passing the limit runs `onOverflow` once
+    /// and the read goes ON to the end of the stream, appending nothing more (the chunks are dropped as they arrive), so
+    /// the writer is never blocked or sent `SIGPIPE` and runs to its end; what was kept (at most `limit` bytes) is
+    /// returned at EOF. Without it, as round 6h: the read stops at the limit.
     private static func readToEnd(
-        _ handle: FileHandle, limit: Int, onOverflow: @escaping @Sendable () -> Void
+        _ handle: FileHandle, limit: Int, discardPastLimit: Bool = false, onOverflow: @escaping @Sendable () -> Void
     ) async -> Data {
         #if os(Windows)
         return await withCheckedContinuation { continuation in
@@ -5480,20 +5649,27 @@ public struct GitRunner: Sendable {
                 var over = false
                 while true {
                     guard let chunk = try? box.handle.read(upToCount: 64 << 10), !chunk.isEmpty else { break }
+                    // Draining past the limit: the chunk is dropped, the read goes on to EOF.
+                    if over { continue }
                     if chunk.count > limit - data.count {
                         over = true
+                        if discardPastLimit {
+                            onOverflow()
+                            continue
+                        }
                         break
                     }
                     data.append(chunk)
                 }
                 try? box.handle.close()
-                if over { onOverflow() }
+                if over && !discardPastLimit { onOverflow() }
                 continuation.resume(returning: data)
             }
             thread.name = "nucleic.gitrunner.drain"
             thread.start()
         }
         #else
+        // Darwin, Glibc and Musl alike: the `DispatchIO` leg.
         return await withCheckedContinuation { continuation in
             let accumulated = LimitedPipeAccumulator(limit: limit)
             let io = DispatchIO(
@@ -5505,13 +5681,19 @@ public struct GitRunner: Sendable {
             io.setLimit(lowWater: 1)
             io.read(offset: 0, length: .max, queue: ioQueue) { done, chunk, _ in
                 if let chunk, !chunk.isEmpty, !accumulated.append(chunk) {
-                    // Over the limit: stop reading; the pending read ends (`done` with ECANCELED) and the cleanup above
-                    // closes the descriptor. Resumed once, here, whatever the handler is called with afterwards.
-                    guard accumulated.claimResume() else { return }
-                    onOverflow()
-                    io.close(flags: .stop)
-                    continuation.resume(returning: accumulated.take())
-                    return
+                    if discardPastLimit {
+                        // Round 6i: over the limit while draining: told once, the chunk dropped, the read goes on; the
+                        // continuation is resumed at `done` below like any other read.
+                        if accumulated.claimOverflowNotice() { onOverflow() }
+                    } else {
+                        // Over the limit: stop reading; the pending read ends (`done` with ECANCELED) and the cleanup
+                        // above closes the descriptor. Resumed once, here, whatever the handler is called with afterwards.
+                        guard accumulated.claimResume() else { return }
+                        onOverflow()
+                        io.close(flags: .stop)
+                        continuation.resume(returning: accumulated.take())
+                        return
+                    }
                 }
                 guard done else { return }
                 io.close()
@@ -5527,14 +5709,21 @@ public struct GitRunner: Sendable {
 
     /// Round 6h (supervisor's item to W1): the most every other call keeps of one captured stream (profiled calls, calls
     /// with no location, pass-through programs), unless its caller passes its own `outputLimit`.
-    static let defaultOutputLimit = 256 << 20
+    /// Round 6i (X6h-3, H3-D178): 64 MiB (was 256 MiB), parity with the package's runner. A site whose honest output can
+    /// pass it passes its own, larger limit with its reason.
+    static let defaultOutputLimit = 64 << 20
 
     /// Round 6h: the limit of each captured stream of one call. `caller` is the call's own `outputLimit` (nil: the
     /// default); a read without the profile never keeps more than `readOutputLimit`. DEBUG: the task-local
-    /// `HostGitTestHooks.capturedOutputLimit` replaces the answer while set.
-    private static func effectiveOutputLimit(caller: Int?, readWithoutProfile: Bool) -> Int {
+    /// `HostGitTestHooks.capturedOutputLimit` replaces the answer while set, except for the runner's own probes
+    /// (`isProbe`) while `HostGitTestHooks.capturedOutputLimitSparesProbes` is true.
+    private static func effectiveOutputLimit(caller: Int?, readWithoutProfile: Bool, isProbe: Bool = false) -> Int {
         #if DEBUG
-        if let forced = HostGitTestHooks.capturedOutputLimit { return max(0, forced) }
+        if let forced = HostGitTestHooks.capturedOutputLimit,
+           !(isProbe && HostGitTestHooks.capturedOutputLimitSparesProbes)
+        {
+            return max(0, forced)
+        }
         #endif
         let limit = max(0, caller ?? defaultOutputLimit)
         return readWithoutProfile ? min(limit, readOutputLimit) : limit
@@ -5545,6 +5734,19 @@ public struct GitRunner: Sendable {
     /// no location.
     private static func isReadWithoutProfile(_ after: HostGitAfterCall) -> Bool {
         after.location != nil && after.profile == nil
+    }
+
+    /// Round 6i (X6h-4, H3-D178; the owner's decision of 2026-11-24): whether a call whose captured output passes its
+    /// limit is let finish instead of killed: a call that is not a read (a write, a hook-firing or a network call) with a
+    /// location or a set-up target (`init`/`clone` the no-location rule governs). Reads, the probe, pass-through programs
+    /// (`.nothing`: no location, class read) and calls with neither are killed as before. The ONE switch of the drain:
+    /// `run`, `runBytes`, `runRedirected` and `runStreamingInput` all ask it. A draining call runs to its end or to its
+    /// time limit (600 s by default), which still kills it.
+    private static func drainsPastLimit(_ after: HostGitAfterCall, target: HostGitNoLocationTarget) -> Bool {
+        let setsUp: Bool
+        if case .none = target { setsUp = false } else { setsUp = true }
+        let drains = after.verbClass != .read && (after.location != nil || setsUp)
+        return drains
     }
 
     /// Round 6h (supervisor's item to W1): LOG2 `code=output-too-large` (no path, no value) and the refusal a call whose
@@ -5960,6 +6162,7 @@ private final class LimitedPipeAccumulator: @unchecked Sendable {
     private var data = Data()
     private var over = false
     private var resumed = false
+    private var overflowTold = false
 
     init(limit: Int) {
         self.limit = max(0, limit)
@@ -5983,6 +6186,15 @@ private final class LimitedPipeAccumulator: @unchecked Sendable {
         lock.withLock {
             if resumed { return false }
             resumed = true
+            return true
+        }
+    }
+
+    /// Round 6i (X6h-4): true for the first caller only: the draining reader that tells its call the limit was passed.
+    func claimOverflowNotice() -> Bool {
+        lock.withLock {
+            if overflowTold { return false }
+            overflowTold = true
             return true
         }
     }
@@ -6261,7 +6473,7 @@ extension GitRunner {
             let verb = HostGitArgs.verbIndex(args).map { args[$0] } ?? ""
             HostGitRunnerLog.refused(
                 hash: "-", verb: HostGitArgs.logVerb(verb), code: HostGitRunnerLog.code(.pointerMismatch))
-            throw HostGitRefusal.location(.pointerMismatch, repositoryHash: nil)
+            throw HostGitRefusal.location(.pointerMismatch, repositoryHash: HostGitRefusal.routeKey(forWorkTree: directory.path))
         }
         let call = HostGitHeldCall(directory: directory, arguments: args, workTree: workTree)
         return try await HostGitHeldCall.$current.withValue(call) {
@@ -6318,7 +6530,7 @@ extension GitRunner {
         case .heldFolder:
             guard let tree = environment["GIT_WORK_TREE"],
                   HostGitHeldDirectory.identity(atPath: tree) == call.directory.identity
-            else { throw HostGitRefusal.location(.pointerMismatch, repositoryHash: nil) }
+            else { throw HostGitRefusal.location(.pointerMismatch, repositoryHash: HostGitRefusal.routeKey(forWorkTree: cwd)) }
             environment["GIT_WORK_TREE"] = "."
         case .noWorkTree:
             environment.removeValue(forKey: "GIT_WORK_TREE")

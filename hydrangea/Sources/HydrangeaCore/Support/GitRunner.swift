@@ -261,7 +261,8 @@ public struct GitRunner: Sendable {
         }
         return HostGitCallState(
             afterSteps: afterSteps, writtenNames: writtenNames, initTarget: initTarget, autostashLook: autostashLook,
-            unprofiledRead: unprofiledRead, verb: verb, commonDirectory: found?.commonDirectory)
+            unprofiledRead: unprofiledRead, verb: verb, commonDirectory: found?.commonDirectory,
+            drains: HostGitHardening.verbClass(of: args) != .read && (found != nil || initTarget != nil))
     }
 
     /// What a hardened git call checks once its child has exited: the after-steps of a profiled call, and the record of
@@ -276,6 +277,25 @@ public struct GitRunner: Sendable {
         /// h3-sdk-fix-9 (S8-1): the call's verb and common directory, for the log line of a refusal at the output limit.
         var verb: String = ""
         var commonDirectory: String? = nil
+        /// h3-sdk-fix-10 (P10-5, H3-D228): set at construction (`pointAtExecutable`): the call is not a read
+        /// (`HostGitHardening.verbClass(of:) != .read`) and has a location or an `init` target. Read only through
+        /// `drainsPastLimit`. A `clone` and a `config --file` write have neither (`HostGitHardening.location` is nil for
+        /// them and only `init` sets a target), so `drains` stays false for them: they are still ended at their limit
+        /// (a stated limit of round 10; the app drains `clone`).
+        var drains: Bool = false
+    }
+
+    /// h3-sdk-fix-10 (P10-5, R9-4, H3-D228; twin of the app's H3-D178): whether a call whose captured stream (or output
+    /// file) passes its limit is let run to its end instead of killed. True for a call that is not a read (a write, a
+    /// hook-firing or a network call) with a location or an `init` target: its readers stop keeping bytes and read on to
+    /// EOF (its time limit still kills it), its after-call checks and the profile's after-steps run on git's real exit
+    /// status, and only then it throws `.readOutputTooLarge`. False for a read, a call with neither a location nor an
+    /// `init` target (programs that are not git, the probes, `ls-remote <url>`: no state), which are killed as in round
+    /// 9. So are a `clone` and a `config --file` write: they have neither a location nor an `init` target, so they are
+    /// still ended at their limit (a stated limit of round 10). The ONE switch of the drain: `runCapturing`,
+    /// `runRedirectedCapturing` and `runStreamingInput` ask it.
+    private static func drainsPastLimit(_ call: HostGitCallState?) -> Bool {
+        call?.drains ?? false
     }
 
     /// h3-sdk-int-4 (assigned correction two): a located call that ran WITHOUT the profile (an inert query). A read
@@ -701,6 +721,8 @@ public struct GitRunner: Sendable {
     /// child's process group is killed and the call throws `HostGitSDKRefusal.readOutputTooLarge` (never a cut result).
     /// The limit is `HostGitHardening.defaultCapturedOutputLimit` (64 MiB per stream), or 8 MiB for a read without the
     /// profile; a package caller passes its own with `run(_:in:env:timeout:outputLimit:)`.
+    /// h3-sdk-fix-10 (H3-D228): a call that is not a read, with a location or an init target, is not stopped at the
+    /// limit: it runs to its end (or its time limit), its after-call steps run, then it throws `readOutputTooLarge`.
     @discardableResult
     public func run(
         _ args: [String], in cwd: String, env: [String: String] = [:],
@@ -754,16 +776,21 @@ public struct GitRunner: Sendable {
 
         // h3-sdk-fix-8 (S7-2): a stream past the limit kills the child's group at once (the reader stops reading and
         // closes its end, so a child still writing gets SIGPIPE as well).
+        // h3-sdk-fix-10 (P10-5, H3-D228): unless the call `drains` (`drainsPastLimit`): then nothing is killed; the
+        // readers drop every byte past the limit and read on to EOF, so git runs to its end (or its time limit).
+        let drains = Self.drainsPastLimit(call)
         let overflowed = KilledFlag()
         let onOverflow: @Sendable () -> Void = {
             overflowed.set()
-            child.terminateGroup(afterGrace: Self.killGraceNanos)
+            if !drains { child.terminateGroup(afterGrace: Self.killGraceNanos) }
         }
         let outTask = Task {
-            await Self.readToEnd(outPipe.fileHandleForReading, limit: outputLimit, onOverflow: onOverflow)
+            await Self.readToEnd(
+                outPipe.fileHandleForReading, limit: outputLimit, discardPastLimit: drains, onOverflow: onOverflow)
         }
         let errTask = Task {
-            await Self.readToEnd(errPipe.fileHandleForReading, limit: outputLimit, onOverflow: onOverflow)
+            await Self.readToEnd(
+                errPipe.fileHandleForReading, limit: outputLimit, discardPastLimit: drains, onOverflow: onOverflow)
         }
 
         let command = "\(executable) \(args.joined(separator: " "))"
@@ -788,7 +815,9 @@ public struct GitRunner: Sendable {
         }
         deadline?.cancel()
 
-        if overflowed.isSet {
+        // h3-sdk-fix-10 (H3-D228): a call that drained ran to its end, so it does not stop here, unless it was killed
+        // anyway (its time limit, a cancel): then, as round 9, the refusal at the limit comes first and no step runs.
+        if overflowed.isSet && (!drains || killed.isSet) {
             // As at a time-out: the leader has exited and stays a zombie until the group's SIGKILL sweep (3 s after
             // the SIGTERM) has run, so the sweep still reaches a straggler of the group; the last reference collects it.
             if Task.isCancelled { throw CancellationError() }
@@ -801,14 +830,24 @@ public struct GitRunner: Sendable {
             throw Self.timeoutError(call, command: command, timeout: timeout, bound: bound, cap: cap)
         }
 
+        // A drained call's readers returned nothing (`readToEnd`), so no byte past the limit reaches these steps.
         Self.noteAutostashRaced(call)
         let result = Self.checkInitTarget(call, Self.checkWrittenNames(call?.writtenNames, GitCommandResult(
             status: child.terminationStatus,
             stdout: String(decoding: out, as: UTF8.self),
             stderr: String(decoding: err, as: UTF8.self))))
-        guard let afterSteps, result.ok else { return result }
-        slot.release()
-        return await Self.finishProfiledCall(result, afterSteps)
+        var finished = result
+        if let afterSteps, result.ok {
+            slot.release()
+            finished = await Self.finishProfiledCall(result, afterSteps)
+        }
+        // h3-sdk-fix-10 (H3-D228): the after-call steps ran on git's real status, once; the output is still no answer
+        // (what the steps returned is dropped: the call throws, carrying none of the discarded bytes).
+        if overflowed.isSet {
+            if Task.isCancelled { throw CancellationError() }
+            throw Self.outputTooLargeError(call)
+        }
+        return finished
     }
 
     private static let killGraceNanos: UInt64 = 3_000_000_000
@@ -851,6 +890,8 @@ public struct GitRunner: Sendable {
     /// emptied and the call throws `HostGitSDKRefusal.readOutputTooLarge`. A file the runner cannot write (a full disk)
     /// kills the group too and gives status 128. Standard error is captured with `run`'s default limit. Without
     /// `stdoutFile` the output goes to `/dev/null`, as before.
+    /// h3-sdk-fix-10 (H3-D228): a call that is not a read, with a location or an init target, is not stopped at the
+    /// limit: it runs to its end (or its time limit), its after-call steps run, then it throws `readOutputTooLarge`.
     @discardableResult
     public func runRedirected(
         _ args: [String], in cwd: String, env: [String: String] = [:],
@@ -933,10 +974,14 @@ public struct GitRunner: Sendable {
             try? outHandle?.close()
         }
 
+        // h3-sdk-fix-10 (P10-5, H3-D228): a call that `drains` is not killed at either limit (standard error's or the
+        // file's): standard error's reader drops what passes its limit and reads on; the copy stops writing the file and
+        // reads on (`copyToEnd`'s `discardPastLimit`); git runs to its end (or its time limit).
+        let drains = Self.drainsPastLimit(call)
         let overflowed = KilledFlag()
         let onOverflow: @Sendable () -> Void = {
             overflowed.set()
-            child.terminateGroup(afterGrace: Self.killGraceNanos)
+            if !drains { child.terminateGroup(afterGrace: Self.killGraceNanos) }
         }
         // h3-sdk-fix-9 (S8-9): the copy owns the output file's handle from here on (it closes it when it ends, so a copy
         // a straggler keeps alive past a refusal never writes through a descriptor number reused meanwhile).
@@ -946,7 +991,7 @@ public struct GitRunner: Sendable {
             let source = HandleBox(outPipe.fileHandleForReading)
             let target = HandleBox(destination)
             copyTask = Task {
-                await Self.copyToEnd(source, into: target, limit: fileLimit) {
+                await Self.copyToEnd(source, into: target, limit: fileLimit, discardPastLimit: drains) {
                     child.terminateGroup(afterGrace: Self.killGraceNanos)
                 }
             }
@@ -954,7 +999,8 @@ public struct GitRunner: Sendable {
             copyTask = nil
         }
         let errTask = Task {
-            await Self.readToEnd(errPipe.fileHandleForReading, limit: outputLimit, onOverflow: onOverflow)
+            await Self.readToEnd(
+                errPipe.fileHandleForReading, limit: outputLimit, discardPastLimit: drains, onOverflow: onOverflow)
         }
         let command = "\(executable) \(args.joined(separator: " "))"
         let killed = KilledFlag()
@@ -978,7 +1024,10 @@ public struct GitRunner: Sendable {
         }
         deadline?.cancel()
 
-        if overflowed.isSet || copied == .overflowed {
+        // h3-sdk-fix-10 (H3-D228): a call that drained ran to its end (the copy emptied the file if it passed its
+        // limit), so it does not stop here, unless it was killed anyway (its time limit, a cancel): then, as round 9.
+        let overLimit = overflowed.isSet || copied == .overflowed
+        if overLimit && (!drains || killed.isSet) {
             // As in `run`: the group's SIGKILL sweep still runs; the last reference collects the child.
             if Task.isCancelled { throw CancellationError() }
             throw Self.outputTooLargeError(call)
@@ -989,7 +1038,7 @@ public struct GitRunner: Sendable {
             if Task.isCancelled { throw CancellationError() }
             throw Self.timeoutError(call, command: command, timeout: timeout, bound: bound, cap: cap)
         }
-        if copied == .writeFailed {
+        if copied == .writeFailed && !drains {
             // h3-sdk-fix-9 (S8-9): git would have failed its own write; the copy failed it instead (group killed).
             return GitCommandResult(
                 status: 128, stdout: "",
@@ -1001,9 +1050,25 @@ public struct GitRunner: Sendable {
             status: child.terminationStatus,
             stdout: "",
             stderr: String(decoding: err, as: UTF8.self))))
-        guard let afterSteps, result.ok else { return result }
-        slot.release()
-        return await Self.finishProfiledCall(result, afterSteps)
+        var finished = result
+        if let afterSteps, result.ok {
+            slot.release()
+            finished = await Self.finishProfiledCall(result, afterSteps)
+        }
+        // h3-sdk-fix-10 (H3-D228): the after-call steps ran on git's real status, once; then the drained call fails:
+        // past a limit it throws (the file is empty), and a file that could not be written gives status 128 (the
+        // file is empty too: `copyToEnd`).
+        if overLimit {
+            if Task.isCancelled { throw CancellationError() }
+            throw Self.outputTooLargeError(call)
+        }
+        if copied == .writeFailed {
+            return GitCommandResult(
+                status: 128, stdout: "",
+                stderr: String(decoding: err, as: UTF8.self)
+                    + "hydrangea: git's output could not be written to its file\n")
+        }
+        return finished
     }
 
     /// h3-sdk-fix-7 (item 5): `workingDirectory`, when held, is the child's working directory by descriptor
@@ -1061,8 +1126,14 @@ public struct GitRunner: Sendable {
     /// `.overflowed`. A write that fails (a full disk) ends it the same way with `.writeFailed`. Both handles are closed
     /// by the copy when it ends (the read end first, so a child still writing gets SIGPIPE). A nil `limit` (only a DEBUG
     /// override that is not positive) copies everything.
+    ///
+    /// h3-sdk-fix-10 (P10-5, H3-D228): with `discardPastLimit` (a call that drains), neither end stops the child: past
+    /// the limit, or after a failed write, nothing more is written, the chunks are read into the same buffer and
+    /// dropped up to EOF (the child is never blocked on a full pipe nor sent SIGPIPE), `onStop` is NOT run, the file is
+    /// emptied at the end and the copy ends `.overflowed` or `.writeFailed` as above. At most one chunk is ever held.
     private static func copyToEnd(
-        _ source: HandleBox, into destination: HandleBox, limit: Int?, onStop: @escaping @Sendable () -> Void
+        _ source: HandleBox, into destination: HandleBox, limit: Int?, discardPastLimit: Bool = false,
+        onStop: @escaping @Sendable () -> Void
     ) async -> RedirectedCopyOutcome {
         await withCheckedContinuation { (continuation: CheckedContinuation<RedirectedCopyOutcome, Never>) in
             let thread = Thread {
@@ -1072,12 +1143,16 @@ public struct GitRunner: Sendable {
                 while true {
                     guard let chunk = try? source.handle.read(upToCount: Self.limitedReadChunk), !chunk.isEmpty
                     else { break }
+                    // h3-sdk-fix-10: a draining copy that has stopped writing drops the chunk and reads on.
+                    if outcome != .complete { continue }
                     if let limit, total + chunk.count > limit {
                         outcome = .overflowed
+                        if discardPastLimit { continue }
                         break
                     }
                     guard (try? destination.handle.write(contentsOf: chunk)) != nil else {
                         outcome = .writeFailed
+                        if discardPastLimit { continue }
                         break
                     }
                     total += chunk.count
@@ -1095,8 +1170,11 @@ public struct GitRunner: Sendable {
                         break
                     }
                     if count == 0 { break }   // end of file: every write end is closed
+                    // h3-sdk-fix-10: a draining copy that has stopped writing drops the chunk and reads on.
+                    if outcome != .complete { continue }
                     if let limit, total + count > limit {
                         outcome = .overflowed
+                        if discardPastLimit { continue }
                         break
                     }
                     var written = 0
@@ -1111,6 +1189,7 @@ public struct GitRunner: Sendable {
                         }
                         if step < 0, errno == EINTR { continue }
                         outcome = .writeFailed
+                        if discardPastLimit { continue copying }
                         break copying
                     }
                     total += count
@@ -1118,7 +1197,7 @@ public struct GitRunner: Sendable {
                 #endif
                 try? source.handle.close()
                 if outcome != .complete {
-                    onStop()
+                    if !discardPastLimit { onStop() }
                     try? destination.handle.truncate(atOffset: 0)
                 }
                 try? destination.handle.close()
@@ -1164,6 +1243,9 @@ public struct GitRunner: Sendable {
     /// stdout and stderr are drained concurrently on dedicated threads (never `DispatchIO` — see
     /// ``drainStreamingOutput(_:abort:)``); the writer and both drains are awaited before this
     /// returns, which is what makes "it returned" mean "no thread of ours is left parked".
+    ///
+    /// h3-sdk-fix-10 (H3-D228): a call that is not a read, with a location or an init target, is not stopped at the
+    /// limit: it runs to its end (or its time limit), its after-call steps run, then it throws `readOutputTooLarge`.
     @discardableResult
     public func runStreamingInput(
         _ args: [String], in cwd: String, env: [String: String] = [:],
@@ -1251,9 +1333,14 @@ public struct GitRunner: Sendable {
         // without the profile never gets here). Past the limit the drain fires the abort (the writer and the other
         // drain let go) and the child's group is killed; the call then throws `.readOutputTooLarge`.
         let outputLimit = Self.capturedOutputLimit(call, explicit: nil)
+        // h3-sdk-fix-10 (P10-5, H3-D228): a call that `drains` is not torn down at its limit: no abort, no kill; the
+        // drains drop what passes it and read on (`discardPastLimit`), the pump keeps feeding, and the call is refused
+        // once git has run to its end (or its idle time limit) and its after-call steps ran.
+        let drains = Self.drainsPastLimit(call)
         let overflowed = KilledFlag()
         let onOverflow: @Sendable () -> Void = {
             overflowed.set()
+            guard !drains else { return }
             streamAbort.fire()
             child.terminateGroup(afterGrace: Self.streamingKillGraceNanos)
         }
@@ -1263,11 +1350,13 @@ public struct GitRunner: Sendable {
         // producer would then park forever on a chunk the child can never take.
         let outTask = Task {
             await Self.drainStreamingOutput(
-                outPipe.fileHandleForReading, abort: streamAbort, limit: outputLimit, onOverflow: onOverflow)
+                outPipe.fileHandleForReading, abort: streamAbort, limit: outputLimit, discardPastLimit: drains,
+                onOverflow: onOverflow)
         }
         let errTask = Task {
             await Self.drainStreamingOutput(
-                errPipe.fileHandleForReading, abort: streamAbort, limit: outputLimit, onOverflow: onOverflow)
+                errPipe.fileHandleForReading, abort: streamAbort, limit: outputLimit, discardPastLimit: drains,
+                onOverflow: onOverflow)
         }
 
         // The pump owns stdin's write end from here on — the only thing that writes it and the
@@ -1346,7 +1435,10 @@ public struct GitRunner: Sendable {
             child.terminateGroup(afterGrace: Self.streamingKillGraceNanos)
         }
 
-        if overflowed.isSet {
+        // h3-sdk-fix-10 (H3-D228): a call that drained and ran to its end does not stop here; one that did not complete
+        // anyway (its idle time limit, a cancel, a drain written off after the child's exit, a producer's error) is
+        // refused here as in round 9, with no step run.
+        if overflowed.isSet && (!drains || killed.isSet || producerError != nil) {
             // h3-sdk-fix-9 (S8-1): before the time-out and the producer's error, which the overflow's abort caused.
             if Task.isCancelled { throw CancellationError() }
             throw Self.outputTooLargeError(call)
@@ -1358,13 +1450,22 @@ public struct GitRunner: Sendable {
         // A producer failure is the more specific diagnosis than the non-zero exit it caused.
         if let producerError { throw producerError }
 
+        // A drained call's drains returned nothing (`readToEndOrAbort`), so no byte past the limit reaches these steps.
         Self.noteAutostashRaced(call)
         let result = Self.checkInitTarget(call, Self.checkWrittenNames(call?.writtenNames, GitCommandResult(
             status: child.terminationStatus,
             stdout: String(decoding: out, as: UTF8.self),
             stderr: String(decoding: err, as: UTF8.self))))
-        guard let afterSteps, result.ok else { return result }
-        return await Self.finishProfiledCall(result, afterSteps)
+        var finished = result
+        if let afterSteps, result.ok {
+            finished = await Self.finishProfiledCall(result, afterSteps)
+        }
+        // h3-sdk-fix-10 (H3-D228): the after-call steps ran on git's real status, once; the output is still no answer.
+        if overflowed.isSet {
+            if Task.isCancelled { throw CancellationError() }
+            throw Self.outputTooLargeError(call)
+        }
+        return finished
     }
 
     /// Start the dedicated blocking stdin writer for one streaming invocation and return the
@@ -1419,18 +1520,22 @@ public struct GitRunner: Sendable {
     /// the abort signal alongside the descriptor is what bounds that.
     /// h3-sdk-fix-9 (S8-1): with `limit`, counted as `readToEnd(_:limit:onOverflow:)` counts: past it `onOverflow` runs
     /// once on the drain's thread and the drain returns nothing.
+    /// h3-sdk-fix-10 (P10-5, H3-D228): with `discardPastLimit` (a call that drains) the drain does not let go at the
+    /// limit: it drops what passes it and reads on to EOF (or the abort), so the child is never blocked on a full pipe.
     private static func drainStreamingOutput(
-        _ handle: FileHandle, abort: StreamingAbortSignal, limit: Int?, onOverflow: @escaping @Sendable () -> Void
+        _ handle: FileHandle, abort: StreamingAbortSignal, limit: Int?, discardPastLimit: Bool = false,
+        onOverflow: @escaping @Sendable () -> Void
     ) async -> Data {
         #if os(Windows)
-        return await readToEnd(handle, limit: limit, onOverflow: onOverflow)
+        return await readToEnd(handle, limit: limit, discardPastLimit: discardPastLimit, onOverflow: onOverflow)
         #else
         return await withCheckedContinuation { (continuation: CheckedContinuation<Data, Never>) in
             let box = HandleBox(handle)
             let thread = Thread {
                 // Partial data on early exit is the honest answer, matching `readToEnd`.
                 let data = Self.readToEndOrAbort(
-                    box.handle.fileDescriptor, abort: abort, limit: limit, onOverflow: onOverflow)
+                    box.handle.fileDescriptor, abort: abort, limit: limit, discardPastLimit: discardPastLimit,
+                    onOverflow: onOverflow)
                 try? box.handle.close()
                 continuation.resume(returning: data)
             }
@@ -1447,22 +1552,35 @@ public struct GitRunner: Sendable {
     /// answer, matching `readToEnd`.
     /// h3-sdk-fix-9 (S8-1): with `limit`, a read that would take the total past it calls `onOverflow` once and returns
     /// nothing (never a cut stream); at most `limit` bytes are held.
+    /// h3-sdk-fix-10 (P10-5, H3-D228): with `discardPastLimit`, `onOverflow` runs once, what was kept is dropped and
+    /// the loop reads on into the same reused buffer, appending nothing, until EOF or the abort; it returns nothing.
+    /// TW-X6i-2 (the app's H3-D210): while discarding it looks at the abort after every read (`hasFired`), not only
+    /// on `EAGAIN`, so a writer that outlives git and keeps the pipe full cannot keep the drain going.
     private static func readToEndOrAbort(
-        _ fd: Int32, abort: StreamingAbortSignal, limit: Int? = nil, onOverflow: (@Sendable () -> Void)? = nil
+        _ fd: Int32, abort: StreamingAbortSignal, limit: Int? = nil, discardPastLimit: Bool = false,
+        onOverflow: (@Sendable () -> Void)? = nil
     ) -> Data {
         guard fd >= 0 else { return Data() }
         setStreamingNonBlocking(fd)
         var data = Data()
         var buffer = [UInt8](repeating: 0, count: 64 << 10)
         var aborted = false
+        var discarding = false
         while true {
             let read = buffer.withUnsafeMutableBytes { raw -> Int in
                 Foundation.read(fd, raw.baseAddress, raw.count)
             }
             if read > 0 {
+                if discarding {
+                    if abort.hasFired { break }
+                    continue
+                }
                 if let limit, data.count + read > limit {
                     onOverflow?()
-                    return Data()
+                    guard discardPastLimit else { return Data() }
+                    discarding = true
+                    data = Data()
+                    continue
                 }
                 data.append(contentsOf: buffer[0..<read])
                 continue
@@ -1482,6 +1600,18 @@ public struct GitRunner: Sendable {
         }
         return data
     }
+
+    #if DEBUG
+    /// h3-sdk-fix-10 (TW-X6i-2; the app's `discardingDrain`): tests only. The streaming drain's loop in discard mode over
+    /// `fd` (a regular file or a pipe the test holds), with a fresh abort signal already fired (`abortFired`) or not.
+    /// Returns the bytes the loop kept. The test reads the descriptor's offset afterwards: a loop that looks at the abort
+    /// stops a chunk past the limit; one that does not reads a regular file to its end.
+    static func testDiscardingDrain(_ fd: Int32, limit: Int, abortFired: Bool) -> Int {
+        let abort = StreamingAbortSignal()
+        if abortFired { abort.fire() }
+        return readToEndOrAbort(fd, abort: abort, limit: limit, discardPastLimit: true, onOverflow: nil).count
+    }
+    #endif
 
     /// Write `chunk` in full to `fd`, parking in `poll(2)` on the descriptor *and* the abort
     /// signal. This is the only way to free a writer blocked on a full pipe whose read end an
@@ -1591,6 +1721,15 @@ public struct GitRunner: Sendable {
             lock.lock()
             defer { lock.unlock() }
             return readEnd
+        }
+
+        /// h3-sdk-fix-10 (TW-X6i-2; the app's H3-D210): whether `fire()` has run. A draining reader looks at it after
+        /// every read, so a writer that outlives git cannot keep a discarding drain going: the reader's loop reaches
+        /// `poll(2)` only on `EAGAIN`.
+        var hasFired: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return fired
         }
 
         /// Safe from a cancellation handler and from any thread; repeated calls are no-ops.
@@ -1975,8 +2114,15 @@ public struct GitRunner: Sendable {
     /// `onOverflow` runs once on the reader's thread (the caller kills the child's group there), the read end is closed
     /// and nothing read is returned (an empty `Data`: the caller fails the call, so no cut output is handed on). At most
     /// `limit` bytes are ever held. A nil `limit` is `readToEnd` as it was.
+    ///
+    /// h3-sdk-fix-10 (P10-5, H3-D228; the app's `discardPastLimit`): with `discardPastLimit` (a call that drains),
+    /// passing the limit runs `onOverflow` once at once (the caller only marks the call), drops what was kept, and the
+    /// read goes ON to EOF into the same reused buffer, appending nothing, so the writer is never blocked or sent
+    /// SIGPIPE and runs to its end; nothing is returned (an empty `Data`). At most `limit` bytes plus one chunk are ever
+    /// held, and none after the limit.
     private static func readToEnd(
-        _ handle: FileHandle, limit: Int?, onOverflow: @escaping @Sendable () -> Void
+        _ handle: FileHandle, limit: Int?, discardPastLimit: Bool = false,
+        onOverflow: @escaping @Sendable () -> Void
     ) async -> Data {
         guard let limit else { return await readToEnd(handle) }
         return await withCheckedContinuation { continuation in
@@ -1987,8 +2133,15 @@ public struct GitRunner: Sendable {
                 #if os(Windows)
                 while true {
                     guard let chunk = try? box.handle.read(upToCount: Self.limitedReadChunk), !chunk.isEmpty else { break }
+                    // h3-sdk-fix-10: draining past the limit: the chunk is dropped, the read goes on to EOF.
+                    if overflowed { continue }
                     guard data.count + chunk.count <= limit else {
                         overflowed = true
+                        if discardPastLimit {
+                            onOverflow()
+                            data = Data()
+                            continue
+                        }
                         break
                     }
                     data.append(chunk)
@@ -2005,14 +2158,21 @@ public struct GitRunner: Sendable {
                         break
                     }
                     if count == 0 { break }   // end of file: every write end is closed
+                    // h3-sdk-fix-10: draining past the limit: the chunk is dropped, the read goes on to EOF.
+                    if overflowed { continue }
                     guard data.count + count <= limit else {
                         overflowed = true
+                        if discardPastLimit {
+                            onOverflow()
+                            data = Data()
+                            continue
+                        }
                         break
                     }
                     data.append(contentsOf: buffer[0..<count])
                 }
                 #endif
-                if overflowed {
+                if overflowed && !discardPastLimit {
                     onOverflow()
                     data = Data()
                 }

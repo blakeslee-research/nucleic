@@ -237,7 +237,12 @@ struct RoundSixERuleTests {
             #expect(!text.contains("update-ref"))
         }
         let plain = HostGitRefusal.autostashPresent(verb: "merge", repositoryHash: "0123abcd", folder: "/r/project/repo")
-        #expect(plain.description.contains("in the folder \u{201C}repo\u{201D}, \(lead)`git merge --quit`"))
+        // Round 6i (class T): the place words come from the product's own `autostashPlace` ("ask the agent of the chat that
+        // works in the folder “repo”"), followed by one space and the fixed lead. Round 6k (class T, RJ5-7, M16''): the
+        // place is followed by a comma and one space ("…, working in the folder “repo”, " then the lead).
+        let place = HostGitRefusal.autostashPlace("/r/project/repo")
+        #expect(place.contains("the folder \u{201C}repo\u{201D}"), "\(place)")
+        #expect(plain.description.contains("\(place), \(lead)`git merge --quit`"))
         // A name longer than the bound is cut.
         let long = HostGitRefusal.autostashText(verb: "merge", subject: "this repository",
                                                 folder: "/r/" + String(repeating: "n", count: 500))
@@ -500,8 +505,11 @@ struct RoundSixERunnerTests {
         }
         let text = try #require(second?.description)
         // Round 6h (H3-D159): for the chat's agent, right after the fixed lead.
-        #expect(text.contains("in the folder \u{201C}repo\u{201D}, " + HostGitRefusal.agentCommandLead
-            + "`git merge --quit`"))
+        // Round 6i (class T): the place words are the product's own `autostashPlace`, then one space and the fixed lead.
+        // Round 6k (class T, RJ5-7, M16''): then a comma and one space before the lead.
+        let place = HostGitRefusal.autostashPlace(f.repo)
+        #expect(place.contains("the folder \u{201C}repo\u{201D}"), "\(place)")
+        #expect(text.contains(place + ", " + HostGitRefusal.agentCommandLead + "`git merge --quit`"))
         let notice = try #require(capture.notices.first { $0.kind == .autostashPresent })
         #expect(notice.workTree == f.repo)
         #expect(f.calls(verb: "commit").isEmpty)

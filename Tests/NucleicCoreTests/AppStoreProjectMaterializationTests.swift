@@ -731,15 +731,36 @@ struct AppStoreProjectMaterializationTests {
         let fixture = try await AppStoreHydrangeaFixture()
         defer { fixture.cleanup() }
         let offered = "127.0.0.1:/missing-\(UUID().uuidString).git"
-        do {
-            _ = try await fixture.store.createProject(WireCreateProjectRequest(
-                gitURL: offered, requestID: "receiver-normalized"))
-            Issue.record("the unreachable fixture remote must fail")
-        } catch let error as WireError {
-            #expect(error.code == .backpressure)
+        // Round 6j (6j-W3, class T, supervisor addendum P5): by decision H3-D181 no error text names a command line, so
+        // the arguments git was given are read through the runner's DEBUG seam `spawnedArguments` (6j-W1), bound here: the
+        // clone runs in this task (`addClonedProject` awaits `ProjectCloner.clone`, whose runner call spawns in its own
+        // task), so the task-local reaches the spawn. The expectation is unchanged: the receiver-normalised address
+        // reaches git right after `--end-of-options`.
+        final class Spawned: @unchecked Sendable {
+            private let lock = NSLock()
+            private var calls: [[String]] = []
+            func add(_ arguments: [String]) { lock.withLock { calls.append(arguments) } }
+            var all: [[String]] { lock.withLock { calls } }
+        }
+        let spawned = Spawned()
+        let record: @Sendable ([String]) -> Void = { spawned.add($0) }
+        try await NucleicCore.GitRunner.HostGitTestHooks.$spawnedArguments.withValue(record) {
+            do {
+                _ = try await fixture.store.createProject(WireCreateProjectRequest(
+                    gitURL: offered, requestID: "receiver-normalized"))
+                Issue.record("the unreachable fixture remote must fail")
+            } catch let error as WireError {
+                #expect(error.code == .backpressure)
+            }
         }
         // The clone call has carried `--end-of-options` before the URL since round 6d (`ProjectCloner.clone`).
-        #expect(fixture.store.lastError?.contains("--end-of-options git@127.0.0.1:") == true)
+        let clone = try #require(
+            spawned.all.first { $0.contains("clone") && $0.contains("--end-of-options") },
+            "no git clone was spawned (\(spawned.all.count) spawns)")
+        let marker = try #require(clone.firstIndex(of: "--end-of-options"))
+        // (Round 6k, RJ3-5: failure messages may show the fixture's own arguments: Swift Testing expands the expressions of
+        // a failed expectation, `spawned.all` and `clone[marker + 1]` among them. No credential is among them in this test.)
+        #expect(marker + 1 < clone.count && clone[marker + 1].hasPrefix("git@127.0.0.1:"))
     }
 
     // MARK: - §6.1 start receipts

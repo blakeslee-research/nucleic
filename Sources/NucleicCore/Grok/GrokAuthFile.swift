@@ -6,7 +6,11 @@ import HydrangeaPluginGrok
 #if canImport(Darwin)
 import Darwin
 #else
+#if canImport(Musl)
+import Musl
+#elseif canImport(Glibc)
 import Glibc
+#endif
 #endif
 
 /// Keeps a containerized Grok login coherent with the host's `~/.grok/auth.json` — the Grok

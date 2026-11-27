@@ -169,12 +169,23 @@ package enum HostGitHardening {
     /// and, for a `.git` common directory, the main work tree above it. The package has no agent-writable roots (4.3);
     /// those directories are where an agent of that repository can plant a file, and every package bundle lives in a
     /// transfer staging folder outside them. A relative source (a remote's name, `refs/heads/x`) is never a bundle.
+    ///
+    /// h3-sdk-fix-10 (P10-3; the app's Y6h-2 rule, H3-D231): the source is found by `sourceArgument(verb:rest:)`, which
+    /// answers only when every option before it is known exactly for the verb; any other dash argument (an
+    /// abbreviation, a cluster, an unknown option) means no bundle. Before, one shared list of value options decided:
+    /// `ls-remote -b origin <file>` and `fetch -u origin <file>` took `origin` for the option's value and read `<file>`
+    /// as a bundle, so the call lost its `--upload-pack` pin and got `GIT_ALLOW_PROTOCOL=file`.
+    ///
+    /// h3-sdk-fix-10 (P10-10; the app's H3-D177 and H3-D232): on Darwin the containment is compared by
+    /// `containmentKey` (letter case and normalisation folded, a leading `/System/Volumes/Data/<firmlinked entry>`
+    /// rewritten to `/<entry>`), both sides, so a source inside the repository under its other firmlink spelling is no
+    /// bundle. Other platforms compare bytes, as before.
     package static func isBundleSource(args: [String], cwd: String) -> Bool {
         guard let index = verbIndex(of: args) else { return false }
         let verb = args[index]
         guard ["fetch", "pull", "clone", "ls-remote"].contains(verb) else { return false }
         let rest = Array(args[(index + 1)...])
-        guard let source = positionalArguments(rest, valued: sourceOptionsWithValue).first,
+        guard let source = sourceArgument(verb: verb, rest: rest),
             !source.isEmpty, !containsBytes(source, "://"), isAbsolutePath(source),
             entryKind(source, followingLinks: false) == .regular, let resolved = canonicalPath(source)
         else { return false }
@@ -184,8 +195,50 @@ package enum HostGitHardening {
         case .success(nil): roots = []
         case .success(let found?): roots = repositoryRoots(found)
         }
-        let lexical = standardized(source)
-        return !roots.contains { isInside(lexical, $0) || isInside(resolved, $0) }
+        let lexicalKey = containmentKey(standardized(source))
+        let resolvedKey = containmentKey(resolved)
+        return !roots.contains { root in
+            let rootKey = containmentKey(root)
+            return HydrangeaPathBytes.isInside(lexicalKey, rootKey) || HydrangeaPathBytes.isInside(resolvedKey, rootKey)
+        }
+    }
+
+    /// h3-sdk-fix-10 (P10-10; the app's `HostPathBytes.firmlinkedEntries`, verbatim): the names below
+    /// `/System/Volumes/Data` that macOS also shows at the top of the disk (the measured `/usr/share/firmlinks` of macOS
+    /// 27.2), in the folded spelling `HydrangeaPathBytes.foldKey` gives (they are ASCII, so folding is plain lower
+    /// case). A fixed list: a later macOS that adds a firmlink is a stated limit (L10-5).
+    fileprivate static let firmlinkedEntries: [String] = [
+        "appleinternal", "applications", "library", "users", "volumes", "cores", "opt", "pkg", "private", "usr/local",
+        "system/library/caches", "system/library/assets", "system/library/preinstalledassets",
+        "system/library/assetsv2", "system/library/preinstalledassetsv2", "system/library/speech",
+        "system/library/coreservices/coretypes.bundle/contents/library", "usr/libexec/cups", "usr/share/snmp",
+    ]
+
+    /// h3-sdk-fix-10 (P10-10; the app's `HostPathBytes.containmentKey`, H3-D177/H3-D232): the key `isBundleSource`
+    /// compares paths by. On Darwin: `HydrangeaPathBytes.foldKey(path)`, then a leading `/system/volumes/data/<entry>`
+    /// (an entry of `firmlinkedEntries`, followed by `/` or the end) rewritten to `/<entry>`. `/Users/u/A` and
+    /// `/System/Volumes/Data/Users/u/A` name one folder through a firmlink, not a link, so `realpath` keeps whichever
+    /// spelling it was given; the APFS volume also folds letter case and normalisation. `foldKey` is wider than APFS
+    /// (it also folds `ß`), which can only make more paths "inside" a root, that is, no bundle: the safe direction. On
+    /// other platforms the path itself (bytes). Pure; no system call.
+    fileprivate static func containmentKey(_ path: String) -> String {
+        #if canImport(Darwin)
+        let folded = HydrangeaPathBytes.foldKey(path)
+        let bytes = Array(folded.utf8)
+        let prefix = Array("/system/volumes/data".utf8)
+        guard bytes.count > prefix.count, bytes.starts(with: prefix), bytes[prefix.count] == HydrangeaPathBytes.slash
+        else { return folded }
+        let rest = Array(bytes[prefix.count...])
+        for entry in firmlinkedEntries {
+            let wanted = [HydrangeaPathBytes.slash] + Array(entry.utf8)
+            if rest.starts(with: wanted), rest.count == wanted.count || rest[wanted.count] == HydrangeaPathBytes.slash {
+                return String(decoding: rest, as: UTF8.self)
+            }
+        }
+        return folded
+        #else
+        return path
+        #endif
     }
 
     /// Absolute entries only, minus any entry inside the work tree that contains `cwd` (the SDK has no trust snapshot,
@@ -230,8 +283,10 @@ package enum HostGitHardening {
             }) {
                 return .success(nil)
             }
+            // h3-sdk-fix-10 (P10-3, H3-D231): the source by `sourceArgument`, which answers nil for an option it does not
+            // know exactly for `ls-remote`; the call then walks its location (the conservative side).
             if verb == "ls-remote",
-                let source = positionalArguments(Array(args[(verbAt + 1)...]), valued: sourceOptionsWithValue).first,
+                let source = sourceArgument(verb: verb, rest: Array(args[(verbAt + 1)...])),
                 source.utf8.contains(where: { $0 == 0x2F || $0 == 0x3A || $0 == 0x5C })
             {
                 return .success(nil)
@@ -463,9 +518,18 @@ package enum HostGitHardening {
         // an empty value would not override the setting) leave trace2 off, so that read never happens. Locked: a
         // caller's own values are overwritten below. Profiled calls read the package's `S` and keep the user's trace2.
         // The user's loss: no trace2 output for the package's reads without the profile.
-        if inert {
+        // h3-sdk-fix-10 (P10-7; the app's 6i X2, H3-D233): a call with NO location gets the same lock. It runs with no
+        // repository to read, but a `clone` or `init` into a folder, or any other no-location call, reads the user's
+        // files and the inherited environment the same way; the package has no exempt repository, so always.
+        if inert || commonDirectory == nil {
             for (key, value) in trace2Disabled { locked[key] = value }
         }
+        // h3-sdk-fix-10 (P10-9b; the app's H3-D168, audit AU-4): git's advice lines ("hint: ... use \"git ...\"") put git
+        // commands into the texts that quote git's stderr, and a repository's content can shape what git echoes there.
+        // git 2.46 and later print none with the variable at `0` (git(1) `GIT_ADVICE`); older git ignores it and keeps
+        // its hints (stated, L10-11). Locked for every call, located or not, over the caller's value; the package has no
+        // exempt repository.
+        locked["GIT_ADVICE"] = "0"
         // h3-sdk-fix-6-r2 (review sdk-3 F-3, the app's RB-3): replace refs are never read on a repository. A planted
         // `refs/replace/<id>` made the follower's `merge --ff-only` check out the replacement's files with `git status`
         // showing nothing (E, 2.47.3). git switches them off when the variable is set at all, whatever its value, and over
@@ -555,6 +619,8 @@ extension HostGitHardening {
     ]
 
     /// Options of `clone`, `fetch` and `ls-remote` that take the next argument as their value, so the source is found.
+    /// No longer used for the source (h3-sdk-fix-10, P10-3: `sourceArgument` and `sourceOptions(verb:)` decide); kept in
+    /// place, not deleted.
     fileprivate static let sourceOptionsWithValue: Set<String> = [
         "-o", "-b", "-u", "-c", "-j", "--origin", "--branch", "--upload-pack", "--template", "--reference",
         "--reference-if-able", "--separate-git-dir", "--depth", "--deepen", "--shallow-since", "--shallow-exclude",
@@ -588,6 +654,105 @@ extension HostGitHardening {
             index += 1
         }
         return result
+    }
+
+    /// h3-sdk-fix-10 (P10-3; the app's `sourceArgument`, Y6h-2, H3-D231): the source of a fetch, pull, clone or
+    /// ls-remote: its first positional argument. A classification that LOOSENS (a bundle source gets `file` and no
+    /// `--upload-pack` pin; an `ls-remote` of a URL or path needs no location) loosens only when every option before the
+    /// source is known exactly FOR THIS VERB. `--end-of-options` or `--` makes the next argument the source; an exact
+    /// member of the verb's value options skips its value (`--x=v` of a long one is one argument); an exact member of
+    /// the verb's boolean options is one argument; ANY other argument starting with `-` (an abbreviation, a cluster, an
+    /// option not listed in `sourceOptions`) answers nil: no bundle, and for `location` "walk the location". The lists
+    /// are git 2.56's documented options.
+    fileprivate static func sourceArgument(verb: String, rest: [String]) -> String? {
+        let (takesValue, flags) = sourceOptions(verb: verb)
+        var index = 0
+        while index < rest.count {
+            let argument = rest[index]
+            if argument == "--" || argument == "--end-of-options" {
+                return index + 1 < rest.count ? rest[index + 1] : nil
+            }
+            if !HydrangeaPathBytes.startsWithDash(argument) || argument == "-" { return argument }
+            if takesValue.contains(argument) {
+                index += 2
+                continue
+            }
+            if flags.contains(argument) {
+                index += 1
+                continue
+            }
+            // `--name=value`: cut at the first `=` BYTE; the name must be an exact member of either list.
+            let bytes = Array(argument.utf8)
+            if bytes.starts(with: Array("--".utf8)), let equals = bytes.firstIndex(of: 0x3D) {
+                let name = String(decoding: bytes[..<equals], as: UTF8.self)
+                if takesValue.contains(name) || flags.contains(name) {
+                    index += 1
+                    continue
+                }
+            }
+            return nil
+        }
+        return nil
+    }
+
+    /// h3-sdk-fix-10 (P10-3; the app's `sourceOptions(verb:)`, Y6h-2, lists verbatim): `sourceArgument`'s exact option
+    /// lists for `verb`: the options that take a separate value, and the options that take none (a long one of either
+    /// list may also come as `--x=v`). Empty for any other verb.
+    fileprivate static func sourceOptions(verb: String) -> (takesValue: Set<String>, flags: Set<String>) {
+        let transferValues: Set<String> = [
+            "-o", "--server-option", "--upload-pack", "--depth", "--deepen", "--shallow-since", "--shallow-exclude",
+            "-j", "--jobs", "--negotiation-tip", "--refmap", "--recurse-submodules-default", "--filter",
+        ]
+        let fetchFlags: Set<String> = [
+            "-q", "--quiet", "-v", "--verbose", "--progress", "--no-progress", "--all", "--atomic", "-a", "--append",
+            "-f", "--force", "-k", "--keep", "-p", "--prune", "-P", "--prune-tags", "--no-prune", "-n", "--no-tags",
+            "-t", "--tags", "--no-recurse-submodules", "--recurse-submodules", "--no-write-fetch-head",
+            "--write-fetch-head", "--update-shallow", "--unshallow", "--dry-run", "-u", "--update-head-ok",
+            "--show-forced-updates", "--no-show-forced-updates", "-4", "--ipv4", "-6", "--ipv6", "--set-upstream",
+            "--no-auto-maintenance", "--auto-maintenance", "--no-auto-gc", "--auto-gc", "--porcelain",
+        ]
+        switch verb {
+        case "fetch":
+            return (transferValues, fetchFlags)
+        case "pull":
+            let mergeValues: Set<String> = ["-s", "--strategy", "-X", "--strategy-option", "--cleanup"]
+            let mergeFlags: Set<String> = [
+                "-r", "--rebase", "--no-rebase", "--ff", "--no-ff", "--ff-only", "--squash", "--no-squash", "--commit",
+                "--no-commit", "-e", "--edit", "--no-edit", "--autostash", "--no-autostash", "--stat", "--no-stat",
+                "--verify-signatures", "--no-verify-signatures", "--signoff", "--no-signoff", "--log", "--no-log",
+                "--allow-unrelated-histories", "--verify", "--no-verify",
+            ]
+            // git's `pull` declares `-j`/`--jobs` with an OPTIONAL argument (PARSE_OPT_OPTARG), so `pull -j origin <file>`
+            // has `origin` as the repository: for `pull` they take no separate value (`--jobs=n` is still one argument).
+            let jobs: Set<String> = ["-j", "--jobs"]
+            return (
+                transferValues.subtracting(jobs).union(mergeValues),
+                fetchFlags.union(mergeFlags).union(jobs)
+            )
+        case "clone":
+            let values: Set<String> = [
+                "-o", "--origin", "-b", "--branch", "-u", "--upload-pack", "--reference", "--reference-if-able",
+                "--separate-git-dir", "--depth", "-c", "--config", "--template", "-j", "--jobs", "--server-option",
+                "--shallow-since", "--shallow-exclude", "--filter", "--bundle-uri", "--ref-format", "--revision",
+            ]
+            let flags: Set<String> = [
+                "-q", "--quiet", "-v", "--verbose", "--progress", "--no-progress", "--bare", "--mirror", "-n",
+                "--no-checkout", "-l", "--local", "--no-local", "-s", "--shared", "--no-hardlinks", "--dissociate",
+                "--single-branch", "--no-single-branch", "--no-tags", "--tags", "--recurse-submodules",
+                "--no-recurse-submodules", "--shallow-submodules", "--no-shallow-submodules", "--remote-submodules",
+                "--no-remote-submodules", "--also-filter-submodules", "--sparse", "--reject-shallow",
+                "--no-reject-shallow", "-4", "--ipv4", "-6", "--ipv6",
+            ]
+            return (values, flags)
+        case "ls-remote":
+            let flags: Set<String> = [
+                "-h", "--heads", "-b", "--branches", "-t", "--tags", "--refs", "-q", "--quiet", "--exit-code",
+                "--get-url", "--symref",
+            ]
+            return (["-o", "--server-option", "--upload-pack", "--sort"], flags)
+        default:
+            return ([], [])
+        }
     }
 
     fileprivate static func optionName(_ argument: String) -> String {
@@ -755,33 +920,59 @@ extension HostGitHardening {
     /// - `apply --cached`: writes the index (no work tree).
     /// - `checkout-index`: writes work tree files through the smudge filter (every form).
     /// - `pull`: merges or rebases into the work tree and the index (every form).
+    /// - `bisect` (h3-sdk-fix-10, R9-6/TW-Y6i-7; the app's round 6j): `bisect start <bad> <good>`, `good`, `bad`, `skip`
+    ///   and `reset` check out through the smudge filter (every form: `bisect run` is refused by the profile anyway).
+    /// - `sparse-checkout` (h3-sdk-fix-10, R9-6, H3-D239): `set`, `add`, `reapply`, `disable` and `init` re-check out the
+    ///   work tree through the smudge filter (every form; `list` is counted too: over-inclusive only).
     /// `update-index` with a path is decided by `updateIndexStagesAPath`. Over-inclusion only adds row g's checks and
     /// the refusal of such a call while the profile's staging is unavailable; the package itself sends none of these.
     fileprivate static let stagingFormsBeyondTheSharedList = [
-        "apply --3way", "apply -3", "apply --cached", "checkout-index", "pull",
+        "apply --3way", "apply -3", "apply --cached", "checkout-index", "pull", "sparse-checkout", "bisect",
     ]
 
     /// h3-sdk-fix-9 (S8-12): whether an `update-index` call (arguments after the verb) hashes a work tree file into the
     /// index, which runs the clean filter: any path operand (before or after `--`), `--stdin` (paths from standard
     /// input) or `--again`/`-g` (the paths whose index entry differs from `HEAD`), as git abbreviates or clusters them.
-    /// Not with `--force-remove` (by its exact spelling: an abbreviation stays staging, the safe direction), which only
-    /// removes entries; `--add` is the shared list's own form. An option's separate value (`--cacheinfo <mode> <sha1>
+    /// `--add` is the shared list's own form. An option's separate value (`--cacheinfo <mode> <sha1>
     /// <path>`'s old form, `--index-version <n>`) reads as a path: over-inclusive only. `--refresh` and `--really-refresh`
     /// with no path stay reads (they compare, they store no object).
+    ///
+    /// h3-sdk-fix-10 (P10-2; the app's round 6i, Y6h-3): `--force-remove` (by its exact spelling; it only removes entries)
+    /// is read IN ORDER, as git applies it: it holds for the paths after it, until an argument of at least 6 bytes that is
+    /// a byte prefix of `--no-force-remove` clears it. A path (before or after `--`), `--stdin`, `--again` or `-g` met
+    /// while it does not hold is staging. Before, any `--force-remove` anywhere made the whole call not staging
+    /// (`update-index f --force-remove`, `--force-remove --no-force-remove f`). An abbreviation of `--force-remove`
+    /// does not set it (the safe direction).
     fileprivate static func updateIndexStagesAPath(_ rest: [String]) -> Bool {
-        guard !rest.contains("--force-remove") else { return false }
+        var forceRemove = false
         var optionsEnded = false
+        let clearing = Array("--no-force-remove".utf8)
         for argument in rest {
-            if optionsEnded { return true }
+            if optionsEnded {
+                if !forceRemove { return true }
+                continue
+            }
             if argument == "--" {
                 optionsEnded = true
                 continue
             }
-            if !argument.hasPrefix("-") { return true }
+            if argument == "--force-remove" {
+                forceRemove = true
+                continue
+            }
+            let bytes = Array(argument.utf8)
+            if bytes.count >= 6, clearing.starts(with: bytes) {
+                forceRemove = false
+                continue
+            }
+            if !argument.hasPrefix("-") || argument == "-" {
+                if !forceRemove { return true }
+                continue
+            }
             if spellsLongOption(argument, "--stdin") || spellsLongOption(argument, "--again")
                 || shortClusterHolds(argument, "g")
             {
-                return true
+                if !forceRemove { return true }
             }
         }
         return false
@@ -1208,10 +1399,24 @@ extension HostGitHardening {
     /// --re r <dir>/-x` passed before). And a branch named explicitly (`-b`/`-B`: the next argument, or the rest of the
     /// cluster, `-bname`, `-fb name`) whose name starts with `-` is refused too: git hands that name to the same child
     /// `git branch` with no `--`.
+    ///
+    /// h3-sdk-fix-10 (P10-1, TW-Y6i-4; the app's H3-D192, rounds 6h to 6j): git parses options after operands too
+    /// (`worktree add <dir> -b <name>`), so EVERY argument is read before the decision. (1) An explicit `-b`/`-B` name
+    /// starting with `-` anywhere refuses (it no longer ends the scan at the first explicit name, so `-b ok <dir> -B -x`
+    /// refuses). (2) `--detach`/`-d`/`--orphan[=]` exempt only the DERIVED name (the first operand's last component);
+    /// `--no-detach` and `--no-orphan`, exact or abbreviated to at least three bytes (`spellsLongOption`), clear that
+    /// exemption (git's booleans: the last one wins, and the branch name is derived again). (3) With two operands or more
+    /// a second operand (the commit-ish) whose first byte is `-` is refused whatever the options say: git's guess of a
+    /// remote branch then runs a child `git branch` with that word as an option (measured on Apple git 2.54: `-b nb`,
+    /// `--detach --no-detach` and `--orphan --no-orphan` let git rename the current branch). No ref name starts with `-`,
+    /// so an honest call loses nothing. Options not known here (a cluster, an abbreviation) only make the check run where
+    /// it might not be needed. The package's only form (`--no-checkout --detach <path> <base>`) is unchanged.
     fileprivate static func forwardedBranchName(verb: String, rest: [String]) -> Bool {
         guard verb == "worktree", rest.first == "add" else { return false }
         var index = 1
         var optionsEnded = false
+        var namesNoDerivedBranch = false
+        var operands: [String] = []
         while index < rest.count {
             let argument = rest[index]
             index += 1
@@ -1221,10 +1426,20 @@ extension HostGitHardening {
                     continue
                 }
                 if let named = explicitBranchName(argument, next: index < rest.count ? rest[index] : nil) {
-                    return named.first == UInt8(ascii: "-")
+                    if named.name.first == UInt8(ascii: "-") { return true }
+                    if named.tookNext { index += 1 }
+                    namesNoDerivedBranch = true
+                    continue
+                }
+                if argument == "--no-detach" || argument == "--no-orphan"
+                    || spellsLongOption(argument, "--no-detach") || spellsLongOption(argument, "--no-orphan")
+                {
+                    namesNoDerivedBranch = false
+                    continue
                 }
                 if ["--detach", "-d", "--orphan"].contains(argument) || argument.hasPrefix("--orphan=") {
-                    return false
+                    namesNoDerivedBranch = true
+                    continue
                 }
                 if spellsLongOption(argument, "--reason") {
                     index += 1
@@ -1232,26 +1447,32 @@ extension HostGitHardening {
                 }
                 if argument.hasPrefix("-"), argument != "-" { continue }
             }
-            // The last component as git takes it (trailing `/` bytes dropped), by bytes. Any option not known here (a
-            // cluster such as `-fb x`, an abbreviation) only makes the check run where it might not be needed.
-            var bytes = Array(argument.utf8)[...]
-            while bytes.last == HydrangeaPathBytes.slash { bytes = bytes.dropLast() }
-            let name = bytes.lastIndex(of: HydrangeaPathBytes.slash).map { bytes[($0 + 1)...] } ?? bytes
-            return name.first == UInt8(ascii: "-")
+            operands.append(argument)
         }
-        return false
+        if operands.count >= 2, operands[1].utf8.first == 0x2D { return true }
+        guard !namesNoDerivedBranch, let path = operands.first else { return false }
+        // The last component as git takes it (trailing `/` bytes dropped), by bytes. Any option not known here (a
+        // cluster such as `-fb x`, an abbreviation) only makes the check run where it might not be needed.
+        var bytes = Array(path.utf8)[...]
+        while bytes.last == HydrangeaPathBytes.slash { bytes = bytes.dropLast() }
+        let name = bytes.lastIndex(of: HydrangeaPathBytes.slash).map { bytes[($0 + 1)...] } ?? bytes
+        return name.first == UInt8(ascii: "-")
     }
 
     /// h3-sdk-fix-8 (S7-5): the branch a `worktree add` option names explicitly, as git's parser reads a short cluster
     /// holding `b` or `B` (`-b`, `-B`, `-fb`, `-bname`): the bytes after that letter, else `next` (empty when there is
     /// none). Nil for every other argument (a long option, an operand, a cluster without `b`/`B`).
-    fileprivate static func explicitBranchName(_ argument: String, next: String?) -> [UInt8]? {
+    ///
+    /// h3-sdk-fix-10 (P10-1): also says whether the name was the NEXT argument (`tookNext`: `next` was given, so the
+    /// caller skips it), so the scan can go on past an explicit name.
+    fileprivate static func explicitBranchName(_ argument: String, next: String?) -> (name: [UInt8], tookNext: Bool)? {
         let bytes = Array(argument.utf8)
         guard bytes.count >= 2, bytes[0] == UInt8(ascii: "-"), bytes[1] != UInt8(ascii: "-"),
             let at = bytes.firstIndex(where: { $0 == UInt8(ascii: "b") || $0 == UInt8(ascii: "B") })
         else { return nil }
         let attached = bytes[(at + 1)...]
-        return attached.isEmpty ? Array((next ?? "").utf8) : Array(attached)
+        if !attached.isEmpty { return (Array(attached), false) }
+        return (Array((next ?? "").utf8), next != nil)
     }
 
     /// h3-d-fix-3 item 1 in the package's form (the package has no agent-writable roots, so the rule applies to every
@@ -1861,7 +2082,7 @@ extension HostGitHardening {
         else {
             return .failure(.pointerMismatch)
         }
-        if let refusal = checkCommonDirectoryChildren(common) { return .failure(refusal) }
+        if let refusal = checkCommonDirectoryChildren(common, ownAdmin: target) { return .failure(refusal) }
         return .success((workTree, target, common))
     }
 
@@ -1895,8 +2116,15 @@ extension HostGitHardening {
 
     /// Step 5a: the common directory's children, each absent or of its kind; `HEAD` must exist. h3-sdk-fix-9 (S8-2):
     /// then the files git reads whole are size-checked (`checkFilesReadWhole`), here so that one check serves every
-    /// located call (the walk's three ends all come through this function).
-    fileprivate static func checkCommonDirectoryChildren(_ common: String) -> HostGitSDKRefusal? {
+    /// located call (the walk's three ends all come through this function). h3-sdk-fix-10 (WA2, H3-D229): that check now
+    /// covers the table of state files (`boundedStateFiles`) and the loose ref `HEAD` names, in `<C>` and in every
+    /// admin folder, so a located call from a linked worktree sees the main worktree's and every sibling's state.
+    /// h3-sdk-fix-10b (R10-FA, RR1-2): `ownAdmin` is the admin folder of the call's own linked worktree (`linkedWorktree`
+    /// passes the folder it validated, `nil` for a call from the main worktree or a bare repository); the two reflog
+    /// bounds of the table apply in `<C>` and in that folder only (`checkFilesReadWhole`).
+    fileprivate static func checkCommonDirectoryChildren(_ common: String, ownAdmin: String? = nil)
+        -> HostGitSDKRefusal?
+    {
         for name in ["objects", "refs", "logs", "worktrees", "rr-cache", "lfs", "reftable", "info"] {
             let kind = entryKind(joined(common, name), followingLinks: false)
             guard kind == .missing || kind == .directory else { return .linkBelowRoot }
@@ -1906,7 +2134,7 @@ extension HostGitHardening {
             guard kind == .missing || kind == .regular else { return .linkBelowRoot }
             if name == "HEAD", kind == .missing { return .linkBelowRoot }
         }
-        return checkFilesReadWhole(common)
+        return checkFilesReadWhole(common, ownAdmin: ownAdmin)
     }
 
     /// h3-sdk-fix-9 (S8-2; the app's Y6g-3 (a), H3-D169, widened): git reads these files WHOLE into memory before a call
@@ -1923,10 +2151,37 @@ extension HostGitHardening {
     ///   `.repositoryStateTooLarge`, `what=admin-entries`): a link refuses `.linkBelowRoot` (git follows it); a folder's
     ///   `gitdir`, `commondir` and `HEAD` at most `adminFileLimit`, `locked` at most `adminLockReasonLimit`,
     ///   `config.worktree` at most `repositoryConfigLimit` (this is also each linked worktree's `<G>`); any other kind of
-    ///   entry is skipped (git skips it too: it reads `<entry>/gitdir`, which fails).
+    ///   entry is skipped (git skips it too: it reads `<entry>/gitdir`, which fails). An entry that is a folder which
+    ///   cannot be opened for any reason but `ENOENT` refuses `.linkBelowRoot` (h3-sdk-fix-10, R9-3).
+    /// h3-sdk-fix-10 (WA2; H3-D229, the owner's answer Q-A7 of 2026-11-26; the twin of the app's rounds 6j to 6l), each
+    /// file below by `lstat` or `fstatat` with no link followed, absent or a regular file within its bound, else
+    /// `.repositoryStateTooLarge` (`what=<relative path>`, `admin-<relative path>` in an admin folder) or, for any other
+    /// kind (a FIFO, a device, a link), `.linkBelowRoot`; nothing is opened but the one-line `HEAD` files:
+    /// - every file of `boundedStateFiles` (the pseudo-refs, `logs/HEAD`, `sequencer/todo`, the files of the rebase
+    ///   folders, `info/grafts`, `logs/refs/stash` and `refs/stash` of `<C>` alone) in `<C>` (the main worktree's `<G>`)
+    ///   AND in every admin folder (each linked worktree's `<G>`: git reads the siblings' files for `branch -D`, a
+    ///   fetch into `refs/heads/` and a plain `fetch`); the folders `rebase-merge`, `rebase-apply`, `sequencer`, `logs`
+    ///   and `info` must each be absent or a real directory;
+    /// - the loose ref each `HEAD` (`<C>/HEAD` and every admin folder's) names, by the ref-name rule of `refNamed(by:)`
+    ///   (a name failing it refuses `.linkBelowRoot`, a detached `HEAD` names none): `adminFileLimit` for the ref
+    ///   (`what=head-ref`) and `stateListLimit` for its reflog (`what=head-reflog`), both below `<C>`.
+    /// h3-sdk-fix-10b (R10-FA, RR1-2, the supervisor's ruling): the two REFLOG bounds (`logs/HEAD` at `headReflogLimit`
+    /// and the reflog of the ref `HEAD` names at `stateListLimit`) apply in `<C>` and in the admin folder of the call's
+    /// OWN worktree (`ownAdmin`) only, as the app's do; every other row applies in every admin folder as written, and
+    /// a sibling's reflog keeps its kind rule (absent or a regular file). A sibling worktree's reflogs are not bounded;
+    /// git was not seen to read them for the verbs measured (and the package never expires reflogs, so one long-lived
+    /// lane over the bound would otherwise refuse every located call of the whole repository).
+    /// h3-sdk-fix-10b (R10-FA, RR1-1): a reftable repository is refused `.reftable` before any bound and before the
+    /// ref-name rule (`isReftableStub`, a `reftable` entry in `<C>`): the stub `HEAD` git writes there names
+    /// `refs/heads/.invalid`, which the ref-name rule would refuse as a bad name. A linked worktree of a reftable
+    /// repository is refused through `<C>`, which holds the same stub and `reftable/`, before any admin folder is read.
+    /// The table is NOT a completeness proof: it lists the files measured on the gits tried or named by review. A file
+    /// git reads whole that is not listed, a ref a verb names explicitly (other than the one `HEAD` names), and
+    /// `rebase-apply`'s per-commit patch files (honestly large) are bounded by the call's time limit and the runner's
+    /// output limits only. The owner knows and accepts this.
     /// Stated residual: a file that grows between this look and git's read (bounded by the runner's limits and time
     /// bound only), and the files the repository's `include.path` names, which only git resolves.
-    fileprivate static func checkFilesReadWhole(_ common: String) -> HostGitSDKRefusal? {
+    fileprivate static func checkFilesReadWhole(_ common: String, ownAdmin: String? = nil) -> HostGitSDKRefusal? {
         func refuse(_ what: String) -> HostGitSDKRefusal {
             log(
                 "hostgit.refused runner=sdk repo=\(repositoryHash(common)) code=repository-state-too-large what=\(what)",
@@ -1941,9 +2196,45 @@ extension HostGitHardening {
             case .other: return .linkBelowRoot
             }
         }
+        // h3-sdk-fix-10b (R10-FA, RR1-1): a reftable repository is `.reftable`, by the recognition `inspect` uses (the stub
+        // `HEAD` or a `reftable` entry in `<C>`), before the ref-name rule below can call its stub a bad name.
+        let mainHead = readHeadFile(at: joined(common, "HEAD"))
+        if entryKind(joined(common, "reftable"), followingLinks: false) != .missing { return .reftable }
+        if case .bytes(let head) = mainHead, isReftableStub(head) { return .reftable }
+        // h3-sdk-fix-10 (WA2): the table in `<C>`; a folder component is looked at once, as itself (no link followed).
+        var foldersSeen: [String] = []
+        for file in boundedStateFiles {
+            let name = file.path.joined(separator: "/")
+            if file.path.count > 1, !foldersSeen.contains(file.path[0]) {
+                foldersSeen.append(file.path[0])
+                let kind = entryKind(joined(common, file.path[0]), followingLinks: false)
+                guard kind == .missing || kind == .directory else { return .linkBelowRoot }
+            }
+            switch sizeOfRegularFile(file.path.reduce(common) { joined($0, $1) }) {
+            case .missing: continue
+            case .regular(let size): if size > file.limit { return refuse(name) }
+            case .other: return .linkBelowRoot
+            }
+        }
+        // h3-sdk-fix-10 (WA2): the loose ref `<C>/HEAD` names, and its reflog.
+        func mainHeadRefusal() -> HostGitSDKRefusal? {
+            switch mainHead {
+            case .missing: return nil
+            case .unreadable: return .linkBelowRoot
+            case .tooLarge: return refuse("HEAD")
+            case .bytes(let head):
+                // `<C>`'s own reflog of the ref `HEAD` names is always bounded (the main worktree is read by every verb).
+                switch namedRefHolds(head, common: common, boundReflog: true) {
+                case .holds: return nil
+                case .tooMany, .wrongKind: return .linkBelowRoot
+                case .tooLarge(let name): return refuse(name)
+                }
+            }
+        }
+        if let refusal = mainHeadRefusal() { return refusal }
         let admin = joined(common, "worktrees")
         guard entryKind(admin, followingLinks: false) == .directory else { return nil }
-        switch adminEntriesHold(admin) {
+        switch adminEntriesHold(admin, common: common, ownAdmin: ownAdmin) {
         case .holds: return nil
         case .tooMany: return refuse("admin-entries")
         case .tooLarge(let name): return refuse("admin-" + name)
@@ -1964,6 +2255,178 @@ extension HostGitHardening {
     /// h3-sdk-fix-9 (S8-2): the entries of `<C>/worktrees` looked at, at most (one per linked worktree; the package's
     /// lanes make a few dozen); more refuses rather than leaving some unlooked at.
     static let maxAdminEntries = 4096
+    /// h3-sdk-fix-10 (WA2, H3-D229): the most a state file that holds one line per commit, per fetched ref or per parent
+    /// (`sequencer/todo`, `rebase-merge/{git-rebase-todo,done}`, `MERGE_HEAD`, `FETCH_HEAD`) or a branch's reflog may hold:
+    /// 64 MiB, the app's `reflogLimit` (200,000 commits of a todo list or more).
+    static let stateListLimit = 64 << 20
+    /// h3-sdk-fix-10 (WA2, H3-D229): the most `logs/HEAD` and `<C>/logs/refs/stash` may hold: 16 MiB, the app's
+    /// `headReflogLimit` (about 100,000 entries; git reads a HEAD reflog backwards and a file with no line break costs
+    /// quadratic time, measured: facts2 B(1)).
+    static let headReflogLimit = 16 << 20
+
+    /// h3-sdk-fix-10 (WA2, H3-D229; the twin of the app's `boundedGitStateFiles`, `otherWorktreeRebaseFiles`,
+    /// `boundedCommonStateFiles` of rounds 6j to 6l, in ONE table): the files git reads whole or line by line in a
+    /// `<G>` (the main worktree's `<C>` and every admin folder), each with its bound; `mainOnly` entries live in `<C>`
+    /// only (`info/grafts`, and the shared `logs/refs/stash` and `refs/stash`). One-line files are `adminFileLimit`
+    /// (8 KiB; the app's 4096), the lists `stateListLimit`, `logs/HEAD` and `logs/refs/stash` `headReflogLimit`,
+    /// `rebase-merge/update-refs` (one line per branch the rebase updates) and `info/grafts` `repositoryConfigLimit`.
+    /// `rebase-apply`'s per-commit patch files are NOT bounded (honestly large). The table is a table by measurement,
+    /// not a completeness proof: the strategy files of `rebase-merge/` were not measured and are bounded because they
+    /// are one line anyway. ONE switch: `checkFilesReadWhole` and `adminEntriesHold` read this literal and nothing else.
+    /// h3-sdk-fix-10b (R10-FA, RR1-2): the rows under `logs/` (`isReflogRow`) are bounded in `<C>` and in the call's own
+    /// admin folder only; in a sibling admin folder they keep the kind rule and have no size bound.
+    fileprivate static let boundedStateFiles: [(path: [String], limit: Int, mainOnly: Bool)] = [
+        (["CHERRY_PICK_HEAD"], adminFileLimit, false),
+        (["REVERT_HEAD"], adminFileLimit, false),
+        (["REBASE_HEAD"], adminFileLimit, false),
+        (["ORIG_HEAD"], adminFileLimit, false),
+        (["AUTO_MERGE"], adminFileLimit, false),
+        (["BISECT_START"], adminFileLimit, false),
+        (["MERGE_HEAD"], stateListLimit, false),
+        (["FETCH_HEAD"], stateListLimit, false),
+        (["logs", "HEAD"], headReflogLimit, false),
+        (["logs", "refs", "stash"], headReflogLimit, true),
+        // h3-sdk-fix-10b (R10-FA, RR1-3): the loose ref `refs/stash` (one line; the app bounds it too), `<C>` only.
+        (["refs", "stash"], adminFileLimit, true),
+        (["sequencer", "todo"], stateListLimit, false),
+        (["rebase-merge", "git-rebase-todo"], stateListLimit, false),
+        (["rebase-merge", "done"], stateListLimit, false),
+        (["rebase-merge", "update-refs"], repositoryConfigLimit, false),
+        (["rebase-merge", "head-name"], adminFileLimit, false),
+        (["rebase-merge", "onto"], adminFileLimit, false),
+        (["rebase-merge", "head"], adminFileLimit, false),
+        (["rebase-merge", "orig-head"], adminFileLimit, false),
+        (["rebase-merge", "autostash"], adminFileLimit, false),
+        (["rebase-merge", "strategy"], adminFileLimit, false),
+        (["rebase-merge", "strategy_opts"], adminFileLimit, false),
+        (["rebase-merge", "allow_rerere_autoupdate"], adminFileLimit, false),
+        (["rebase-merge", "gpg_sign_opt"], adminFileLimit, false),
+        (["rebase-apply", "head-name"], adminFileLimit, false),
+        (["rebase-apply", "onto"], adminFileLimit, false),
+        (["rebase-apply", "orig-head"], adminFileLimit, false),
+        (["rebase-apply", "autostash"], adminFileLimit, false),
+        (["info", "grafts"], repositoryConfigLimit, true),
+    ]
+
+    /// h3-sdk-fix-10b (R10-FA, RR1-2): whether a row of `boundedStateFiles` is a reflog (`logs/HEAD`, `logs/refs/stash`):
+    /// its size bound applies in `<C>` and in the call's own admin folder, not in a sibling's.
+    fileprivate static func isReflogRow(_ path: [String]) -> Bool { path.first == "logs" }
+
+    /// h3-sdk-fix-10b (R10-FA, RR1-1): whether the `HEAD` content `head` is the stub git writes in a reftable repository
+    /// (`reftableHeadStub`), trailing line ends dropped as `readPointer` drops them: the recognition `inspect` uses.
+    fileprivate static func isReftableStub(_ head: [UInt8]) -> Bool {
+        var end = head.count
+        while end > 0, head[end - 1] == 0x0A || head[end - 1] == 0x0D { end -= 1 }
+        return head[..<end].elementsEqual(WrittenNames.reftableHeadStub.utf8)
+    }
+
+    /// What a `HEAD` file holds, read without blocking and at most `adminFileLimit + 1` bytes.
+    fileprivate enum HeadContent { case missing, unreadable, tooLarge, bytes([UInt8]) }
+
+    /// What a `HEAD` file's content names: nothing (a detached `HEAD`), a ref by its name below `<C>` (`refs/...`), or
+    /// something the ref-name rule refuses.
+    fileprivate enum HeadNaming { case detached, invalid, ref(String) }
+
+    /// The file `path` (a `HEAD`), nothing followed and nothing blocking: `.missing` when absent, `.unreadable` for any
+    /// other kind or a read error, `.tooLarge` over `adminFileLimit`.
+    fileprivate static func readHeadFile(at path: String) -> HeadContent {
+        #if os(Windows)
+        switch sizeOfRegularFile(path) {
+        case .missing: return .missing
+        case .other: return .unreadable
+        case .regular(let size):
+            if size > adminFileLimit { return .tooLarge }
+            guard let bytes = readSmallRegularFile(path, limit: adminFileLimit) else { return .unreadable }
+            return .bytes(bytes)
+        }
+        #else
+        return readHeadFile(path, below: nil)
+        #endif
+    }
+
+    #if !os(Windows)
+    /// `name` opened `O_NOFOLLOW | O_NONBLOCK` (below `directory` by `openat` when given, else by path), its kind
+    /// confirmed by `fstat` of that same descriptor (a FIFO or a device swapped in meanwhile is `.unreadable`, never
+    /// read), then read to its end and at most `adminFileLimit + 1` bytes.
+    fileprivate static func readHeadFile(_ name: String, below directory: Int32?) -> HeadContent {
+        let flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+        var descriptor: Int32
+        repeat {
+            if let directory { descriptor = openat(directory, name, flags) } else { descriptor = open(name, flags) }
+        } while descriptor < 0 && errno == EINTR
+        guard descriptor >= 0 else { return errno == ENOENT || errno == ENOTDIR ? .missing : .unreadable }
+        defer { _ = close(descriptor) }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, UInt32(info.st_mode) & UInt32(S_IFMT) == UInt32(S_IFREG) else {
+            return .unreadable
+        }
+        guard Int(info.st_size) <= adminFileLimit else { return .tooLarge }
+        var bytes = [UInt8](repeating: 0, count: adminFileLimit + 1)
+        var total = 0
+        while total <= adminFileLimit {
+            let count = bytes.withUnsafeMutableBytes { buffer in
+                read(descriptor, buffer.baseAddress! + total, adminFileLimit + 1 - total)
+            }
+            if count < 0, errno == EINTR { continue }
+            guard count >= 0 else { return .unreadable }
+            if count == 0 { break }
+            total += count
+        }
+        guard total <= adminFileLimit else { return .tooLarge }
+        return .bytes(Array(bytes[..<total]))
+    }
+    #endif
+
+    /// The ref a `HEAD` names, as git reads it (`parse_loose_ref_contents`): `ref:`, then spaces and tabs, then the name up
+    /// to the first line end, trailing spaces and tabs dropped. The name must start with `refs/`, hold no NUL and no
+    /// `\`, no empty component, no component that starts with `.` (so no `..`) or ends with `.lock`, and be at most 4096
+    /// bytes and valid UTF-8, else `.invalid` (a looser form than git's `check_refname_format`: it stops what could
+    /// name a file elsewhere or one git would not take as a ref). Content that does not start with `ref:` (an object
+    /// id) names no ref. h3-sdk-fix-10 (WA2, H3-D229).
+    fileprivate static func refNamed(by head: [UInt8]) -> HeadNaming {
+        let prefix = Array("ref:".utf8)
+        guard head.starts(with: prefix) else { return .detached }
+        var start = prefix.count
+        while start < head.count, head[start] == 0x20 || head[start] == 0x09 { start += 1 }
+        var end = start
+        while end < head.count, head[end] != 0x0A, head[end] != 0x0D { end += 1 }
+        while end > start, head[end - 1] == 0x20 || head[end - 1] == 0x09 { end -= 1 }
+        let name = Array(head[start..<end])
+        guard !name.isEmpty, name.count <= 4096, name.starts(with: Array("refs/".utf8)), !name.contains(0),
+            !name.contains(0x5C)
+        else { return .invalid }
+        for component in name.split(separator: HydrangeaPathBytes.slash, omittingEmptySubsequences: false) {
+            if component.isEmpty || component.first == 0x2E { return .invalid }
+            if component.count >= 5, component.suffix(5).elementsEqual(".lock".utf8) { return .invalid }
+        }
+        guard let text = HydrangeaPathBytes.string(name) else { return .invalid }
+        return .ref(text)
+    }
+
+    /// The loose ref the `HEAD` content `head` names and its reflog, below `common`: `.holds` for a detached `HEAD` or
+    /// when each is absent or a regular file within its bound (`adminFileLimit` for the ref, `what=head-ref`;
+    /// `stateListLimit` for the reflog, `what=head-reflog`); `.tooLarge(what)` over a bound; `.wrongKind` for a name the
+    /// ref-name rule refuses or a ref or reflog of another kind (by `lstat`, nothing opened). h3-sdk-fix-10b (R10-FA,
+    /// RR1-2): with `boundReflog` false (the head of a SIBLING admin folder) the reflog keeps its kind rule but has no
+    /// size bound; the ref's own bound applies either way.
+    fileprivate static func namedRefHolds(_ head: [UInt8], common: String, boundReflog: Bool) -> AdminEntries {
+        switch refNamed(by: head) {
+        case .detached: return .holds
+        case .invalid: return .wrongKind
+        case .ref(let name):
+            switch sizeOfRegularFile(joined(common, name)) {
+            case .missing: break
+            case .regular(let size): if size > adminFileLimit { return .tooLarge("head-ref") }
+            case .other: return .wrongKind
+            }
+            switch sizeOfRegularFile(joined(common, "logs/" + name)) {
+            case .missing: break
+            case .regular(let size): if boundReflog, size > stateListLimit { return .tooLarge("head-reflog") }
+            case .other: return .wrongKind
+            }
+            return .holds
+        }
+    }
 
     fileprivate enum FileSize { case missing, regular(Int), other }
 
@@ -1987,16 +2450,73 @@ extension HostGitHardening {
 
     fileprivate enum AdminEntries { case holds, tooMany, tooLarge(String), wrongKind }
 
-    /// `<C>/worktrees` (`admin`, already seen to be a real directory): read once through a descriptor opened
-    /// `O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK`, stopping past `maxAdminEntries`; each entry looked at by `fstatat`
+    #if !os(Windows)
+    /// h3-sdk-fix-10 (WA2, H3-D229): the files of `boundedStateFiles` that are not `mainOnly`, in the admin folder open
+    /// as `child`: each by `fstatat` without following (nothing opened), absent or a regular file within its bound. A
+    /// folder component (`rebase-merge`, `rebase-apply`, `sequencer`, `logs`) is opened below `child` with
+    /// `openat(O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK)`: absent (`ENOENT`) skips that folder's files; a link
+    /// (`ELOOP`), a file (`ENOTDIR`) or any other failure is `.wrongKind`, as is a file of another kind (a FIFO, a
+    /// device, a link). `.tooLarge(<relative path>)` over a bound. h3-sdk-fix-10b (R10-FA, RR1-2): `boundReflogs` is
+    /// true for the admin folder of the call's own worktree and false for a sibling's: the reflog rows
+    /// (`isReflogRow`) then keep the kind rule and are not size-bounded.
+    fileprivate static func adminStateFilesHold(_ child: Int32, boundReflogs: Bool) -> AdminEntries {
+        typealias StateFile = (path: [String], limit: Int, mainOnly: Bool)
+        func hold(_ directory: Int32, _ file: StateFile, below depth: Int) -> AdminEntries? {
+            var info = stat()
+            guard fstatat(directory, file.path.dropFirst(depth).joined(separator: "/"), &info, AT_SYMLINK_NOFOLLOW) == 0
+            else { return errno == ENOENT || errno == ENOTDIR ? nil : .wrongKind }
+            guard UInt32(info.st_mode) & UInt32(S_IFMT) == UInt32(S_IFREG) else { return .wrongKind }
+            if Int(info.st_size) > file.limit, boundReflogs || !isReflogRow(file.path) {
+                return .tooLarge(file.path.joined(separator: "/"))
+            }
+            return nil
+        }
+        let table = boundedStateFiles.filter { !$0.mainOnly }
+        for file in table where file.path.count == 1 {
+            if let outcome = hold(child, file, below: 0) { return outcome }
+        }
+        var folders: [String] = []
+        for file in table where file.path.count > 1 && !folders.contains(file.path[0]) { folders.append(file.path[0]) }
+        let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+        for folder in folders {
+            var inside: Int32
+            repeat { inside = openat(child, folder, flags) } while inside < 0 && errno == EINTR
+            guard inside >= 0 else {
+                if errno == ENOENT { continue }
+                return .wrongKind
+            }
+            defer { _ = close(inside) }
+            for file in table where file.path.count > 1 && file.path[0] == folder {
+                if let outcome = hold(inside, file, below: 1) { return outcome }
+            }
+        }
+        return .holds
+    }
+    #endif
+
+    /// `<C>/worktrees` (`admin`, already seen to be a real directory; `common` is `<C>`): read once through a descriptor
+    /// opened `O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK`, stopping past `maxAdminEntries`; each entry looked at by `fstatat`
     /// without following, each folder's files by `fstatat` below a descriptor opened the same way. Names are taken as
-    /// bytes (an admin folder is named after its worktree, any name the volume holds). A folder that cannot be opened
-    /// (gone meanwhile) is skipped, as git skips it.
-    fileprivate static func adminEntriesHold(_ admin: String) -> AdminEntries {
+    /// bytes (an admin folder is named after its worktree, any name the volume holds). A folder that is gone meanwhile
+    /// (`ENOENT`) is skipped, as git skips it; one that cannot be opened for any other reason refuses (`.wrongKind`,
+    /// h3-sdk-fix-10, R9-3). h3-sdk-fix-10 (WA2, H3-D229): in each folder also the non-`mainOnly` files of
+    /// `boundedStateFiles` (`adminStateFilesHold`) and the loose ref the folder's `HEAD` names (`namedRefHolds`, below
+    /// `common`; `.tooLarge("head-ref")` and `.tooLarge("head-reflog")` become `admin-head-ref` and `admin-head-reflog`).
+    /// h3-sdk-fix-10b (R10-FA, RR1-2): `ownAdmin` is the call's own admin folder (nil from the main worktree or a bare
+    /// repository). The entry whose name is `ownAdmin`'s last component, compared as a folding volume compares names
+    /// (`HydrangeaPathBytes.sameFolded`: letter case and normalisation folded, so an entry that could be the same folder
+    /// on such a volume counts as own, the stricter side), has its reflogs bounded; a sibling's are not. A sibling
+    /// worktree's reflogs are not bounded; git was not seen to read them for the verbs measured.
+    fileprivate static func adminEntriesHold(_ admin: String, common: String, ownAdmin: String?) -> AdminEntries {
         let files: [(name: String, limit: Int)] = [
             ("gitdir", adminFileLimit), ("commondir", adminFileLimit), ("HEAD", adminFileLimit),
             ("locked", adminLockReasonLimit), ("config.worktree", repositoryConfigLimit),
         ]
+        let ownName = ownAdmin.map { lastComponent(of: $0) }
+        func isOwn(_ entry: String) -> Bool {
+            guard let ownName else { return false }
+            return HydrangeaPathBytes.sameFolded(entry, ownName)
+        }
         #if os(Windows)
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: admin) else { return .wrongKind }
         guard names.count <= maxAdminEntries else { return .tooMany }
@@ -2013,6 +2533,30 @@ extension HostGitHardening {
                 case .regular(let size): if size > file.limit { return .tooLarge(file.name) }
                 case .other: return .wrongKind
                 }
+            }
+            let own = isOwn(name)
+            for file in boundedStateFiles where !file.mainOnly {
+                if file.path.count > 1 {
+                    let kind = entryKind(joined(entry, file.path[0]), followingLinks: false)
+                    guard kind == .missing || kind == .directory else { return .wrongKind }
+                }
+                switch sizeOfRegularFile(file.path.reduce(entry) { joined($0, $1) }) {
+                case .missing: continue
+                case .regular(let size):
+                    if size > file.limit, own || !isReflogRow(file.path) {
+                        return .tooLarge(file.path.joined(separator: "/"))
+                    }
+                case .other: return .wrongKind
+                }
+            }
+            switch readHeadFile(at: joined(entry, "HEAD")) {
+            case .missing: break
+            case .unreadable: return .wrongKind
+            case .tooLarge: return .tooLarge("HEAD")
+            case .bytes(let head):
+                let outcome = namedRefHolds(head, common: common, boundReflog: own)
+                if case .holds = outcome { break }
+                return outcome
             }
         }
         return .holds
@@ -2050,7 +2594,7 @@ extension HostGitHardening {
                 }
                 var child: Int32
                 repeat { child = openat(directory, name, flags) } while child < 0 && errno == EINTR
-                guard child >= 0 else { return nil }
+                guard child >= 0 else { return errno == ENOENT ? nil : .wrongKind }
                 defer { _ = close(child) }
                 for file in files {
                     var fileInfo = stat()
@@ -2061,7 +2605,19 @@ extension HostGitHardening {
                     guard UInt32(fileInfo.st_mode) & UInt32(S_IFMT) == UInt32(S_IFREG) else { return .wrongKind }
                     if Int(fileInfo.st_size) > file.limit { return .tooLarge(file.name) }
                 }
-                return nil
+                // h3-sdk-fix-10 (WA2): the table of state files, then the loose ref this folder's `HEAD` names.
+                let own = isOwn(String(cString: name))
+                let table = adminStateFilesHold(child, boundReflogs: own)
+                if case .holds = table {} else { return table }
+                switch readHeadFile("HEAD", below: child) {
+                case .missing: return nil
+                case .unreadable: return .wrongKind
+                case .tooLarge: return .tooLarge("HEAD")
+                case .bytes(let head):
+                    let named = namedRefHolds(head, common: common, boundReflog: own)
+                    if case .holds = named { return nil }
+                    return named
+                }
             }
             if let outcome { return outcome }
         }

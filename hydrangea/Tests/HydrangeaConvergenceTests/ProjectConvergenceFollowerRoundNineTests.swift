@@ -13,13 +13,13 @@ import HydrangeaProtocol
 struct ProjectConvergenceFollowerRoundNineTests {
     private let writer = "origin-device"
 
-    /// Protects the `outputLimit: 64 << 10` of `laneFloor`'s `log -1 --format=%B`. A marker commit with HEAD's tree and
-    /// a 128 KiB message is planted at `refs/nucleic/convergence/applied/<writer>`; `recordLaneApplied` with the work
-    /// tree unchanged finds the marker's tree equal to its own and reads the marker's floor: that read is refused, and
-    /// the call throws `.readOutputTooLarge`. An honest marker (the follower's own message with a floor) is then read
-    /// as before: the same call with the same floor moves nothing. Fails with the explicit limit removed (the runner's
-    /// 64 MiB default reads the 128 KiB, finds no floor line, and the call returns false without throwing). Both
-    /// platforms.
+    /// A marker commit with HEAD's tree and a 128 KiB message is planted at `refs/nucleic/convergence/applied/<writer>`;
+    /// `recordLaneApplied` with the work tree unchanged would find the marker's tree equal to its own and read the
+    /// marker's floor: the call is refused instead. h3-sdk-fix-10 (owner's answer Q-D, 2026-11-26): the marker size
+    /// guard (`refuseHugeMarker`, `cat-file -s`) now refuses first, with `.repositoryStateTooLarge` (it was
+    /// `.readOutputTooLarge`, from the `outputLimit: 64 << 10` of `laneFloor`'s `log -1 --format=%B`, which is now the
+    /// second line of defence). An honest marker (the follower's own message with a floor) is then read as before: the
+    /// same call with the same floor moves nothing. Both platforms.
     @Test(.timeLimit(.minutes(2))) func aPlantedHugeMarkerMessageIsRefusedNotReadAsNoFloor() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
@@ -33,7 +33,7 @@ struct ProjectConvergenceFollowerRoundNineTests {
         try String(repeating: line + "\n", count: 2048).write(toFile: planted, atomically: true, encoding: .utf8)
         let huge = try await repo.git.checked(["commit-tree", tree, "-p", head, "-F", planted], in: repo.root)
         try await repo.git.checked(["update-ref", "--no-deref", markerRef, huge], in: repo.root)
-        await #expect(throws: HostGitSDKRefusal.readOutputTooLarge) {
+        await #expect(throws: HostGitSDKRefusal.repositoryStateTooLarge) {
             try await follower.recordLaneApplied(writer: writer, repoPath: repo.root, floor: nil)
         }
         #expect(try await repo.revParse(markerRef) == huge, "the refused call moved the marker")

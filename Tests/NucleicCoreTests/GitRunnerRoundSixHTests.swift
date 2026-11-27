@@ -86,35 +86,62 @@ struct GitRunnerRoundSixHTests {
         }
     }
 
+    /// Round 6i (class T, review X, X6h-6): the revert passed when the locked entry happened to be listed last. Now TWO
+    /// locked folders (`0locked`, `zlocked`, first and last by name), and the order the walk visits the top's entries is
+    /// recorded (DEBUG `testDeviceOverride`, asked per entry, answering false); a fresh tree is built (at most 5 times)
+    /// until a sibling was visited AFTER the first locked folder, so the revert (the first failure ends the walk) fails
+    /// on every machine. Every run: every sibling gone, both locked folders and their files kept. No expectation weakened.
     private func removalGoesOnPastAFailure() throws {
         let f = try H6Fixture()
         defer { f.cleanup() }
         let base = f.scratch + "/removal"
-        let tree = base + "/tree"
-        for index in 0..<5 {
-            try FileManager.default.createDirectory(atPath: tree + "/sub-\(index)/inner", withIntermediateDirectories: true)
-            try "inner\n".write(toFile: tree + "/sub-\(index)/inner/file", atomically: false, encoding: .utf8)
-        }
-        for index in 0..<40 {
-            try "sibling\n".write(toFile: tree + "/file-\(index)", atomically: false, encoding: .utf8)
-        }
-        try FileManager.default.createDirectory(atPath: tree + "/locked", withIntermediateDirectories: false)
-        try "kept\n".write(toFile: tree + "/locked/kept", atomically: false, encoding: .utf8)
-        #expect(chmod(tree + "/locked", 0o500) == 0)
-        defer { _ = chmod(tree + "/locked", 0o700) }
-        let expected = try #require(H6Fixture.identity(tree))
-        let directory = try HostGitDescriptorFiles.openDirectory(base, expected: nil)
-        defer { HostGitDescriptorFiles.close(directory) }
+        let lockedNames = ["0locked", "zlocked"]
+        var siblingAfterLocked = false
+        for attempt in 0..<5 where !siblingAfterLocked {
+            let tree = base + "/tree-\(attempt)"
+            for index in 0..<5 {
+                try FileManager.default.createDirectory(
+                    atPath: tree + "/sub-\(index)/inner", withIntermediateDirectories: true)
+                try "inner\n".write(toFile: tree + "/sub-\(index)/inner/file", atomically: false, encoding: .utf8)
+            }
+            for index in 0..<40 {
+                try "sibling\n".write(toFile: tree + "/file-\(index)", atomically: false, encoding: .utf8)
+            }
+            for name in lockedNames {
+                try FileManager.default.createDirectory(atPath: tree + "/" + name, withIntermediateDirectories: false)
+                try "kept\n".write(toFile: tree + "/" + name + "/kept", atomically: false, encoding: .utf8)
+                #expect(chmod(tree + "/" + name, 0o500) == 0)
+            }
+            defer { for name in lockedNames { _ = chmod(tree + "/" + name, 0o700) } }
+            let expected = try #require(H6Fixture.identity(tree))
+            let directory = try HostGitDescriptorFiles.openDirectory(base, expected: nil)
+            defer { HostGitDescriptorFiles.close(directory) }
+            let visited = H6Box<[String]>([])
+            let record: @Sendable (String) -> Bool = { name in
+                visited.set(visited.value + [name])
+                return false
+            }
 
-        var code: Int32?
-        do {
-            _ = try HostGitDescriptorFiles.removeTree(named: "tree", in: directory, expected: expected)
-        } catch let failure as SessionFileOpen.Failure {
-            code = failure.code
+            var code: Int32?
+            do {
+                _ = try HostGitDescriptorFiles.$testDeviceOverride.withValue(record) {
+                    try HostGitDescriptorFiles.removeTree(named: "tree-\(attempt)", in: directory, expected: expected)
+                }
+            } catch let failure as SessionFileOpen.Failure {
+                code = failure.code
+            }
+            #expect(code == EACCES, "\(String(describing: code))")
+            #expect(try FileManager.default.contentsOfDirectory(atPath: tree).sorted() == lockedNames)
+            for name in lockedNames {
+                #expect(FileManager.default.fileExists(atPath: tree + "/" + name + "/kept"))
+            }
+            let order = visited.value
+            let topNames = Set((0..<5).map { "sub-\($0)" } + (0..<40).map { "file-\($0)" })
+            if let firstLocked = order.firstIndex(where: { lockedNames.contains($0) }) {
+                siblingAfterLocked = order[(firstLocked + 1)...].contains { topNames.contains($0) }
+            }
         }
-        #expect(code == EACCES, "\(String(describing: code))")
-        #expect(try FileManager.default.contentsOfDirectory(atPath: tree) == ["locked"])
-        #expect(FileManager.default.fileExists(atPath: tree + "/locked/kept"))
+        #expect(siblingAfterLocked, "no run visited a sibling after a locked folder")
     }
 
     /// While the walk runs, every entry it looks at makes another writer create a new name in the top (through the DEBUG
@@ -413,9 +440,17 @@ struct GitRunnerRoundSixHTests {
     // MARK: Y6g-3 (b) and the supervisor's item, the capture limit
 
     /// The refusal's text, word for word (the supervisor's): no path, number or command. Pin.
+    /// Round 6i (class T, handed over by 6i-W0): the text is now M81 (T6h-16), compared through the description itself;
+    /// the checks on it (no path, backtick or number; `errorDescription` equal) stay.
     @Test func theOutputRefusalHasItsText() {
-        let text = "git printed more than Nucleic reads in one call, so Nucleic stopped it. "
-            + "If that call was changing this repository, it may have stopped partway."
+        let text = HostGitRefusal.outputTooLarge.description
+        #expect(text.hasPrefix("Nucleic didn't use the result of a program it ran for this repository"))
+        // Round 6j (class T, M81'): true for every raiser: no "was let finish", and "if that program was changing ...".
+        #expect(text == "Nucleic didn't use the result of a program it ran for this repository: the program printed more "
+            + "than Nucleic reads in one call. If that program was changing the repository, some or all of its change "
+            + "may be in place although Nucleic reports a failure. Ask the agent of one of this project's chats to look "
+            + "at the repository before you try again.")
+        #expect(!text.contains("let finish"))
         #expect(HostGitRefusal.outputTooLarge.description == text)
         #expect(HostGitRefusal.outputTooLarge.errorDescription == text)
         #expect(!text.contains("/") && !text.contains("`"))
@@ -432,9 +467,12 @@ struct GitRunnerRoundSixHTests {
         defer { f.cleanup() }
         try f.makeRepository()
         let flood = f.scratch + "/flood"
+        // Round 6i (class T, rule 4): a marker written only after the sleep, instead of the elapsed-time bound.
+        let lived = f.scratch + "/lived-past-the-flood"
         try f.setAction(
             "config",
-            "if [ -f '\(flood)' ]; then \(H6Fixture.flood(kib: 128)); sleep 20; exit 0; fi; printf 'short\\n'; exit 0")
+            "if [ -f '\(flood)' ]; then \(H6Fixture.flood(kib: 128)); sleep 20; : > '\(lived)'; exit 0; fi; "
+                + "printf 'short\\n'; exit 0")
         let trust = f.trust(recorded: [f.common])
         let form = ["config", "--global", "--includes", "--show-scope", "--show-origin", "-z", "--list"]
         let capture = HostGitLogCapture()
@@ -449,14 +487,14 @@ struct GitRunnerRoundSixHTests {
         #expect(try await probe() == "short\n")
 
         FileManager.default.createFile(atPath: flood, contents: nil)
-        let started = Date()
         do {
             let answer = try await probe()
             Issue.record("the probe answered \(answer.utf8.count) bytes")
         } catch let refusal as HostGitRefusal {
             #expect(refusal == .outputTooLarge)
         }
-        #expect(Date().timeIntervalSince(started) < 15, "the probe's group was not killed")
+        // The call waits for its child's exit; a child that lived past the flood would have written the marker first.
+        #expect(!FileManager.default.fileExists(atPath: lived), "the probe's group was not killed")
         #expect(capture.lines.contains { $0.line.contains("reason=output-too-large") })
     }
 
@@ -471,12 +509,14 @@ struct GitRunnerRoundSixHTests {
         try f.makeRepository()
         let toOut = f.scratch + "/flood-out"
         let toErr = f.scratch + "/flood-err"
+        // Round 6i (class T, rule 4): a marker written only after the sleep, instead of the elapsed-time bound.
+        let lived = f.scratch + "/lived-past-the-flood"
         try f.setAction(
             "rev-parse",
-            "if [ -f '\(toOut)' ]; then \(H6Fixture.flood(kib: 128)); sleep 20; exit 0; fi; "
+            "if [ -f '\(toOut)' ]; then \(H6Fixture.flood(kib: 128)); sleep 20; : > '\(lived)'; exit 0; fi; "
                 // Integration 6c (class T): grouped, so `>&2` sends `dd`'s output to the pipe; written after the flood's
                 // own `2>/dev/null` it sent it to /dev/null (redirections apply left to right).
-                + "if [ -f '\(toErr)' ]; then { \(H6Fixture.flood(kib: 128)); } >&2; sleep 20; exit 0; fi")
+                + "if [ -f '\(toErr)' ]; then { \(H6Fixture.flood(kib: 128)); } >&2; sleep 20; : > '\(lived)'; exit 0; fi")
         let trust = f.trust(recorded: [f.common])
         func read() async throws -> GitCommandResult {
             try await GitRunner.HostGitTestHooks.$capturedOutputLimit.withValue(64 << 10) {
@@ -489,14 +529,13 @@ struct GitRunnerRoundSixHTests {
         #expect(plain.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "true", "\(plain.stderr)")
         for marker in [toOut, toErr] {
             FileManager.default.createFile(atPath: marker, contents: nil)
-            let started = Date()
             do {
                 let result = try await read()
                 Issue.record("\(marker): the read answered \(result.stdout.utf8.count) + \(result.stderr.utf8.count) bytes")
             } catch let refusal as HostGitRefusal {
                 #expect(refusal == .outputTooLarge, "\(marker)")
             }
-            #expect(Date().timeIntervalSince(started) < 15, "\(marker): the group was not killed")
+            #expect(!FileManager.default.fileExists(atPath: lived), "\(marker): the group was not killed")
             try FileManager.default.removeItem(atPath: marker)
         }
     }
@@ -554,9 +593,11 @@ struct GitRunnerRoundSixHTests {
         defer { f.cleanup() }
         try f.makeRepository()
         // Integration 6c (class T): grouped, so the flood reaches standard error (see the read test above).
-        try f.setAction("log", "{ \(H6Fixture.flood(kib: 128)); } >&2; sleep 20; exit 0")
+        // Round 6i (class T, rule 4): a marker written only after the sleep, instead of the elapsed-time bound (`log` is a
+        // read: still killed).
+        let lived = f.scratch + "/lived-past-the-flood"
+        try f.setAction("log", "{ \(H6Fixture.flood(kib: 128)); } >&2; sleep 20; : > '\(lived)'; exit 0")
         let trust = f.trust(recorded: [f.common])
-        let started = Date()
         do {
             let result = try await GitRunner.HostGitTestHooks.$capturedOutputLimit.withValue(64 << 10) {
                 try await f.scope(trust: trust) {
@@ -567,7 +608,7 @@ struct GitRunnerRoundSixHTests {
         } catch let refusal as HostGitRefusal {
             #expect(refusal == .outputTooLarge)
         }
-        #expect(Date().timeIntervalSince(started) < 15)
+        #expect(!FileManager.default.fileExists(atPath: lived), "the group was not killed")
     }
 
     /// `runStreamingInput`'s drains have the limit too: a profiled `ls-files` (the streaming call the hardening suite
@@ -579,9 +620,11 @@ struct GitRunnerRoundSixHTests {
         let f = try H6Fixture()
         defer { f.cleanup() }
         try f.makeRepository()
-        try f.setAction("ls-files", "\(H6Fixture.flood(kib: 128)); sleep 20; exit 0")
+        // Round 6i (class T, rule 4): a marker written only after the sleep, instead of the elapsed-time bound (`ls-files`
+        // is a read: still torn down).
+        let lived = f.scratch + "/lived-past-the-flood"
+        try f.setAction("ls-files", "\(H6Fixture.flood(kib: 128)); sleep 20; : > '\(lived)'; exit 0")
         let trust = f.trust(recorded: [f.common])
-        let started = Date()
         do {
             let result = try await GitRunner.HostGitTestHooks.$capturedOutputLimit.withValue(64 << 10) {
                 try await f.scope(trust: trust) {
@@ -594,7 +637,7 @@ struct GitRunnerRoundSixHTests {
         } catch let refusal as HostGitRefusal {
             #expect(refusal == .outputTooLarge)
         }
-        #expect(Date().timeIntervalSince(started) < 15)
+        #expect(!FileManager.default.fileExists(atPath: lived), "the group was not killed")
     }
 
     // MARK: Y6g-1 (3), a settings change that could not be saved

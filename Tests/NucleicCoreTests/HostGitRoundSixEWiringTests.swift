@@ -234,7 +234,8 @@ struct HostGitRoundSixEWiringTests {
         // Round 6h (H3-D159, H3-D170): no command at all; the way out is the app's action End Rebase, which ends the
         // rebase without bringing the changes back. `--continue` and `--abort` are not named.
         let action = try #require(text.range(
-            of: "Choose \(HostGitRecoveryTexts.endRebaseAction) in the list of interrupted git operations"))
+            of: "Choose \(HostGitRecoveryTexts.endRebaseAction) on its item in the list of interrupted git operations"))
+        // round 6i (class T): M16b-rebase'
         let without = try #require(text.range(of: "ends the rebase without bringing the changes back"))
         #expect(action.lowerBound < without.lowerBound)
         #expect(!text.contains("--continue") && !text.contains("--abort") && !text.contains("`git"))

@@ -172,6 +172,7 @@ public struct ProjectConvergenceFollower: Sendable {
         }
 
         let markerRef = Self.appliedRefPrefix + Self.refComponent(pin.sourceDeviceID)
+        try await refuseHugeMarker(markerRef, rootPath)
         let lastAppliedTree = try await resolve("\(markerRef)^{tree}", in: rootPath)
         let targetIndexTree: String
         if let indexTree = objects.indexTreeSHA {
@@ -248,6 +249,7 @@ public struct ProjectConvergenceFollower: Sendable {
         _ objects: HydrangeaPinnedCheckoutObjects, tip: String, markerRef: String,
         rootPath: String
     ) async throws {
+        try await refuseHugeMarker(markerRef, rootPath)
         if try await resolve("\(markerRef)^{tree}", in: rootPath) == objects.worktreeTreeSHA,
             try await laneFloor(markerRef, rootPath) == nil
         {
@@ -296,6 +298,7 @@ public struct ProjectConvergenceFollower: Sendable {
         let scratch = try await scratchIndexPath(rootPath)
         defer { Self.removeScratch(scratch) }
         let env = ["GIT_INDEX_FILE": scratch]
+        try await refuseHugeMarker(markerRef, rootPath)
         let existing = try await resolve("\(markerRef)^{tree}", in: rootPath)
         if let touched {
             try await git.checked(["read-tree", existing ?? head], in: rootPath, env: env)
@@ -352,6 +355,49 @@ public struct ProjectConvergenceFollower: Sendable {
             }
         }
         return nil
+    }
+
+    /// h3-sdk-fix-10 (INT7-GUARD): refuses a marker that is not a small commit BEFORE git reads it. The marker ref is
+    /// agent-writable, and `rev-parse <marker>^{tree}` or `log -1` of a planted commit with a multi-megabyte message
+    /// inflates it in a git child (about 1-2 GB for 4.7 MB), whatever limit the caller puts on the output.
+    ///
+    /// ONE call asks git for the name, TYPE and SIZE of what the ref names (`for-each-ref --format=%(refname)
+    /// %(objecttype) %(objectsize) <markerRef>`, output limit 4096): git reads the object's header only, never inflates
+    /// it, and does not peel a tag, so an annotated tag (or a chain of them) on a huge commit is seen as a `tag`. A ref
+    /// that does not exist prints NOTHING and exits 0 (unlike `cat-file -s`, which dies with an error line longer than
+    /// any small limit), so:
+    /// - no output, or no line for exactly this ref: no marker yet, and every site goes on as before the guard. The
+    ///   pattern also lists refs BELOW the marker's name, which honest git never makes while the marker exists but a
+    ///   planted `packed-refs` line can: such a ref is ignored (the line of another ref is skipped) when it can be
+    ///   listed, and refuses the follow (next item) when it makes the listing fail;
+    /// - a non-zero exit of the call: THROWS `HostGitSDKRefusal.repositoryStateTooLarge` (fail closed). An honest
+    ///   repository never fails this call (no marker is exit 0 and no output), and a planted ref below the marker's name
+    ///   whose object is garbage could otherwise fail the listing while the later `rev-parse <marker>^{tree}` and `log`
+    ///   still read, and inflate, a huge marker commit. When git itself is broken in the repository, the site refuses
+    ///   here instead of going on with "no marker" as it would after a failed `rev-parse`;
+    /// - an object type other than `commit` (the follower only ever writes commits, so a tag, tree or blob here is
+    ///   planted), a size over 64 KiB (65,536 bytes passes; the follower's marker is about 300 bytes), a line that is not
+    ///   three fields, two lines for the exact ref, or a size that is not a number: THROWS
+    ///   `HostGitSDKRefusal.repositoryStateTooLarge` (fail closed);
+    /// - more output than 4096 bytes: the runner throws `readOutputTooLarge` (only a folder of many refs under a
+    ///   missing marker's name can make that).
+    private func refuseHugeMarker(_ markerRef: String, _ rootPath: String) async throws {
+        let result = try await git.run(
+            ["for-each-ref", "--format=%(refname) %(objecttype) %(objectsize)", markerRef],
+            in: rootPath, outputLimit: 4096)
+        guard result.ok else { throw HostGitSDKRefusal.repositoryStateTooLarge }
+        var seen: (type: Substring, size: Substring)?
+        for line in result.stdout.split(separator: "\n", omittingEmptySubsequences: true) {
+            let fields = line.split(separator: " ", omittingEmptySubsequences: false)
+            guard fields.count == 3 else { throw HostGitSDKRefusal.repositoryStateTooLarge }
+            guard fields[0] == markerRef else { continue }
+            guard seen == nil else { throw HostGitSDKRefusal.repositoryStateTooLarge }
+            seen = (fields[1], fields[2])
+        }
+        guard let marker = seen else { return }
+        guard marker.type == "commit", let size = Int(marker.size), (0...(64 << 10)).contains(size) else {
+            throw HostGitSDKRefusal.repositoryStateTooLarge
+        }
     }
 
     static func pin(_ head: HydrangeaPinnedHead, isNoNewerThan floor: LaneFloor) -> Bool {

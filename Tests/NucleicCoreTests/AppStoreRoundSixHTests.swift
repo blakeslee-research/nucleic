@@ -74,6 +74,46 @@ struct AppStoreRoundSixHSetUpTests {
         #expect(!seen.values.contains(true))
     }
     #endif
+
+    /// Round 6i (review X, X6h-7): another of the five removal sites, `addClonedProject` after a failed save. A clone
+    /// outside every root completes; its save then fails (DEBUG `SetUpTestHooks.beforeProjectSave` throws). The clone's
+    /// folder is removed by its identity, and that removal runs off the main thread: the DEBUG hook in
+    /// `removeSetupLeftover` sees `Thread.isMainThread == false`. No project is registered.
+    /// Revert (row i-offmain2): AppStore.swift `addClonedProject`, the save-failure site inline again (`removed =
+    /// Self.removeSetupLeftover(destination, expected: made)` on the main actor): the hook sees true.
+    @Test func aLeftoverIsRemovedOffTheMainThreadAfterASaveFailure() async throws {
+        let scratch = try W5HScratch()
+        defer { scratch.remove() }
+        let source = scratch.path("w5h-save-\(scratch.tag)")
+        try await w5hMakeRepository(at: source)
+        let parent = scratch.path("plain")
+        try FileManager.default.createDirectory(atPath: parent, withIntermediateDirectories: true)
+        let destination = parent + "/" + ProjectCloner.repoFolderName(fromGitURL: source)
+        let dataRoot = URL(fileURLWithPath: scratch.path("data"), isDirectory: true)
+        try FileManager.default.createDirectory(at: dataRoot, withIntermediateDirectories: true)
+        let store = w5hStore(transcripts: scratch.path("transcripts"))
+        let seen = W5HFlags()
+        let hook: @Sendable (Bool) -> Void = { onMain in seen.append(onMain) }
+        let failSave: @Sendable () throws -> Void = { throw CocoaError(.fileWriteUnknown) }
+
+        let project = await NucleicPaths.$testDataRoot.withValue(dataRoot) {
+            await HostGitSpawnPolicy.$testOverride.withValue(.allowingLocalClone) {
+                await AppStore.SetUpTestHooks.$leftoverThread.withValue(hook) {
+                    await AppStore.SetUpTestHooks.$beforeProjectSave.withValue(failSave) {
+                        await store.addClonedProject(
+                            name: "w5h save", gitURL: source, nucleicControl: false, destinationParent: parent)
+                    }
+                }
+            }
+        }
+
+        #expect(project == nil)
+        #expect(store.lastError?.hasPrefix("Add project failed:") == true, "\(store.lastError ?? "")")
+        #expect(!seen.values.isEmpty)
+        #expect(!seen.values.contains(true))
+        #expect(!FileManager.default.fileExists(atPath: destination))
+        #expect(store.projects.isEmpty)
+    }
 }
 
 // MARK: - AU-5, Z6g-15, Z6g-16, Z6g-17, Z6g-20 d: a move
@@ -131,10 +171,18 @@ struct AppStoreRoundSixHMoveTests {
         #expect(store.project(project.id)?.rootPath == root)
     }
 
-    /// AU-5 (b): the convert path's destination, a folder right inside the control base (itself an agent-writable root),
-    /// is NOT refused: the move runs and completes (the residual is stated in the report). A pin of the exception
-    /// (`AppStoreHostGitTests.safeMoveIntoControlBaseRepairsAndVerifies` pins the whole convert with a chat).
-    @Test func aMoveRightIntoTheControlBaseIsNotRefused() async throws {
+    /// Round 6i (class T: replaces round 6h's `aMoveRightIntoTheControlBaseIsNotRefused`, whose exception is gone; review
+    /// Z, Z6h-1 and Z-T1; H3-D179). A convert (the destination's parent is the control base) with the trust snapshot of a
+    /// real launch (`HostGitTrustSnapshot.make`: the control base is an agent-writable root) and a data root of its own.
+    /// Right before the copy (DEBUG `SetUpTestHooks.beforeMoveCopy`) an agent of a Control chat puts a LINK at
+    /// `<control base>/<folder>` to a folder of the user's (`victim`). The copy goes into the app's staging folder, the one
+    /// exclusive rename meets the link (`EEXIST`) and moves nothing: the victim stays empty, the convert fails with M69
+    /// (`convertDestinationTakenReason`), nothing of the project is left in the staging folder, the project is where it
+    /// was and the original intact; the link is left as it is.
+    /// Revert (row i-convert): AppStore.swift `moveProject`, `isConvert` forced false with round 6h's control-base
+    /// exception back (the convert reserves `<control base>/<folder>` and copies into it BY PATH): the hook replaces the
+    /// reserved folder by the link and the copy writes the project into the victim.
+    @Test func aConvertIsStagedAndRenamedIntoTheControlBase() async throws {
         let scratch = try W5HScratch()
         defer { scratch.remove() }
         let folder = "w5h-into-control-\(scratch.tag)"
@@ -143,15 +191,37 @@ struct AppStoreRoundSixHMoveTests {
         try FileManager.default.createDirectory(atPath: ProjectCloner.controlBase, withIntermediateDirectories: true)
         let newRoot = ProjectCloner.controlBase + "/" + folder
         defer { try? FileManager.default.removeItem(atPath: newRoot) }
+        let victim = scratch.path("victim")
+        try FileManager.default.createDirectory(atPath: victim, withIntermediateDirectories: true)
+        let dataRoot = URL(fileURLWithPath: scratch.path("data"), isDirectory: true)
+        try FileManager.default.createDirectory(at: dataRoot, withIntermediateDirectories: true)
+        let trust = HostGitTrustSnapshot.make(
+            projects: [], controlBase: ProjectCloner.controlBase, sessionsRoot: scratch.path("sessions"))
         let store = w5hStore(transcripts: scratch.path("transcripts"))
         let project = try #require(await store.addProject(name: "w5h into control", rootPath: root, defaultBranch: "main"))
+        let plant: @Sendable (String) -> Void = { path in
+            try? FileManager.default.removeItem(atPath: path)
+            try? FileManager.default.createSymbolicLink(atPath: path, withDestinationPath: victim)
+        }
 
-        await store.moveProject(project.id, toParent: URL(fileURLWithPath: ProjectCloner.controlBase, isDirectory: true))
+        await NucleicPaths.$testDataRoot.withValue(dataRoot) {
+            await HostGitTrust.$override.withValue(trust) {
+                await AppStore.SetUpTestHooks.$beforeMoveCopy.withValue(plant) {
+                    await store.moveProject(
+                        project.id, toParent: URL(fileURLWithPath: ProjectCloner.controlBase, isDirectory: true))
+                }
+            }
+        }
 
-        #expect(store.lastError != AppStore.moveIntoAgentFolderText(projectName: "w5h into control"))
-        #expect(store.lastError == nil)
-        #expect(store.project(project.id)?.isNucleicControlled == true)
-        #expect(FileManager.default.fileExists(atPath: newRoot + "/README.md"))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: victim).isEmpty, "written through the link")
+        #expect(store.lastError == AppStore.convertIntoControlFailedText(
+            projectName: "w5h into control", reason: AppStore.convertDestinationTakenReason))
+        let staging = w5hRealPath(dataRoot.path) + "/host-git/staging"
+        #expect(((try? FileManager.default.contentsOfDirectory(atPath: staging)) ?? []).isEmpty, "left in staging")
+        #expect(store.project(project.id)?.rootPath == root)
+        #expect(store.project(project.id)?.isNucleicControlled == false)
+        #expect(FileManager.default.fileExists(atPath: root + "/README.md"))
+        #expect((try? FileManager.default.destinationOfSymbolicLink(atPath: newRoot)) == victim)
     }
 
     /// Z6g-15: while the move is in its iCloud step, someone else (the user, a sync client) makes the destination folder
@@ -223,16 +293,41 @@ struct AppStoreRoundSixHMoveTests {
         try FileManager.default.createDirectory(atPath: root + "/.nucleic/worktrees", withIntermediateDirectories: true)
         _ = try await repo.run(["worktree", "add", "-b", "nucleic/w5h-gone", chat])
         try FileManager.default.removeItem(atPath: root + "/.git/worktrees/w5h-gone")
+        // Round 6j (6j-W3, supervisor addendum "title lookup"): a second chat whose entry is gone too, recorded in the
+        // OTHER spelling of the same folders (`realpath`'s: `/private/var/…` on macOS, where the first is recorded as
+        // `/var/…`).
+        let chat2 = root + "/.nucleic/worktrees/w5h-gone-2"
+        _ = try await repo.run(["worktree", "add", "-b", "nucleic/w5h-gone-2", chat2])
+        try FileManager.default.removeItem(atPath: root + "/.git/worktrees/w5h-gone-2")
         let store = w5hMoveStore(repo)
         let project = try #require(await store.addProject(name: "w5h gone", rootPath: root, defaultBranch: "main"))
-        try await store.database.saveSession(w5hSession("w5h-gone", project: project.id, worktree: chat, repo: repo))
+        // Round 6i (class T): the chat's folder is recorded in `runMove`'s own spelling of the project's folder
+        // (`GitWorktreeManager.canonical`: `/var/…`, not `/private/var/…`). `runMove` names the skipped chat by rewriting
+        // its recorded path AFTER the original was removed, and `resolvingSymlinksInPath` of a path that no longer exists
+        // keeps `/private` where it was given and keeps `/var` where it was given, so a chat recorded in the other
+        // spelling than the root's would not be found by its path (measured on macOS 27.2).
+        // Round 6j: `runMove` now rewrites every chat's path while the original exists (`titledNewWorktrees`), so the
+        // second chat, recorded in the other spelling, must be named too.
+        try await store.database.saveSession(w5hSession(
+            "w5h-gone", project: project.id, worktree: GitWorktreeManager.canonical(chat), repo: repo))
+        try await store.database.saveSession(w5hSession(
+            "w5h-gone-2", project: project.id, worktree: w5hRealPath(chat2), repo: repo))
         let destParent = w5hRealPath(repo.container) + "/relocated"
         try FileManager.default.createDirectory(atPath: destParent, withIntermediateDirectories: true)
         let newRoot = destParent + "/" + HostPathBytes.lastComponent(root)
 
         await store.moveProject(project.id, toParent: URL(fileURLWithPath: destParent))
 
-        #expect(store.lastError == AppStore.moveWorktreesNotRelinkedText(newRoot: newRoot, count: 1))
+        // Round 6i (class T, T6h-19): the text names the chat (M46c'), as `runMove` now passes its title.
+        // Round 6j (class T, addendum): both chats, in either order (the two records share their dates).
+        // Revert (6j-W3): AppStore.swift `runMove`, the M46c' lookup back to rewriting each session's path after the
+        // original was removed (`sessions.filter { … ProjectRelocator.rewrite(path: $0, …) … }`): on macOS the second
+        // chat's title is missing.
+        let named = [
+            AppStore.moveWorktreesNotRelinkedText(newRoot: newRoot, count: 2, chatTitles: ["w5h-gone", "w5h-gone-2"]),
+            AppStore.moveWorktreesNotRelinkedText(newRoot: newRoot, count: 2, chatTitles: ["w5h-gone-2", "w5h-gone"]),
+        ]
+        #expect(named.contains(store.lastError ?? ""), "\(store.lastError ?? "nil")")
         #expect(store.project(project.id)?.rootPath == newRoot)
         #expect(FileManager.default.fileExists(atPath: newRoot + "/README.md"))
     }

@@ -655,7 +655,8 @@ struct HostGitNamesRoundSixETests {
         } catch let refusal as GitNameList.NotUTF8 {
             #expect(refusal.description.contains("\u{201C}c\\xFF\\x0A\u{201D}"))
             // Integration 6c (class T): round 6h (W0, H3-D159) gives the rename to the chat's agent in its sandbox.
-            #expect(refusal.description.contains("to rename or remove that file in its sandbox"))
+            // Round 6j (class T, H3-D189): the sentence no longer says "in its sandbox" (the chat may run on the Mac).
+            #expect(refusal.description.contains("to rename or remove that file, then try again."))
             #expect(!refusal.description.contains("\n"))
         }
     }

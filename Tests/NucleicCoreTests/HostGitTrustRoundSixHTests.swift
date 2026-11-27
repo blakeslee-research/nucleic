@@ -160,9 +160,13 @@ struct HostGitTrustRoundSixHTests {
         #expect(perSize[0] == perSize[1])
     }
 
-    /// Secondary guard, a ratio and never an absolute time: 2,000 checks against 400 roots take less than 3 times as long
+    /// Secondary guard, a ratio and never an absolute time: 2,000 checks against 400 roots take less than 10 times as long
     /// as against 4 (before: about 100 times). Minimum of 5 interleaved rounds, so a loaded machine slows both sides.
     /// Revert that fails it: the same loop restored in `isInsideAgentWritableRoot`.
+    /// TIMING RATIO, NOT A GATING PROOF (round 6i, review Y, Y-T2): a loaded Mac can flip a ratio, so the factor is 10 (was
+    /// 3) and the integration's proof table leaves this test out; the fold-count tests above
+    /// (`aContainmentCheckFoldsThePathOnceWhateverTheRootCount`, `theSearchPathFilterCostDoesNotGrowWithRoots`) are the
+    /// proofs. The suite has no tags, so this comment is the marker.
     @Test func checksAgainstFourHundredRootsCostAboutWhatChecksAgainstFourCost() {
         let base = "/nucleic-tests-perf-\(UUID().uuidString)"
         let small = HostGitTrustSnapshot(
@@ -187,7 +191,7 @@ struct HostGitTrustRoundSixHTests {
             bestSmall = min(bestSmall, round(small))
             bestLarge = min(bestLarge, round(large))
         }
-        #expect(bestLarge < bestSmall * 3, "400 roots: \(bestLarge); 4 roots: \(bestSmall)")
+        #expect(bestLarge < bestSmall * 10, "400 roots: \(bestLarge); 4 roots: \(bestSmall)")
     }
 
     // MARK: The owners' table

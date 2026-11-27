@@ -741,8 +741,10 @@ struct GitRunnerHardeningTests {
     }
 
     /// S3(c): during a config-writing call another process refreshed `S/config` (a new `remote.origin.url`) and the user
-    /// then changed that key again in `<C>/config`; git itself set an upstream. The replay applies git's own change and
-    /// leaves the user's later value alone. Protects `replayAgainstRepository`'s three-way step.
+    /// then changed that key again in `<C>/config`; git itself set an upstream. The replay applies git's own change (the
+    /// upstream lands in `<C>/config`) and leaves the user's later value alone, and the answer is `lost`: since round 6i
+    /// `contradicted > 0` makes it so even though the call's own change applied (H3-D204; for `remote`/`config` the app
+    /// then says so with M51, "or saved only part of it"). Protects `replayAgainstRepository`'s three-way step.
     @Test func replayNeverRevertsALaterChangeToTheSameKey() async throws {
         let f = try Fixture()
         defer { f.cleanup() }
@@ -761,7 +763,7 @@ struct GitRunnerHardeningTests {
         #expect(url == "https://example.invalid/later.git")
         #expect(f.repositoryConfig.contains("[branch \"other\"]"))
         #expect(capture.lines.contains {
-            $0.line.hasPrefix("hostgit.profile.after ") && $0.line.contains("replayed=1 replay=ok ")
+            $0.line.hasPrefix("hostgit.profile.after ") && $0.line.contains("replayed=1 replay=lost ")
         })
     }
 
@@ -1229,7 +1231,10 @@ struct GitRunnerHardeningTests {
                 _ = try await f.scope { try await f.runner.run(args, in: cwd) }
                 Issue.record("expected a refusal for \(args)")
             } catch let refusal as HostGitRefusal {
-                #expect(refusal == .location(.pointerMismatch, repositoryHash: nil), "\(args)")
+                // Round 6j (S6i-1, H3-D188; class T): a refusal with no repository carries the route key of its working
+                // directory: outside every agent-writable folder the key says so (the route is withheld), inside none.
+                let expectedKey: String? = cwd == outsideCwd ? "route:outside-agent-folders" : nil
+                #expect(refusal == .location(.pointerMismatch, repositoryHash: expectedKey), "\(args)")
             }
         }
         let formCases: [([String], String)] = [
@@ -1564,7 +1569,7 @@ struct GitRunnerHardeningTests {
             $0.line == "hostgit.profile.replay repo=\(hash) verb=checkout unattributed=0 contradicted=1"
         })
         #expect(capture.lines.contains {
-            $0.line.hasPrefix("hostgit.profile.after ") && $0.line.contains("replayed=1 replay=ok ")
+            $0.line.hasPrefix("hostgit.profile.after ") && $0.line.contains("replayed=1 replay=lost ")
         })
     }
 

@@ -1,6 +1,10 @@
 #if os(Linux)
 import Foundation
+#if canImport(Musl)
+import Musl
+#elseif canImport(Glibc)
 import Glibc
+#endif
 
 /// Gives a child process an empty signal mask, on Linux.
 ///

@@ -55,7 +55,7 @@ struct HostGitTextsRoundSixFTests {
         #expect(HostGitNoticeTexts.location(.readTimedOut, subject: "\u{201C}Demo\u{201D}", ownTools: "")
             .contains("\u{201C}Demo\u{201D}"))
         #expect(HostGitRefusal.location(.unreadableState, repositoryHash: hash).description
-            .hasPrefix("Nucleic didn't run git in this repository: it couldn't read a file"))
+            .hasPrefix("Nucleic didn't run git in this repository: a file in the repository's git folder that Nucleic checks"))
         #expect(HostGitRefusal.location(.readTimedOut, repositoryHash: hash).description
             .hasPrefix("Nucleic stopped a git read in this repository: git didn't answer within 30 seconds"))
         #expect(HostGitRefusal.cloneAcrossVolumes.description.hasPrefix("Nucleic didn't make the clone"))
@@ -75,7 +75,8 @@ struct HostGitTextsRoundSixFTests {
         #expect(timedOut.contains("Look at the `config` file in the repository's `.git` folder with a text editor"))
         #expect(!timedOut.contains("1 MiB") && !timedOut.contains("`include.path`") && !timedOut.contains("`git"))
         let unreadable = HostGitLocationRefusal.unreadableState.text(subject: "this repository")
-        #expect(unreadable.contains("check the permissions of the `.git` folder"))
+        // Round 6k (class T, H3-D220; RJ1-4): M37' says how to check (Finder, Get Info) and what to look for.
+        #expect(unreadable.contains("check with Get Info that you can read it and the files in it"))
         let clone = HostGitRefusal.cloneAcrossVolumes.description
         #expect(clone.contains("on another disk than Nucleic's data folder"))
         #expect(clone.contains("same disk as Nucleic's data folder"))
@@ -125,9 +126,10 @@ struct HostGitTextsRoundSixFTests {
         }
         let placed = HostGitRecoveryTexts.autostashKept(subject: "this repository", folder: "\u{201C}repo\u{201D}")
         #expect(placed.contains("in this repository (the folder \u{201C}repo\u{201D}) by itself"))
-        #expect(placed.contains("ask the agent of one of this project's chats, in that folder, \(lead)`git merge --quit`"))
+        // Round 6i (class T, T6h-14): the agent of the chat that works there.
+        #expect(placed.contains("ask the agent of the chat that works there, in that folder, \(lead)`git merge --quit`"))
         let unplaced = HostGitRecoveryTexts.autostashKept(subject: "this repository")
-        #expect(unplaced.contains("ask the agent of one of this project's chats \(lead)`git merge --quit`"))
+        #expect(unplaced.contains("ask the agent of the chat that works there \(lead)`git merge --quit`"))
     }
 
     /// M16b-rebase. Round 6h (H3-D159, H3-D170; was round 6g's guarded `rebase --quit` and `symbolic-ref`): no command;
@@ -137,11 +139,12 @@ struct HostGitTextsRoundSixFTests {
     @Test func theRebaseTextReattachesWithoutTouchingFiles() {
         for folder: String? in [nil, "\u{201C}repo\u{201D}"] {
             let text = HostGitRecoveryTexts.rebaseAutostashKept(subject: "this repository", folder: folder)
-            #expect(text.contains("Choose \(HostGitRecoveryTexts.endRebaseAction) in the list of interrupted git "
-                + "operations: Nucleic then ends the rebase without bringing the changes back (they stay in the "
+            // Round 6i (class T): M16b-rebase' (the item, and when it appears).
+            #expect(text.contains("Choose \(HostGitRecoveryTexts.endRebaseAction) on its item in the list of interrupted "
+                + "git operations (the item appears there after Nucleic's next start if it isn't there yet): Nucleic then ends the rebase without bringing the changes back (they stay in the "
                 + "repository's stash list) and puts the folder back on its branch without changing any file."))
             #expect(text.contains("The files stay as the stopped rebase left them: the chat's agent can resolve or undo "
-                + "them in its sandbox, and the chat can't ship until it has."))
+                + "them, and the chat can't ship until it has."))   // round 6j (class T): M16b-rebase'' (H3-D189)
             #expect(!text.contains("`git") && !text.contains("--continue") && !text.contains("--abort"))
             #expect(!text.contains("switch") && !text.contains("discard-changes") && !text.contains("checkout"))
             #expect(!text.lowercased().contains("terminal"))

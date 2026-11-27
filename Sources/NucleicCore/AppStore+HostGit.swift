@@ -235,42 +235,119 @@ extension AppStore {
             + "original."
     }
 
-    /// The project as M46a and M46b name it: “<name>” (trimmed, at most 80 characters), as M43 shows it; "this project"
-    /// when nothing is left.
+    /// The project as M46a and M46b name it: “<name>” (trimmed, at most 60 characters: round 6i; 80 before), as M43 shows
+    /// it; "this project" when nothing is left.
+    /// Round 6i (T6h-21): the name escaped and bounded as the recovery list shows names (`GitRecoveryText.escaped(_:limit:
+    /// 60)`: line breaks and tabs as one space, controls, format characters, the curly quotation marks and a backslash
+    /// as `\u{XXXX}`, at most 60 code points, then `…`).
     nonisolated private static func hostGitMoveSubject(_ projectName: String) -> String {
         let name = projectName.trimmingCharacters(in: .whitespacesAndNewlines)
-        return name.isEmpty ? "this project" : "\u{201C}\(name.prefix(80))\u{201D}"
+        return name.isEmpty ? "this project" : "\u{201C}\(GitRecoveryText.escaped(name, limit: 60))\u{201D}"
     }
 
     /// M44c (round 6h, H3-D165; review Z, Z6g-16): the move completed, but the project's row was removed while it moved,
-    /// so the original was kept as well.
+    /// so the original was kept as well. Round 6i (M44c', T6h-5): the chats were rewritten to the new copy before this
+    /// step, so the text no longer sends the user to trash "the folder you don't need".
     nonisolated static func moveRecordGoneText(newRoot: String, oldRoot: String) -> String {
         "Moved to \(newRoot), but the project was removed from Nucleic while it moved, so Nucleic kept the original at "
-            + "\(oldRoot) as well. Nucleic uses neither folder now; move the one you don't need to the Trash."
+            + "\(oldRoot) as well. Any of its chats still listed use the new copy. Move a folder to the Trash only when "
+            + "you no longer need its chats' work."
     }
 
     /// M44d (round 6h, H3-D165; review Z, Z6g-16): the move completed, but the project's row names a third place, so the
-    /// original was kept and the row left as it is.
+    /// original was kept and the row left as it is. Round 6i (M44d', T6h-5): names the copy the chats use.
     nonisolated static func moveRecordElsewhereText(newRoot: String, oldRoot: String) -> String {
         "Moved to \(newRoot), but the project's place was changed to another folder while it moved, so Nucleic kept the "
-            + "original at \(oldRoot) as well and left the project's place as it is now. Check where the project points, "
-            + "then move the folder you don't need to the Trash."
+            + "original at \(oldRoot) as well and left the project's place as it is now. The project's chats use the new "
+            + "copy at \(newRoot): don't move it to the Trash while you keep those chats. Check where the project points; "
+            + "once you no longer need the original, move it to the Trash."
     }
 
     /// M46c (round 6h, H3-D165; review Z, Z6g-17): the move completed, but `count` recorded worktrees could not be
-    /// relinked (their admin entry was not found, or the repair threw).
-    nonisolated static func moveWorktreesNotRelinkedText(newRoot: String, count: Int) -> String {
-        if count == 1 {
-            return "Moved to \(newRoot), but Nucleic couldn't relink one of its chats' worktrees to the moved project: "
-                + "git's record of it in the project's `.git` folder couldn't be found or read. That chat can't use git "
-                + "any more; its files are still in its worktree folder. Remove that chat in Nucleic when you no longer "
-                + "need them."
+    /// relinked (their admin entry was not found, or the repair threw). Round 6i (M46c', T6h-19): the chats are named
+    /// when the caller passes their titles (each bounded by `HostWriteTexts.boundedData(_:limit: 60)`, at most three, then
+    /// " and N more"), and the last sentence says honestly that removing a chat removes its files. With no titles the
+    /// count-only form. `count` below the number of titles counts as that number.
+    nonisolated static func moveWorktreesNotRelinkedText(
+        newRoot: String, count: Int, chatTitles: [String] = []
+    ) -> String {
+        let titles = chatTitles.map { "\u{201C}\(HostWriteTexts.boundedData($0, limit: 60))\u{201D}" }
+        guard !titles.isEmpty else {
+            if count == 1 {
+                return "Moved to \(newRoot), but Nucleic couldn't relink one of its chats' worktrees to the moved project: "
+                    + "git's record of it in the project's `.git` folder couldn't be found or read. That chat can't use git "
+                    + "any more; its files are still in its worktree folder, and removing that chat in Nucleic removes "
+                    + "them too."
+            }
+            return "Moved to \(newRoot), but Nucleic couldn't relink \(count) of its chats' worktrees to the moved project: "
+                + "git's records of them in the project's `.git` folder couldn't be found or read. Those chats can't use "
+                + "git any more; their files are still in their worktree folders, and removing those chats in Nucleic "
+                + "removes them too."
         }
-        return "Moved to \(newRoot), but Nucleic couldn't relink \(count) of its chats' worktrees to the moved project: "
-            + "git's records of them in the project's `.git` folder couldn't be found or read. Those chats can't use git "
-            + "any more; their files are still in their worktree folders. Remove those chats in Nucleic when you no "
-            + "longer need them."
+        let total = max(count, titles.count)
+        if total == 1 {
+            return "Moved to \(newRoot), but Nucleic couldn't relink the worktree of the chat \(titles[0]) to the moved "
+                + "project: git's record of it in the project's `.git` folder couldn't be found or read. That chat can't "
+                + "use git any more; its files are still in its worktree folder, and removing the chat in Nucleic removes "
+                + "them too."
+        }
+        let shown = Array(titles.prefix(3))
+        let more = total - shown.count
+        // Round 6j (M46c'', T6i-12): with more chats than are named the shown titles are joined with commas only
+        // ("“a”, “b”, “c” and 2 more"); with none more, "“a”, “b” and “c”" as before.
+        let listed = more > 0 || shown.count == 1
+            ? shown.joined(separator: ", ") : shown.dropLast().joined(separator: ", ") + " and " + (shown.last ?? "")
+        let rest = more > 0 ? " and \(more) more" : ""
+        return "Moved to \(newRoot), but Nucleic couldn't relink the worktrees of the chats \(listed)\(rest) to the moved "
+            + "project: git's records of them in the project's `.git` folder couldn't be found or read. Those chats can't "
+            + "use git any more; their files are still in their worktree folders, and removing a chat in Nucleic removes "
+            + "its files too."
     }
+
+    /// M70 (round 6i, H3-D185; Z6h-4): the move's teardown reported a container that did not stop, so the move stopped
+    /// before the copy.
+    nonisolated static func moveStoppedContainerRunningText(projectName: String) -> String {
+        "Nucleic didn't move \(hostGitMoveSubject(projectName)): the sandbox of one of its chats, or of a project around "
+            + "it, didn't stop when Nucleic asked, and it could still change the files while they are copied. Nothing was "
+            + "copied or moved. Try again in a moment; if it keeps happening, restart Nucleic first."
+    }
+
+    /// M69 (round 6i, H3-D179; Z6h-1): the staged convert's one rename into Nucleic Control failed. `reason` is the app's
+    /// own phrase (`convertDestinationTakenReason` for `EEXIST`, else `strerror`), shown as given.
+    nonisolated static func convertIntoControlFailedText(projectName: String, reason: String) -> String {
+        "Convert to Nucleic Control failed, and the original was left untouched: Nucleic couldn't move its copy of "
+            + "\(hostGitMoveSubject(projectName)) into Nucleic Control (\(reason)). The copy Nucleic made in its own data "
+            + "folder is removed now or at Nucleic's next start."
+    }
+
+    /// M69b (round 6j, T6i-9; H3-D212's sibling): the convert failed BEFORE anything was copied (the staging folder could
+    /// not be prepared: the control base behind a link, the staging root inside an agent-writable root, and so on), so M69's
+    /// "its copy ... is removed now" would be false. `reason` is the app's own phrase (`strerror` words), shown as given.
+    nonisolated static func convertStagingFailedText(projectName: String, reason: String) -> String {
+        "Nucleic didn't convert \(hostGitMoveSubject(projectName)) to Nucleic Control: it couldn't prepare its copy in its "
+            + "own data folder (\(reason)). Nothing was copied, and the project stays where it is."
+    }
+
+    /// M69's `reason` for `EEXIST` (round 6i): a folder of that name appeared in Nucleic Control meanwhile.
+    nonisolated static let convertDestinationTakenReason = "a folder of that name appeared in Nucleic Control meanwhile"
+
+    /// M71 (round 6i, H3-D179; M39 family): the staging folder and the control base are on different disks.
+    nonisolated static func convertStagingAcrossVolumesText(projectName: String) -> String {
+        "Nucleic didn't convert \(hostGitMoveSubject(projectName)) to Nucleic Control: Nucleic makes the copy in its own "
+            + "data folder first and moves it into Nucleic Control in one step, which works only when both are on the same "
+            + "disk, and here Nucleic's data folder is on another disk than your home folder. Nothing was copied, and the "
+            + "project stays where it is."
+    }
+
+    /// M88 (round 6i; T6h-25): the move completed but the original could not be removed. `reason` as the caller gives it
+    /// (escaped by the caller when it comes from an error).
+    nonisolated static func moveOriginalNotRemovedText(newRoot: String, oldRoot: String, reason: String) -> String {
+        "Moved to \(newRoot), but the original at \(oldRoot) couldn't be removed: \(reason). Nucleic no longer uses it; "
+            + "move it to the Trash when you no longer need it."
+    }
+
+    /// M78 (round 6i, T6h-9): the tooltip of a chat's Git menu. Public: the app target shows it.
+    public nonisolated static let gitMenuHelp = "Merge this chat's work, open a pull request, or show its folder"
 
     /// M46d (round 6h, H3-D165; review Z, Z6g-17): the project folder itself did not open as a plain folder.
     nonisolated static func moveFolderNotPlainText(projectName: String) -> String {
@@ -306,13 +383,11 @@ extension AppStore {
 
     /// Round 6g (decision l, H3-D149): whether Nucleic's own git ignores the repository's own push URLs and URL rewrites
     /// for the project at `root`: the folder lies inside an agent-writable root of the current snapshot (non-exempt).
-    /// Integration 6c (P-a, supervisor approved): asked in both spellings, `GitWorktreeManager.canonical` (which drops
-    /// macOS's `/private`) and the resolver's link-free walk (which keeps it, as the snapshot's roots do); either answer
-    /// "inside" is inside, the cautious side for every caller.
+    /// Integration 6c (P-a) asked two spellings and fell back to the raw one when the walk failed (SP-S1). Round 6i
+    /// (S-1(3), H3-D173): the ONE "is this folder agent-writable" question, `AgentWritableFolders.contains` (part K), which
+    /// asks every spelling and fails towards "inside" when one cannot be made.
     public func hostGitIgnoresRepositoryRoutes(root: String) -> Bool {
-        let trust = HostGitTrust.current
-        return trust.isInsideAgentWritableRoot(GitWorktreeManager.canonical(root))
-            || trust.isInsideAgentWritableRoot(HostGitLocationResolver.linkFreePath(root, trust: trust) ?? root)
+        AgentWritableFolders.contains(root)
     }
 
     /// `project` as the trust snapshot must see it while the remembered roots are damaged: holding a sandbox value
@@ -853,9 +928,11 @@ private struct HostGitNoticeWording {
     let subject: String
     /// The same at the start of a sentence.
     let leadingSubject: String
-    /// F3's sentence (M1, M3, M5) with its leading space, for a project that is not Nucleic Control; empty for one that is.
+    /// F3's sentence (M1, M3, M5) with its leading space. Round 6i (T6h-24): for every project, Nucleic Control included
+    /// (its clones are as agent-writable as any sandboxed project's folder).
     let ownTools: String
 
+    /// Round 6i (`isNucleicControlled` no longer changes any text, T6h-24; the parameter stays for the callers).
     init(projectName: String, isNucleicControlled: Bool) {
         if let name = Self.displayName(projectName) {
             subject = "“\(name)”"
@@ -865,25 +942,30 @@ private struct HostGitNoticeWording {
             leadingSubject = "This repository"
         }
         // F3 (round 6h, RA-4): a warning without "terminal" (hooks need no setting, so checking settings is no way out).
-        ownTools = isNucleicControlled
-            ? ""
-            : " Your own git tools would run programs that this repository's settings and hooks name, and agents can "
-                + "change those; that includes a shell prompt that shows the git status of the folder it is in. Don't use "
-                + "your own git in this repository."
+        _ = isNucleicControlled
+        ownTools = " Your own git tools would run programs that this repository's settings and hooks name, and agents can "
+            + "change those; that includes a shell prompt that shows the git status of the folder it is in. Don't use "
+            + "your own git in this repository."
     }
 
     func text(_ notice: HostGitNotice) -> String {
         // Round 6d (h3-6d-w0, "Read this first"): the new and corrected texts first; nil where this file's own stands.
         if let text = HostGitNoticeTexts.text(notice, subject: subject, ownTools: ownTools) { return text }
         let detail = notice.detail ?? ""
+        // Round 6i (H3-D175): the hash that decides the agent route of M3's banners and M10's split-index banner.
+        // Round 6j (H3-D188, S6i-1): with no common directory (every resolver failure) the route key of the notice's work
+        // tree stands in for it: a folder outside every agent-writable folder gets no command.
+        let repositoryHash = notice.commonDirectory.map { HostGitNotices.repositoryHash(commonDirectory: $0) }
+            ?? notice.workTree.flatMap { HostGitRefusal.routeKey(forWorkTree: $0) }
         switch notice.kind.rawValue {
         case HostGitNotice.Kind.configRefused.rawValue: return configRefused(keys: notice.redactedKeys)
-        case HostGitNotice.Kind.locationRefused.rawValue: return locationRefused(detail: detail, verb: notice.verb)
+        case HostGitNotice.Kind.locationRefused.rawValue:
+            return locationRefused(detail: detail, verb: notice.verb, repositoryHash: repositoryHash)
         case HostGitNotice.Kind.localRemote.rawValue: return localRemote(detail: detail)
         case HostGitNotice.Kind.identityChanged.rawValue: return identityChanged
         case HostGitNotice.Kind.lfsMissing.rawValue: return lfsMissing(detail: detail)
         case HostGitNotice.Kind.unsupportedLayout.rawValue: return unsupportedLayout
-        case HostGitNotice.Kind.indexRefused.rawValue: return indexRefused(detail: detail)
+        case HostGitNotice.Kind.indexRefused.rawValue: return indexRefused(detail: detail, repositoryHash: repositoryHash)
         case HostGitNotice.Kind.profileUnavailable.rawValue: return profileUnavailable(detail: detail)
         case HostGitNotice.Kind.repositoryFilter.rawValue: return repositoryFilter(detail: detail)
         case HostGitNotice.Kind.excludesOutside.rawValue: return excludesOutside
@@ -917,14 +999,27 @@ private struct HostGitNoticeWording {
     /// detail code, so the text for no detail, or one this build does not know, is a sentence that is true for each of
     /// them. The precise sentences show when a poster passes the refusal's code (`pointer-mismatch`,
     /// `git-entry-not-regular`, `link-below-root`).
-    private func locationRefused(detail: String, verb: String) -> String {
+    /// Round 6i: M3's banners give the agent route of M3 (run in the project's own folder) through
+    /// `HostGitRefusal.withAgentRoute` (H3-D175), without the old "Otherwise check …" sentence (T6h-8); F3 after it. The
+    /// `init` banner (T6h-20) says that trashing `.git` removes the history, and asks the agent what put it there (T6h-8).
+    private func locationRefused(detail: String, verb: String, repositoryHash: String?) -> String {
+        let lead = HostGitRefusal.agentCommandLead
+        let reason = " " + HostGitRefusal.agentSandboxReason
+        // Round 6j (M3'', T6i-S3, measured): the repair run in the project's own folder finds a moved PROJECT folder and a
+        // pointer that names another folder, not a chat folder that moved or was renamed: the user is told to move it back.
+        let repair = "If you moved the project's folder yourself, or the chat's `.git` file was changed, ask the agent of "
+            + "one of this project's chats, working in the project's own folder, \(lead)`git worktree repair`."
+            + "\(reason) If you moved or renamed the chat's own folder, move it back where it was: that repair doesn't "
+            + "find a chat folder that moved."
         switch verb {
         case "init":
             return "Nucleic didn't set up a git repository in this folder: it lies inside a folder agents can change "
                 + "and isn't as Nucleic left it (a `.git` entry Nucleic didn't make, or a link on the way to it), so "
                 + "git could take its settings from somewhere else. If you put it there yourself, move that `.git` entry "
                 + "or link to the Trash (\(HostGitRefusal.finderShowHidden); Finder moves a link, not what it points to) "
-                + "and try again; otherwise check what put it there."
+                + "and try again; otherwise ask the agent of one of this project's chats what put it there. Moving a "
+                + "`.git` folder to the Trash removes that repository's history from this folder (it stays in the Trash "
+                + "until you empty it)."
         case "clone":
             return "Nucleic didn't clone into that folder: it lies inside a folder agents can change, and the "
                 + "destination already exists or the way to it isn't made of plain folders. Choose a new destination "
@@ -933,24 +1028,18 @@ private struct HostGitNoticeWording {
             break
         }
         switch detail {
-        case "pointer-mismatch", "git-entry-not-regular":
-            return "Nucleic stopped running git in \(subject): this chat's worktree no longer points at the project's "
-                + "own git folder, so its git settings could come from somewhere else. If you moved the folder "
-                + "yourself, ask the agent of one of this project's chats "
-                + "\(HostGitRefusal.agentCommandLead)`git worktree repair`. \(HostGitRefusal.agentSandboxReason) "
-                + "Otherwise check the worktree's `.git` file." + ownTools
-        case "link-below-root":
-            return "Nucleic stopped running git in \(subject): its `.git` folder holds something Nucleic doesn't "
-                + "accept in a repository that agents can write (a link to another folder, a shared object store, or "
-                + "an unexpected file), so git could read or write outside the project. If you made it yourself, "
-                + "replace it with the real thing; otherwise check what put it there." + ownTools
+        case "pointer-mismatch":
+            // Round 6j (T6i-15): the arms for `git-entry-not-regular` and `link-below-root` are gone: `HostGitNoticeTexts
+            // .text` answers both codes first (its own M3 variants), so they were unreachable.
+            let first = "Nucleic stopped running git in \(subject): this chat's worktree no longer points at the "
+                + "project's own git folder, so its git settings could come from somewhere else."
+            return HostGitRefusal.withAgentRoute(first + " " + repair, whatHappened: first, repositoryHash: repositoryHash)
+                + ownTools
         default:
-            return "Nucleic stopped running git in \(subject): either this chat's worktree no longer points at the "
+            let first = "Nucleic stopped running git in \(subject): either this chat's worktree no longer points at the "
                 + "project's own git folder, or that git folder holds something Nucleic doesn't accept (a link, a "
-                + "shared object store, or an unexpected file), so its git settings could come from somewhere else. If "
-                + "you moved the folder yourself, ask the agent of one of this project's chats "
-                + "\(HostGitRefusal.agentCommandLead)`git worktree repair`. \(HostGitRefusal.agentSandboxReason) "
-                + "Otherwise check the worktree's `.git` file and look for links inside the project's `.git` folder."
+                + "shared object store, or an unexpected file), so its git settings could come from somewhere else."
+            return HostGitRefusal.withAgentRoute(first + " " + repair, whatHappened: first, repositoryHash: repositoryHash)
                 + ownTools
         }
     }
@@ -963,10 +1052,12 @@ private struct HostGitNoticeWording {
     }
 
     /// M5 with the quarantine sentence, which always applies (owner answer d).
+    /// Round 6i (M87b, T6h-8): the agent shows the settings (the user has no safe means to check them).
     private var identityChanged: String {
         "Git settings in \(subject) changed while Nucleic was running git, which is what an attempt to slip a program "
-            + "past Nucleic's checks looks like. Check the repository's git settings. Nucleic has stopped running git "
-            + "in this repository until you restart it." + ownTools
+            + "past Nucleic's checks looks like. Ask the agent of one of this project's chats to show you the "
+            + "repository's git settings. Nucleic has stopped running git in this repository until you restart it."
+            + ownTools
     }
 
     /// M6, and its variant for an LFS server Nucleic doesn't contact (detail `endpoint`, 3.11).
@@ -981,10 +1072,11 @@ private struct HostGitNoticeWording {
             + "agents work in, and try again."
     }
 
-    /// M8.
+    /// M8. Round 6k (RJ5-8, M8b'): "for this project's chats" (M8 is raised for every project with a stored sandbox, also
+    /// one switched off, whose chats run on the Mac).
     private var unsupportedLayout: String {
         "\(leadingSubject) is a linked worktree or a submodule of another repository, or lies inside another "
-            + "repository. Nucleic can't check its git folder, so it doesn't run git in it for sandboxed chats."
+            + "repository. Nucleic can't check its git folder, so it doesn't run git in it for this project's chats."
     }
 
     /// M10, its split-index variant, and (new) a held index.
@@ -992,20 +1084,23 @@ private struct HostGitNoticeWording {
     /// The index check runs for a commit, for setting changes aside, for carrying a chat's changes to a new one and for
     /// the other calls that stage through a copy of the index, and every poster says verb `commit`; so the text names none
     /// of them and says what is true for every sender.
-    private func indexRefused(detail: String) -> String {
+    private func indexRefused(detail: String, repositoryHash: String?) -> String {
         switch detail {
         case "split-index":
-            return "Nucleic didn't commit or save changes in \(subject): it uses a split index, which Nucleic can't "
-                + "check. Ask the agent of one of this project's chats "
+            // Round 6i (H3-D175): the agent route through `withAgentRoute`.
+            let first = "Nucleic didn't commit or save changes in \(subject): it uses a split index, which Nucleic can't "
+                + "check."
+            let rest = "Ask the agent of one of this project's chats "
                 + "\(HostGitRefusal.agentCommandLead)`git update-index --no-split-index`. "
                 + "\(HostGitRefusal.agentSandboxReason) Then try again."
+            return HostGitRefusal.withAgentRoute(first + " " + rest, whatHappened: first, repositoryHash: repositoryHash)
         case "locked":
             return "Nucleic didn't commit or save changes in \(subject): another git command was using its git index. "
                 + "Nothing was committed, saved or pushed. Try again in a moment."
         default:
             return "Nucleic didn't commit or save changes in \(subject): its git index lists a file outside the project "
                 + "or is in a form Nucleic can't check, which agents can cause. Nothing was committed, saved or "
-                + "pushed. Ask the agent of one of this project's chats to look at that index in its sandbox."
+                + "pushed. Ask the agent of one of this project's chats to look at that index."
         }
     }
 
@@ -1061,7 +1156,7 @@ private struct HostGitNoticeWording {
         let named = Self.plainName(detail).map { " (\($0))" } ?? ""
         return "Nucleic didn't commit or save \(subject): some changed files use the repository's own git filter"
             + "\(named), and Nucleic doesn't run programs a repository's settings name, because agents can change "
-            + "them. Ask the agent of one of this project's chats to commit those files in its sandbox. If you wrote "
+            + "them. Ask the agent of one of this project's chats to commit those files. If you wrote "
             + "that filter yourself, define it in your global git config, and Nucleic runs it."
     }
 
@@ -1081,8 +1176,8 @@ private struct HostGitNoticeWording {
         }
         return "Nucleic didn't \(action) in \(subject): it is a partial clone, and the files it would need are fetched "
             + "from a remote Nucleic doesn't contact this way (a folder on this Mac, or one that needs this repository's "
-            + "own network settings). Ask the agent of one of this project's chats to do it in its sandbox, or add a "
-            + "full clone (made without `--filter`) as the project instead."
+            + "own network settings). Ask the agent of one of this project's chats to do it, or add a full clone (made "
+            + "without `--filter`) as the project instead."
     }
 
     /// M14 for `stash push`. A `merge` or `pull` that reaches this kind (a poster of an earlier build; the merge gate now
@@ -1091,8 +1186,8 @@ private struct HostGitNoticeWording {
         if verb == "merge" || verb == "pull" { return mergeGitlink }
         return "Nucleic didn't merge into \(subject): the project folder has uncommitted changes, and setting them "
             + "aside in a repository with a submodule would run git inside the submodule with settings agents can "
-            + "change. Ask the agent of one of this project's chats to commit those changes or set them aside in its "
-            + "sandbox, then try again."
+            + "change. Ask the agent of one of this project's chats to commit those changes or set them aside, then "
+            + "try again."
     }
 
     /// M14b: a merge or pull refused because the repository has submodules. The sentence of
@@ -1100,7 +1195,7 @@ private struct HostGitNoticeWording {
     private var mergeGitlink: String {
         "Nucleic didn't merge in \(subject) because it has submodules. A merge would run each submodule's own git "
             + "settings on this Mac, and agents can change those. Updating by fast-forward still works. To merge, ask "
-            + "the agent of one of this project's chats to do the merge in its sandbox."
+            + "the agent of one of this project's chats to do the merge."
     }
 
     // MARK: What a text takes from a notice

@@ -176,32 +176,80 @@ struct HostGitTrustSnapshot: Sendable, Equatable {
     /// changed (every stored property is a `let`), so a containment check folds the path once instead of every root. Derived
     /// data: not part of `==`.
     let rootIndex: HostGitTrustRootIndex
+    /// Round 6i (H3-D175): the repository hashes (`HostGitNotices.repositoryHash(commonDirectory:)`, over the recorded
+    /// spellings of the common directory) of the repositories whose project's chats run on the Mac without a sandbox
+    /// (`sandbox?.enabled != true` and not Nucleic Control). A text that would name a git command for a chat's agent
+    /// withholds it for these (`HostGitRefusal.withAgentRoute`). Hashes are ASCII hex: `Set` equality is byte equality.
+    let hostRunRepositoryHashes: Set<String>
+    /// Round 6j (P3, the owner's rule "host-run wins"): for each host-run hash, the ids of the projects that made it
+    /// host-run. A merge (`merging`) re-decides only the projects it is given, by id: a hash leaves
+    /// `hostRunRepositoryHashes` only when it had recorded holders, all of them were given again as not host-run (a project
+    /// that turned its sandbox on) and none is left; a hash with no recorded holder never leaves in a merge (it cannot be
+    /// known whether another project still runs the repository on the Mac). Internal bookkeeping: not part of `==` (like
+    /// the index), part of `hasSameBytes` (a write that changes only the holders must land), carried by every path that
+    /// builds a snapshot.
+    let hostRunHolders: [String: Set<ProjectID>]
 
-    /// The three sets; the root index is built from `agentWritableRoots` (one fold per root).
-    init(recordedCommonDirectories: Set<String>, agentWritableRoots: [String], exemptCommonDirectories: Set<String>) {
+    /// The three sets; the root index is built from `agentWritableRoots` (one fold per root). Round 6i: the host-run
+    /// hashes, defaulted (empty), last. Round 6j: and their holders, defaulted (none).
+    init(
+        recordedCommonDirectories: Set<String>, agentWritableRoots: [String], exemptCommonDirectories: Set<String>,
+        hostRunRepositoryHashes: Set<String> = [], hostRunHolders: [String: Set<ProjectID>] = [:]
+    ) {
         self.init(
             recordedCommonDirectories: recordedCommonDirectories, agentWritableRoots: agentWritableRoots,
-            exemptCommonDirectories: exemptCommonDirectories, rootIndex: HostGitTrustRootIndex(roots: agentWritableRoots))
+            exemptCommonDirectories: exemptCommonDirectories, rootIndex: HostGitTrustRootIndex(roots: agentWritableRoots),
+            hostRunRepositoryHashes: hostRunRepositoryHashes, hostRunHolders: hostRunHolders)
     }
 
     /// `rootIndex` must be `HostGitTrustRootIndex(roots: agentWritableRoots)`: private, so that only this struct, which
     /// built the index from these very roots, can hand one in.
     private init(
         recordedCommonDirectories: Set<String>, agentWritableRoots: [String], exemptCommonDirectories: Set<String>,
-        rootIndex: HostGitTrustRootIndex
+        rootIndex: HostGitTrustRootIndex, hostRunRepositoryHashes: Set<String> = [],
+        hostRunHolders: [String: Set<ProjectID>] = [:]
     ) {
         self.recordedCommonDirectories = recordedCommonDirectories
         self.agentWritableRoots = agentWritableRoots
         self.exemptCommonDirectories = exemptCommonDirectories
         self.rootIndex = rootIndex
+        self.hostRunRepositoryHashes = hostRunRepositoryHashes
+        self.hostRunHolders = hostRunHolders
     }
 
-    /// The meaning synthesis gave before round 6h: the three sets, compared as `String`s (canonical equivalence). The index
-    /// is derived from `agentWritableRoots` and is left out.
+    /// The meaning synthesis gave before round 6h: the three sets, compared as `String`s (canonical equivalence), and
+    /// (round 6i) the host-run hashes. The index is derived from `agentWritableRoots` and is left out.
     static func == (lhs: HostGitTrustSnapshot, rhs: HostGitTrustSnapshot) -> Bool {
         lhs.recordedCommonDirectories == rhs.recordedCommonDirectories
             && lhs.agentWritableRoots == rhs.agentWritableRoots
             && lhs.exemptCommonDirectories == rhs.exemptCommonDirectories
+            && lhs.hostRunRepositoryHashes == rhs.hostRunRepositoryHashes
+    }
+
+    /// Round 6i (H3-D175): the chats of the project whose repository has this hash run on the Mac without a sandbox. Nil
+    /// (a refusal that carries no hash and no route key) is false: such a text keeps the sandboxed form. The ONE switch of
+    /// H3-D175. Round 6j (H3-D188): the key a refusal with no repository carries when its folder lies outside every
+    /// agent-writable folder (`HostGitRefusal.outsideAgentFoldersRouteKey`) answers true too: no sandbox mounts that
+    /// folder, so no agent can act there "in its sandbox" and the route is withheld.
+    func agentsRunOnHost(repositoryHash: String?) -> Bool {
+        guard let repositoryHash else { return false }
+        return repositoryHash == HostGitRefusal.outsideAgentFoldersRouteKey
+            || hostRunRepositoryHashes.contains(repositoryHash)
+    }
+
+    /// Round 6i (H3-D184; spelling audit SP-R1): this snapshot with each of `roots` added to `agentWritableRoots` (at the
+    /// end, in order) unless a root with the same bytes is already there; the recorded, exempt and host-run sets kept; the
+    /// index rebuilt. A root that adds nothing (all already held) returns the snapshot unchanged. Empty strings are skipped.
+    func addingFixedRoots(_ roots: [String]) -> HostGitTrustSnapshot {
+        var merged = agentWritableRoots
+        for root in roots where !root.isEmpty && !merged.contains(where: { HostPathBytes.same($0, root) }) {
+            merged.append(root)
+        }
+        guard merged.count != agentWritableRoots.count else { return self }
+        return HostGitTrustSnapshot(
+            recordedCommonDirectories: recordedCommonDirectories, agentWritableRoots: merged,
+            exemptCommonDirectories: exemptCommonDirectories, hostRunRepositoryHashes: hostRunRepositoryHashes,
+            hostRunHolders: hostRunHolders)
     }
 
     /// Round 6h (W7): the same content byte for byte: the roots in the same order with the same bytes, and the two sets
@@ -215,16 +263,26 @@ struct HostGitTrustSnapshot: Sendable, Equatable {
               zip(agentWritableRoots, other.agentWritableRoots).allSatisfy({ HostPathBytes.same($0, $1) })
         else { return false }
         func keys(_ paths: Set<String>) -> Set<HostPathBytes.PathKey> { Set(paths.map { HostPathBytes.PathKey($0) }) }
+        // Round 6i: the host-run hashes too (ASCII hex), so a change of only that set is a write the owners' table lands.
         return keys(recordedCommonDirectories) == keys(other.recordedCommonDirectories)
             && keys(exemptCommonDirectories) == keys(other.exemptCommonDirectories)
+            && hostRunRepositoryHashes == other.hostRunRepositoryHashes
+            // Round 6j: and who holds them (ids), so that a write that changes only the holders is not skipped.
+            && hostRunHolders == other.hostRunHolders
     }
 
     /// Round 6h (W7): this snapshot's roots (and their index, reused: no fold) with other common-directory sets (the
-    /// owners' union, which filters its exempt set against these very roots first).
-    func withCommonDirectories(recorded: Set<String>, exempt: Set<String>) -> HostGitTrustSnapshot {
+    /// owners' union, which filters its exempt set against these very roots first). Round 6i: `hostRunRepositoryHashes`
+    /// nil keeps this snapshot's.
+    func withCommonDirectories(
+        recorded: Set<String>, exempt: Set<String>, hostRunRepositoryHashes: Set<String>? = nil,
+        hostRunHolders: [String: Set<ProjectID>]? = nil
+    ) -> HostGitTrustSnapshot {
         HostGitTrustSnapshot(
             recordedCommonDirectories: recorded, agentWritableRoots: agentWritableRoots,
-            exemptCommonDirectories: exempt, rootIndex: rootIndex)
+            exemptCommonDirectories: exempt, rootIndex: rootIndex,
+            hostRunRepositoryHashes: hostRunRepositoryHashes ?? self.hostRunRepositoryHashes,
+            hostRunHolders: hostRunHolders ?? self.hostRunHolders)
     }
 
     /// Resolves project paths with the bounded resolution of 3.5.1 step 3 (links followed only above an enclosing
@@ -232,7 +290,7 @@ struct HostGitTrustSnapshot: Sendable, Equatable {
     static func make(projects: [Project], controlBase: String, sessionsRoot: String) -> HostGitTrustSnapshot {
         build(
             fixedRoots: baseRoots(controlBase: controlBase, sessionsRoot: sessionsRoot),
-            priorRecorded: [], priorExempt: [], projects: projects)
+            priorRecorded: [], priorExempt: [], priorHostRun: [], priorHolders: [:], projects: projects)
     }
 
     /// The control base and the sessions root only: the state before the first publish. No exempt directories.
@@ -253,10 +311,13 @@ struct HostGitTrustSnapshot: Sendable, Equatable {
     /// A second difference, on the same side: every old root is passed as a fixed root, so a merge never removes one, and
     /// the fully resolved forms an earlier publish added (review 2, M2) stay even when the link that produced them is gone
     /// or points elsewhere now, where `make` over the union would list only the current targets.
+    /// Round 6i (H3-D175): the host-run hashes are carried too: those of `projects` are decided afresh, every other one
+    /// of the prior set is kept (a merge with one project never forgets the others).
     func merging(projects: [Project]) -> HostGitTrustSnapshot {
         Self.build(
             fixedRoots: agentWritableRoots,
-            priorRecorded: recordedCommonDirectories, priorExempt: exemptCommonDirectories, projects: projects)
+            priorRecorded: recordedCommonDirectories, priorExempt: exemptCommonDirectories,
+            priorHostRun: hostRunRepositoryHashes, priorHolders: hostRunHolders, projects: projects)
     }
 
     /// Whole components; `path` canonical.
@@ -295,9 +356,14 @@ struct HostGitTrustSnapshot: Sendable, Equatable {
 
     // MARK: Private: the bounded resolution of sections 3.2 and 3.5.1 step 3, and the exempt set of 3.6.6
 
-    /// The control base and the sessions root, each resolved with `realpath` (each is a mount root).
-    private static func baseRoots(controlBase: String, sessionsRoot: String) -> [String] {
-        HostGitTrustWalk.unique([HostGitTrustWalk.realPath(controlBase), HostGitTrustWalk.realPath(sessionsRoot)])
+    /// The control base and the sessions root (each is a mount root). Round 6i (H3-D184; SP-R1): internal (the two
+    /// merges of `HostGitTrust` re-derive them on every merge, `addingFixedRoots`) and spelled `fullyResolved`: `realpath`
+    /// when the folder exists, else the walk that follows every link in the part that exists and keeps the missing tail
+    /// (never the lexical form alone, which kept `/var/...` for a base under a missing folder of `/private/var/...`).
+    static func baseRoots(controlBase: String, sessionsRoot: String) -> [String] {
+        HostGitTrustWalk.unique([
+            HostGitTrustWalk.fullyResolved(controlBase), HostGitTrustWalk.fullyResolved(sessionsRoot),
+        ])
     }
 
     /// `make` is this with no prior sets; `merging` passes its own sets.
@@ -307,8 +373,16 @@ struct HostGitTrustSnapshot: Sendable, Equatable {
     /// resolved forms, which is what `GitWorktreeManager.canonical` hands the container spec and the VM shares at start.
     /// Every root, and every recorded common directory, is listed in the walked spelling and also in the spelling the file
     /// system gives (S2); every comparison against the roots in this file folds both sides (`HostGitTrustWalk.folded`).
+    ///
+    /// Round 6i (H3-D175), changed in round 6j (P3: the owner's rule is HOST-RUN WINS, in `make` and in `merging` alike,
+    /// because the hash decides whether a text hands a git command to an agent): the host-run hashes are `priorHostRun`
+    /// plus the hashes of the given projects that are host-run, less the hashes whose recorded holders (`priorHolders`:
+    /// project ids) were ALL given again as not host-run (a project that turned its sandbox on) and that no given project
+    /// holds now. A hash with no recorded holder stays; so does a hash another project, not given, still holds. `make` is
+    /// this with no prior (every given project is decided in the one call, host-run wins).
     private static func build(
-        fixedRoots: [String], priorRecorded: Set<String>, priorExempt: Set<String>, projects: [Project]
+        fixedRoots: [String], priorRecorded: Set<String>, priorExempt: Set<String>, priorHostRun: Set<String>,
+        priorHolders: [String: Set<ProjectID>], projects: [Project]
     ) -> HostGitTrustSnapshot {
         // Review 2, S3: a project contributes roots whenever it has a stored sandbox or is Nucleic Control, not only while
         // its sandbox is in effect, because a container started before the sandbox was switched off keeps its mounts until
@@ -352,10 +426,17 @@ struct HostGitTrustSnapshot: Sendable, Equatable {
             }
         }
 
+        // Round 6i (H3-D175): the hashes of every given project's common directory, in the recorded spellings and in the
+        // fully resolved one (what the runner's canonical location hashes; it also covers a project the walk leaves out,
+        // such as one nested below a link), split by whether the project's chats run on the Mac without a sandbox.
+        var hostRunHere = Set<String>()
+        var holdersHere: [String: Set<ProjectID>] = [:]
         for project in projects {
+            var spellings = [commonDirectory(ofRoot: HostGitTrustWalk.fullyResolved(project.rootPath))]
             switch HostGitTrustWalk.resolve(project.rootPath, index: index) {
             case .resolved(let root):
                 for common in commonDirectories(ofRoot: root) {
+                    spellings.append(common)
                     recorded.insert(common)
                     // Section 3.6.6 (H3-D44, H3-D49): never sandboxed and not Nucleic Control.
                     if project.sandbox == nil && !project.isNucleicControlled {
@@ -369,6 +450,16 @@ struct HostGitTrustSnapshot: Sendable, Equatable {
             case .notDirectoryBelowRoot, .unresolvable:
                 break
             }
+            // Round 6k (H3-D215; RJ5-2): each spelling AND its firmlink twin (`/System/Volumes/Data/Users/u/R/.git` and
+            // `/Users/u/R/.git`): git writes the short spelling into a linked worktree's `.git` file whatever spelling the
+            // project was registered under (facts2 M-d), so the runner hashes that one in the project's chat worktrees.
+            let hashes = spellings.flatMap { spelling -> [String] in
+                [spelling] + (HostPathBytes.firmlinkTwin(spelling).map { [$0] } ?? [])
+            }.map { HostGitNotices.repositoryHash(commonDirectory: $0) }
+            if chatsRunOnHost(project) {
+                hostRunHere.formUnion(hashes)
+                for hash in hashes { holdersHere[hash, default: []].insert(project.id) }
+            }
         }
 
         // Section 3.6.6: exempt only when no project recorded with the directory, in any spelling, disqualifies it, and its
@@ -378,9 +469,28 @@ struct HostGitTrustSnapshot: Sendable, Equatable {
             !disqualifiedKeys.contains(HostGitTrustWalk.folded(common))
                 && !HostGitTrustWalk.isInsideAny(rootOf(commonDirectory: common), index: index)
         }
+        // Round 6i (H3-D175), round 6j (P3): a merge with some projects decides only theirs, by id; host-run wins. Each given
+        // project leaves every prior holder set (it is decided afresh above, and re-enters where it is host-run). A prior
+        // hash whose holders were recorded and are all gone leaves; one without recorded holders, or still held by a project
+        // that was not given, stays.
+        let given = Set(projects.map(\.id))
+        var holders: [String: Set<ProjectID>] = [:]
+        var leaving = Set<String>()
+        for (hash, ids) in priorHolders {
+            let remaining = ids.subtracting(given)
+            if remaining.isEmpty { leaving.insert(hash) } else { holders[hash] = remaining }
+        }
+        for (hash, ids) in holdersHere { holders[hash, default: []].formUnion(ids) }
+        let hostRun = priorHostRun.union(hostRunHere).filter { !leaving.contains($0) || holders[$0] != nil }
         return HostGitTrustSnapshot(
             recordedCommonDirectories: recorded, agentWritableRoots: roots, exemptCommonDirectories: exempt,
-            rootIndex: index)
+            rootIndex: index, hostRunRepositoryHashes: hostRun, hostRunHolders: holders)
+    }
+
+    /// Round 6i (H3-D175): the project's chats run on the Mac without a sandbox: not Nucleic Control (always sandboxed)
+    /// and no enabled stored sandbox (`sandboxed: project.sandbox?.enabled == true` is what the chat start reads).
+    static func chatsRunOnHost(_ project: Project) -> Bool {
+        !project.isNucleicControlled && project.sandbox?.enabled != true
     }
 
     /// `<root>/.git`, and the same in the spelling the file system gives `root` when that differs only in letter case or
@@ -452,6 +562,13 @@ struct HostGitTrustRootIndex: Sendable {
     private let keyLengths: Set<Int>
     /// The positions of the roots whose folded key is the single byte `/`.
     private let slashRoots: [Int]
+    /// Round 6j (H3-D208; S6i-2): the short names (`/<firmlinked entry>`, folded) a root above the firmlink point also
+    /// holds, with the positions of those roots (`HostPathBytes.firmlinkAliases(ofRootKey:)`). A root that holds
+    /// `/system/volumes/data/users/…` holds `/users/…`, the key `containmentKey` gives that same folder. An asked key equal
+    /// to an alias is strictly inside its root (the root's own key is another one).
+    private let aliasPositions: [HostPathBytes.PathKey: [Int]]
+    /// The byte lengths of the alias keys.
+    private let aliasLengths: Set<Int>
     /// Round 6h (wiring-C): the roots sorted by their UTF-8 bytes and joined by NUL, built once here: the key the scoped
     /// user listing's cache (`HostGitReadRepository.userScopeListing`) compares, byte for byte the value it computed on
     /// every call before. Roots with equal bytes are the same string, so the order among them changes no byte.
@@ -462,16 +579,24 @@ struct HostGitTrustRootIndex: Sendable {
         var positions: [HostPathBytes.PathKey: [Int]] = [:]
         var keyLengths = Set<Int>()
         var slashRoots: [Int] = []
+        var aliasPositions: [HostPathBytes.PathKey: [Int]] = [:]
+        var aliasLengths = Set<Int>()
         for (position, root) in roots.enumerated() {
             let key = Self.key(root)
             if key == [HostPathBytes.slash] { slashRoots.append(position) }
             positions[HostPathBytes.PathKey(bytes: key), default: []].append(position)
             keyLengths.insert(key.count)
+            for alias in HostPathBytes.firmlinkAliases(ofRootKey: key) {
+                aliasPositions[HostPathBytes.PathKey(bytes: alias), default: []].append(position)
+                aliasLengths.insert(alias.count)
+            }
         }
         self.roots = roots
         self.positions = positions
         self.keyLengths = keyLengths
         self.slashRoots = slashRoots
+        self.aliasPositions = aliasPositions
+        self.aliasLengths = aliasLengths
         self.rootsKey = roots.sorted { Array($0.utf8).lexicographicallyPrecedes(Array($1.utf8)) }
             .joined(separator: "\u{0}")
     }
@@ -487,25 +612,50 @@ struct HostGitTrustRootIndex: Sendable {
         contains(key: Self.key(path), strictly: true)
     }
 
-    /// Of the roots that hold `path`, the one with the fewest bytes, the earliest among equals; nil when none. One fold.
+    /// Of the roots that hold `path`, the one that holds the shortest folded prefix of it; on a tie, a root that holds the
+    /// path through a firmlink alias (it lies above the firmlink point and is the outer folder, round 6k, RJ5-9), then the
+    /// one with the fewest bytes, the earliest among equals; nil when none. One fold.
     func outermostRoot(containing path: String) -> String? {
         let key = Self.key(path)
-        var matched: [Int] = []
-        if key.first == HostPathBytes.slash { matched.append(contentsOf: slashRoots) }
+        // Each match is a root's position, the length of the folded prefix of `path` it holds (a root's own key length,
+        // or, for a root above the firmlink point, the length of the short name it holds the path through), and whether it
+        // holds the path through such a short name (round 6k, RJ5-9).
+        var matched: [(position: Int, length: Int, viaAlias: Bool)] = []
+        if key.first == HostPathBytes.slash {
+            matched.append(contentsOf: slashRoots.map { (position: $0, length: 1, viaAlias: false) })
+        }
         for end in key.indices where key[end] == HostPathBytes.slash && keyLengths.contains(end) {
-            if let found = positions[HostPathBytes.PathKey(bytes: Array(key[..<end]))] { matched.append(contentsOf: found) }
+            if let found = positions[HostPathBytes.PathKey(bytes: Array(key[..<end]))] {
+                matched.append(contentsOf: found.map { (position: $0, length: end, viaAlias: false) })
+            }
         }
         if keyLengths.contains(key.count), let found = positions[HostPathBytes.PathKey(bytes: key)] {
-            matched.append(contentsOf: found)
+            matched.append(contentsOf: found.map { (position: $0, length: key.count, viaAlias: false) })
+        }
+        // Round 6j (H3-D208): the roots that hold the path through the short names of the firmlinks.
+        for end in key.indices where key[end] == HostPathBytes.slash && aliasLengths.contains(end) {
+            if let found = aliasPositions[HostPathBytes.PathKey(bytes: Array(key[..<end]))] {
+                matched.append(contentsOf: found.map { (position: $0, length: end, viaAlias: true) })
+            }
+        }
+        if aliasLengths.contains(key.count), let found = aliasPositions[HostPathBytes.PathKey(bytes: key)] {
+            matched.append(contentsOf: found.map { (position: $0, length: key.count, viaAlias: true) })
         }
         // A root `/` can be found twice (by the rule above and as a prefix of `//`); the same position twice changes no
-        // minimum.
+        // minimum. Round 6j (S6i-7): the root that holds the SHORTEST FOLDED PREFIX of `path`, not the one whose spelling has
+        // the fewest bytes: the fold equates a root spelled `/System/Volumes/Data/Users/u` (20 bytes longer) with
+        // `/Users/u`, and an inner root must not win over the outer one by the length of the outer one's spelling.
         let best = matched.min { left, right in
-            let leftCount = roots[left].utf8.count
-            let rightCount = roots[right].utf8.count
-            return leftCount != rightCount ? leftCount < rightCount : left < right
+            if left.length != right.length { return left.length < right.length }
+            // Round 6k (RJ5-9): on an equal prefix, a root that holds the path through a firmlink alias lies above the
+            // firmlink point and is the outer folder (`/System/Volumes/Data` holds `/Users`, not the reverse).
+            if left.viaAlias != right.viaAlias { return left.viaAlias }
+            // The same prefix: as before round 6j, the fewest bytes of the spelling, then the earliest.
+            let leftCount = roots[left.position].utf8.count
+            let rightCount = roots[right.position].utf8.count
+            return leftCount != rightCount ? leftCount < rightCount : left.position < right.position
         }
-        return best.map { roots[$0] }
+        return best.map { roots[$0.position] }
     }
 
     private func contains(key: [UInt8], strictly: Bool) -> Bool {
@@ -517,6 +667,12 @@ struct HostGitTrustRootIndex: Sendable {
         for end in key.indices where key[end] == HostPathBytes.slash && keyLengths.contains(end) {
             if positions[HostPathBytes.PathKey(bytes: Array(key[..<end]))] != nil { return true }
         }
+        // Round 6j (H3-D208): a root above the firmlink point also holds the short names of the firmlinked folders below it:
+        // an alias that is `key` cut before a 0x2F, or `key` itself, is inside (strictly: the root's own key is another).
+        for end in key.indices where key[end] == HostPathBytes.slash && aliasLengths.contains(end) {
+            if aliasPositions[HostPathBytes.PathKey(bytes: Array(key[..<end]))] != nil { return true }
+        }
+        if aliasLengths.contains(key.count), aliasPositions[HostPathBytes.PathKey(bytes: key)] != nil { return true }
         // A root equal to `key`: inside, but not strictly inside.
         guard !strictly, keyLengths.contains(key.count) else { return false }
         return positions[HostPathBytes.PathKey(bytes: key)] != nil
@@ -531,6 +687,12 @@ struct HostGitTrustRootIndex: Sendable {
     /// Tests only (round 6h, W7): when set for a task, every `HostGitTrustWalk.folded` call made in that task (by the
     /// index, the walk, or a loop over the roots) adds one. Task-local, so parallel tests never see each other's folds.
     @TaskLocal static var testFoldCounter: TestFoldCounter?
+
+    /// Tests only (round 6k, CA6j-10): `HostGitTrustWalk.isInsideAny(_:roots:)`, the loop over the roots `build` asks for
+    /// each fully resolved form (the walk is private to this file).
+    static func testIsInsideAny(_ path: String, roots: [String]) -> Bool {
+        HostGitTrustWalk.isInsideAny(path, roots: roots)
+    }
 
     /// A count shared by the tasks that bind it.
     final class TestFoldCounter: @unchecked Sendable {
@@ -675,13 +837,22 @@ private enum HostGitTrustWalk {
         #if DEBUG
         HostGitTrustRootIndex.testFoldCounter?.add()   // round 6h (W7): tests count folds, per task
         #endif
-        return HostPathBytes.apfsFoldKey(path).string ?? path
+        // Round 6i (H3-D177; SP-F1): the containment key, which also rewrites a leading `/System/Volumes/Data/<firmlinked
+        // entry>` to `/<entry>`, so both names of one folder fold alike on both sides of every containment question.
+        return HostPathBytes.containmentKey(path).string ?? path
     }
 
     /// Whole components, folded on both sides: `path` is a root of `roots` or lies below one.
     static func isInsideAny(_ path: String, roots: [String]) -> Bool {
         let key = folded(path)
-        return roots.contains { isInside(key, root: folded($0)) }
+        return roots.contains { root in
+            let rootKey = folded(root)
+            if isInside(key, root: rootKey) { return true }
+            // Round 6j (H3-D208; S6i-2): a root above the firmlink point also holds the short names of the folders below it.
+            return HostPathBytes.firmlinkAliases(ofRootKey: Array(rootKey.utf8)).contains { alias in
+                isInside(key, root: String(decoding: alias, as: UTF8.self))
+            }
+        }
     }
 
     /// `isInsideAny(_:roots:)` against the roots `index` was built from (round 6h, W7): one fold of `path`.
@@ -875,61 +1046,84 @@ enum HostGitLocationRefusal: String, Error, Sendable, Equatable, CaseIterable {
     /// The text of this refusal with `subject` naming the repository: "this repository" in `HostGitRefusal.description`,
     /// “<display name>” in the banner (`HostGitNoticeTexts.location`). No path, hash or value; `subject` never starts a
     /// sentence. The plan's number is in each comment.
-    func text(subject: String) -> String {
+    ///
+    /// Round 6i (H3-D175): `repositoryHash` (defaulted, last) decides the agent route of the arms that give the chat's
+    /// agent a command (M3, M15, M21, M23, M24, M25, M34): each is built as `first` (what Nucleic did not do, and why)
+    /// and the rest, and returned through `HostGitRefusal.withAgentRoute`, which withholds the route for a repository
+    /// whose project's chats run on the Mac without a sandbox. Nil keeps the whole text. The sentence after every
+    /// command is `HostGitRefusal.agentSandboxReason` (M67).
+    func text(subject: String, repositoryHash: String? = nil) -> String {
+        let lead = HostGitRefusal.agentCommandLead
+        let reason = " " + HostGitRefusal.agentSandboxReason
+        func routed(_ first: String, _ rest: String) -> String {
+            HostGitRefusal.withAgentRoute(first + " " + rest, whatHappened: first, repositoryHash: repositoryHash)
+        }
         switch self {
         case .pointerMismatch:
-            // M3 (round 6h, H3-D159: the command is for the chat's agent, in its sandbox).
-            return "Nucleic stopped running git in \(subject): \(rawValue), so its git settings could come from somewhere "
-                + "else. If you moved the folder yourself, ask the agent of one of this project's chats "
-                + "\(HostGitRefusal.agentCommandLead)`git worktree repair`. \(HostGitRefusal.agentSandboxReason) "
-                + "Otherwise check the worktree's `.git` file."
+            // M3 (round 6h, H3-D159: the command is for the chat's agent, in its sandbox). Round 6i (T6h-8, T6h-14): run in
+            // the project's own folder (the main checkout, mounted in every chat's container), which repairs each linked
+            // worktree's pointer; the old "Otherwise check the worktree's `.git` file." is gone (no safe means).
+            return routed(
+                "Nucleic stopped running git in \(subject): \(rawValue), so its git settings could come from somewhere "
+                    + "else.",
+                "If you moved the project's folder yourself, or the chat's `.git` file was changed, ask the agent of one "
+                    + "of this project's chats, working in the project's own folder, \(lead)`git worktree repair`."
+                    + "\(reason) If you moved or renamed the chat's own folder, move it back where it was: that repair "
+                    + "doesn't find a chat folder that moved.")
         case .gitEntryNotRegular:
-            // M3, corrected in round 6d: `git worktree repair` does not replace a `.git` of the wrong kind.
+            // M3, corrected in round 6d: `git worktree repair` does not replace a `.git` of the wrong kind. Round 6i
+            // (T6h-8): "check what put it there" had no safe means; the agent is asked.
             return "Nucleic stopped running git in \(subject): \(rawValue), so its git settings could come from somewhere "
-                + "else. If you made it yourself, replace it with the `.git` file or folder git made; otherwise check "
-                + "what put it there."
+                + "else. If you made it yourself, replace it with the `.git` file or folder git made; otherwise ask the "
+                + "agent of one of this project's chats what put it there."
         case .linkBelowRoot:
-            // M3's variant, narrowed in round 6d (T1, R6-4) to the causes that remain here.
+            // M3's variant, narrowed in round 6d (T1, R6-4) to the causes that remain here. Round 6i (T6h-8): as above.
             return "Nucleic stopped running git in \(subject): its git folder holds a link, or a file of a kind or "
                 + "name git doesn't write there, which Nucleic doesn't accept in a repository agents can change. Nucleic "
                 + "runs no git there until it is removed: if you made it yourself, replace it with a real folder or "
-                + "file; otherwise check what put it there."
+                + "file; otherwise ask the agent of one of this project's chats what put it there."
         case .sharedObjectStore:
-            // M23 (T1; round 6h, H3-D159: a fresh clone, or the agent's route).
-            return "Nucleic stopped running git in \(subject): it borrows its objects from another repository (a shared "
-                + "object store, for example after a clone with `--shared` or `--reference`), which Nucleic doesn't "
-                + "accept in a repository agents can change. If you made it that way yourself, add a fresh clone made "
-                + "without those options as the project instead. Or ask the agent of one of this project's chats "
-                + "\(HostGitRefusal.agentCommandLead)`git repack -a -d`, and then to delete the `alternates` file in the "
-                + "`info` folder of the `objects` folder inside `.git`; this works only when the other repository lies "
-                + "inside the project. \(HostGitRefusal.agentSandboxReason) Then try again."
+            // M23 (T1; round 6h, H3-D159: a fresh clone, or the agent's route). Round 6i (T6h-3): the deletion only after a
+            // repack that succeeded.
+            return routed(
+                "Nucleic stopped running git in \(subject): it borrows its objects from another repository (a shared "
+                    + "object store, for example after a clone with `--shared` or `--reference`), which Nucleic doesn't "
+                    + "accept in a repository agents can change.",
+                "If you made it that way yourself, add a fresh clone made without those options as the project instead. "
+                    + "Or ask the agent of one of this project's chats \(lead)`git repack -a -d`, and then, only if that "
+                    + "succeeded, to delete the `alternates` file in the `info` folder of the `objects` folder inside "
+                    + "`.git`; this works only when the other repository lies inside the project.\(reason) Then try again.")
         case .tooManyRefs:
             // M24 (T1; round 6h, H3-D159: the agent's route).
-            return "Nucleic didn't run git in \(subject): it has more loose refs and reflog files than Nucleic checks "
-                + "before updating refs (\(Self.grouped(Self.refEntryLimit)) in all). Ask the agent of one of this "
-                + "project's chats \(HostGitRefusal.agentCommandLead)`git pack-refs --all`. If that is not enough, ask it "
-                + "also to expire old reflog entries, which shortens how far back the reflog can undo changes. "
-                + "\(HostGitRefusal.agentSandboxReason) Then try again."
+            return routed(
+                "Nucleic didn't run git in \(subject): it has more loose refs and reflog files than Nucleic checks "
+                    + "before updating refs (\(Self.grouped(Self.refEntryLimit)) in all).",
+                "Ask the agent of one of this project's chats \(lead)`git pack-refs --all`. If that is not enough, ask it "
+                    + "also to expire old reflog entries, which shortens how far back the reflog can undo changes."
+                    + "\(reason) Then try again.")
         case .tooManyPacks:
             // M25 (T1, R6-9; round 6h, H3-D159: the agent's route).
-            return "Nucleic didn't run git in \(subject): its pack folder holds more files than Nucleic checks "
-                + "(\(Self.grouped(Self.packFolderEntryLimit))). Ask the agent of one of this project's chats "
-                + "\(HostGitRefusal.agentCommandLead)`git repack -a -d`, which combines the packs. "
-                + "\(HostGitRefusal.agentSandboxReason) Then try again."
+            return routed(
+                "Nucleic didn't run git in \(subject): its pack folder holds more files than Nucleic checks "
+                    + "(\(Self.grouped(Self.packFolderEntryLimit))).",
+                "Ask the agent of one of this project's chats \(lead)`git repack -a -d`, which combines the packs."
+                    + "\(reason) Then try again.")
         case .reftable:
             // M15 (section 7 rule 1; round 6h, H3-D159: the agent's route, the version note for the sandbox's git).
-            return "Nucleic doesn't run git in \(subject) yet: it stores its refs in the reftable format, which this "
-                + "version of Nucleic doesn't support in a repository agents can change. To use it with Nucleic now, ask "
-                + "the agent of one of this project's chats \(HostGitRefusal.agentCommandLead)`git refs migrate "
-                + "--ref-format=files` (it needs git 2.46 or newer there). \(HostGitRefusal.agentSandboxReason) Support "
-                + "for reftable will return in a later version."
+            return routed(
+                "Nucleic doesn't run git in \(subject) yet: it stores its refs in the reftable format, which this "
+                    + "version of Nucleic doesn't support in a repository agents can change.",
+                "To use it with Nucleic now, ask the agent of one of this project's chats \(lead)`git refs migrate "
+                    + "--ref-format=files` (it needs git 2.46 or newer there).\(reason) Support for reftable will return "
+                    + "in a later version.")
         case .symbolicBranch:
             // M21 (section 7 rule 5; round 6h, H3-D159: the agent's route).
-            return "Nucleic didn't run git in \(subject): the checked-out branch is an alias of another branch (a "
-                + "symbolic ref, for example `master` pointing at `main`), which Nucleic doesn't follow in a repository "
-                + "agents can change. Ask the agent of one of this project's chats "
-                + "\(HostGitRefusal.agentCommandLead)`git symbolic-ref HEAD refs/heads/`, followed by the name of the "
-                + "branch the alias names; that changes no file. \(HostGitRefusal.agentSandboxReason) Then try again."
+            return routed(
+                "Nucleic didn't run git in \(subject): the checked-out branch is an alias of another branch (a "
+                    + "symbolic ref, for example `master` pointing at `main`), which Nucleic doesn't follow in a repository "
+                    + "agents can change.",
+                "Ask the agent of one of this project's chats \(lead)`git symbolic-ref HEAD refs/heads/`, followed by "
+                    + "the name of the branch the alias names; that changes no file.\(reason) Then try again.")
         case .separateGitDirectory:
             // M22 (T2; round 6h, review Z6g-12: no folder is named or moved; the refusal carries no path).
             return "Nucleic doesn't run git in \(subject): its `.git` is a file that points at a git folder somewhere "
@@ -938,7 +1132,7 @@ enum HostGitLocationRefusal: String, Error, Sendable, Equatable, CaseIterable {
                 + "file to point at any folder. If you set the project up this way yourself, add the repository that "
                 + "owns that git folder as the project instead. If you didn't, don't move or add the folder the file "
                 + "names: it may not belong to this project; ask the agent of one of this project's chats to put the "
-                + "project's own git folder back in its sandbox."
+                + "project's own git folder back."
         case .unsupportedLayout:
             // M8, corrected in round 6d (T3): shown for every project with a stored sandbox, also a switched-off one.
             return "Nucleic didn't run git in \(subject): the project folder is a linked worktree or a submodule "
@@ -948,17 +1142,23 @@ enum HostGitLocationRefusal: String, Error, Sendable, Equatable, CaseIterable {
                 + "as the project instead."
         case .lfsStoreTooLarge:
             // M34 (round 6e, review A2, A2-4c; round 6h, H3-D159: the agent's route).
-            return "Nucleic didn't run git in \(subject): its Git LFS store (the `lfs` folder inside `.git`) holds more "
-                + "files and folders than Nucleic checks (\(Self.grouped(Self.lfsStoreEntryLimit))) before it lets git "
-                + "start Git LFS in a repository agents can change. Ask the agent of one of this project's chats "
-                + "\(HostGitRefusal.agentCommandLead)`git lfs prune`, which deletes the local copies of Git LFS files "
-                + "that are already pushed and no longer checked out (it needs Git LFS in the sandbox). "
-                + "\(HostGitRefusal.agentSandboxReason) Then try again."
+            return routed(
+                "Nucleic didn't run git in \(subject): its Git LFS store (the `lfs` folder inside `.git`) holds more "
+                    + "files and folders than Nucleic checks (\(Self.grouped(Self.lfsStoreEntryLimit))) before it lets git "
+                    + "start Git LFS in a repository agents can change.",
+                "Ask the agent of one of this project's chats \(lead)`git lfs prune`, which deletes the local copies of "
+                    + "Git LFS files that are already pushed and no longer checked out (it needs Git LFS in the sandbox)."
+                    + "\(reason) Then try again.")
         case .unreadableState:
-            // M37 (round 6f, review RA, S3-2).
-            return "Nucleic didn't run git in \(subject): it couldn't read a file in the repository's git folder that it "
-                + "checks before running git (the file may not be readable by you, or may be too large). Nucleic runs no "
-                + "git there until it can: check the permissions of the `.git` folder and of the files in it, then try "
+            // M37 (round 6f, review RA, S3-2). Round 6k (H3-D220; RJ1-4): M37', what to look for and where, and that
+            // `FETCH_HEAD` can be deleted. It names no git command, so it is not built through `withAgentRoute`.
+            return "Nucleic didn't run git in \(subject): a file in the repository's git folder that Nucleic checks "
+                + "before running git couldn't be read, or is much larger than git makes it in normal use. Nucleic runs "
+                + "no git there until that changes. In Finder, open the project's folder, press Shift-Command-Period to "
+                + "show hidden items, and open the `.git` folder: check with Get Info that you can read it and the files "
+                + "in it, and look for a very large file, such as `FETCH_HEAD`, a file in `logs`, or one in "
+                + "`rebase-merge`, `rebase-apply` or `sequencer`. `FETCH_HEAD` can be deleted (git writes it again at the "
+                + "next fetch); for any other file, ask the agent of one of this project's chats to remove it. Then try "
                 + "again."
         case .readTimedOut:
             // M38 (round 6f, RB-11; round 6g, H3-D133 revised: one cause, the read's bound).
@@ -1306,9 +1506,10 @@ enum HostGitRefusal: Error, LocalizedError, Sendable, Equatable, CustomStringCon
     /// in place of the display name; `flag` and `argument` shown only in the checked form that table gives.
     var description: String {
         switch self {
-        case .location(let refusal, _):
-            // Round 6d: one text per cause (T1, T2, T3, rules 1 and 5), shared with the banner.
-            return refusal.text(subject: Self.thisRepository)
+        case .location(let refusal, let repositoryHash):
+            // Round 6d: one text per cause (T1, T2, T3, rules 1 and 5), shared with the banner. Round 6i (H3-D175): the
+            // hash decides the agent route.
+            return refusal.text(subject: Self.thisRepository, repositoryHash: repositoryHash)
         case .gitLFSMissing:
             // Round 6h (H3-D159): no push from elsewhere is advised; installing git-lfs is the safe step.
             return "Nucleic didn't push: this repository uses Git LFS, and Nucleic couldn't use git-lfs for it (git-lfs "
@@ -1317,9 +1518,11 @@ enum HostGitRefusal: Error, LocalizedError, Sendable, Equatable, CustomStringCon
                 + "git-lfs on this Mac, outside the folders agents work in, and try again; if the Git LFS server is a "
                 + "folder on this Mac, give the repository a Git LFS server with an https or ssh address."
         case .quarantined:
+            // M87 (round 6i, T6h-8: "Check the repository's git settings" had no safe means; the agent shows them).
             return "Nucleic has stopped running git in this repository until you restart Nucleic: its git settings "
                 + "changed while Nucleic was running git, which is what an attempt to slip a program past Nucleic's "
-                + "checks looks like. Check the repository's git settings, then restart Nucleic."
+                + "checks looks like. Ask the agent of one of this project's chats to show you the repository's git "
+                + "settings, then restart Nucleic."
         case .profileUnavailable(let failure, _):
             switch failure {
             case .excludesOutsideRepository:
@@ -1338,26 +1541,26 @@ enum HostGitRefusal: Error, LocalizedError, Sendable, Equatable, CustomStringCon
             // Round 6h (H3-D159): the agent's route, no command named (the flag came from a caller).
             return "Nucleic didn't run git with \(shown): that option rewrites the repository's record of a shallow "
                 + "clone, which Nucleic can't do safely through its private copy of the git settings. Ask the agent of "
-                + "one of this project's chats to do it in its sandbox."
+                + "one of this project's chats to do it."
         case .verbRefusedInProfile(let argument):
             // Round 6g (H3-D142): the command is named as git's `<argument>`, never as a span starting with `git`.
             // Round 6h (H3-D159): the agent's route.
             let shown = Self.checked(argument).map { "git's `\($0)`" } ?? "this command"
             return "Nucleic didn't run \(shown): Nucleic runs git with a private copy of the repository's settings, and "
-                + "this command can't run faithfully that way. Ask the agent of one of this project's chats to do it in "
-                + "its sandbox."
+                + "this command can't run faithfully that way. Ask the agent of one of this project's chats to do it."
         case .partialCloneWrite:
             // Round 6h (H3-D159): the agent's route, or a full clone.
             return "Nucleic didn't change files in this repository: it is a partial clone, and the files it would need "
                 + "are fetched from a remote Nucleic doesn't contact this way (a folder on this Mac, or one that needs "
-                + "this repository's own network settings). Ask the agent of one of this project's chats to do it in its "
-                + "sandbox, or add a full clone (made without `--filter`) as the project instead."
+                + "this repository's own network settings). Ask the agent of one of this project's chats to do it, or "
+                + "add a full clone (made without `--filter`) as the project instead."
         case .stashWithGitlink:
             return Self.stashWithGitlinkText(subject: Self.thisRepository)
         case .mergeWithGitlink:
             return Self.mergeWithGitlinkText(subject: Self.thisRepository)
-        case .autostashPresent(let verb, _, let folder):
-            return Self.autostashText(verb: verb, subject: Self.thisRepository, folder: folder)
+        case .autostashPresent(let verb, let repositoryHash, let folder):
+            return Self.autostashText(
+                verb: verb, subject: Self.thisRepository, folder: folder, repositoryHash: repositoryHash)
         case .operationInProgress(let operation, let occasion, _):
             return Self.operationInProgressText(operation, occasion: occasion, subject: Self.thisRepository)
         case .unknownExtension(let name, _):
@@ -1376,17 +1579,113 @@ enum HostGitRefusal: Error, LocalizedError, Sendable, Equatable, CustomStringCon
                 + "disk as Nucleic's data folder (usually the disk of your home folder), or one outside the folders "
                 + "agents work in."
         case .settingsChangeNotSaved:
-            // M51 (round 6h, H3-D167; review Y, Y6g-1).
-            return "Nucleic didn't save this change to the repository's git settings: they changed while git ran (an "
-                + "agent or another git program wrote the same setting), or Nucleic couldn't lock them in time, so "
-                + "Nucleic kept what is there now. Check the setting and try again."
+            // M51 (round 6h, H3-D167; review Y, Y6g-1). Round 6i (M51', X6h-8): git had already moved or removed a renamed
+            // or removed remote's branches; the added sentence is conditional, so it is true for every form. Round 6j
+            // (M51'', Y6i-5, T6i-13): "or saved only part of it" (the replay may have written some keys), and the agent
+            // shows the setting (a bare "check" had no safe means).
+            return "Nucleic didn't save this change to the repository's git settings, or saved only part of it: they "
+                + "changed while git ran (an agent or another git program wrote the same setting), or Nucleic couldn't "
+                + "lock them in time, so Nucleic kept what is there now. Ask the agent of one of this project's chats to "
+                + "show you the setting, then try again. If the change renamed or removed a remote, git had already "
+                + "moved or removed that remote's branches."
         case .outputTooLarge:
-            // Round 6h (supervisor's item to W1; its second sentence replaced in round 6h by the supervisor's wording,
-            // exact): a writing call stopped at the limit may already have changed the repository (git prints after it
-            // writes: a rebase stopped on a conflict, say), so the text promises nothing about it.
-            return "git printed more than Nucleic reads in one call, so Nucleic stopped it. If that call was changing "
-                + "this repository, it may have stopped partway."
+            // M81 (round 6i, T6h-16; H3-D178): raised for git, gh and pass-through programs alike, so it names no program.
+            // Round 6j (M81', T6i-5): true for every raiser (a reading call is killed at the limit, the LFS push step too,
+            // a spliced call stops before its next batch, a changing call is let finish): "if that program was changing
+            // the repository, some or all of its change may be in place".
+            return "Nucleic didn't use the result of a program it ran for this repository: the program printed more than "
+                + "Nucleic reads in one call. If that program was changing the repository, some or all of its change may "
+                + "be in place although Nucleic reports a failure. Ask the agent of one of this project's chats to look "
+                + "at the repository before you try again."
         }
+    }
+
+    /// Round 6i (H3-D178; X6h-4): true when this refusal proves that git (or the other program) wrote nothing: every
+    /// refusal raised before the spawn, and those whose call wrote nothing the caller must account for. False for
+    /// `outputTooLarge` (a changing call was let finish: its change may be in place) and `settingsChangeNotSaved` (git
+    /// completed the change; only Nucleic's copy into the repository's config was not made). A clone's `catch` asks this
+    /// instead of `is HostGitRefusal` before it says what is left (M47). Exhaustive on purpose: a new case must decide.
+    var provesNothingWasWritten: Bool {
+        switch self {
+        case .outputTooLarge, .settingsChangeNotSaved:
+            return false
+        case .location, .gitLFSMissing, .quarantined, .profileUnavailable, .shallowWriteInProfile, .verbRefusedInProfile,
+             .partialCloneWrite, .stashWithGitlink, .mergeWithGitlink, .autostashPresent, .operationInProgress,
+             .unknownExtension, .gitProtocolRemote, .linkedFolder, .setupDestinationReplaced, .cloneAcrossVolumes:
+            return true
+        }
+    }
+
+    /// Round 6i (H3-D175): `text` (a text that names a git command for a chat's agent), or, when the chats of the
+    /// repository with this hash run on the Mac without a sandbox (`HostGitTrust.current.agentsRunOnHost`), its first
+    /// sentence `whatHappened` followed by `agentRouteWithheld` (M68): no command, and the way out. `whatHappened` must be
+    /// exactly `text`'s first sentence (callers build `text` as `whatHappened + " " + rest`; no string is parsed). Read
+    /// when the text is made, so it follows the snapshot of that moment. Nil hash: `text`.
+    /// Round 6k (H3-D216; RJ5-1, RJ1-5): a refusal that carries the route key (`outsideAgentFoldersRouteKey`: its folder
+    /// lies outside every agent-writable folder) shows its first sentence followed by `outsideAgentFoldersRouteText` (M96),
+    /// which claims nothing about any project's sandbox setting; a host-run project's hash keeps M68.
+    static func withAgentRoute(_ text: String, whatHappened: String, repositoryHash: String?) -> String {
+        if repositoryHash == outsideAgentFoldersRouteKey { return whatHappened + " " + outsideAgentFoldersRouteText }
+        return HostGitTrust.current.agentsRunOnHost(repositoryHash: repositoryHash)
+            ? whatHappened + " " + agentRouteWithheld : text
+    }
+
+    /// Round 6j (H3-D188; S6i-1): the value a refusal raised before any repository is known (the resolver's failures)
+    /// carries in `repositoryHash`, in place of a hash, when its folder lies outside every agent-writable folder: no
+    /// sandbox mounts such a folder, so no agent can act there "in its sandbox" and the route is withheld
+    /// (`HostGitTrustSnapshot.agentsRunOnHost`). Never a hash (it holds a colon).
+    static let outsideAgentFoldersRouteKey = "route:outside-agent-folders"
+
+    /// Round 6j (H3-D188): `outsideAgentFoldersRouteKey` when `workTree` lies outside every agent-writable folder
+    /// (`!AgentWritableFolders.contains`), else nil (the sandboxed form, as before). An empty `workTree` gives nil. Pure
+    /// but for the containment question, which may `lstat`/`realpath` (callers run off the main actor). The ONE switch of
+    /// H3-D188's refusal side. Round 6k (H3-D216): a text built through `withAgentRoute` with the key shows M96
+    /// (`outsideAgentFoldersRouteText`), not M68.
+    static func routeKey(forWorkTree workTree: String) -> String? {
+        guard !workTree.isEmpty else { return nil }
+        return AgentWritableFolders.contains(workTree) ? nil : outsideAgentFoldersRouteKey
+    }
+
+    /// M68 (round 6i, H3-D175): the withheld form's tail, after the first sentence.
+    static let agentRouteWithheld = "This project's chats run on your Mac without a sandbox, so Nucleic doesn't name a "
+        + "git command for them to run here. To have one of its chats fix this in a sandbox, turn the project's sandbox "
+        + "on in the project's settings, then try again: Nucleic then names the step."
+
+    /// H3-D216 / M96: the withheld form's tail for a refusal that carries `outsideAgentFoldersRouteKey` (round 6k; RJ5-1,
+    /// RJ1-5). Shown after the refusal's first sentence, only through `withAgentRoute`; it claims nothing about any
+    /// project's sandbox setting (its "sandbox" words are allowed: it is a route text).
+    static let outsideAgentFoldersRouteText = "This folder lies outside every folder Nucleic shares with a chat's sandbox, "
+        + "so Nucleic doesn't name a git command for an agent to run here. If the folder belongs to one of your projects, "
+        + "move it back inside that project's folder, or add it to Nucleic as a project, then try again."
+
+    /// M82 (round 6i, T6h-23): appended (after one space) to the carried-patch note "Your uncommitted changes couldn't be
+    /// applied here — they're saved as `.nucleic/carried-changes.patch` in this worktree."
+    static let carriedPatchNoteTail = "Ask this chat's agent to apply it."
+
+    /// M89 (round 6i, H3-D181): the branch deletion's text when git's stderr is empty.
+    static let branchDeleteFailedNoReason = "git couldn't delete the branch and gave no reason."
+
+    /// Round 6i (T6h-26): `stderr` is M54 (`setupReserveFailedStderr`) for either verb and any errno: the fixed opening
+    /// and the fixed ending (its final line break optional), one line. A reservation failure says "nothing was
+    /// downloaded" itself, so the caller skips M47.
+    static func isSetupReserveFailure(_ stderr: String) -> Bool {
+        let bytes = Array(stderr.utf8)
+        let body = bytes.last == 0x0A ? Array(bytes.dropLast()) : bytes
+        guard !body.contains(0x0A) else { return false }
+        let ending = Array("); nothing was downloaded".utf8)
+        return HostGitSetupVerb.allCases.contains { verb in
+            let opening = Array("fatal: Nucleic couldn't create the destination folder for the \(verb.rawValue) (".utf8)
+            return body.count > opening.count + ending.count && body.starts(with: opening)
+                && body.suffix(ending.count).elementsEqual(ending)
+        }
+    }
+
+    /// M83a (round 6i, H3-D181): git's own words behind a label, escaped and bounded: "git reported: “<stderr trimmed,
+    /// escaped by `GitRecoveryText.escaped`, at most 300 code points>”". Used by `GitError.description`, the Remotes card
+    /// and the branch deletion text.
+    static func gitWordsLabel(_ stderr: String) -> String {
+        "git reported: \u{201C}"
+            + GitRecoveryText.escaped(stderr.trimmingCharacters(in: .whitespacesAndNewlines), limit: 300) + "\u{201D}"
     }
 
     /// The subject of every refusal text: refusals carry no display name (H3-D119).
@@ -1458,8 +1757,8 @@ enum HostGitRefusal: Error, LocalizedError, Sendable, Equatable, CustomStringCon
     static func stashWithGitlinkText(subject: String) -> String {
         "Nucleic didn't merge into \(subject): it would first have to set aside the project folder's uncommitted changes, "
             + "and doing that in a repository with a submodule would run git inside the submodule with settings agents "
-            + "can change. Ask the agent of one of this project's chats to commit those changes or set them aside in its "
-            + "sandbox, then try again."
+            + "can change. Ask the agent of one of this project's chats to commit those changes or set them aside, then "
+            + "try again."
     }
 
     /// M14b, corrected in round 6d (R6-5): the gate also refuses when it could not read the checked copy (code
@@ -1468,7 +1767,7 @@ enum HostGitRefusal: Error, LocalizedError, Sendable, Equatable, CustomStringCon
         "Nucleic didn't merge in \(subject) because it has submodules, or because Nucleic couldn't check whether it has "
             + "any. A merge would run each submodule's own git settings on this Mac, and agents can change those. "
             + "Updating by fast-forward still works. To merge, ask the agent of one of this project's chats to do the "
-            + "merge in its sandbox."
+            + "merge."
     }
 
     /// M16 (delta review 8 F1, honest-use review section 7 rule 3). `verb` only selects a fixed phrase. Round 6e (review B,
@@ -1485,13 +1784,20 @@ enum HostGitRefusal: Error, LocalizedError, Sendable, Equatable, CustomStringCon
     /// one of the project's chats, in its sandbox, each right after `agentCommandLead`, and the text ends with
     /// `agentSandboxReason`. The call's work tree (a chat worktree, the project folder, the trunk or a control clone) is
     /// mounted in the chat's container. No app action: the refusal happens inside a ship, not on a recovery item.
-    static func autostashText(verb: String, subject: String, folder: String? = nil) -> String {
-        "Nucleic didn't \(autostashAction(verb)) in \(subject): git set changes aside there (an autostash) and would bring "
-            + "them back by itself, which Nucleic doesn't allow in a repository agents can change. To end what is in "
-            + "progress without bringing them back, ask the agent of one of this project's chats, in "
-            + "\(autostashPlace(folder)), \(agentCommandLead)`git merge --quit`, or, if a rebase is in progress there, "
-            + "\(agentCommandLead)`git rebase --quit`. The changes then stay in the repository's stash list, where the "
-            + "agent can show them or bring them back. \(agentSandboxReason) Then try again."
+    /// Round 6k (RJ5-7, M16''): the agent of one of this project's chats, working in that folder (the folder may be the
+    /// project folder, the trunk or a control clone, where no one chat works). Round 6i (H3-D175): `repositoryHash`
+    /// (defaulted, last; the refusal's own, passed by its description and by the banner) decides the agent route
+    /// (`withAgentRoute`).
+    static func autostashText(
+        verb: String, subject: String, folder: String? = nil, repositoryHash: String? = nil
+    ) -> String {
+        let first = "Nucleic didn't \(autostashAction(verb)) in \(subject): git set changes aside there (an autostash) and "
+            + "would bring them back by itself, which Nucleic doesn't allow in a repository agents can change."
+        let rest = "To end what is in progress without bringing them back, ask the agent of one of this project's chats, "
+            + "working in \(autostashPlace(folder)), \(agentCommandLead)`git merge --quit`, or, if a rebase is in "
+            + "progress there, \(agentCommandLead)`git rebase --quit`. The changes then stay in the repository's stash "
+            + "list, where the agent can show them or bring them back. \(agentSandboxReason) Then try again."
+        return withAgentRoute(first + " " + rest, whatHappened: first, repositoryHash: repositoryHash)
     }
 
     /// Where M16 tells the user to act: "the folder “<name>”", the folder shown as the round's other texts show one
@@ -1526,7 +1832,7 @@ enum HostGitRefusal: Error, LocalizedError, Sendable, Equatable, CustomStringCon
         // Round 6g (H3-D142): advice for the agent names no command.
         return "Nucleic didn't commit this chat's work in \(subject): a \(verb) is unfinished in the chat's "
             + "worktree\(place). The chat's changes are still in its worktree, uncommitted; nothing was lost. Ask the "
-            + "agent to finish or abort the \(verb) in its sandbox, then \(nextStep(occasion))."
+            + "agent to finish or abort the \(verb), then \(nextStep(occasion))."
     }
 
     /// M17's closing words: what the user does once the worktree is fit to commit in again.
@@ -1576,10 +1882,19 @@ enum HostGitRefusal: Error, LocalizedError, Sendable, Equatable, CustomStringCon
             : "Nucleic's git call in \(subject) finished, but the worktree it ran in\(place) was not on the branch "
                 + "Nucleic expected when it did\(detail): its HEAD was changed while git ran, so git may have changed "
                 + "another branch."
-        let listed = journaled
-            ? " This ship stays in the list of interrupted git operations until you acknowledge it." : ""
+        // Round 6i (M17c', T6h-11): a promotion is named as one (promotions now refresh the list); (T6h-8) the branches
+        // are shown by the agent, not checked by the user with no safe means.
+        let listed: String
+        if journaled {
+            listed = occasion == .promote
+                ? " This promotion stays in the list of interrupted git operations until you acknowledge it."
+                : " This ship stays in the list of interrupted git operations until you acknowledge it."
+        } else {
+            listed = ""
+        }
         return cause + " Nucleic didn't undo anything, because undoing could discard work." + listed
-            + " Check that repository's branches, then \(nextStep(occasion))."
+            + " Ask the agent of one of this project's chats to show you that repository's branches, then "
+            + "\(nextStep(occasion))."
     }
 
     /// M47 (round 6g, review RD, RD6f-9 c; H3-D141 revised): appended after one space to a set-up's failure text when the
@@ -1608,8 +1923,12 @@ enum HostGitRefusal: Error, LocalizedError, Sendable, Equatable, CustomStringCon
     /// Round 6h (H3-D159): the words right before every git command a text gives for a chat's agent. The generic text test
     /// accepts a backticked span that starts with `git` only right after them.
     static let agentCommandLead = "to run this in its sandbox: "
-    /// Round 6h (H3-D159): the sentence after every agent command.
-    static let agentSandboxReason = "In its sandbox the repository is the agent's own, so nothing on your Mac is at stake."
+    /// Round 6h (H3-D159): the sentence after every agent command. Round 6i (M67, T6h-3): the round-6h sentence ("nothing
+    /// on your Mac is at stake") was false: the project's folder and `.git` are mounted read-write, and for a project
+    /// whose chats run on the Mac there is no sandbox (there the route is withheld, `withAgentRoute`).
+    static let agentSandboxReason = "The agent runs it inside the project's sandbox, not with your rights, so the "
+        + "repository's settings and hooks can't start programs on your Mac; what it changes in the repository changes "
+        + "the project's folder on your Mac too."
     /// Round 6h (H3-D159): the Finder step for removing one link.
     static let finderTrashLink =
         "in Finder, move the link itself to the Trash (Finder moves a link, not the folder it points to)"
@@ -1704,15 +2023,18 @@ enum HostGitRefusal: Error, LocalizedError, Sendable, Equatable, CustomStringCon
                 + "the link (\(finderTrashLink); \(finderShowHidden)), then remove the chat again. Don't move the folder "
                 + "the link points to into the project: an agent may have chosen it."
         case .restore:
+            // Round 6i (T6h-10): Finder refuses a folder named `.nucleic`; `WorktreeFolders.prepare` makes the missing
+            // folder itself, so the user only moves the link to the Trash.
             return "Nucleic didn't restore this chat's worktree: the folder where \(subject) keeps its worktrees (by "
                 + "default the `worktrees` folder inside `.nucleic` in the project) is reached through a link inside the "
-                + "project, so the worktree would land somewhere else. Replace the link with a new, empty folder of the "
-                + "same name (\(finderTrashLink), then make the folder; \(finderShowHidden)), then open the chat again."
+                + "project, so the worktree would land somewhere else. Move that link to the Trash (\(finderTrashLink); "
+                + "\(finderShowHidden)), then open the chat again: Nucleic makes the folder itself."
         case .trunk:
+            // Round 6i (T6h-10): as above.
             return "Nucleic didn't set up the shared working copy of \(subject) (the `trunk` folder inside `.nucleic` in "
                 + "the project): the `.nucleic` folder is reached through a link inside the project, so the working copy "
-                + "would land somewhere else. Replace the link with a new, empty folder named `.nucleic` "
-                + "(\(finderTrashLink), then make the folder; \(finderShowHidden)), then try again."
+                + "would land somewhere else. Move that link to the Trash (\(finderTrashLink); \(finderShowHidden)), then "
+                + "try again: Nucleic makes a new `.nucleic` folder itself."
         case .promotion:
             return "Nucleic didn't promote in \(subject): the folder where it builds promotions (the `promotions` folder "
                 + "inside `.nucleic` in the project) is reached through a link inside the project, so the promotion "
@@ -1776,6 +2098,22 @@ enum HostGitRefusal: Error, LocalizedError, Sendable, Equatable, CustomStringCon
     var errorDescription: String? { description }
 }
 
+/// Round 6j (H3-D196, M91; T6i-4, Z6i-3): the chat's branch moved after the ship read it (its agent may have committed
+/// meanwhile), so the ship stopped BEFORE the rebase: no git call ran, nothing was rebased or merged, nothing needs
+/// acknowledging. Thrown by `GitWorktreeManager`'s rebase arm in place of the after-call `HostGitUnexpectedHead`, whose
+/// words ("git finished", "moved while git ran") were false for it.
+struct HostGitChatBranchMoved: Error, CustomStringConvertible, LocalizedError, Sendable, Equatable {
+    init() {}
+
+    var description: String { Self.text }
+    var errorDescription: String? { description }
+
+    /// M91.
+    static let text = "Nucleic didn't ship this chat's work: its branch changed after Nucleic read it (its agent may have "
+        + "committed meanwhile), so Nucleic didn't rebase it. Nothing was rebased or merged. Ship again when the chat is "
+        + "ready."
+}
+
 /// Section 3.10.
 struct HostGitNotice: Sendable, Equatable {
     enum Kind: String, Sendable, Equatable, CaseIterable {
@@ -1824,4 +2162,59 @@ struct HostGitNotice: Sendable, Equatable {
     /// `HostGitProfileFailure.detailCode`, `HostGitCommitOccasion`, `HostGitLinkedFolderStep`, and the codes the kinds'
     /// comments list); never a path, URL or value.
     let detail: String?
+}
+
+/// Round 6i (H3-D181; review T, T6h-7): `GitError` describes itself without its argv. Every banner built as `"\(error)"`
+/// (push, pull, branch, merge, remote and End Rebase failures) showed Swift's dump, `commandFailed(command: "git push …",
+/// status: 1, stderr: "…")`, which names a git command in a text the user reads. `description` (M83) labels git's own words
+/// and bounds them (`HostGitRefusal.gitWordsLabel`) and names no command, path or ref: the banners name the place
+/// themselves ("Push failed: git reported: “…”"). `debugDescription` keeps the full dump for logs and test output
+/// (`String(reflecting:)`). Declared in GitRunner.swift; this extension is the host-git texts' (6i-W0's file).
+extension GitError: CustomStringConvertible, CustomDebugStringConvertible, LocalizedError {
+    /// M83.
+    public var description: String {
+        switch self {
+        case .commandFailed(_, let status, let stderr):
+            let trimmed = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty
+                ? "git stopped with status \(status) and gave no reason" : HostGitRefusal.gitWordsLabel(trimmed)
+        case .timedOut:
+            return "git didn't finish in time"
+        case .spawnFailed:
+            return "git couldn't be started"
+        case .notAGitRepo:
+            return "this folder is not a git repository"
+        case .baseResolutionFailed(_, let stderr):
+            return "git couldn't find the base: " + HostGitRefusal.gitWordsLabel(stderr)
+        case .dirtyTree:
+            return "the folder has uncommitted changes"
+        case .worktreeExists:
+            return "a worktree already exists there"
+        }
+    }
+
+    /// The dump Swift printed for the enum before this extension (`String(describing:)` of the case with its labelled
+    /// values; strings quoted and escaped as Swift's debug form writes them), for logs and test output only.
+    public var debugDescription: String {
+        switch self {
+        case .spawnFailed(let detail):
+            return "spawnFailed(\(String(reflecting: detail)))"
+        case .commandFailed(let command, let status, let stderr):
+            return "commandFailed(command: \(String(reflecting: command)), status: \(status), stderr: "
+                + "\(String(reflecting: stderr)))"
+        case .timedOut(let command, let seconds):
+            return "timedOut(command: \(String(reflecting: command)), seconds: \(seconds))"
+        case .notAGitRepo(let path):
+            return "notAGitRepo(\(String(reflecting: path)))"
+        case .baseResolutionFailed(let ref, let stderr):
+            return "baseResolutionFailed(ref: \(String(reflecting: ref)), stderr: \(String(reflecting: stderr)))"
+        case .dirtyTree(let path):
+            return "dirtyTree(path: \(String(reflecting: path)))"
+        case .worktreeExists(let path):
+            return "worktreeExists(path: \(String(reflecting: path)))"
+        }
+    }
+
+    /// `description`, so `localizedDescription` shows the same text.
+    public var errorDescription: String? { description }
 }

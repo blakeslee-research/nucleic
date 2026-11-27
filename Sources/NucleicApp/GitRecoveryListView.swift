@@ -100,7 +100,7 @@ private func recoveryProjects(_ store: AppStore) -> [GitRecoveryProject] {
 /// store can perform for it (round 6f, RC-11): Acknowledge for an interrupted operation or a kept stash, Restore Branch
 /// and Release for a branch a cleanup deleted, Discard for a record that failed the checks (behind a warning when a
 /// newer version of Nucleic wrote it), and, round 6h, End Rebase for a rebase left stopped because of an autostash.
-/// Everything but Restore Branch and End Rebase asks first (End Rebase's row text says what it does).
+/// Everything but Restore Branch asks first (round 6i: End Rebase's dialog names the chat and its folder).
 struct GitRecoveryListView: View {
     @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
@@ -111,6 +111,14 @@ struct GitRecoveryListView: View {
         case release(GitRecoveryRow)
     }
     @State private var confirming: Pending?
+    /// Round 6i (H3-D180, T6h-4): End Rebase waiting for the user's confirmation: the row, and the chat and folder the
+    /// store's own records give for it (asked before the dialog is shown, so the dialog can name them).
+    private struct EndRebaseConfirmation: Equatable {
+        let row: GitRecoveryRow
+        let chatTitle: String
+        let folder: String
+    }
+    @State private var confirmingEndRebase: EndRebaseConfirmation?
     @State private var failure: String?
     /// An action is running: the buttons stay off until it returns, so a second tap cannot act on a row already gone.
     @State private var working = false
@@ -181,6 +189,22 @@ struct GitRecoveryListView: View {
         } message: {
             Text(confirmationMessage)
         }
+        // Round 6i (H3-D180): End Rebase asks first and names the chat and its folder; Cancel is the default action.
+        .confirmationDialog(
+            HostGitRecoveryTexts.endRebaseConfirmTitle(chat: confirmingEndRebase?.chatTitle ?? ""),
+            isPresented: Binding(
+                get: { confirmingEndRebase != nil }, set: { if !$0 { confirmingEndRebase = nil } }),
+            titleVisibility: .visible,
+            presenting: confirmingEndRebase
+        ) { confirmation in
+            if let title = confirmation.row.endRebaseTitle {
+                Button(title) { endRebase(confirmation.row) }
+            }
+            Button("Cancel", role: .cancel) {}
+                .keyboardShortcut(.defaultAction)
+        } message: { confirmation in
+            Text(HostGitRecoveryTexts.endRebaseConfirmText(folder: confirmation.folder))
+        }
     }
 
     /// The confirmation's title for the pending action: Discard's names the project, never the record.
@@ -203,8 +227,9 @@ struct GitRecoveryListView: View {
         switch confirming {
         case .discard(let row):
             return row.discardWarning ?? GitRecoveryPresentation.discardConfirmationMessage
-        case .acknowledge:
-            return GitRecoveryPresentation.acknowledgeConfirmationMessage
+        case .acknowledge(let row):
+            // Round 6i (T6h-13): the row that offers End Rebase has its own message (acknowledging leaves the rebase stopped).
+            return GitRecoveryPresentation.acknowledgeConfirmationText(endsRebase: row.endRebaseTitle != nil)
         case .release:
             return GitRecoveryPresentation.releaseConfirmationMessage
         case nil:
@@ -238,11 +263,12 @@ struct GitRecoveryListView: View {
                             .accessibilityLabel("\(title) the kept commits of the deleted branch in \(row.projectName)")
                     }
                     // Round 6h (H3-D170; M52): End Rebase, the app's own action for a rebase left stopped because of an
-                    // autostash, before Acknowledge. The row's text already says what it does; no label of its own (the
-                    // title is the button's accessible name, inside the row's grouped label that names the project).
+                    // autostash, before Acknowledge. Round 6i (H3-D180, T6h-4, T6h-22): it asks first (the dialog names the
+                    // chat and its folder), and the button's accessible name names the project.
                     if let title = row.endRebaseTitle {
-                        Button(title) { endRebase(row) }
+                        Button(title) { askEndRebase(row) }
                             .disabled(working)
+                            .accessibilityLabel("End the stopped rebase in \(row.projectName)")
                     }
                     if let title = row.acknowledgeTitle {
                         Button(title) { confirming = .acknowledge(row) }
@@ -310,6 +336,25 @@ struct GitRecoveryListView: View {
         Task {
             let released = await store.releaseReclaimedBranchRecovery(row.id)
             if !released { actionFailed() }
+            working = false
+        }
+    }
+
+    /// Round 6i (H3-D180): the first half of End Rebase: the store's records name the chat whose worktree the item is in
+    /// (`endRebaseTarget(for:)`); the dialog is shown only for an item that has one. An item that has none (the list
+    /// withdraws End Rebase from it when it is listed; the records may have changed since) is not acted on: the store's
+    /// own refusal text (M74, as `endGitRecoveryRebase` says it for the same condition) is shown, round 6j (T6i-14).
+    private func askEndRebase(_ row: GitRecoveryRow) {
+        failure = nil
+        guard let item = store.gitRecovery.items.first(where: { $0.id == row.id }) else { return }
+        working = true
+        Task {
+            if let target = await store.endRebaseTarget(for: item) {
+                confirmingEndRebase = EndRebaseConfirmation(row: row, chatTitle: target.chatTitle, folder: target.folder)
+            } else {
+                failure = HostGitRecoveryTexts.endRebaseRefusedText
+                store.lastError = HostGitRecoveryTexts.endRebaseRefusedText
+            }
             working = false
         }
     }

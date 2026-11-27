@@ -177,8 +177,8 @@ enum HostGitStaging {
             cwd: workTree, args: ["add", "-A"], callerEnvironment: [:], trust: trust)
         {
         case .success(.some(let found)): location = found
-        case .success(.none): throw HostGitRefusal.location(.noRepository, repositoryHash: nil)
-        case .failure(let refusal): throw HostGitRefusal.location(refusal, repositoryHash: nil)
+        case .success(.none): throw HostGitRefusal.location(.noRepository, repositoryHash: HostGitRefusal.routeKey(forWorkTree: workTree))
+        case .failure(let refusal): throw HostGitRefusal.location(refusal, repositoryHash: HostGitRefusal.routeKey(forWorkTree: workTree))
         }
         let commonDirectory = location.commonDirectory
         let hash = HostGitNotices.repositoryHash(commonDirectory: commonDirectory)
@@ -585,8 +585,11 @@ enum HostGitStaging {
     }
 
     /// `<dataRoot>/host-git/index`, created 0700, canonical; nil when it lies inside an agent-writable root.
+    /// Round 6i (SP-S16, H3-D187): "inside" is asked with every spelling (`AgentWritableFolders.contains`: the lexical
+    /// one, the link-free walk's, Foundation's, `realpath`'s and the `/private` twins; a spelling it cannot make counts
+    /// as inside), not with `realpath`'s alone.
     private static func copyDirectory(dataRoot: URL, trust: HostGitTrustSnapshot) throws -> String? {
-        if trust.isInsideAgentWritableRoot(canonicalPath(dataRoot.path)) { return nil }
+        if AgentWritableFolders.contains(dataRoot.path, trust: trust) { return nil }
         let directory = dataRoot
             .appendingPathComponent("host-git", isDirectory: true)
             .appendingPathComponent("index", isDirectory: true)
@@ -594,9 +597,25 @@ enum HostGitStaging {
         try FileManager.default.createDirectory(
             atPath: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let canonical = canonicalPath(directory)
-        if trust.isInsideAgentWritableRoot(canonical) { return nil }
+        if AgentWritableFolders.contains(directory, trust: trust) || AgentWritableFolders.contains(canonical, trust: trust) {
+            return nil
+        }
         return canonical
     }
+
+    #if DEBUG
+    /// Round 6j (review X, X6i-4): the checked index copies' folder (`copyDirectory`) for a test: nil when it lies inside an
+    /// agent-writable root of `trust`, else its canonical path. No behaviour change.
+    static func testCopyDirectory(dataRoot: URL, trust: HostGitTrustSnapshot) throws -> String? {
+        try copyDirectory(dataRoot: dataRoot, trust: trust)
+    }
+
+    /// Round 6j (review X, X6i-4): the write-back journal's folder (`IndexWriteBackJournal.directory`) for a test (the
+    /// journal enum is private to this file). No behaviour change.
+    static func testJournalDirectory(dataRoot: URL, trust: HostGitTrustSnapshot) throws -> String? {
+        try IndexWriteBackJournal.directory(dataRoot: dataRoot, trust: trust)
+    }
+    #endif
 
     /// `realpath`, or the path as given when it does not resolve.
     fileprivate static func canonicalPath(_ path: String) -> String {
@@ -1008,9 +1027,15 @@ enum HostGitIndexWriteBack {
         let journalPath = hostGit.appendingPathComponent(IndexWriteBackJournal.folderName, isDirectory: true).path
         guard IndexFiles.pathExists(journalPath) else { return [] }
         let journal = HostGitStaging.canonicalPath(journalPath)
-        let copyFolder = HostGitStaging.canonicalPath(hostGit.appendingPathComponent("index", isDirectory: true).path)
-        guard !trust.isInsideAgentWritableRoot(HostGitStaging.canonicalPath(dataRoot.path)),
-              !trust.isInsideAgentWritableRoot(journal), !trust.isInsideAgentWritableRoot(copyFolder)
+        let copyFolderPath = hostGit.appendingPathComponent("index", isDirectory: true).path
+        let copyFolder = HostGitStaging.canonicalPath(copyFolderPath)
+        // Round 6i (SP-S16, H3-D187): every spelling of each folder (lexical and `realpath` among them), not `realpath`'s
+        // alone.
+        guard !AgentWritableFolders.contains(dataRoot.path, trust: trust),
+              !AgentWritableFolders.contains(journalPath, trust: trust),
+              !AgentWritableFolders.contains(journal, trust: trust),
+              !AgentWritableFolders.contains(copyFolderPath, trust: trust),
+              !AgentWritableFolders.contains(copyFolder, trust: trust)
         else {
             HostGitNotices.log("hostgit.index.recovered repo=- site=launch outcome=skipped reason=data-root", dedupeKey: nil)
             return []
@@ -1501,8 +1526,9 @@ private enum IndexWriteBackJournal {
 
     /// `<dataRoot>/host-git/index-journal`, created 0700, canonical; nil when the data root or the folder lies inside an
     /// agent-writable root (the copy folder's rule).
+    /// Round 6i (SP-S16, H3-D187): every spelling, as `HostGitStaging.copyDirectory`.
     static func directory(dataRoot: URL, trust: HostGitTrustSnapshot) throws -> String? {
-        if trust.isInsideAgentWritableRoot(HostGitStaging.canonicalPath(dataRoot.path)) { return nil }
+        if AgentWritableFolders.contains(dataRoot.path, trust: trust) { return nil }
         let path = dataRoot
             .appendingPathComponent("host-git", isDirectory: true)
             .appendingPathComponent(folderName, isDirectory: true)
@@ -1510,7 +1536,9 @@ private enum IndexWriteBackJournal {
         try FileManager.default.createDirectory(
             atPath: path, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let canonical = HostGitStaging.canonicalPath(path)
-        if trust.isInsideAgentWritableRoot(canonical) { return nil }
+        if AgentWritableFolders.contains(path, trust: trust) || AgentWritableFolders.contains(canonical, trust: trust) {
+            return nil
+        }
         return canonical
     }
 

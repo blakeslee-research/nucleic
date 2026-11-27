@@ -87,7 +87,9 @@ struct SessionDetailView: View {
     @State private var revertSeq: UInt64?
     /// Round 6h (H3-D171): "Open in Terminal" is waiting for the user's answer to the warning that the chat's agent can
     /// change the folder's git settings (shown only for a chat whose worktree lies inside an agent-writable root).
-    @State private var confirmingOpenTerminal = false
+    /// Round 6i (T6h-17): the folder the menu was used on, captured when it was chosen: the dialog opens exactly that
+    /// folder, whichever chat is selected by the time it is answered. Nil: no question is pending.
+    @State private var terminalPath: String?
     /// Live scroll-position tracking for the transcript, updated by
     /// `onScrollGeometryChange`. True while the user is parked at (within a hair of) the
     /// bottom, so live output keeps following; once they scroll up it flips false,
@@ -707,14 +709,16 @@ struct SessionDetailView: View {
                         // Round 6h (H3-D171): a chat whose worktree lies inside an agent-writable root asks first (a terminal
                         // whose prompt shows git information runs git there with settings the agent can write); an exempt
                         // repository opens at once, as before. No answer (no worktree folder): asks.
+                        // Round 6i (T6h-17): no worktree folder, no dialog and no Terminal; the folder is read once, here, and
+                        // that path is what the dialog and `openInTerminal(_:)` use.
                         Button("Open in Terminal", systemImage: "terminal") {
-                            let insideAgentWritableRoot: Bool? = session?.worktreePath.map {
-                                store.hostGitIgnoresRepositoryRoutes(root: $0)
-                            }
-                            if OpenInTerminalCaution.needsConfirmation(insideAgentWritableRoot: insideAgentWritableRoot) {
-                                confirmingOpenTerminal = true
+                            guard let path = session?.worktreePath else { return }
+                            if OpenInTerminalCaution.needsConfirmation(
+                                insideAgentWritableRoot: store.hostGitIgnoresRepositoryRoutes(root: path)
+                            ) {
+                                terminalPath = path
                             } else {
-                                openInTerminal()
+                                openInTerminal(path)
                             }
                         }
                         Button("Reveal in Finder", systemImage: "folder") { revealInFinder() }
@@ -749,7 +753,7 @@ struct SessionDetailView: View {
                     Label("Git", systemImage: "arrow.triangle.branch")
                 }
                 .disabled(integrating)
-                .help("Merge, or open this chat's worktree for any git command")
+                .help(AppStore.gitMenuHelp)
                 .channelBannerHeader()
                 Button { Task { await prepareSessionReport() } } label: {
                     Label("Report a Problem", systemImage: "exclamationmark.bubble")
@@ -797,14 +801,18 @@ struct SessionDetailView: View {
         }
         // Round 6h (H3-D171): the warning before "Open in Terminal" for a chat whose worktree lies inside an agent-writable
         // root. The texts are the store's (W0's); proceeding is exactly what the button did before.
+        // Round 6i (T6h-17): Cancel is the Return default, not the button that opens the terminal; the dialog presents the
+        // folder captured when the menu was used.
         .confirmationDialog(
             AppStore.hostGitOpenTerminalWarningTitle,
-            isPresented: $confirmingOpenTerminal,
-            titleVisibility: .visible
-        ) {
-            Button("Open Terminal") { openInTerminal() }
+            isPresented: Binding(get: { terminalPath != nil }, set: { if !$0 { terminalPath = nil } }),
+            titleVisibility: .visible,
+            presenting: terminalPath
+        ) { path in
+            Button("Open Terminal") { openInTerminal(path) }
             Button("Cancel", role: .cancel) {}
-        } message: {
+                .keyboardShortcut(.defaultAction)
+        } message: { _ in
             Text(AppStore.hostGitOpenTerminalWarningText)
         }
     }
@@ -4675,8 +4683,8 @@ struct SessionDetailView: View {
         }
     }
 
-    private func openInTerminal() {
-        guard let path = session?.worktreePath else { return }
+    /// Opens exactly `path` (round 6i, T6h-17): the folder the menu captured, never a path read again here.
+    private func openInTerminal(_ path: String) {
         let terminal = URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app")
         NSWorkspace.shared.open(
             [URL(fileURLWithPath: path)], withApplicationAt: terminal,

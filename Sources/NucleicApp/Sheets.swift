@@ -244,6 +244,10 @@ struct ProjectSettingsSheet: View {
     /// a Control project can't be released — so it always asks first).
     @State private var confirmingConvert = false
     @State private var canPublishToGitHub = false
+    /// Round 6i (C-11): whether Nucleic's own git ignores this project's repository routes (the Remotes card's caption).
+    /// Computed once per root in `.task` (it walks the folder and asks `realpath`; not something to redo on every render);
+    /// true, the cautious answer, until it is.
+    @State private var routesIgnored = true
     @State private var showingPublish = false
     /// Project-local MCP overrides remain a draft until this sheet's ordinary Save button commits
     /// the full Project model.
@@ -468,7 +472,8 @@ struct ProjectSettingsSheet: View {
                                 + "on the host machine (outside the container) — e.g. compiling "
                                 + "and running a macOS binary. "
                                 + "Chats in Auto run host commands without asking; every other "
-                                + "chat needs your explicit approval for each one.")
+                                + "chat needs your explicit approval for each one."
+                                + HostWriteTexts.projectHostExecCopyNote)
                                 .font(.caption).foregroundStyle(.secondary)
                             if !hostExecEnabled {
                                 Text("The host_exec tool is turned off app-wide in "
@@ -580,7 +585,8 @@ struct ProjectSettingsSheet: View {
             ProjectRemotesSection(
                 root: project.rootPath, sshOverCloudflared: $sshOverCloudflared,
                 cloudflaredAvailable: sandboxEnabled || controlled,
-                repositoryRoutesIgnored: store.hostGitIgnoresRepositoryRoutes(root: project.rootPath))
+                repositoryRoutesIgnored: routesIgnored)
+                .task(id: project.rootPath) { routesIgnored = store.hostGitIgnoresRepositoryRoutes(root: project.rootPath) }
 
             ProjectMCPSettingsCard(project: project, overrides: $mcpOverrides)
 

@@ -280,7 +280,7 @@ struct HostGitTextsRoundSixGTests {
     /// its own banner verb, de-duplication verb and journal reason.
     @Test func headTextsAndTheAfterCallRefusal() {
         let m17 = HostGitRefusal.operationInProgressText(.rebase, occasion: .ship, subject: "this repository")
-        #expect(m17.hasSuffix("Ask the agent to finish or abort the rebase in its sandbox, then ship again."))
+        #expect(m17.hasSuffix("Ask the agent to finish or abort the rebase, then ship again."))   // round 6j (class T, H3-D189)
         #expect(!m17.contains("`"))
         let m17b = HostGitRefusal.unexpectedHeadText(occasion: .promote, subject: "this repository")
         #expect(m17b.hasSuffix("If an agent switched it, ask the agent to switch back to the expected branch, then promote "
@@ -292,7 +292,8 @@ struct HostGitTextsRoundSixGTests {
             == "Nucleic's git call in \u{201C}Demo\u{201D} finished, but the worktree it ran in (the folder "
                 + "\u{201C}chat\u{201D}) was not on the branch Nucleic expected when it did: STATE: its HEAD was changed "
                 + "while git ran, so git may have changed another branch. Nucleic didn't undo anything, because undoing "
-                + "could discard work. Check that repository's branches, then ship again.")
+                + "could discard work. Ask the agent of one of this project's chats to show you that repository's "
+                + "branches, then ship again.")   // round 6i (class T): M17c'
         #expect(HostGitRefusal.unexpectedHeadAfterCallText(
             occasion: .ship, subject: "\u{201C}Demo\u{201D}", folder: "\u{201C}chat\u{201D}", state: "STATE",
             branchMoved: true, journaled: true)
@@ -300,7 +301,8 @@ struct HostGitTextsRoundSixGTests {
                 + "folder \u{201C}chat\u{201D}) doesn't hold what Nucleic expected: STATE: the branch was moved while git "
                 + "ran, so Nucleic can't confirm what git changed. Nucleic didn't undo anything, because undoing could "
                 + "discard work. This ship stays in the list of interrupted git operations until you acknowledge it. "
-                + "Check that repository's branches, then ship again.")
+                + "Ask the agent of one of this project's chats to show you that repository's branches, then ship "
+                + "again.")   // round 6i (class T): M17c'
         #expect(HostGitUnexpectedHead.afterCallNoticeVerb == "branch-after")
         #expect(HostGitUnexpectedHead.attentionReason
             == "HEAD was changed while git ran, so git may have changed another branch than Nucleic expected")

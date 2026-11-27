@@ -596,9 +596,12 @@ public struct GitPromotion: Sendable {
             ["for-each-ref", "--contains", tip, "--format=%(refname)", "refs/heads", "refs/remotes"],
             in: root)
         if refs.split(separator: "\n").contains(where: { $0 != "refs/heads/\(name)" }) { return }
+        // Round 6i (X6h-3; H3-D178): one line per commit of the range; an honest promotion branch holds a handful of commits
+        // (3,000 trailers are 18 KB), so 4 MiB is the maximum read. Past it the call is refused (`outputTooLarge`): the
+        // check fails closed, it refuses the promotion and never reports a cut list as "only promotion commits".
         let log = try await git.checked(
             ["log", "--format=%H%x09%(trailers:key=Nucleic-Promote,valueonly,separator=%x2C)",
-             "--end-of-options", "\(baseOID)..\(tip)"], in: root)
+             "--end-of-options", "\(baseOID)..\(tip)"], in: root, outputLimit: 4 << 20)
         let lines = log.split(separator: "\n").map(String.init)
         let promoteOnly = !lines.isEmpty && lines.allSatisfy {
             let parts = $0.split(separator: "\t", omittingEmptySubsequences: false)

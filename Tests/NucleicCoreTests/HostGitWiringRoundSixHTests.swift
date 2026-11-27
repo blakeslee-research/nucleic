@@ -272,7 +272,9 @@ private final class WiringAFixture {
         await NucleicPaths.$testDataRoot.withValue(dataRoot) {
             await HostGitTrust.$override.withValue(trust) {
                 await HostGitNotices.$testCapture.withValue(capture) {
-                    await store.applyCarriedPatch(patch, to: workTree, session: SessionID(rawValue: "6hwa-carried"))
+                    // Round 6i (class T, H3-D176): `applyCarriedPatch` takes the patch's bytes.
+                    await store.applyCarriedPatch(
+                        Data(patch.utf8), to: workTree, session: SessionID(rawValue: "6hwa-carried"))
                 }
             }
         }

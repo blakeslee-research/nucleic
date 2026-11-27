@@ -1,4 +1,7 @@
 import Foundation
+import HydrangeaCore
+
+// os.Logger on Darwin; HydrangeaCore's portable `Logger` elsewhere (as `Git/WorktreeManager.swift` does).
 #if canImport(os)
 import os
 #endif
@@ -52,6 +55,11 @@ public struct GitRecoveryItem: Identifiable, Sendable, Equatable {
     /// source`), not the TARGET checkout every other item of an integration names. Decided on the app's own settlement
     /// reason (`HostGitAutostashKept(verb: "rebase").recoveryReason`, by bytes), never on a text a record holds.
     public var endsRebase: Bool = false
+    /// Round 6i (T6h-15, H3-D186): the item lists a settlement the reconciler deferred (a retry on the next ship), decided
+    /// on the structured settlement and never on a text. `refreshGitRecoveryItems` never removes such an item: the listing
+    /// it compares against holds only `.retained` and `.needsAttention` records, so a deferred record is absent from it
+    /// without being settled.
+    var isDeferred = false
 }
 
 /// The once-per-launch Git recovery pass's result, kept on the store for the UI.
@@ -130,9 +138,18 @@ enum GitRecoveryScanner {
     /// record in any other phase is left to launch recovery (it may be mid-operation, owned by a live process). Throws
     /// when the repository or its journal cannot be read (the caller logs and goes on).
     static func listUnfinished(repositoryRoot: String, git: GitRunner) async throws -> [GitRecoveryItem] {
+        try await listUnfinishedRepository(repositoryRoot: repositoryRoot, git: git)?.items ?? []
+    }
+
+    /// Round 6i (T6h-15, H3-D186): ``listUnfinished(repositoryRoot:git:)`` with the repository's common directory the
+    /// listing was made for (what a caller needs to tell which listed items belong to it, even when the listing is empty).
+    /// Nil when the repository has no journal folder (nothing was ever recorded there: the scanner's cheap skip).
+    static func listUnfinishedRepository(
+        repositoryRoot: String, git: GitRunner
+    ) async throws -> (repository: String, items: [GitRecoveryItem])? {
         let journal = try await GitOperationJournal.forRepository(at: repositoryRoot, git: git)
         // The scanner's cheap skip: no journal folder, nothing was recorded.
-        guard FileManager.default.fileExists(atPath: journal.directory) else { return [] }
+        guard FileManager.default.fileExists(atPath: journal.directory) else { return nil }
         var items: [GitRecoveryItem] = []
         for entry in try journal.entries() {
             guard case .record(let record) = entry, record.acknowledgedAt == nil else { continue }
@@ -144,7 +161,7 @@ enum GitRecoveryScanner {
             }
             if let item = item(for: settlement, repository: journal.commonDir) { items.append(item) }
         }
-        return items
+        return (journal.commonDir, items)
     }
 
     /// The recovery item for one settled `reclaim` record.
@@ -176,11 +193,13 @@ enum GitRecoveryScanner {
         default:
             return nil
         }
-        return GitRecoveryItem(
+        var item = GitRecoveryItem(
             id: record.operationID, kind: kind, repository: repository, checkoutPath: rc.worktreePath,
             targetRef: record.target.ref, sourceBranch: rc.branch, summary: summary, stashOID: nil,
             recoveryRef: rc.tipRef, tipOID: rc.branchTipFinal ?? rc.branchTip,
             headRef: rc.headRef)
+        if case .deferred = settlement { item.isDeferred = true }
+        return item
     }
 
     /// The recovery item for one settled `promote` record (D9). Only the unproven cases need the
@@ -203,11 +222,13 @@ enum GitRecoveryScanner {
         default:
             return nil
         }
-        return GitRecoveryItem(
+        var item = GitRecoveryItem(
             id: record.operationID, kind: .needsDecision, repository: repository,
             checkoutPath: p.holderPath ?? p.workspacePath, targetRef: p.baseRef,
             sourceBranch: record.source.branch, summary: summary, stashOID: nil,
             recoveryRef: p.commitRef ?? p.priorTipRef, tipOID: p.commitOID)
+        if case .deferred = settlement { item.isDeferred = true }
+        return item
     }
 
     static func item(
@@ -246,11 +267,15 @@ enum GitRecoveryScanner {
                     + "\(GitRecoveryText.name(record.target.ref)) was interrupted and needs a decision: "
                     + "\(GitRecoveryText.recorded(record.attention?.reason) ?? "its outcome is unknown").")
         case .deferred(let record, let why):
+            // Round 6i (T6h-25): the verb is the record's own operation (its strategy field, compared by bytes): a rebase
+            // record says "rebase", every other says "merge" as before.
+            let verb = HostPathBytes.same(record.strategy, "rebase") ? "rebase" : "merge"
             guard var item = make(record, .needsDecision,
-                "Recovering the interrupted merge of \(GitRecoveryText.name(record.source.branch)) into "
+                "Recovering the interrupted \(verb) of \(GitRecoveryText.name(record.source.branch)) into "
                     + "\(GitRecoveryText.name(record.target.ref)) failed (\(GitRecoveryText.failure(why))); "
                     + "it is retried on the next ship.")
             else { return nil }
+            item.isDeferred = true
             // Round 6h (H3-D170; M52): a rebase left stopped because of an autostash is ended by the app (End Rebase), in
             // the folder it ran in: the SOURCE checkout, not the target checkout `make` names. The reason is the app's
             // own fixed text (the one producer is `HostGitAutostashKept`, `GitOperationReconciler.settle`), compared by
@@ -259,6 +284,9 @@ enum GitRecoveryScanner {
                !record.source.checkout.worktreePath.isEmpty {
                 item.endsRebase = true
                 item.checkoutPath = record.source.checkout.worktreePath
+                // Round 6i (T6h-12, M79): the row of an End Rebase item has its own short summary (the wrapper above says
+                // "retried on the next ship", which is not what End Rebase does).
+                item.summary = HostGitRecoveryTexts.endRebaseSummary(source: record.source.branch)
             }
             return item
         case .unreadable(let path, let reason):
@@ -378,7 +406,8 @@ extension AppStore {
         let result = await Task.detached(priority: .utility) {
             await GitRecoveryScanner.scan(repositories: roots, git: GitRunner())
         }.value
-        gitRecovery.items = result.items
+        // Round 6i (H3-D180, T6h-4): End Rebase is offered only for a folder the database records as a chat's worktree.
+        gitRecovery.items = await withEndRebaseOffersChecked(result.items)
         gitRecovery.recovered = result.recovered
         for id in result.recovered {
             Self.noteGitRecovery("Git recovery finished interrupted operation \(id)")
@@ -446,7 +475,8 @@ extension AppStore {
                 try lease.update { $0.acknowledgedAt = Date() }
                 lease.finish()
             } catch {
-                Self.noteGitRecovery("Git recovery could not acknowledge \(id): \(error)")
+                Self.noteGitRecovery(
+                    "Git recovery could not acknowledge \(id): \(GitRecoveryText.escaped("\(error)", limit: 200))")
                 return
             }
         }
@@ -465,7 +495,8 @@ extension AppStore {
         do {
             try await GitReclaimReconciler(git: GitRunner()).restoreBranch(operationID: id, in: journal)
         } catch {
-            Self.noteGitRecovery("Git recovery could not restore the branch of \(id): \(error)")
+            Self.noteGitRecovery(
+                "Git recovery could not restore the branch of \(id): \(GitRecoveryText.escaped("\(error)", limit: 200))")
             return false
         }
         gitRecovery.items.removeAll { $0.id == id }
@@ -484,7 +515,8 @@ extension AppStore {
             try await GitReclaimReconciler(git: GitRunner())
                 .releaseRecoveryRefs(operationID: id, in: journal)
         } catch {
-            Self.noteGitRecovery("Git recovery could not release the recovery refs of \(id): \(error)")
+            Self.noteGitRecovery(
+                "Git recovery could not release the recovery refs of \(id): \(GitRecoveryText.escaped("\(error)", limit: 200))")
             return false
         }
         gitRecovery.items.removeAll { $0.id == id }
@@ -498,13 +530,18 @@ extension AppStore {
     /// A ship that retains its set-aside changes (or needs the user) used to show them only at the next launch; now the
     /// list shows them as soon as the ship is over. Nothing is claimed, settled or written (the listing is
     /// ``GitRecoveryScanner/listUnfinished(repositoryRoot:git:)``, off the main actor); an item already listed under the
-    /// same id is replaced by the freshly built one, a new id is appended, and nothing is ever removed here (the items of
-    /// other records, the unreadable ones among them, stay as they are). Never throws: a repository or journal that
-    /// cannot be read is one log line without a path (launch recovery lists it at the next start, as before).
+    /// same id is replaced by the freshly built one and a new id is appended. Round 6i (T6h-15, H3-D186): an item of THIS
+    /// repository (its common directory, by bytes) of kind `.stashRetained` or `.needsDecision` that is not an End Rebase
+    /// item, not a deferred one and was listed before but is absent from the fresh listing is SETTLED (acknowledged, or its
+    /// stash restored by a later ship) and leaves the list; the items of other repositories, the unreadable ones, the
+    /// deferred ones and the End Rebase ones stay as they are. A repository with no journal folder lists nothing and
+    /// removes nothing. Never throws: a repository or journal that cannot be read is one log line without a path (launch
+    /// recovery lists it at the next start, as before), and the list is left as it is.
     func refreshGitRecoveryItems(repositoryRoot: String) async {
-        let listed: [GitRecoveryItem]
+        let listing: (repository: String, items: [GitRecoveryItem])?
         do {
-            listed = try await GitRecoveryScanner.listUnfinished(repositoryRoot: repositoryRoot, git: GitRunner())
+            listing = try await GitRecoveryScanner.listUnfinishedRepository(
+                repositoryRoot: repositoryRoot, git: GitRunner())
         } catch {
             // No path in the line: the unreadable-repository error names the folder it was asked about.
             let reason: String
@@ -516,6 +553,8 @@ extension AppStore {
             Self.noteGitRecovery("Git recovery could not list a repository's records after a ship: \(reason)")
             return
         }
+        guard let listing else { return }
+        let listed = await withEndRebaseOffersChecked(listing.items)
         for item in listed {
             if let index = gitRecovery.items.firstIndex(where: { $0.id == item.id }) {
                 gitRecovery.items[index] = item
@@ -523,30 +562,145 @@ extension AppStore {
                 gitRecovery.items.append(item)
             }
         }
+        // H3-D186: what is no longer in the fresh listing and is not one of the protected kinds is settled.
+        let listedIDs = Set(listed.map(\.id))
+        gitRecovery.items.removeAll { item in
+            Self.isSettledAway(item, repository: listing.repository, listedIDs: listedIDs)
+        }
+    }
+
+    /// Round 6i (T6h-15, H3-D186): whether `item`, absent from a fresh listing of `repository`'s unfinished records, is
+    /// settled and leaves the list: an item of that repository (by bytes) of kind `.stashRetained` or `.needsDecision`,
+    /// not an End Rebase item, not a deferred one, whose id the listing does not hold. An unreadable item, a reclaimed
+    /// branch's item and every other repository's item are never removed here.
+    nonisolated static func isSettledAway(
+        _ item: GitRecoveryItem, repository: String, listedIDs: Set<String>
+    ) -> Bool {
+        guard HostPathBytes.same(item.repository, repository),
+              item.kind == .stashRetained || item.kind == .needsDecision,
+              !item.endsRebase, !item.isDeferred
+        else { return false }
+        return !listedIDs.contains(item.id)
+    }
+
+    /// Round 6i (H3-D180, T6h-4, T6h-12; M90): the chat End Rebase acts in for `item`, answered from the app's OWN
+    /// records: the session whose `worktreePath` is the item's checkout (by bytes, or the same folder spelled through a
+    /// link: the record's path comes from git, resolved; that comparison only FINDS the session) and whose `branch` is the
+    /// item's source branch, in a project the database knows, and whose folder is not that project's own checkout (its
+    /// root or its trunk: a rebase stopped there is the user's or the trunk's, not a chat's). `chatTitle` is the chat's
+    /// raw title (the view passes it to `HostGitRecoveryTexts.endRebaseConfirmTitle(chat:)`).
+    ///
+    /// Round 6j (H3-D195, Z6i-1; replaces 6i's D3): `folder` is the SESSION's recorded `worktreePath` (raw, as the database
+    /// holds it), never the item's checkout, the record's spelling that the agent can write. End Rebase checks and runs git
+    /// in that folder only: an agent that replaced its chat's folder by a link to another worktree gets the runner's
+    /// link-free walk at the session's path, not a rebase quit in a checkout the app does not record. Nil for an item that
+    /// is not an End Rebase item, names no usable branch, or matches no such chat. Pure, but it resolves paths
+    /// (`canonicalPath`) the agent chose, so callers run it off the main actor.
+    nonisolated static func endRebaseTarget(
+        of item: GitRecoveryItem, sessions: [Session], projects: [Project]
+    ) -> (chatTitle: String, folder: String)? {
+        guard item.kind == .needsDecision, item.endsRebase,
+              let folder = item.checkoutPath, !folder.isEmpty,
+              let branch = item.sourceBranch, GitOperationRecordCheck.isBranchName(branch)
+        else { return nil }
+        let wanted = GitOperationSafety.canonicalPath(folder)
+        for session in sessions {
+            guard let path = session.worktreePath, !path.isEmpty,
+                  let sessionBranch = session.branch, HostPathBytes.same(sessionBranch, branch),
+                  HostPathBytes.same(path, folder) || HostPathBytes.same(GitOperationSafety.canonicalPath(path), wanted),
+                  let project = projects.first(where: { $0.id == session.projectID })
+            else { continue }
+            let own = [project.rootPath, project.resolvedTrunkPath].map(GitOperationSafety.canonicalPath)
+            if own.contains(where: { HostPathBytes.same($0, wanted) }) { continue }
+            return (session.title, path)
+        }
+        return nil
+    }
+
+    /// Round 6i (H3-D180): ``endRebaseTarget(of:sessions:projects:)`` over the database's own rows (every session and
+    /// project, archived ones included, so a chat that is not loaded answers too). Nil when the item has no such chat,
+    /// and nil when the database cannot be read (End Rebase is then refused, never guessed). The view asks it before it
+    /// shows the confirmation. Round 6j (H3-D195): the static runs in a detached task (it resolves agent-chosen paths with
+    /// `realpath`, which can stall on a network automount), and the folder answered is the session's own.
+    public func endRebaseTarget(for item: GitRecoveryItem) async -> (chatTitle: String, folder: String)? {
+        guard let sessions = try? await database.loadAllSessions(),
+              let projects = try? await database.loadProjects()
+        else { return nil }
+        return await Task.detached(priority: .userInitiated) {
+            AppStore.endRebaseTarget(of: item, sessions: sessions, projects: projects)
+        }.value
+    }
+
+    /// Round 6i (H3-D180, T6h-4; M90): `items` with End Rebase withdrawn from every End Rebase item that has no recorded
+    /// chat (``endRebaseTarget(of:sessions:projects:)``): its `endsRebase` is cleared and its summary becomes M90 (the
+    /// rebase stays stopped until the chat's own agent ends it; Acknowledge remains). When the database cannot be read
+    /// nothing is withdrawn (End Rebase re-checks at the click and refuses there).
+    func withEndRebaseOffersChecked(_ items: [GitRecoveryItem]) async -> [GitRecoveryItem] {
+        guard items.contains(where: \.endsRebase) else { return items }
+        guard let sessions = try? await database.loadAllSessions(),
+              let projects = try? await database.loadProjects()
+        else { return items }
+        // Round 6j (H3-D195): the matching resolves agent-chosen paths, so it runs off the main actor.
+        let withoutChat: Set<Int> = await Task.detached(priority: .userInitiated) {
+            Set(items.indices.filter { index in
+                items[index].endsRebase
+                    && AppStore.endRebaseTarget(of: items[index], sessions: sessions, projects: projects) == nil
+            })
+        }.value
+        return items.enumerated().map { index, item in
+            guard withoutChat.contains(index) else { return item }
+            Self.noteGitRecovery("Git recovery offers no End Rebase: the folder is not a recorded chat worktree of the branch")
+            var plain = item
+            plain.endsRebase = false
+            plain.summary = HostGitRecoveryTexts.endRebaseNoChatSummary(source: item.sourceBranch ?? "")
+            return plain
+        }
     }
 
     /// Round 6h (H3-D170; M52): the user chose End Rebase on a ship's rebase that was left stopped because git set changes
     /// aside there (an autostash; the item's `endsRebase`). Ends the rebase through the hardened runner without bringing
     /// those changes back: `HostGitPlumbingCommit.endRebaseKeepingChanges` runs `rebase --quit` (git stores the autostash
     /// in the repository's stash list) and points HEAD back at the chat's branch, touching no file and moving no branch.
-    /// It runs in the item's `checkoutPath` (the folder the rebase ran in: the record's source checkout) with the
-    /// record's source branch (`sourceBranch`), after checking that folder still belongs to the repository the item was
-    /// listed for. On success the item is acknowledged (the record stays as evidence; the item leaves the list) and the
-    /// result is whether it did. On failure the item stays and `lastError` says why: git's own words, escaped and
-    /// bounded, behind "Nucleic couldn't end the rebase" (``GitRecoveryText/endRebaseFailureText(_:)``). Returns false,
-    /// with `lastError` set, for an item that is not a stopped rebase or whose folder changed since it was listed.
+    /// It runs in the recorded chat's own worktree path (round 6j, H3-D195: the session's `worktreePath` from the app's
+    /// database, which the item's `checkoutPath`, the record's source checkout, only helps to find) with the record's
+    /// source branch (`sourceBranch`).
+    ///
+    /// Round 6i (H3-D180, T6h-4, T6h-6): the record is the agent's to write, so, in this order and before anything runs:
+    /// (1) the item must name a usable branch (M77: ending the rebase would leave the folder on no branch); (2) the folder
+    /// must be the worktree of a chat the app's OWN database records for that branch (``endRebaseTarget(for:)``), never
+    /// the project's own checkout or a folder the database does not know (M74); (3) the folder must still be a checkout of
+    /// THIS repository (never another repository of the user's that a swapped path leads to); (4) the rebase in progress
+    /// there must still be the one of that branch (`rebase-merge/head-name`, read through the held git folder, M74).
+    /// Each partial outcome has its true text: the rebase ended but HEAD was not put back (M75), or ended but the record
+    /// could not be marked (M76: the item stays, with Acknowledge, and loses End Rebase). On success the item is
+    /// acknowledged (the record stays as evidence; the item leaves the list) and the result is whether the rebase ended.
+    /// A failure of the end itself keeps the item and says why: git's own words, escaped and bounded, behind "Nucleic
+    /// couldn't end the rebase" (``GitRecoveryText/endRebaseFailureText(_:)``). Returns false, with `lastError` set, for an
+    /// item that is not a stopped rebase or that a check refused.
     @discardableResult
     public func endGitRecoveryRebase(_ id: String) async -> Bool {
         guard let item = gitRecovery.items.first(where: { $0.id == id }),
               item.kind == .needsDecision, item.endsRebase,
-              let checkout = item.checkoutPath, !checkout.isEmpty
+              item.checkoutPath?.isEmpty == false
         else {
             lastError = GitRecoveryPresentation.actionFailedText
             return false
         }
+        guard let branch = item.sourceBranch, GitOperationRecordCheck.isBranchName(branch) else {
+            Self.noteGitRecovery("Git recovery did not end a rebase: its item names no usable branch")
+            lastError = HostGitRecoveryTexts.endRebaseNoBranchText
+            return false
+        }
+        guard let target = await endRebaseTarget(for: item) else {
+            Self.noteGitRecovery("Git recovery did not end a rebase: its folder is not a recorded chat worktree of the branch")
+            lastError = HostGitRecoveryTexts.endRebaseRefusedText
+            return false
+        }
+        // Round 6j (H3-D195, Z6i-1): every check and both git calls below run in the SESSION's recorded worktree path
+        // (`target.folder`, bytes as the database holds them), never in the folder the item's record names (the agent
+        // writes the record). The item's `checkoutPath` only found the session.
+        let checkout = target.folder
         let git = GitRunner()
-        // The record is the agent's to write, so the folder it names is checked again now: it must still be a checkout of
-        // THIS repository (never another repository of the user's that a swapped path leads to).
         guard let identity = await GitOperationSafety.identity(of: checkout, git: git),
               HostPathBytes.same(identity.commonDir, item.repository)
         else {
@@ -554,20 +708,37 @@ extension AppStore {
             lastError = GitRecoveryPresentation.actionFailedText
             return false
         }
+        guard HostPathBytes.same(HostGitPlumbingCommit.stoppedRebaseBranch(workTree: checkout), "refs/heads/" + branch)
+        else {
+            Self.noteGitRecovery("Git recovery did not end a rebase: the rebase in its folder is not the one of the item")
+            lastError = HostGitRecoveryTexts.endRebaseRefusedText
+            return false
+        }
+        let outcome: HostGitPlumbingCommit.EndRebaseOutcome
         do {
-            try await HostGitPlumbingCommit.endRebaseKeepingChanges(git: git, in: checkout, branch: item.sourceBranch)
+            outcome = try await HostGitPlumbingCommit.endRebaseKeepingChanges(git: git, in: checkout, branch: branch)
         } catch {
-            Self.noteGitRecovery("Git recovery could not end a rebase: \(GitRecoveryText.escaped("\(error)", limit: 200))")
+            Self.noteGitRecovery(
+                "Git recovery could not end a rebase: \(GitRecoveryText.escaped("\(error)", limit: 200))")
             lastError = GitRecoveryText.endRebaseFailureText(error)
             return false
         }
         Self.noteGitRecovery("Git recovery ended a stopped rebase; its changes stay in the repository's stash list")
         await acknowledgeGitRecoveryItem(id)
-        if gitRecovery.items.contains(where: { $0.id == id }) {
-            // The rebase is ended, but the record could not be acknowledged (a live process holds it, or it could not be
-            // updated): the item stays, with Acknowledge still offered.
-            lastError = GitRecoveryPresentation.actionFailedText
-            return false
+        // The rebase is over either way. A record that could not be acknowledged (a live process holds it, or it could not
+        // be updated) leaves the item listed with Acknowledge still offered, and End Rebase withdrawn: there is no
+        // stopped rebase left to end.
+        let unacknowledged = gitRecovery.items.firstIndex(where: { $0.id == id })
+        if let unacknowledged { gitRecovery.items[unacknowledged].endsRebase = false }
+        switch outcome {
+        case .ended:
+            if unacknowledged != nil { lastError = HostGitRecoveryTexts.endRebaseNotAcknowledgedText }
+        case .endedHeadNotRestored(let reason):
+            Self.noteGitRecovery(
+                "Git recovery ended a rebase but HEAD was not put back: \(GitRecoveryText.escaped(reason, limit: 200))")
+            // Round 6j (H3-D212, M76b): one joined message; M76b carries its own leading space.
+            lastError = HostGitRecoveryTexts.endRebaseHeadNotRestoredText(reason: reason)
+                + (unacknowledged != nil ? HostGitRecoveryTexts.endRebaseAlsoNotAcknowledgedText : "")
         }
         return true
     }
@@ -672,13 +843,25 @@ enum GitRecoveryText {
     /// else the error's description.
     static func endRebaseFailureText(_ error: Error) -> String {
         let reason: String
+        let limit: Int
         if let failure = error as? GitError, case .commandFailed(_, _, let stderr) = failure {
             let trimmed = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
             reason = trimmed.isEmpty ? "no reason was given" : trimmed
+            limit = 300
+        } else if error is CancellationError {
+            // Round 6l (RK3-3; l-erfail-cancel: this arm): the product's existing words for a cancelled operation
+            // (Z6i-8's `endedHeadNotRestored` reason), never the dump `CancellationError()`.
+            reason = "the operation was cancelled"
+            limit = 2000
         } else {
             reason = "\(error)"
+            limit = 2000
         }
-        return "Nucleic couldn't end the rebase: \(escaped(reason, limit: 200))"
+        // Round 6j (T6i-7): the app's own refusals are bounded at 2000, not 200: a cut at 200 can drop the reason that
+        // follows a command in a refusal's text. Round 6k (RJ5-3, H3-D221; k-erfail-git: this `limit`): git's OWN words are
+        // raw stderr (it may quote git's own hints and the repository's names), so they are bounded at 300; the app's
+        // refusals are bounded texts of their own and keep 2000.
+        return "Nucleic couldn't end the rebase: \(escaped(reason, limit: limit))"
     }
 
     /// Makes `item` the Discard item of a record that failed the checks, when it is one: an unreadable entry whose id is

@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaProtocol   // `SessionID` (round 6i, `TerminalStartCaution`)
 
 /// A project as the recovery list names it: what the view reads from `AppStore.projects`, so the presentation below
 /// stays a pure function (H3 round 6e, E5).
@@ -171,10 +172,22 @@ public enum GitRecoveryPresentation {
     /// The title of Acknowledge's confirmation.
     public static let acknowledgeConfirmationTitle = "Mark this item as settled?"
 
-    /// The message of Acknowledge's confirmation: nothing in the repository changes, so the user checks it first.
+    /// The message of Acknowledge's confirmation: nothing in the repository changes. Round 6i (M86, T6h-8): "check it
+    /// yourself first" had no safe means; the agent shows the state.
     public static let acknowledgeConfirmationMessage =
         "Nucleic stops holding up git operations for this item and won't try to finish it. Nothing in the repository is "
-        + "changed; check it yourself first."
+        + "changed. To see the repository's state first, ask the agent of one of this project's chats to show it to you."
+
+    /// Round 6i (M80, T6h-13): the message of Acknowledge's confirmation for a row that offers End Rebase
+    /// (`GitRecoveryItem.endsRebase`): acknowledging leaves the rebase stopped.
+    public static let acknowledgeEndRebaseConfirmationMessage =
+        "Nucleic stops holding up git operations for this item and won't offer End Rebase for it again. The rebase stays "
+        + "stopped in the chat's folder until the chat's agent ends it."
+
+    /// Round 6i (T6h-13): Acknowledge's confirmation message for a row: M80 for an `endsRebase` row, M86 otherwise.
+    public static func acknowledgeConfirmationText(endsRebase: Bool) -> String {
+        endsRebase ? acknowledgeEndRebaseConfirmationMessage : acknowledgeConfirmationMessage
+    }
 
     /// The title of Release's confirmation.
     public static let releaseConfirmationTitle = "Release the kept commits?"
@@ -189,7 +202,7 @@ public enum GitRecoveryPresentation {
         "This record was written by a newer version of Nucleic, which may still need it to finish its operation. "
         + "Discard it only if you no longer use that version: Nucleic removes the record and won't try to finish that "
         + "operation. That changes no branch and no file of yours; changes that operation set aside stay in the "
-        + "repository's stash list, and the agent of one of this project's chats can bring them back in its sandbox."
+        + "repository's stash list, and the agent of one of this project's chats can bring them back."
 
     /// Raised when Acknowledge, Restore Branch or Release did not go through.
     public static let actionFailedText =
@@ -197,12 +210,13 @@ public enum GitRecoveryPresentation {
 
     // MARK: Helpers
 
-    /// A project name as a one-line quotation: line breaks and tabs as spaces, at most `projectNameLimit` characters.
+    /// A project name as a one-line quotation: line breaks and tabs as spaces, at most `projectNameLimit` code points
+    /// (then `…`). Round 6i (T6h-21): through `GitRecoveryText.escaped`, so a control or format character (an escape, a
+    /// bidirectional override), a backslash or a curly quotation mark is shown as `\u{XXXX}`.
     static func shown(_ name: String) -> String {
-        let flat = String(name.map { $0.isNewline || $0 == "\t" ? " " : $0 })
-            .trimmingCharacters(in: .whitespaces)
-        if flat.isEmpty { return "Untitled project" }
-        return flat.count > projectNameLimit ? String(flat.prefix(projectNameLimit)) + "…" : flat
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return "Untitled project" }
+        return GitRecoveryText.escaped(trimmed, limit: projectNameLimit)
     }
 
     /// `path` with its final slashes dropped and the macOS `/private` spelling of `/var`, `/tmp` and `/etc` folded, so
@@ -232,5 +246,72 @@ public enum OpenInTerminalCaution {
     /// when inside a root, and, failing towards asking, when there is no answer; does not ask for an exempt repository.
     public static func needsConfirmation(insideAgentWritableRoot: Bool?) -> Bool {
         insideAgentWritableRoot ?? true
+    }
+}
+
+/// Round 6i (H3-D174; review T, T6h-1): whether the in-app Terminal panel asks before it starts its first shell for a chat.
+/// The panel starts the user's login shell in the chat's worktree, and a prompt that shows git information runs git there
+/// with the repository's own settings and hooks, which the chat's agent can write when the folder lies inside an
+/// agent-writable root. So for such a chat the pane shows "Start Terminal" (`startTitle`, `startDetail`, `startButton`)
+/// and, on the click, round 6h's warning (`AppStore.hostGitOpenTerminalWarningTitle` and `…Text`); once agreed, the
+/// panel starts and re-attaches without asking until the app quits (in memory only, never saved). A chat whose shell
+/// already runs (started earlier, or by a paired device) is attached without asking: attaching starts nothing.
+///
+/// Public: the app target's pane calls it.
+public enum TerminalStartCaution {
+    /// The ONE switch of H3-D174. `insideAgentWritableRoot` is the store's answer for the chat's worktree
+    /// (`AppStore.hostGitIgnoresRepositoryRoutes(root:)`), nil when there is none (no folder, or no answer yet): asks
+    /// when inside, and, failing towards asking, without an answer; not for an exempt repository.
+    public static func needsConfirmation(insideAgentWritableRoot: Bool?) -> Bool {
+        insideAgentWritableRoot ?? true
+    }
+
+    /// Whether the pane asks now: never for a chat whose shell already runs or that the user agreed for in this run;
+    /// otherwise `needsConfirmation(insideAgentWritableRoot:)`.
+    public static func shouldAsk(insideAgentWritableRoot: Bool?, hasRunningShell: Bool, agreed: Bool) -> Bool {
+        if hasRunningShell || agreed { return false }
+        return needsConfirmation(insideAgentWritableRoot: insideAgentWritableRoot)
+    }
+
+    /// True once `agree(_:)` was called for `session` in this run of the app.
+    public static func isAgreed(_ session: SessionID) -> Bool {
+        agreedSessions.contains(session)
+    }
+
+    /// Records that the user agreed to start the terminal of `session` (in memory, until the app quits).
+    public static func agree(_ session: SessionID) {
+        agreedSessions.insert(session)
+    }
+
+    /// M84a: the pane's title before the terminal starts.
+    public static let startTitle = "This chat's terminal isn't started"
+    /// M84b: the pane's detail line.
+    public static let startDetail = "Agents can change this folder, including the git settings a shell prompt reads. "
+        + "Start the terminal only when you need it."
+    /// M84c: the pane's button.
+    public static let startButton = "Start Terminal"
+    /// M95 (round 6j, review T W-3, H3-D212): the title of the Terminal panel's start dialog (its message stays round 6h's
+    /// `hostGitOpenTerminalWarningText`).
+    public static let startConfirmTitle = "Start a terminal in this chat's folder?"
+
+    private static let agreedSessions = AgreedTerminalSessions()
+}
+
+/// The sessions whose terminal the user agreed to start in this run (`TerminalStartCaution`): a lock-protected set, in
+/// memory only.
+private final class AgreedTerminalSessions: @unchecked Sendable {
+    private let lock = NSLock()
+    private var sessions = Set<SessionID>()
+
+    func contains(_ session: SessionID) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return sessions.contains(session)
+    }
+
+    func insert(_ session: SessionID) {
+        lock.lock()
+        sessions.insert(session)
+        lock.unlock()
     }
 }

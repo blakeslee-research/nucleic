@@ -612,23 +612,30 @@ final class CodexStandbyRollouts: @unchecked Sendable {
 
     private let lock = NSLock()
     private var entries: [(path: String, session: SessionID)] = []
+    /// Round 6i (review Z, Z6h-8): the sessions this device took over (`forget(session:)`), for the life of the process.
+    /// A standby placement asks `placed`, prepares the destination and then calls `record` in three separate lock
+    /// sections (`AppStore.standbyStaging`), so a takeover landing between them was undone by the `record` that followed
+    /// it. For a session in this set `placed` answers false and `record` records nothing, whatever the order.
+    private var takenOver: Set<SessionID> = []
 
     init() {}
 
-    /// Whether this process placed `path` for `session` (both by bytes).
+    /// Whether this process placed `path` for `session` (both by bytes). Round 6i (Z6h-8): never for a session taken over.
     func placed(path: String, session: SessionID) -> Bool {
         lock.lock()
         defer { lock.unlock() }
+        guard !takenOver.contains(session) else { return false }
         return entries.contains {
             $0.path.utf8.elementsEqual(path.utf8) && $0.session.rawValue.utf8.elementsEqual(session.rawValue.utf8)
         }
     }
 
     /// Records that a standby placement of `session` created (or refreshed) `path`; an earlier entry for the same path
-    /// is replaced.
+    /// is replaced. Round 6i (Z6h-8): nothing is recorded for a session taken over (`forget(session:)`).
     func record(path: String, session: SessionID) {
         lock.lock()
         defer { lock.unlock() }
+        guard !takenOver.contains(session) else { return }
         entries.removeAll { $0.path.utf8.elementsEqual(path.utf8) }
         entries.append((path: path, session: session))
         if entries.count > Self.limit { entries.removeFirst(entries.count - Self.limit) }
@@ -639,10 +646,23 @@ final class CodexStandbyRollouts: @unchecked Sendable {
     /// copy it placed is then the LIVE rollout, and a later standby placement for that session (a confused or hostile peer
     /// still running a lane for it) must not replace it; with no entry the placement only creates a new file, so it
     /// refuses.
+    /// Round 6i (review Z, Z6h-8): and for good: the session joins `takenOver`, so a placement already between its
+    /// `placed` and its `record` records nothing, and every later one is refused.
     func forget(session: SessionID) {
         lock.lock()
         defer { lock.unlock() }
         entries.removeAll { $0.session.rawValue.utf8.elementsEqual(session.rawValue.utf8) }
+        takenOver.insert(session)
+    }
+
+    /// Round 6j (review A, A6i-5; H3-D207): this device handed `session` away to another device (its transfer-out
+    /// commit, `AppStore.noteTransferLanding`): the takeover recorded by `forget(session:)` no longer holds, so standby
+    /// placements of it are recorded (and answered by `placed`) again. No entry is added; a placement begun before the
+    /// takeover that records after this is stale until the next lane change (stated, L7-14).
+    func release(session: SessionID) {
+        lock.lock()
+        defer { lock.unlock() }
+        takenOver.remove(session)
     }
 
     /// How many entries are held (tests).

@@ -39,10 +39,24 @@ private struct LocalTerminalPane: View {
     @Environment(TerminalCommandBus.self) private var commands
     @Environment(\.colorScheme) private var colorScheme
     @State private var model: LocalTerminalModel?
+    /// Round 6i (H3-D174, T6h-1): the pane shows "Start Terminal" instead of starting a login shell by itself, for a chat
+    /// whose worktree lies inside an agent-writable folder (`TerminalStartCaution`).
+    @State private var askingToStart = false
+    @State private var confirming = false
 
     var body: some View {
         Group {
-            if let model {
+            if askingToStart {
+                VStack(spacing: 8) {
+                    TerminalPlaceholder(
+                        symbol: "terminal", title: TerminalStartCaution.startTitle,
+                        detail: TerminalStartCaution.startDetail)
+                    Button(TerminalStartCaution.startButton) { confirming = true }
+                        .padding(.bottom, 16)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(nsColor: TerminalTheme.background(colorScheme)))
+            } else if let model {
                 TerminalPaneChrome(
                     link: model,
                     state: TerminalPaneState(
@@ -54,13 +68,60 @@ private struct LocalTerminalPane: View {
                 Color(nsColor: TerminalTheme.background(colorScheme))
             }
         }
-        .onAppear { ensureModel().start() }
+        .onAppear {
+            if Self.mustAsk(store: store, sessionID: sessionID, workingDirectory: workingDirectory) {
+                askingToStart = true
+            } else {
+                ensureModel().start()
+            }
+        }
         .onDisappear { model?.stop() }
         .task(id: commands.pending?.id) {
+            // While the pane asks, no command is consumed and no shell starts: the command stays pending and runs after
+            // the user agrees. (`mustAsk` as well, in case this task begins before `onAppear` has set `askingToStart`.)
+            guard !askingToStart,
+                  !Self.mustAsk(store: store, sessionID: sessionID, workingDirectory: workingDirectory)
+            else { return }
             guard let pending = commands.pending else { return }
             await ensureModel().run(pending.command)
             commands.consume(pending.id)
         }
+        // The warning of "Open in Terminal" (round 6h; the store's texts), shown on the click of "Start Terminal". Agreeing
+        // is remembered for this chat until the app quits.
+        // Round 6j (H3-D212, M95): this dialog has its own title, "Start a terminal in this chat's folder?".
+        .confirmationDialog(
+            TerminalStartCaution.startConfirmTitle,
+            isPresented: $confirming,
+            titleVisibility: .visible
+        ) {
+            Button(TerminalStartCaution.startButton) {
+                TerminalStartCaution.agree(sessionID)
+                askingToStart = false
+                ensureModel().start()
+                if let pending = commands.pending {
+                    Task {
+                        await ensureModel().run(pending.command)
+                        commands.consume(pending.id)
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+                .keyboardShortcut(.defaultAction)
+        } message: {
+            Text(AppStore.hostGitOpenTerminalWarningText)
+        }
+    }
+
+    /// Whether the pane must ask before it starts a shell: inside an agent-writable folder (or no answer), no shell of this
+    /// chat running yet, and not agreed this run. `store.hostGitIgnoresRepositoryRoutes(root:)` is "inside". Round 6j
+    /// (K2-3): "a shell runs" counts only a RUNNING shell: `TerminalHost` keeps exited shells until the next start prunes
+    /// them, and an exited one would let the pane start a fresh login shell with no question.
+    @MainActor
+    private static func mustAsk(store: AppStore, sessionID: SessionID, workingDirectory: String) -> Bool {
+        TerminalStartCaution.shouldAsk(
+            insideAgentWritableRoot: store.hostGitIgnoresRepositoryRoutes(root: workingDirectory),
+            hasRunningShell: store.terminalHost.terminals(for: sessionID).contains { $0.isRunning },
+            agreed: TerminalStartCaution.isAgreed(sessionID))
     }
 
     @discardableResult

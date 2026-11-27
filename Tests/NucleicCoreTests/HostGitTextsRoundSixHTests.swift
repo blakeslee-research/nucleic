@@ -226,7 +226,11 @@ struct HostGitTextsRoundSixHTests {
             let text = HostGitRefusal.linkedFolderText(step, subject: "this project")
             #expect(count(HostGitRefusal.finderTrashLink, in: text) == 1, "\(step)")
             #expect(count(HostGitRefusal.finderShowHidden, in: text) == 1, "\(step)")
-            #expect(count("to the Trash", in: text) == 1, "\(step)")
+            // Round 6i (class T, T6h-10): `.trunk` and `.restore` say "Move that link to the Trash" before the Finder
+            // step, which names the Trash again; both are about the one link.
+            let linkSteps = step == .trunk || step == .restore
+            #expect(count("to the Trash", in: text) == (linkSteps ? 2 : 1), "\(step)")
+            if linkSteps { #expect(count("Move that link to the Trash", in: text) == 1, "\(step)") }
             #expect(!text.contains("move the folder it points to") && !text.contains("move that folder"), "\(step)")
         }
         // The removal text warns against the one move that would hand the agent a folder of its choosing.
@@ -242,7 +246,9 @@ struct HostGitTextsRoundSixHTests {
                           detail: nil),
             projectName: "", isNucleicControlled: true)
         #expect(initText.contains("move that `.git` entry or link to the Trash"))
-        #expect(count("to the Trash", in: initText) == 1)
+        // Round 6i (class T, T6h-20): the second "to the Trash" is the sentence on what trashing `.git` removes.
+        #expect(count("to the Trash", in: initText) == 2)
+        #expect(initText.contains("Moving a `.git` folder to the Trash removes that repository's history"))
     }
 
     /// The new texts and constants hold no path, hash or value of their own: a path appears only where the caller passes
@@ -302,7 +308,10 @@ struct HostGitTextsRoundSixHTests {
     /// where it has one.
     @Test func newAndChangedTextsArePinned() {
         let lead = "to run this in its sandbox: "
-        let reason = " In its sandbox the repository is the agent's own, so nothing on your Mac is at stake."
+        // Round 6i (class T): M67.
+        let reason = " The agent runs it inside the project's sandbox, not with your rights, so the repository's settings "
+            + "and hooks can't start programs on your Mac; what it changes in the repository changes the project's folder "
+            + "on your Mac too."
         let trash = "in Finder, move the link itself to the Trash (Finder moves a link, not the folder it points to)"
         let hidden = "in Finder, press Shift-Command-Period to see hidden items such as `.git`"
         let demo = "\u{201C}Demo\u{201D}"
@@ -315,22 +324,24 @@ struct HostGitTextsRoundSixHTests {
         }
 
         // M44c, M44d, M46c, M46d, M55, M53 (the store's new texts).
+        // Round 6i (class T): M44c', M44d', M46c' (count only).
         #expect(AppStore.moveRecordGoneText(newRoot: "/n/p", oldRoot: "/o/p")
             == "Moved to /n/p, but the project was removed from Nucleic while it moved, so Nucleic kept the original at /o/p "
-                + "as well. Nucleic uses neither folder now; move the one you don't need to the Trash.")
+                + "as well. Any of its chats still listed use the new copy. Move a folder to the Trash only when you no "
+                + "longer need its chats' work.")
         #expect(AppStore.moveRecordElsewhereText(newRoot: "/n/p", oldRoot: "/o/p")
             == "Moved to /n/p, but the project's place was changed to another folder while it moved, so Nucleic kept the "
-                + "original at /o/p as well and left the project's place as it is now. Check where the project points, then "
-                + "move the folder you don't need to the Trash.")
+                + "original at /o/p as well and left the project's place as it is now. The project's chats use the new copy "
+                + "at /n/p: don't move it to the Trash while you keep those chats. Check where the project points; once you "
+                + "no longer need the original, move it to the Trash.")
         #expect(AppStore.moveWorktreesNotRelinkedText(newRoot: "/n/p", count: 1)
             == "Moved to /n/p, but Nucleic couldn't relink one of its chats' worktrees to the moved project: git's record "
                 + "of it in the project's `.git` folder couldn't be found or read. That chat can't use git any more; its "
-                + "files are still in its worktree folder. Remove that chat in Nucleic when you no longer need them.")
+                + "files are still in its worktree folder, and removing that chat in Nucleic removes them too.")
         #expect(AppStore.moveWorktreesNotRelinkedText(newRoot: "/n/p", count: 2)
             == "Moved to /n/p, but Nucleic couldn't relink 2 of its chats' worktrees to the moved project: git's records "
                 + "of them in the project's `.git` folder couldn't be found or read. Those chats can't use git any more; "
-                + "their files are still in their worktree folders. Remove those chats in Nucleic when you no longer need "
-                + "them.")
+                + "their files are still in their worktree folders, and removing those chats in Nucleic removes them too.")
         #expect(AppStore.moveFolderNotPlainText(projectName: " Demo ")
             == "Nucleic didn't move \(demo): its folder couldn't be opened as a plain folder (it may be a link, or "
                 + "something else may be in its place). Nothing was moved.")
@@ -344,9 +355,11 @@ struct HostGitTextsRoundSixHTests {
                 + "it to the Trash if you don't need it.")
 
         // M51, M52, M49c, M54, the set-up move's stderr.
-        let m51 = "Nucleic didn't save this change to the repository's git settings: they changed while git ran (an agent "
-            + "or another git program wrote the same setting), or Nucleic couldn't lock them in time, so Nucleic kept what "
-            + "is there now. Check the setting and try again."
+        let m51 = "Nucleic didn't save this change to the repository's git settings, or saved only part of it: they "
+            + "changed while git ran (an agent or another git program wrote the same setting), or Nucleic couldn't lock "
+            + "them in time, so Nucleic kept what is there now. Ask the agent of one of this project's chats to show you "
+            + "the setting, then try again. If the change renamed or removed a remote, git had already moved or removed "
+            + "that remote's branches."   // round 6j (class T): M51''
         #expect(HostGitRefusal.settingsChangeNotSaved(repositoryHash: "0badc0de").description == m51)
         #expect(HostGitRefusal.settingsChangeNotSaved(repositoryHash: "0badc0de").errorDescription == m51)
         #expect(HostGitRecoveryTexts.endRebaseAction == "End Rebase")
@@ -366,26 +379,32 @@ struct HostGitTextsRoundSixHTests {
         let f3 = " Your own git tools would run programs that this repository's settings and hooks name, and agents can "
             + "change those; that includes a shell prompt that shows the git status of the folder it is in. Don't use "
             + "your own git in this repository."
+        // Round 6i (class T): M3's banner route (in the project's own folder, no "Otherwise check …"), and F3 for Nucleic
+        // Control too (T6h-24): the Control and the non-Control banner are now the same text, both pinned.
         let m3 = "Nucleic stopped running git in \(demo): this chat's worktree no longer points at the project's own git "
-            + "folder, so its git settings could come from somewhere else. If you moved the folder yourself, ask the agent "
-            + "of one of this project's chats \(lead)`git worktree repair`.\(reason) Otherwise check the worktree's `.git` "
-            + "file."
-        #expect(banner(.locationRefused, detail: "pointer-mismatch", verb: "status") == m3)
+            + "folder, so its git settings could come from somewhere else. If you moved the project's folder yourself, or "
+            + "the chat's `.git` file was changed, ask the agent of one of this project's chats, working in the project's "
+            + "own folder, \(lead)`git worktree repair`.\(reason) If you moved or renamed the chat's own folder, move it "
+            + "back where it was: that repair doesn't find a chat folder that moved."   // round 6j (class T): M3''
+        #expect(banner(.locationRefused, detail: "pointer-mismatch", verb: "status") == m3 + f3)
         #expect(banner(.locationRefused, detail: "git-entry-not-regular", verb: "status", controlled: false)
-            != banner(.locationRefused, detail: "git-entry-not-regular", verb: "status"))
+            == banner(.locationRefused, detail: "git-entry-not-regular", verb: "status"))
         #expect(banner(.locationRefused, detail: "pointer-mismatch", verb: "status", controlled: false) == m3 + f3)
         #expect(banner(.locationRefused, verb: "status")
             == "Nucleic stopped running git in \(demo): either this chat's worktree no longer points at the project's own "
                 + "git folder, or that git folder holds something Nucleic doesn't accept (a link, a shared object store, or "
-                + "an unexpected file), so its git settings could come from somewhere else. If you moved the folder "
-                + "yourself, ask the agent of one of this project's chats \(lead)`git worktree repair`.\(reason) Otherwise "
-                + "check the worktree's `.git` file and look for links inside the project's `.git` folder.")
+                + "an unexpected file), so its git settings could come from somewhere else. If you moved the project's "
+                + "folder yourself, or the chat's `.git` file was changed, ask the agent of one of this project's chats, "
+                + "working in the project's own folder, \(lead)`git worktree repair`.\(reason) If you moved or renamed "
+                + "the chat's own folder, move it back where it was: that repair doesn't find a chat folder that "
+                + "moved." + f3)   // round 6j (class T): M3''
         #expect(banner(.locationRefused, verb: "init")
             == "Nucleic didn't set up a git repository in this folder: it lies inside a folder agents can change and isn't "
                 + "as Nucleic left it (a `.git` entry Nucleic didn't make, or a link on the way to it), so git could take its "
                 + "settings from somewhere else. If you put it there yourself, move that `.git` entry or link to the Trash "
-                + "(\(hidden); Finder moves a link, not what it points to) and try again; otherwise check what put it "
-                + "there.")
+                + "(\(hidden); Finder moves a link, not what it points to) and try again; otherwise ask the agent of one of "
+                + "this project's chats what put it there. Moving a `.git` folder to the Trash removes that repository's "
+                + "history from this folder (it stays in the Trash until you empty it).")
         #expect(banner(.localRemote, detail: "origin")
             == "Nucleic doesn't fetch from or push to a remote that is a folder on this Mac (origin): that folder's own git "
                 + "settings and hooks would run. Use an https or ssh address for this remote.")
@@ -404,35 +423,36 @@ struct HostGitTextsRoundSixHTests {
         #expect(banner(.repositoryFilter, detail: "markerf", verb: "commit")
             == "Nucleic didn't commit or save \(demo): some changed files use the repository's own git filter (markerf), "
                 + "and Nucleic doesn't run programs a repository's settings name, because agents can change them. Ask the "
-                + "agent of one of this project's chats to commit those files in its sandbox. If you wrote that filter "
-                + "yourself, define it in your global git config, and Nucleic runs it.")
+                + "agent of one of this project's chats to commit those files. If you wrote that filter "
+                + "yourself, define it in your global git config, and Nucleic runs it.")   // round 6j (class T, H3-D189)
         #expect(banner(.partialClone, verb: "checkout")
             == "Nucleic didn't check out files in \(demo): it is a partial clone, and the files it would need are fetched "
                 + "from a remote Nucleic doesn't contact this way (a folder on this Mac, or one that needs this repository's "
-                + "own network settings). Ask the agent of one of this project's chats to do it in its sandbox, or add a "
-                + "full clone (made without `--filter`) as the project instead.")
+                + "own network settings). Ask the agent of one of this project's chats to do it, or add a full clone "
+                + "(made without `--filter`) as the project instead.")   // round 6j (class T, H3-D189)
         // M14 and M14b: the banner is the refusal's own text with the display name.
         #expect(banner(.stashGitlink, verb: "stash")
             == "Nucleic didn't merge into \(demo): it would first have to set aside the project folder's uncommitted "
                 + "changes, and doing that in a repository with a submodule would run git inside the submodule with "
                 + "settings agents can change. Ask the agent of one of this project's chats to commit those changes or set "
-                + "them aside in its sandbox, then try again.")
+                + "them aside, then try again.")   // round 6j (class T, H3-D189)
         #expect(banner(.mergeGitlink, verb: "merge") == HostGitRefusal.mergeWithGitlinkText(subject: demo))
 
         // M16b and M16b-rebase.
         #expect(HostGitRecoveryTexts.autostashKept(subject: "this repository")
             == "Nucleic didn't abort the interrupted merge in this repository by itself: git set changes aside there (an "
                 + "autostash), and aborting would bring them back in a repository agents can change. To end the merge "
-                + "without bringing them back, ask the agent of one of this project's chats \(lead)`git merge --quit`. The "
+                + "without bringing them back, ask the agent of the chat that works there \(lead)`git merge --quit`. The "
                 + "changes then stay in the repository's stash list, where the agent can show them or bring them back."
-                + "\(reason) Nucleic checks again on the next launch.")
+                + "\(reason) Nucleic checks again on the next launch.")   // round 6i (class T): M16b' (T6h-14)
         #expect(HostGitRecoveryTexts.rebaseAutostashKept(subject: "this repository", folder: "\u{201C}chat\u{201D}")
             == "Nucleic didn't abort the interrupted rebase in this repository (the folder \u{201C}chat\u{201D}) by itself: "
                 + "git set changes aside there (an autostash), and aborting would bring them back in a repository agents "
-                + "can change. Choose End Rebase in the list of interrupted git operations: Nucleic then ends the rebase "
-                + "without bringing the changes back (they stay in the repository's stash list) and puts the folder back on "
-                + "its branch without changing any file. The files stay as the stopped rebase left them: the chat's agent "
-                + "can resolve or undo them in its sandbox, and the chat can't ship until it has.")
+                + "can change. Choose End Rebase on its item in the list of interrupted git operations (the item appears "
+                + "there after Nucleic's next start if it isn't there yet): Nucleic then ends the rebase without bringing "
+                + "the changes back (they stay in the repository's stash list) and puts the folder back on its branch "
+                + "without changing any file. The files stay as the stopped rebase left them: the chat's agent can resolve "
+                + "or undo them, and the chat can't ship until it has.")   // round 6j (class T): M16b-rebase'' (H3-D189)
 
         // M17c through the banner's new verb.
         let moved = HostGitNotice(
@@ -441,8 +461,9 @@ struct HostGitTextsRoundSixHTests {
         #expect(HostGitNoticeTexts.text(moved, subject: demo, ownTools: "")
             == "Nucleic's git call in \(demo) finished, but the branch it worked on in the worktree (the folder "
                 + "\u{201C}w\u{201D}) doesn't hold what Nucleic expected: the branch was moved while git ran, so Nucleic "
-                + "can't confirm what git changed. Nucleic didn't undo anything, because undoing could discard work. Check "
-                + "that repository's branches, then promote again.")
+                + "can't confirm what git changed. Nucleic didn't undo anything, because undoing could discard work. Ask the "
+                + "agent of one of this project's chats to show you that repository's branches, then promote again.")
+            // round 6i (class T): M17c' (T6h-8)
 
         // M29 (the three that changed beyond the Finder sentence) and their banner.
         #expect(HostGitRefusal.linkedFolderText(.removal, subject: "this project")
@@ -451,16 +472,17 @@ struct HostGitTextsRoundSixHTests {
                 + "and Nucleic can't tell a link you made from one an agent made. To remove the chat, remove the link "
                 + "(\(trash); \(hidden)), then remove the chat again. Don't move the folder the link points to into the "
                 + "project: an agent may have chosen it.")
+        // Round 6i (class T): M29 `.restore` and `.trunk` (T6h-10).
         #expect(HostGitRefusal.linkedFolderText(.restore, subject: "this project")
             == "Nucleic didn't restore this chat's worktree: the folder where this project keeps its worktrees (by default "
                 + "the `worktrees` folder inside `.nucleic` in the project) is reached through a link inside the project, "
-                + "so the worktree would land somewhere else. Replace the link with a new, empty folder of the same name "
-                + "(\(trash), then make the folder; \(hidden)), then open the chat again.")
+                + "so the worktree would land somewhere else. Move that link to the Trash (\(trash); \(hidden)), then open "
+                + "the chat again: Nucleic makes the folder itself.")
         #expect(HostGitRefusal.linkedFolderText(.trunk, subject: "this project")
             == "Nucleic didn't set up the shared working copy of this project (the `trunk` folder inside `.nucleic` in the "
                 + "project): the `.nucleic` folder is reached through a link inside the project, so the working copy would "
-                + "land somewhere else. Replace the link with a new, empty folder named `.nucleic` (\(trash), then make the "
-                + "folder; \(hidden)), then try again.")
+                + "land somewhere else. Move that link to the Trash (\(trash); \(hidden)), then try again: Nucleic makes a "
+                + "new `.nucleic` folder itself.")
         for step in HostGitLinkedFolderStep.allCases {
             #expect(banner(.linkedFolder, detail: step.rawValue) == HostGitRefusal.linkedFolderText(step, subject: demo))
         }
@@ -469,7 +491,7 @@ struct HostGitTextsRoundSixHTests {
         #expect(GitNameList.NotUTF8(command: "ls-files -z").description
             == "Nucleic didn't use the list of files from git (`ls-files -z`): the name of a file in it is not valid "
                 + "UTF-8, and Nucleic can't pass such a name back to git. Ask the agent of one of this project's chats to "
-                + "rename or remove that file in its sandbox, then try again.")
+                + "rename or remove that file, then try again.")   // round 6j (class T, H3-D189)
 
         // The "Open in Terminal" confirmation (H3-D171 as decided by the supervisor).
         #expect(AppStore.hostGitOpenTerminalWarningTitle == "Open Terminal in this chat's folder?")
@@ -486,8 +508,10 @@ struct HostGitTextsRoundSixHTests {
     /// verb have their planned shapes.
     @Test func sharedDeclarationsHaveTheirPlannedShape() {
         #expect(HostGitRefusal.agentCommandLead == "to run this in its sandbox: ")
-        #expect(HostGitRefusal.agentSandboxReason
-            == "In its sandbox the repository is the agent's own, so nothing on your Mac is at stake.")
+        #expect(HostGitRefusal.agentSandboxReason   // round 6i (class T): M67
+            == "The agent runs it inside the project's sandbox, not with your rights, so the repository's settings and "
+                + "hooks can't start programs on your Mac; what it changes in the repository changes the project's folder "
+                + "on your Mac too.")
         #expect(HostGitRefusal.finderTrashLink
             == "in Finder, move the link itself to the Trash (Finder moves a link, not the folder it points to)")
         #expect(HostGitRefusal.finderShowHidden

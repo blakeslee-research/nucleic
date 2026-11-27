@@ -175,6 +175,10 @@ public actor SessionController {
     /// Actor reentrancy means a second message can arrive during that await; it joins the ordinary
     /// pending queue instead of starting a second process with stale credentials.
     private var preparingTurn = false
+    /// Round 6j (A6i-1, H3-D194): set by `holdInputUntilStart()` for a chat created without its first turn whose first
+    /// turn must be a given prompt (the carried prompt of "Restart in ‹Project›"); while set, conversational input is
+    /// queued as during a running turn. `start(prompt:)` clears it, so that prompt is the first turn and the queue follows.
+    private var holdingInputUntilStart = false
     /// Set by `containerSpec` when this turn's session home failed the directory check
     /// (`ClaudeSessionHomeScrub.verifiedHome`) or a re-check before a host-side step: the turn is
     /// refused, not run on the host. Read in one place, `preparedContainerSpec`, which decides
@@ -2843,6 +2847,10 @@ public actor SessionController {
 
     /// Begin a fresh run. Idempotent: a second call while running is a no-op.
     public func start(prompt: AgentInput) async {
+        // Round 6j (H3-D194): the held prompt starts now; queued input follows it. Round 6k (H3-D223; k-hold-release: this
+        // line): released by every start, also one that returns at the guard below: a turn that is running delivers the
+        // queue at its end, and an engine switch leaves the chat to take input again.
+        holdingInputUntilStart = false
         guard runTask == nil, !preparingTurn, !switchingEngine else { return }
         let restartingAfterAutoship = session.lastEventWasAutoship
         preparingTurn = true
@@ -3042,7 +3050,9 @@ public actor SessionController {
             // one turn). The queued text is deliberately NOT injected into the transcript yet —
             // it's held in `pendingQueue` and injected only when it actually sends, so a queued
             // message never interleaves with the in-flight turn's streaming output.
-            if runTask != nil || preparingTurn {
+            // Round 6j (A6i-1, H3-D194): also while the chat holds its input for a first turn not yet started
+            // (`holdInputUntilStart()`): the queue drains after that turn, as after any turn (`finishRun`).
+            if runTask != nil || preparingTurn || holdingInputUntilStart {
                 let item = display ?? QueuedMessage(text: input.plainText ?? "")
                 pendingQueue.append((input: input, display: item, silent: !echoToTranscript))
                 refreshQueuedState()
@@ -3067,6 +3077,16 @@ public actor SessionController {
             session.updatedAt = now()
         }
     }
+
+    /// Round 6j (A6i-1, H3-D194; switch of the decision: its one call in `AppStore.restartInCorrectProject`): from now
+    /// until `start(prompt:)`, conversational input is queued (`sendInput`), never started as a turn of its own, so the
+    /// prompt `start` is given is this chat's first turn and the queued input follows it. Idempotent.
+    func holdInputUntilStart() {
+        holdingInputUntilStart = true
+    }
+
+    /// Round 6j (H3-D194): whether `holdInputUntilStart()` is in force (for the tests and the carry's DEBUG check).
+    var isHoldingInputUntilStart: Bool { holdingInputUntilStart }
 
     /// Recompute the session's queued indicators from `pendingQueue`: the per-message list the
     /// composer renders, and the newline-joined text summary kept for the wire summary / iOS

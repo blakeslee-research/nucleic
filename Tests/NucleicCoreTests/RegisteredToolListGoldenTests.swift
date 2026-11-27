@@ -493,11 +493,21 @@ import Testing
                 conflictCoordinator: nil, brokers: brokers))
         let session = SessionID(rawValue: "lease-emit")
         let log = EventLog()
+        // Round 6i (class T): the copy is now prepared (the worktree walked, the source opened) BEFORE the
+        // card, so the card needs a real worktree and a real source; both are scratch files, never a system
+        // path.
+        let scratch = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nucleic-tests-6ik1-\(UUID().uuidString.prefix(8).lowercased())", isDirectory: true)
+        let worktreeFolder = scratch.appendingPathComponent("repo", isDirectory: true)
+        try FileManager.default.createDirectory(at: worktreeFolder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let sourceFile = scratch.appendingPathComponent("hosts")
+        try Data("127.0.0.1 localhost\n".utf8).write(to: sourceFile)
         let request = ToolEndpointRequest(
             sessionID: session, backend: .claudeCode, placement: .host,
             grants: PlatformToolGrants(),
             extensions: RunExtensions().withPlatformToolRunScope(
-                PlatformToolRunScope(worktree: "/repo", autoApprove: false)))
+                PlatformToolRunScope(worktree: worktreeFolder.path, autoApprove: false)))
         let lease = try await endpoint.lease(
             request, callbacks: ToolEndpointCallbacks(emit: { kind, _ in log.record(kind) }))
         var http = URLRequest(url: URL(string: lease.url)!)
@@ -509,7 +519,7 @@ import Testing
             "params": .object([
                 "name": .string("copy_artifact"),
                 "arguments": .object([
-                    "source": .string("/etc/hosts"), "destination": .string("artifacts/hosts"),
+                    "source": .string(sourceFile.path), "destination": .string("artifacts/hosts"),
                 ]),
             ]),
         ]).encodedData()

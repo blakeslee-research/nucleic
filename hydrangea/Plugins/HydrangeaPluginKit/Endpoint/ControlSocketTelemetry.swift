@@ -599,7 +599,7 @@ public final class ControlSocketTelemetry: @unchecked Sendable {
       func elapsed() -> Double {
         Double(DispatchTime.now().uptimeNanoseconds &- started) / 1_000_000
       }
-      #if canImport(Glibc) || canImport(Musl)
+      #if canImport(Glibc)
         let fd = socket(AF_UNIX, Int32(SOCK_STREAM.rawValue), 0)
       #else
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)

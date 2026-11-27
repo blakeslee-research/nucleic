@@ -1220,7 +1220,10 @@ public struct GitStashLedger: Sendable {
     public func entries(in cwd: String) async throws -> [Entry] {
         let exists = try await git.run(["rev-parse", "--verify", "--quiet", "refs/stash"], in: cwd)
         guard exists.ok else { return [] }
-        let out = try await git.checked(["log", "-g", "--format=%H%x09%gs", "refs/stash"], in: cwd)
+        // Round 6i (X6h-3; H3-D178): the stash reflog is an agent-fillable file; honest stacks are a few hundred lines of
+        // under 200 bytes, so 1 MiB is the maximum read (past it the call is refused, never cut).
+        let out = try await git.checked(
+            ["log", "-g", "--format=%H%x09%gs", "refs/stash"], in: cwd, outputLimit: 1 << 20)
         return out.split(separator: "\n").enumerated().compactMap { index, line in
             let parts = line.split(separator: "\t", maxSplits: 1)
             guard let oid = parts.first else { return nil }
@@ -1271,7 +1274,9 @@ public struct GitStashLedger: Sendable {
             // A concurrent push shifted the stack: put back what went, then look again.
             if let dropped = Self.droppedOID(result.stdout + result.stderr), !oid.hasPrefix(dropped) {
                 let full = try await git.checked(["rev-parse", "--verify", "--end-of-options", "\(dropped)^{commit}"], in: cwd)
-                let message = try await git.checked(["log", "-1", "--format=%s", "--end-of-options", full], in: cwd)
+                // Round 6i (X6h-3): `%s` is one line (git cuts a subject at 4 KiB); 64 KiB is far above any honest subject.
+                let message = try await git.checked(
+                    ["log", "-1", "--format=%s", "--end-of-options", full], in: cwd, outputLimit: 64 << 10)
                 try await git.checked(["stash", "store", "-m", message, full], in: cwd)
             }
         }
@@ -1632,7 +1637,11 @@ public struct GitOperationReconciler: Sendable {
                     return
                 }
                 try await abortChecked(["rebase", "--abort"], in: source)
-                let tip = try await git.checked(["rev-parse", "--verify", "--end-of-options", "\(record.source.branch)^{commit}"], in: source)
+                // Round 6j (Z6i-4; H3-D182): `refs/heads/<branch>^{commit}`, never the bare name (a tag of that name wins); a
+                // commit id is at most 64 hex digits, so the read is limited to 4 KiB.
+                let tip = try await git.checked(
+                    ["rev-parse", "--verify", "--end-of-options", "refs/heads/\(record.source.branch)^{commit}"],
+                    in: source, outputLimit: 4096)
                 guard tip == record.source.oid else {
                     try attention(lease, "the source branch did not return to its journaled tip")
                     return
@@ -1716,7 +1725,8 @@ public struct GitOperationReconciler: Sendable {
     }
 
     /// Whether `head` is provably the commit this integration produces.
-    private func landed(_ record: GitOperationRecord, head: String, in cwd: String) async throws -> Bool {
+    /// Round 6i (X6h-3): internal (was private) so the test of the small read limits can ask it directly.
+    func landed(_ record: GitOperationRecord, head: String, in cwd: String) async throws -> Bool {
         let before = record.target.oidBefore
         let parents = try await git.checked(["rev-list", "--parents", "-n", "1", "--end-of-options", head], in: cwd)
             .split(separator: " ").dropFirst().map(String.init)
@@ -1725,7 +1735,18 @@ public struct GitOperationReconciler: Sendable {
             return parents == [before, record.source.oid]
         case "squash":
             guard parents == [before] else { return false }
-            let message = try await git.checked(["log", "-1", "--format=%B", "--end-of-options", head], in: cwd)
+            // Round 6i (X6h-3): the squash's own message is the app's (a title and a few paragraphs); an agent-made commit
+            // message can be as large as it likes, so the read keeps at most 1 MiB; past it the read throws
+            // (`outputTooLarge`: never a cut message).
+            // Round 6j (Z6i-5; H3-D211): a message over 1 MiB cannot equal the app's squash message, so that is the
+            // answer "not this squash" (false), never a throw: a thrown read would defer the record for ever.
+            let message: String
+            do {
+                message = try await git.checked(
+                    ["log", "-1", "--format=%B", "--end-of-options", head], in: cwd, outputLimit: 1 << 20)
+            } catch HostGitRefusal.outputTooLarge {
+                return false
+            }
             guard message == record.commitMessage.trimmingCharacters(in: .whitespacesAndNewlines)
             else { return false }
             let merged = try await git.run(
@@ -1734,8 +1755,10 @@ public struct GitOperationReconciler: Sendable {
             return merged.ok
                 && merged.stdout.split(separator: "\n").first.map(String.init) == tree
         case "rebase":
+            // Round 6i (Z6h-5; H3-D182): `refs/heads/<branch>^{commit}`, never the bare name (a tag of that name wins).
             let tip = try await git.checked(
-                ["rev-parse", "--verify", "--end-of-options", "\(record.source.branch)^{commit}"], in: cwd)
+                ["rev-parse", "--verify", "--end-of-options", "refs/heads/\(record.source.branch)^{commit}"], in: cwd,
+                outputLimit: 4096)
             let descends = try await git.run(["merge-base", "--is-ancestor", "--end-of-options", before, head], in: cwd)
             return tip == head && descends.ok
         default:

@@ -591,10 +591,14 @@ actor NucleicPlatformTools {
         // mode goes back to the interactive alert on its next turn.
         autoKillStalledPlatformCommands = run.unattended
         // Purpose-built host-file import. The handler is a one-off user gate and can only write
-        // below this run's worktree; it never grants the agent a host shell.
+        // below this run's worktree; it never grants the agent a host shell. Whether a run is
+        // sandboxed and whether it may use host execution are captured with the run (as the
+        // worktree is): they decide whether an Auto chat still sees the card (`CopyArtifactGate`).
         await server.registerCopyArtifact(token: token) { [weak self] call in
             guard let self else { return .denied(message: "Session terminated") }
-            return await self.handleCopyArtifactCall(call, worktree: run.worktree)
+            return await self.handleCopyArtifactCall(
+                call, worktree: run.worktree, runsInSandbox: run.container != nil,
+                hostExecAllowed: run.allowHostExec)
         }
         // Host-exec bridge (HOST_EXEC): when this run opts in, expose the `host_exec`
         // tool. Its handler is the sole gate — every call surfaces an approval (never
@@ -1320,12 +1324,19 @@ actor NucleicPlatformTools {
         return stopped
     }
 
-    /// Review and import one host file into the agent worktree. Remembered grants are never
+    /// Review and import one host file into the agent worktree, in three steps. First
+    /// `ArtifactCopier.prepare` opens the source once and walks the worktree and the existing
+    /// destination folders link-free; a refusal goes to the agent with NO card. Then the card, which
+    /// shows the real source and the real destination that were just opened. Last
+    /// `ArtifactCopier.commit` writes through what `prepare` held. Remembered grants are never
     /// consulted: an unrestricted source path is host access even though the write side is
     /// confined, so outside Auto the user sees the exact source and destination every time. An Auto
-    /// chat (which allows everything) copies without asking.
+    /// chat copies without asking unless its run is sandboxed and host execution is off
+    /// (`CopyArtifactGate.needsCard`): then the card shows in Auto too, because the copy is the only
+    /// way left for that agent to read a host file.
     private func handleCopyArtifactCall(
-        _ call: MCPApprovalServer.CopyArtifactCall, worktree: String
+        _ call: MCPApprovalServer.CopyArtifactCall, worktree: String, runsInSandbox: Bool,
+        hostExecAllowed: Bool
     ) async -> MCPApprovalServer.CopyArtifactReply {
         let relativeDestination: String
         do {
@@ -1337,8 +1348,18 @@ actor NucleicPlatformTools {
             return .failed(message: ArtifactCopier.CopyError.sourceMustBeAbsolute.localizedDescription)
         }
 
-        if !autoApprove {
-            if let denial = await approveCopyArtifact(call, relativeDestination: relativeDestination) {
+        let prepared: ArtifactCopier.Prepared
+        do {
+            prepared = try ArtifactCopier.prepare(
+                source: call.source, destination: relativeDestination, worktree: worktree)
+        } catch {
+            return .failed(message: error.localizedDescription)
+        }
+
+        if CopyArtifactGate.needsCard(
+            autoApprove: autoApprove, runsInSandbox: runsInSandbox, hostExecAllowed: hostExecAllowed)
+        {
+            if let denial = await approveCopyArtifact(prepared) {
                 return denial
             }
         }
@@ -1359,8 +1380,7 @@ actor NucleicPlatformTools {
         }
 
         do {
-            let result = try ArtifactCopier.copy(
-                source: call.source, destination: relativeDestination, worktree: worktree)
+            let result = try ArtifactCopier.commit(prepared)
             return .copied(
                 source: result.source, destination: result.destination,
                 byteCount: result.byteCount)
@@ -1370,9 +1390,10 @@ actor NucleicPlatformTools {
     }
 
     /// Surface the `copy_artifact` card and wait for it: nil when the user allows the copy, else the
-    /// reply to send back.
+    /// reply to send back. The card names the file that was OPENED (its real path) and the folder
+    /// that was walked (the real destination), not the agent's spelling of either.
     private func approveCopyArtifact(
-        _ call: MCPApprovalServer.CopyArtifactCall, relativeDestination: String
+        _ prepared: ArtifactCopier.Prepared
     ) async -> MCPApprovalServer.CopyArtifactReply? {
         let request = ApprovalRequest(
             id: .generate(),
@@ -1380,10 +1401,11 @@ actor NucleicPlatformTools {
             toolCallID: nil,
             toolName: MCPApprovalServer.qualifiedCopyArtifactToolName,
             input: .object([
-                "source": .string(call.source),
-                "destination": .string(relativeDestination),
+                "source": .string(prepared.realSource),
+                "destination": .string(prepared.realDestination),
             ]),
-            title: "Copy artifact: \((relativeDestination as NSString).lastPathComponent)",
+            title: HostWriteTexts.copyArtifactCardTitle(
+                name: (prepared.relative as NSString).lastPathComponent),
             // Reading an arbitrary host path crosses the same trust boundary as host_exec, even
             // though this tool cannot execute and its destination is confined to the worktree.
             risk: .hostExec,

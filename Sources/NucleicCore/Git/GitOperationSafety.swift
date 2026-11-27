@@ -184,9 +184,13 @@ public enum GitOperationSafety {
             head.ok {
             probe.headOID = head.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        if let branch = try? await git.run(["symbolic-ref", "--quiet", "--short", "HEAD"], in: path),
+        // Round 6j (P-3; H3-D213): the FULL symbolic ref, never `--short`: with a tag named like the branch, `--short`
+        // prints `heads/main` for HEAD on `refs/heads/main`, and the promotion's holder check then refused a holder that
+        // had not changed. `headBranch` is the part after `refs/heads/` (cut by bytes); a HEAD that names another ref
+        // keeps its full name, which no short branch name equals (fails closed).
+        if let branch = try? await git.run(["symbolic-ref", "--quiet", "HEAD"], in: path),
             branch.ok {
-            probe.headBranch = branch.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            probe.headBranch = Self.branchName(fromSymbolicRef: branch.stdout)
         }
         guard let unmerged = try? await git.run(["ls-files", "--unmerged", "-z"], in: path),
             unmerged.ok
@@ -205,6 +209,16 @@ public enum GitOperationSafety {
         }
         probe.isClean = status.stdout.isEmpty
         return probe
+    }
+
+    /// Round 6j (P-3; H3-D213): the branch a `symbolic-ref HEAD` answer names: the trimmed text with a leading
+    /// `refs/heads/` removed (by bytes), or the whole trimmed text when it names another ref. Internal for the test.
+    static func branchName(fromSymbolicRef output: String) -> String {
+        let full = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = Array("refs/heads/".utf8)
+        let bytes = Array(full.utf8)
+        guard bytes.count > prefix.count, bytes.starts(with: prefix) else { return full }
+        return String(decoding: bytes[prefix.count...], as: UTF8.self)
     }
 
     /// Throw ``UnsafeCheckout`` unless `path` is readable and has no operation in flight.

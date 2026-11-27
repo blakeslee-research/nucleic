@@ -340,8 +340,10 @@ struct HostGitNoticesRound6dTests {
             == "Nucleic doesn't run git in \(demo) yet: it stores its refs in the reftable format, which this version of "
                 + "Nucleic doesn't support in a repository agents can change. To use it with Nucleic now, ask the agent of "
                 + "one of this project's chats to run this in its sandbox: `git refs migrate --ref-format=files` (it needs "
-                + "git 2.46 or newer there). In its sandbox the repository is the agent's own, so nothing on your Mac is at "
-                + "stake. Support for reftable will return in a later version.")   // round 6h (H3-D159): M15, the agent's route
+                + "git 2.46 or newer there). The agent runs it inside the project's sandbox, not with your rights, so the "
+                + "repository's settings and hooks can't start programs on your Mac; what it changes in the repository "
+                + "changes the project's folder on your Mac too. Support for reftable will return in a later version.")
+            // round 6h (H3-D159): M15, the agent's route; round 6i (class T): M67
     }
 
     @Test func profileBannersCorrected() {

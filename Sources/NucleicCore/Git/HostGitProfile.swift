@@ -2056,9 +2056,11 @@ private enum LaunchSteps {
                     + "verb=launch unattributed=\(outcome.alreadyPresent) contradicted=\(outcome.contradicted)",
                 dedupeKey: nil)
         }
-        guard outcome.installed else { return ("lost", 0) }
-        if outcome.applied > 0 || !plan.renames.isEmpty || !plan.removals.isEmpty { return ("ok", outcome.applied) }
-        return (outcome.contradicted > 0 ? "lost" : "none", 0)
+        // Round 6i (review Y §7 X1, as the runner's replay): a contradicted change makes the answer `lost` even when
+        // another change applied. Only LOG18 reads this value here (no text, no throw).
+        return GitRunner.replayAnswer(
+            installed: outcome.installed, applied: outcome.applied, contradicted: outcome.contradicted,
+            renamesOrRemovals: !plan.renames.isEmpty || !plan.removals.isEmpty)
     }
 
     /// Round 6h (the supervisor's item; the 1b reading's §4 item 5): the `S` of `location`'s repository that a journal
@@ -2069,34 +2071,27 @@ private enum LaunchSteps {
     /// call in one linked worktree may be completed from another location of the same repository. The candidate equal to
     /// `recorded` by bytes is returned: always a path under this repository's own folder in the data root, whatever the
     /// entry says. A listing that fails leaves only the main candidate. Pure path arithmetic but for that listing.
+    ///
+    /// Round 6i (review Y, Y6h-5): NO listing. The `<C>/worktrees` listing is agent-writable (it decided which candidates
+    /// existed), and an honest entry of a linked worktree whose admin folder was renamed or removed since was refused.
+    /// The answer is now the app's own path arithmetic alone: `recorded` is accepted exactly when it equals
+    /// `ProfilePaths.repositoryFolder(commonDirectory:dataRoot:) + "/main"`, or that folder + `/` + one leaf of the form
+    /// `wt-<16 lowercase hex>` (`ProfilePaths.isWorktreeLeaf`, the only form the builder makes for a linked worktree). Any
+    /// such path lies in this repository's own folder in the data root, which only the app writes. `identity` is no longer
+    /// read (kept for the caller's signature). Pure.
     static func recomputedProfileDirectory(
         recorded: String, location: HostGitLocation, identity: HostGitLocationIdentity, dataRoot: URL
     ) -> String? {
-        let common = location.commonDirectory
-        var candidates = [
-            HostGitProfile.profileDirectory(commonDirectory: common, adminDirectoryName: nil, dataRoot: dataRoot),
-        ]
-        candidates += listedAdminNames(location: location, identity: identity).map {
-            HostGitProfile.profileDirectory(commonDirectory: common, adminDirectoryName: $0, dataRoot: dataRoot)
-        }
+        let folder = ProfilePaths.repositoryFolder(commonDirectory: location.commonDirectory, dataRoot: dataRoot)
         let wanted = Array(recorded.utf8)
-        return candidates.first { Array($0.utf8) == wanted }
-    }
-
-    /// The names of `<C>/worktrees` for `recomputedProfileDirectory`; empty when it is absent or cannot be listed.
-    private static func listedAdminNames(location: HostGitLocation, identity: HostGitLocationIdentity) -> [String] {
-        let worktreesPath = location.commonDirectory + "/worktrees"
-        guard let common = try? HostGitDescriptorFiles.openDirectory(location.commonDirectory, expected: identity.common)
-        else { return [] }
-        defer { HostGitDescriptorFiles.close(common) }
-        guard let worktrees = try? HostGitDescriptorFiles.openDirectory(named: "worktrees", in: common) else { return [] }
-        defer { HostGitDescriptorFiles.close(worktrees) }
-        if let expected = identity.commonChildren["worktrees"],
-           ProfileFiles.identity(ofDirectory: worktrees, path: worktreesPath) != expected
-        {
-            return []
-        }
-        return (try? ProfileFiles.names(in: worktrees, path: worktreesPath)) ?? []
+        let main = folder + "/" + ProfilePaths.leaf(adminDirectoryName: nil)
+        if Array(main.utf8) == wanted { return main }
+        let prefix = Array((folder + "/").utf8)
+        guard wanted.count > prefix.count, wanted.starts(with: prefix) else { return nil }
+        let leaf = String(decoding: wanted[prefix.count...], as: UTF8.self)
+        guard ProfilePaths.isWorktreeLeaf(leaf) else { return nil }
+        let candidate = folder + "/" + leaf
+        return Array(candidate.utf8) == wanted ? candidate : nil
     }
 
     /// The main checkout whose common directory is `<root>/.git`; nil for any other recorded form.

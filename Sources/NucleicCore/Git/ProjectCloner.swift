@@ -275,10 +275,18 @@ public struct ProjectCloner: Sendable {
         // config, which an agent may have written, so it is used only when `GitRemoteManager.validateURL` accepts it, and
         // after `--end-of-options` (`remote` subcommands use parse-options, git 2.24.0 and later). One it refuses is
         // treated as no upstream: the clone's `origin` (the local source path) is removed, as when the source has none.
-        if let upstream, !upstream.isEmpty, GitRemoteManager.validateURL(upstream) == nil {
-            _ = try? await git.run(["remote", "set-url", "--end-of-options", "origin", upstream], in: clone)
-        } else {
-            _ = try? await git.run(["remote", "remove", "origin"], in: clone)
+        // Round 6i (review X, X-§7b): a thrown call (a refusal of the host-git rule, M51 among them) is one log line instead
+        // of nothing; no user text (the convert's result stands: the clone is complete either way). The line names the
+        // kind of error only (git's own words can name a path; the host-git log lines carry none).
+        do {
+            if let upstream, !upstream.isEmpty, GitRemoteManager.validateURL(upstream) == nil {
+                _ = try await git.run(["remote", "set-url", "--end-of-options", "origin", upstream], in: clone)
+            } else {
+                _ = try await git.run(["remote", "remove", "origin"], in: clone)
+            }
+        } catch {
+            let kind = error is HostGitRefusal ? "refusal" : (error is GitError ? "git" : "other")
+            HostGitNotices.log("hostgit.convert.adopt-upstream failed=1 kind=\(kind)", dedupeKey: nil)
         }
     }
 }
@@ -411,8 +419,12 @@ public final class ProjectControlCache: @unchecked Sendable {
         guard canon != unresolvable, base != unresolvable else { return false }
         // Whole components compared by bytes (round 6d, review 10: `Character` cuts and `==` merged a component that
         // starts with a combining mark into the one before it, and two Unicode spellings into one).
-        let path = HostPathBytes.components(canon, omittingEmpty: true)
-        let top = HostPathBytes.components(base, omittingEmpty: true)
-        return path.count >= top.count && path.starts(with: top, by: { HostPathBytes.same($0, $1) })
+        // Round 6j (review S, S6i-4): the bytes of each side's CONTAINMENT KEY (`HostPathBytes.containmentKey`: the APFS
+        // fold, and `/System/Volumes/Data/<firmlinked entry>` read as `/<entry>`), cut at 0x2F only, so a path given under
+        // the data volume's name, or in another case or Unicode form of the same folder, is compared as the folder it is
+        // (`realpath` keeps the firmlink spelling it is given, facts2 D(M-e)). Still whole components, never a prefix.
+        let path = HostPathBytes.components(bytes: HostPathBytes.containmentKey(canon).bytes, omittingEmpty: true)
+        let top = HostPathBytes.components(bytes: HostPathBytes.containmentKey(base).bytes, omittingEmpty: true)
+        return path.count >= top.count && path.starts(with: top)
     }
 }

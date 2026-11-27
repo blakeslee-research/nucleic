@@ -59,11 +59,20 @@ public struct TransferGitProbe: Sendable {
             atPath: (rootPath as NSString).appendingPathComponent(".gitmodules"))
 
         // Git LFS: a root .gitattributes wiring the lfs filter.
-        let attrs = (rootPath as NSString).appendingPathComponent(".gitattributes")
-        if let contents = try? String(contentsOfFile: attrs, encoding: .utf8) {
-            shape.usesLFS = contents.contains("filter=lfs")
-        }
+        shape.usesLFS = Self.attributesUseLFS(rootPath: rootPath)
         return shape
+    }
+
+    /// Whether `<rootPath>/.gitattributes` wires the lfs filter. Round 6j (F-2, H3-D200; j-transfer-fifo): the file is
+    /// read by the bounded (1 MiB), non-blocking, regular-file-only reader; a FIFO named `.gitattributes` is refused
+    /// before it is opened and means "no LFS" here (`String(contentsOfFile:)` waited for a writer on a cooperative
+    /// thread), as does a missing, unreadable, oversized or non-UTF-8 file.
+    static func attributesUseLFS(rootPath: String) -> Bool {
+        let attrs = (rootPath as NSString).appendingPathComponent(".gitattributes")
+        guard let data = try? HostFileReads.readRegularFile(atPath: attrs, limit: 1 << 20),
+              let contents = String(data: data, encoding: .utf8)
+        else { return false }
+        return contents.contains("filter=lfs")
     }
 
     /// The repo's identity for destination project matching: the root (parentless) commit SHA

@@ -174,9 +174,12 @@ struct HostGitResolverRootIndexRoundSixHTests {
     }
 
     /// Secondary guard, a ratio and never an absolute time: resolving the same repository against 400 roots takes less
-    /// than 3 times as long as against 4 (before: the walks folded every root). Minimum of 5 interleaved rounds, so a
+    /// than 10 times as long as against 4 (before: the walks folded every root). Minimum of 5 interleaved rounds, so a
     /// loaded machine slows both sides.
-    /// Revert that fails it: the same as above.
+    /// TIMING RATIO, NOT A GATING PROOF (round 6i, review Y, Y-T2; class T: factor 3 → 10, as 6i-W0's twin in
+    /// HostGitTrustRoundSixHTests): a loaded Mac can flip a ratio. The fold-count tests above are the proofs; this one is
+    /// out of the proof set.
+    /// Revert that fails it (usually): the same as above.
     @Test func resolvingAgainstFourHundredRootsCostsAboutWhatFourCost() throws {
         let scratch = try WiringCScratch()
         defer { scratch.remove() }
@@ -210,7 +213,7 @@ struct HostGitResolverRootIndexRoundSixHTests {
             bestSmall = min(bestSmall, round(small))
             bestLarge = min(bestLarge, round(large))
         }
-        #expect(bestLarge < bestSmall * 3, "400 roots: \(bestLarge); 4 roots: \(bestSmall)")
+        #expect(bestLarge < bestSmall * 10, "400 roots: \(bestLarge); 4 roots: \(bestSmall)")
     }
 
     // MARK: The outermost root

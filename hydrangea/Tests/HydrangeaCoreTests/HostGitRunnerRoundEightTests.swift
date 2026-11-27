@@ -192,7 +192,8 @@ struct HostGitRunnerRoundEightTests {
 
     /// Protects the trace2 lock in `prepare` and in `userListingEnvironment` (the app's H3-D168): an inert call runs with
     /// `GIT_TRACE2`, `GIT_TRACE2_EVENT` and `GIT_TRACE2_PERF` at `0` whatever the inherited environment or the caller set;
-    /// a profiled call and a call with no location keep them as before; the user listing has them at `0`. Fails with
+    /// a profiled call keeps them as before; a call with no location runs with `GIT_TRACE2` at `0` too (round 10, the
+    /// owner's answer Q-A6); the user listing has them at `0`. Fails with
     /// the lock removed from `prepare` (the inherited and the caller's values reach git), or from
     /// `userListingEnvironment`. Both platforms.
     @Test func readsWithoutTheProfileRunWithTrace2Off() throws {
@@ -219,7 +220,7 @@ struct HostGitRunnerRoundEightTests {
         #expect(profiled["GIT_TRACE2_EVENT"] == root + "/caller")
         #expect(profiled["GIT_TRACE2_PERF"] == root + "/caller")
         let unlocated = try environment(["version"], profile: nil, common: nil)
-        #expect(unlocated["GIT_TRACE2"] == "1")
+        #expect(unlocated["GIT_TRACE2"] == "0")
         #expect(HostGitHardening.trace2Disabled == ["GIT_TRACE2": "0", "GIT_TRACE2_EVENT": "0", "GIT_TRACE2_PERF": "0"])
 
         let listing = HostGitHardening.userListingEnvironment(

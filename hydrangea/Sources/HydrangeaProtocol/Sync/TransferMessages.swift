@@ -2,6 +2,8 @@ import Foundation
 
 #if canImport(Darwin)
 import Darwin
+#elseif canImport(Musl)
+import Musl
 #elseif canImport(Glibc)
 import Glibc
 #endif
@@ -570,7 +572,7 @@ private func publicationCloneURLHostIsReserved(_ host: String) -> Bool {
         return true
     }
 
-#if canImport(Darwin) || canImport(Glibc)
+#if canImport(Darwin) || canImport(Glibc) || canImport(Musl)
     var ipv6 = in6_addr()
     let parsesAsIPv6 = normalized.withCString { address in
         inet_pton(AF_INET6, address, &ipv6) == 1
@@ -600,7 +602,7 @@ private func publicationCloneURLHostIsReserved(_ host: String) -> Bool {
 
 private func publicationCloneURLIPv4Bytes(_ normalized: String) -> [UInt8]? {
     let legacyBytes = publicationCloneURLLegacyIPv4Bytes(normalized)
-#if canImport(Darwin) || canImport(Glibc)
+#if canImport(Darwin) || canImport(Glibc) || canImport(Musl)
     var address = in_addr()
     let parsesAsDottedIPv4 = normalized.withCString { value in
         inet_pton(AF_INET, value, &address) == 1

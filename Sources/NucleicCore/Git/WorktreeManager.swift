@@ -1,7 +1,7 @@
 import Foundation
 import HydrangeaCore
 
-// os.Logger on Darwin; the stderr shim in LinuxSupport.swift elsewhere.
+// os.Logger on Darwin; HydrangeaCore's PortableLogging.swift shim elsewhere.
 #if canImport(os)
 import os
 #endif
@@ -553,7 +553,10 @@ public actor GitWorktreeManager: WorktreeManaging {
         let nameStatus = try await GitNameList.output(
             git: git, ["diff", "--name-status", "-z", "--find-renames", "--end-of-options", base, "--"],
             in: worktree.path)
-        var patch = try await git.checked(["diff", "--end-of-options", base, "--"], in: worktree.path)
+        // Round 6i (X6h-3; H3-D178): the chat's diff view shows an honest large diff, so this read keeps up to 256 MiB (the
+        // runner's default is now 64 MiB); past it the call is refused (`outputTooLarge`), never cut.
+        var patch = try await git.checked(
+            ["diff", "--end-of-options", base, "--"], in: worktree.path, outputLimit: 256 << 20)
 
         // Round 6e (review B4): read as bytes; an entry whose name is not UTF-8 is left out, the rest is shown.
         for entry in try Self.parseNameStatusZ(bytes: nameStatus) {
@@ -566,7 +569,10 @@ public actor GitWorktreeManager: WorktreeManaging {
         if options.includeUntracked {
             for path in try await untrackedPaths(in: worktree.path) {
                 let added = try await untrackedAddedLines(path: path, in: worktree.path)
-                let r = try await git.run(["diff", "--no-index", "--", "/dev/null", path], in: worktree.path)
+                // Round 6j (X6i-1): the untracked half of the diff view is as honest a large read as the tracked half above
+                // (one big text file is shown whole), so it keeps up to 256 MiB too; past it the call is refused, never cut.
+                let r = try await git.run(
+                    ["diff", "--no-index", "--", "/dev/null", path], in: worktree.path, outputLimit: 256 << 20)
                 patch += r.stdout
                 files.append(FileDiff(path: path, oldPath: nil, status: .untracked, added: added, removed: 0))
             }
@@ -1055,12 +1061,17 @@ public actor GitWorktreeManager: WorktreeManaging {
         guard let targetIdentity = targetProbe.identity, let sourceIdentity = sourceProbe.identity,
               targetIdentity.commonDir == journal.commonDir
         else { throw GitOperationJournalError.repositoryUnreadable(mergeDir) }
+        // Round 6i (Z6h-5; H3-D182): `refs/heads/<name>^{commit}`, never the bare name (git resolves a tag of that name
+        // first). A commit id is at most 64 hex digits, so the read is limited to 4 KiB (X6h-3).
         let sourceOID = try await git.checked(
-            ["rev-parse", "--verify", "--end-of-options", "\(try Self.operand(worktree.branch))^{commit}"], in: root)
+            ["rev-parse", "--verify", "--end-of-options", "refs/heads/\(try Self.operand(worktree.branch))^{commit}"],
+            in: root, outputLimit: 4096)
         // A target with no local branch yet is created by `checkout`'s remote DWIM below; its
         // pre-integration commit is journaled once it exists.
+        // Round 6i (Z6h-5): read as `refs/heads/<target>^{commit}` (the target is a local branch name everywhere below).
         let targetOID = (try? await git.checked(
-            ["rev-parse", "--verify", "--end-of-options", "\(try Self.operand(target.value))^{commit}"], in: root)) ?? ""
+            ["rev-parse", "--verify", "--end-of-options", "refs/heads/\(try Self.operand(target.value))^{commit}"],
+            in: root, outputLimit: 4096)) ?? ""
         let strategyName: String
         switch strategy {
         case .merge: strategyName = "merge"
@@ -1167,6 +1178,11 @@ public actor GitWorktreeManager: WorktreeManaging {
             // Round 6g (review RD, RD6f-4; H3-D143): the commit the integration reports, from the check after the porcelain
             // call (or the squash's own plumbing commit), never `rev-parse HEAD`: HEAD is what an agent re-points.
             var landed: String?
+            // Round 6i (Z6h-6; H3-D182): true only for a commit THIS call created (the squash's own commit, or a merge
+            // commit whose parents are exactly `[base, sourceOID]`); the rebase and fast-forward arms never set it. The
+            // "signed commit" note is posted only then: a commit an agent made (it can carry a `gpgsig` header too) is
+            // not vouched for.
+            var createdByThisCall = false
             /// Round 6g: the check after a porcelain call that git reported done. When it refuses, the journal says so
             /// (`attention`, `.needsAttention`: terminal, so the catch's `settle` keeps it and the recovery list offers
             /// Acknowledge) and the refusal is thrown; nothing is undone (a merge that landed on another branch cannot be
@@ -1217,6 +1233,17 @@ public actor GitWorktreeManager: WorktreeManaging {
                 landed = try await checkedOutcome(
                     in: mergeDir, expecting: .branch(target.value),
                     rule: .contains(sourceOID, notEqual: alreadyMerged ? nil : base))
+                // Round 6i (Z6h-6): this call made the commit only when its parents are exactly `[base, sourceOID]`, in
+                // that order (a commit `merge --no-ff` made); asked only when a note could be posted. A failed read
+                // leaves it false (no note).
+                if onSigned != nil, let tip = landed,
+                   let parents = try? await git.checked(
+                       ["rev-list", "--parents", "-n", "1", "--end-of-options", tip], in: mergeDir, outputLimit: 4096)
+                {
+                    let words = parents.split(whereSeparator: { $0 == " " || $0 == "\n" }).map(String.init)
+                    createdByThisCall = words.count == 3 && HostPathBytes.same(words[0], tip)
+                        && HostPathBytes.same(words[1], base) && HostPathBytes.same(words[2], sourceOID)
+                }
 
             case .squash:
                 // Round 6e (review B2): the squash's tree is written INSIDE the checked-index wrapper, from the copy
@@ -1252,7 +1279,9 @@ public actor GitWorktreeManager: WorktreeManaging {
                     paragraphs: [commitMessage], commitFlags: commitFlags, commitEnvironment: commitEnv,
                     occasion: .ship, head: base)
                 switch squashCommit {
-                case .committed(let id): landed = id
+                case .committed(let id):
+                    landed = id
+                    createdByThisCall = true  // Round 6i (Z6h-6): the squash's own plumbing commit
                 case .unchanged: landed = base
                 }
                 // SQUASH_MSG reads as a pending squash. Porcelain `commit` removed it; plumbing writes none and removes
@@ -1275,25 +1304,36 @@ public actor GitWorktreeManager: WorktreeManaging {
                 try await HostGitPlumbingCommit.requireExpectedHead(
                     git: git, workTree: worktree.path, expecting: .branch(worktree.branch), occasion: .ship)
                 HostGitPlumbingCommit.porcelainCheckPassed("integrate.rebase", workTree: worktree.path)  // tests only
+                // Round 6i (Z6h-2; H3-D182): the chat's branch must still name the commit the journal recorded as the
+                // source (`sourceOID`) right before the rebase: a chat branch an agent moved since the journal began
+                // would otherwise be rebased and landed as if it were the chat's work.
+                // Round 6j (Z6i-3, T6i-4; H3-D196): nothing was run, so the record is left `.integrating`: the outer `catch`
+                // settles it (the target is still at `oidBefore`: rolled back, the target's set-aside changes restored,
+                // nothing blocked) and the ship is refused with `HostGitChatBranchMoved`.
+                let chatNow = try await git.checked(
+                    ["rev-parse", "--verify", "--end-of-options", "refs/heads/\(try Self.operand(worktree.branch))^{commit}"],
+                    in: worktree.path, outputLimit: 4096)
+                guard HostPathBytes.same(chatNow, sourceOID) else { throw HostGitChatBranchMoved() }
                 // Round 6h (Z6g-10; H3-D161): onto `base`, the target's commit `resolveExpectedHead` read above, never the
                 // target branch's name (a target moved meanwhile would change what the chat is rebased onto).
+                // Round 6i (X6h-3): git cuts a subject at 4 KiB, so honest output (a few lines of progress) stays far below
+                // 1 MiB; a write, so a flood is drained to its end and then refused (`outputTooLarge`), never killed.
                 let rebase = try await git.run(
                     commitFlags + ["rebase", "--end-of-options", try Self.operand(base)],
-                    in: worktree.path, env: commitEnv)
+                    in: worktree.path, env: commitEnv, outputLimit: 1 << 20)
                 if !rebase.ok { return try await conflicted(in: worktree.path, undo: .rebase) }
-                // The chat's branch now holds the target's commit, and the chat's HEAD still names it.
-                _ = try await checkedOutcome(
+                // The chat's branch now holds the target's commit, and the chat's HEAD still names it. Round 6i (Z6h-2): the
+                // tip this check read from `refs/heads/<chat>` IS what the fast-forward below lands: it is never read a
+                // second time by name (an `update-ref` in between would have landed any commit).
+                let chatTip = try await checkedOutcome(
                     in: worktree.path, expecting: .branch(worktree.branch), rule: .contains(base, notEqual: nil))
-                // The tip the fast-forward must bring the target to, read from the chat's branch itself.
-                let chatTip = try await git.checked(
-                    ["rev-parse", "--verify", "--end-of-options", "refs/heads/\(worktree.branch)^{commit}"], in: mergeDir)
                 HostGitPlumbingCommit.porcelainSiteReached("integrate.fastForward", workTree: mergeDir)  // tests only (seam)
                 try await HostGitPlumbingCommit.requireExpectedHead(
                     git: git, workTree: mergeDir, expecting: .branch(target.value), occasion: .ship)
                 HostGitPlumbingCommit.porcelainCheckPassed("integrate.fastForward", workTree: mergeDir)  // tests only
-                // Round 6h (Z6g-10; H3-D161): to `chatTip`, the commit read just above, never the chat's branch name: a
-                // commit an agent adds to the chat's branch after that read is not landed (and no longer refuses the
-                // ship with a false cause). The failure text names the branch for the log only.
+                // Round 6h (Z6g-10; H3-D161): to `chatTip`, the commit the after-rebase check confirmed, never the chat's
+                // branch name: a commit an agent adds to the chat's branch after that read is not landed (and no longer
+                // refuses the ship with a false cause). The failure text names the branch for the log only.
                 let ff = try await git.run(
                     ["merge", "--ff-only", "--end-of-options", try Self.operand(chatTip)], in: mergeDir)
                 guard ff.ok else {
@@ -1320,14 +1360,15 @@ public actor GitWorktreeManager: WorktreeManaging {
             // Surface commit signing as a transcript note: when the host has signing configured
             // (`commit.gpgsign` + a usable GPG/SSH key) git records a signature on the commit this
             // integration just created, so callers can report that the shipped commit was signed.
-            if let onSigned, await commitIsSigned(head, in: mergeDir) { await onSigned(head) }
+            // Round 6i (Z6h-6; H3-D182): only for a commit this call created (`createdByThisCall`), never the rebase arm's.
+            if let onSigned, createdByThisCall, await commitIsSigned(head, in: mergeDir) { await onSigned(head) }
             // The session's work now lives in `target`, but the session's own branch still
             // forks from the pre-merge base — so its next turn would start out of date with
             // (and behind) what it just shipped. Pull the freshly-updated target back into the
             // session branch in its own worktree so it stays in sync for future edits. Before the
             // restoration: it touches only the session worktree, and leaves the restoration as
             // the operation's last step.
-            await resyncBranch(worktree, with: target, onSync: onSync, lease: lease)
+            await resyncBranch(worktree, with: target, landed: head, onSync: onSync, lease: lease)
             // Restore the set-aside dirt by exact OID — or, when it would collide with what was
             // merged, keep it (stash entry and recovery ref) and say so in the journal. The
             // integration itself has landed either way.
@@ -1385,7 +1426,10 @@ public actor GitWorktreeManager: WorktreeManaging {
     /// is never half-seen: such a commit reads as "unsigned", like any failed read. The answer only decides whether the
     /// "signed commit" note is posted (`integrate`'s `onSigned`, the transcript note of autoship); nothing else depends on
     /// it, so a failure keeps mapping to "unsigned".
-    private func commitIsSigned(_ ref: String, in cwd: String) async -> Bool {
+    ///
+    /// Round 6i (Z6h-6): internal (was private) so a test can ask it directly: `integrate` calls it only for a commit it
+    /// created (`createdByThisCall`), and the 1 MiB limit is proved on this function, not on an arm that never signs.
+    func commitIsSigned(_ ref: String, in cwd: String) async -> Bool {
         guard let result = try? await git.run(
                   ["cat-file", "commit", "--end-of-options", try Self.operand(ref)], in: cwd,
                   outputLimit: 1 << 20),
@@ -1489,15 +1533,19 @@ public actor GitWorktreeManager: WorktreeManaging {
     /// NOTHING in the ship's journal: one log line and M17c (posted by the check, not journaled), and the record still
     /// advances to `.resynced`, so the integration's `settle` restores the set-aside changes of the target checkout as for
     /// any ship. The ship's own merge was checked on its own; the resync acts only on the chat's worktree.
+    ///
+    /// Round 6i (Z6h-5; H3-D182): `landed` is the commit the ship's check confirmed on the target (`integrate`'s `head`),
+    /// and it is what the chat merges (`merged`): the target's name is never read again after the ship (a tag of that
+    /// name, or a target an agent moved, would change what the chat takes in). Round 6i (Z6h-3, Z6h-10; H3-D183): a merge
+    /// already in progress in the chat's worktree is the agent's own and is never ended here; a failed merge is ended only
+    /// when the look before it found no `MERGE_HEAD` and one is there now, and a non-zero result is logged.
     private func resyncBranch(
-        _ worktree: Worktree, with target: GitRef,
+        _ worktree: Worktree, with target: GitRef, landed: String,
         onSync: (@Sendable () async -> Void)?, lease: GitOperationLease
     ) async {
         let probe = await GitOperationSafety.probe(worktree.path, git: git)
+        let merged = landed
         guard probe.isSettled, let before = probe.headOID,
-              let merged = try? await git.checked(
-                ["rev-parse", "--verify", "--end-of-options", "\(try Self.operand(target.value))^{commit}"],
-                in: worktree.path),
               (try? lease.update({
                   $0.resync = .init(headBefore: before, mergedOID: merged)
                   $0.phase = .resyncing
@@ -1516,6 +1564,9 @@ public actor GitWorktreeManager: WorktreeManaging {
         // Round 6h (Z6g-10): the operand is `merged`, the id journaled above; the message is git's default wording for
         // the target's name, without git's " into <branch>" suffix.
         var merge: GitCommandResult?
+        // Round 6i (Z6h-3; H3-D183): the look before the merge. `probe.isSettled` already refused a merge in progress, so
+        // this is the backstop: only a `false` here lets the failure branch end a merge.
+        let mergeHeadBefore = HostGitPlumbingCommit.operationMarkers(workTree: worktree.path)?.markers.mergeHead
         do {
             merge = try await mergeOnCheckedIndex(
                 ["merge", "--no-edit", "-m", "Merge branch '\(target.value)'", "--end-of-options",
@@ -1534,10 +1585,19 @@ public actor GitWorktreeManager: WorktreeManaging {
             // there): an autostash beside it is stored in the stash list, never applied, so the chat's worktree is not
             // left mid-merge for it. The agent's unstaged changes the merge did not touch stay, as with `merge --abort`
             // (V 2.47.3). Not retried; the resync stays best-effort.
-            do {
-                _ = try await HostGitPlumbingCommit.endAppMerge(git: git, in: worktree.path)
-            } catch {
-                gitWorktreeLog.notice("resync merge not ended why=\(String(describing: error), privacy: .public)")
+            // Round 6i (Z6h-3; H3-D183): only when the look before the merge found NO `MERGE_HEAD` and one is there now
+            // (this call's own merge); an agent's own merge in progress is never ended. Round 6i (Z6h-10): a non-zero
+            // result of the ending is logged (the status only).
+            if mergeHeadBefore == false,
+               HostGitPlumbingCommit.operationMarkers(workTree: worktree.path)?.markers.mergeHead == true
+            {
+                do {
+                    if let ended = try await HostGitPlumbingCommit.endAppMerge(git: git, in: worktree.path), !ended.ok {
+                        gitWorktreeLog.notice("resync merge not ended status=\(Int(ended.status), privacy: .public)")
+                    }
+                } catch {
+                    gitWorktreeLog.notice("resync merge not ended why=\(String(describing: error), privacy: .public)")
+                }
             }
             return
         }
@@ -1875,8 +1935,19 @@ public actor GitWorktreeManager: WorktreeManaging {
         // parent advanced ⇒ proceed. Exit ≥2 (bad/missing ref, e.g. an orphaned cascade child) ⇒
         // fail open: skip rather than attempt a doomed merge.
         let parent = try Self.operand(parentRef.value)
+        // Round 6i (Z6h-5; H3-D182): the parent is read ONCE, as an id, and every use below (the ancestry question, the
+        // detection diff, the re-ground diff, the blobs, the merge) names that id, never `parent` again: a short name
+        // would resolve a tag of that name first and could move between two reads. A short name is the local branch
+        // `refs/heads/<name>` (`parentRef` is always a local branch, see above); a value that already starts with
+        // `refs/` is used as given. A ref that does not resolve (an orphaned cascade child) fails open as before.
+        let parentSpec = parent.utf8.starts(with: "refs/".utf8) ? parent : "refs/heads/" + parent
+        let parentRead = try await git.run(
+            ["rev-parse", "--verify", "--end-of-options", "\(parentSpec)^{commit}"], in: worktree.path,
+            outputLimit: 4096)
+        let parentCommit = parentRead.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard parentRead.ok, !parentCommit.isEmpty else { return .clean }
         let ancestor = try await git.run(
-            ["merge-base", "--is-ancestor", "--end-of-options", parent, "HEAD"], in: worktree.path)
+            ["merge-base", "--is-ancestor", "--end-of-options", parentCommit, "HEAD"], in: worktree.path)
         guard ancestor.status == 1 else { return .clean }
 
         let preHEAD = (try await git.run(["rev-parse", "HEAD"], in: worktree.path))
@@ -1894,7 +1965,7 @@ public actor GitWorktreeManager: WorktreeManaging {
             // Round 6e (review B4): read as bytes; a name that is not UTF-8 is left out, the others are detected.
             let names = try await GitNameList.runRawSpliced(
                 git: git,
-                ["-c", "core.quotePath=false", "diff", "--name-only", "-z", "--end-of-options", preHEAD, parent, "--"],
+                ["-c", "core.quotePath=false", "diff", "--name-only", "-z", "--end-of-options", preHEAD, parentCommit, "--"],
                 requested.sorted(), in: worktree.path)
             if names.ok {
                 let listing = GitNameList.listing(names.stdout)
@@ -1921,8 +1992,7 @@ public actor GitWorktreeManager: WorktreeManaging {
         // `Merge branch '<parent>'`; a fully spelled `refs/remotes/<r>/<b>` gets git's remote-tracking form and a fully
         // spelled `refs/heads/<b>` the short name. A short `<remote>/<branch>` is not told apart from a local branch of
         // that name (no caller passes one).
-        let parentCommit = try await git.checked(
-            ["rev-parse", "--verify", "--end-of-options", "\(parent)^{commit}"], in: worktree.path)
+        // Round 6i (Z6h-5): `parentCommit` is the id read at the top of this function (before the ancestry question).
         let mergeMessage: String
         if parent.utf8.starts(with: "refs/remotes/".utf8) {
             mergeMessage = "Merge remote-tracking branch '"
@@ -1973,7 +2043,12 @@ public actor GitWorktreeManager: WorktreeManaging {
         }
         if !merge.ok {
             let conflicts = try await conflictedPaths(in: worktree.path)
-            if !conflicts.isEmpty {
+            // Round 6i (Z6h-3; H3-D183): the merge is ended only when it is this call's own, as on the throw path above:
+            // the look before the call found no `MERGE_HEAD`. A merge the agent had in progress (the look found one, or
+            // could not look) makes git refuse ("you have not concluded your merge") and its unmerged paths show as
+            // conflicts here; `reset --merge` would lose the agent's resolution (MF-Z1), so that case falls through as the
+            // dirty-tree refusal does.
+            if mergeHeadBefore == false, !conflicts.isEmpty {
                 // Round 6e (review B5): the merge this call started is ended with `reset --merge` (an autostash is stored,
                 // never applied; the agent's unstaged changes the merge did not touch stay, as with `merge --abort`);
                 // the conflicts are reported as before (the session pauses holding its lock).
@@ -1989,7 +2064,7 @@ public actor GitWorktreeManager: WorktreeManaging {
         if changedFiles.count <= Self.maxRegroundDiffFiles {
             // Names read from git go back as literal pathspecs (a file named `*` is that file).
             let patch = try await git.run(
-                ["-c", "core.quotePath=false", "diff", "--end-of-options", preHEAD, parent, "--"] + changedFiles,
+                ["-c", "core.quotePath=false", "diff", "--end-of-options", preHEAD, parentCommit, "--"] + changedFiles,
                 in: worktree.path, env: GitNameList.literal)
             if patch.ok, patch.stdout.utf8.count <= Self.maxRegroundDiffBytes { diff = patch.stdout }
         }
@@ -1999,7 +2074,8 @@ public actor GitWorktreeManager: WorktreeManaging {
         var changedBlobs: [String: String] = [:]
         for f in changedFiles {
             let blob = try? await git.run(
-                ["rev-parse", "--verify", "--quiet", "--end-of-options", "\(parent):\(f)"], in: worktree.path)
+                ["rev-parse", "--verify", "--quiet", "--end-of-options", "\(parentCommit):\(f)"], in: worktree.path,
+                outputLimit: 4096)
             changedBlobs[f] = (blob?.ok == true)
                 ? blob!.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : ""
         }
@@ -2845,7 +2921,7 @@ enum GitNameList {
             // Round 6h (H3-D159, RA-6): the agent renames or removes the file in its sandbox.
             return "Nucleic didn't use the list of files from git (`\(command)`): \(named) is not valid UTF-8\(more), "
                 + "and Nucleic can't pass such a name back to git. Ask the agent of one of this project's chats to rename "
-                + "or remove that file in its sandbox, then try again."
+                + "or remove that file, then try again."
         }
     }
 
@@ -3234,7 +3310,8 @@ enum WorktreeFolders {
         do {
             registration = try HostGitWorktreeAdmin.registration(location: location, worktree: folder.descriptor)
         } catch let refusal as HostGitLocationRefusal {
-            throw HostGitRefusal.location(refusal, repositoryHash: nil)
+            // Round 6j (S6i-1; H3-D188): no repository is known here, so the route key of the project's folder stands in.
+            throw HostGitRefusal.location(refusal, repositoryHash: HostGitRefusal.routeKey(forWorkTree: root))
         } catch {
             return GitCommandResult(
                 status: 128, stdout: "", stderr: "fatal: '\(path)': the worktree registry could not be read\n")
@@ -3292,7 +3369,8 @@ enum WorktreeFolders {
                 command: "git " + args.prefix(2).joined(separator: " "), status: 128,
                 stderr: "fatal: not a git repository (or any of the parent directories): .git")
         case .failure(let refusal):
-            throw HostGitRefusal.location(refusal, repositoryHash: nil)
+            // Round 6j (S6i-1; H3-D188): no repository is known here, so the route key of the project's folder stands in.
+            throw HostGitRefusal.location(refusal, repositoryHash: HostGitRefusal.routeKey(forWorkTree: root))
         }
     }
     #endif

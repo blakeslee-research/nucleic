@@ -35,12 +35,30 @@ public struct BuildRunCommand: Identifiable, Sendable, Hashable, Codable {
 /// commands. Pure and synchronous (just file reads + parsing) so it's trivially
 /// testable and cheap to run off the main actor.
 public enum BuildRunDetector {
+    /// Round 6i (part K, K-4): the most bytes of one manifest the detector reads; a larger file is skipped.
+    static let manifestLimit = 4 << 20
+
     /// Detect build/run commands in `rootPath`, de-duplicated and ordered build-first.
     /// Returns an empty array when nothing recognizable is found.
     public static func detect(in rootPath: String) -> [BuildRunCommand] {
-        let fm = FileManager.default
         var commands: [BuildRunCommand] = []
 
+        #if !os(Windows)
+        // Round 6i (part K, K-4): the folder is opened once, link-free from `/` (a worktree that is a link below an
+        // agent-writable root shows nothing), and each manifest is read with the bounded, non-blocking, regular-file-only
+        // read: a FIFO or a device at `Makefile` / `package.json` no longer blocks a thread, and a huge file is skipped.
+        // A link AT the manifest name is still followed (`finalLinkAllowed: true`), so exempt projects are unchanged.
+        guard let folder = try? HeldFolders.open(rootPath, creatingMode: nil) else { return [] }
+        func fileExists(_ name: String) -> Bool {
+            SmallFileReads.regularFileExists(named: name, in: folder, finalLinkAllowed: true)
+        }
+        func read(_ name: String) -> String? {
+            (try? SmallFileReads.readRegularFile(
+                named: name, in: folder, limit: manifestLimit, finalLinkAllowed: true))
+                .flatMap { String(data: $0, encoding: .utf8) }
+        }
+        #else
+        let fm = FileManager.default
         func fileExists(_ name: String) -> Bool {
             fm.fileExists(atPath: (rootPath as NSString).appendingPathComponent(name))
         }
@@ -48,11 +66,12 @@ public enum BuildRunDetector {
             try? String(contentsOfFile: (rootPath as NSString).appendingPathComponent(name),
                         encoding: .utf8)
         }
+        #endif
 
         // Makefile targets → `make <target>`.
         for name in ["Makefile", "makefile", "GNUmakefile"] where fileExists(name) {
             if let text = read(name) {
-                for target in makeTargets(text) {
+                for target in makeTargets(text) where isOfferableName(target) {
                     if let kind = classify(target) {
                         commands.append(BuildRunCommand(
                             kind: kind, label: "make \(target)",
@@ -65,7 +84,7 @@ public enum BuildRunDetector {
 
         // package.json `scripts` → `npm run <script>`.
         if fileExists("package.json"), let text = read("package.json") {
-            for script in npmScripts(text) {
+            for script in npmScripts(text) where isOfferableName(script) {
                 if let kind = classify(script) {
                     // `npm run start` works, but `npm start` is the idiomatic form.
                     let command = script == "start" ? "npm start" : "npm run \(script)"
@@ -100,6 +119,34 @@ public enum BuildRunDetector {
         }
 
         return dedupe(commands)
+    }
+
+    // MARK: - Offerable names (round 6j, K2-2, H3-D201)
+
+    /// Whether a make target or an npm script name may become a Build/Run command: non-empty, and every byte one of
+    /// `[A-Za-z0-9._:/+@-]`. The name goes into a shell string (`make <target>`, `npm run <script>`) unescaped and into
+    /// the confirmation dialog as the command; a space, tab, `;`, `|`, backtick, quote, control or bidirectional character
+    /// would make the dialog's line differ from what the shell runs. A name outside the set is simply not offered
+    /// (loss: such a target or script has no Build/Run button; run it in a terminal of your own). Checked by bytes, so a
+    /// Unicode name never passes (the switch of the decision: this function).
+    /// Round 6k (RJ4-6, H3-D224): never a leading `-` (it would be read as an option of `make` or `npm run`, for example
+    /// `make -C/elsewhere/build`: not shell syntax, but not a target either).
+    static func isOfferableName(_ name: some StringProtocol) -> Bool {
+        let bytes = name.utf8
+        // k-dash-name: this guard.
+        guard let first = bytes.first, first != UInt8(ascii: "-") else { return false }
+        return bytes.allSatisfy { byte in
+            switch byte {
+            case UInt8(ascii: "A")...UInt8(ascii: "Z"), UInt8(ascii: "a")...UInt8(ascii: "z"),
+                 UInt8(ascii: "0")...UInt8(ascii: "9"):
+                return true
+            case UInt8(ascii: "."), UInt8(ascii: "_"), UInt8(ascii: ":"), UInt8(ascii: "/"), UInt8(ascii: "+"),
+                 UInt8(ascii: "@"), UInt8(ascii: "-"):
+                return true
+            default:
+                return false
+            }
+        }
     }
 
     // MARK: - Parsing

@@ -373,6 +373,20 @@ struct HostGitMergeByIdRoundSixHTests {
         #expect(SixH.isAncestor(base, of: chatBranch, in: root), "the chat was not rebased onto the target it read")
         #expect(!SixH.isAncestor(lateCommit, of: chatBranch, in: root), "the chat was rebased onto the agent's commit")
         #expect(SixH.isAncestor(lateCommit, of: "main", in: root), "the agent's commit on the target was lost")
+
+        // Round 6i (Z-T2; Z6h-7's stated behaviour, pinned): the fast-forward could not land (the target holds a commit the
+        // chat's tip does not), the settlement cannot prove that move is this ship's, so the ship's record is an attention
+        // record, and the NEXT ship on this target is refused with `pendingRecovery` until the user acknowledges it.
+        let records = try await SixH.records(kind: GitOperationRecord.integrateKind, in: root)
+        #expect(records.count == 1, "records: \(records.map(\.phase))")
+        #expect(records.first?.phase == .needsAttention, "the ship's record: \(records.map(\.phase))")
+        var blocked = false
+        do {
+            _ = try await manager.integrate(wt, in: project, into: "main", strategy: .rebase)
+        } catch let error as GitOperationJournalError {
+            if case .pendingRecovery = error { blocked = true }
+        } catch {}
+        #expect(blocked, "the next ship was not refused with pendingRecovery")
     }
 
     /// `integrate`'s fast-forward: right after its pre-check, the agent commits on the chat's branch. The target is brought
@@ -566,6 +580,50 @@ struct HostGitMergeByIdRoundSixHTests {
         #expect(try SixH.tip("main", in: root) == journaled)
     }
 
+    /// PIN (round 6i, Z-T3; the stated limit of H3-D161, the form that matters): refs and HEAD are agent-writable. Right
+    /// after the merge's pre-check the agent re-points the target checkout's HEAD at `other` (so git signs the merge
+    /// there); right before the app's after-call check reads HEAD (the first `symbolic-ref` spawn after git's `merge`) it
+    /// puts HEAD back on `main` and sets `main` to the chat's journaled tip. The ship then reports exactly what the target
+    /// holds (the journaled tip), which is true; the merge commit lives on `other`, which the report never claims. What
+    /// landed was the agent's choice. Passes before and after round 6i (a pin, not a fix).
+    @Test func aHeadSwappedTargetIsTheStatedLimitToo() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let (manager, project, wt) = try await SixH.chat(repo, slug: "six-h-forge-head")
+        let root = repo.root
+        let journaled = try SixH.tip("refs/heads/" + wt.branch, in: root)
+        try SixH.git(["branch", "other", "main"], in: root)
+        let swapped = SixHBox()
+        let mergeSpawned = SixHBox()
+        let restored = SixHBox()
+        let afterCheck: @Sendable (String, String) -> Void = { site, _ in
+            guard site == "integrate.merge", swapped.first() else { return }
+            let ok = (try? SixH.git(["symbolic-ref", "HEAD", "refs/heads/other"], in: root)) != nil
+            swapped.set(ok ? "yes" : "")
+        }
+        let beforeSpawn: @Sendable (String) -> Void = { verb in
+            if verb == "merge" { mergeSpawned.set("yes") }
+            guard verb == "symbolic-ref", mergeSpawned.value == "yes", restored.first() else { return }
+            let ok = (try? SixH.git(["update-ref", "refs/heads/main", journaled], in: root)) != nil
+                && (try? SixH.git(["symbolic-ref", "HEAD", "refs/heads/main"], in: root)) != nil
+            restored.set(ok ? "yes" : "")
+        }
+        let result = try await GitRunner.HostGitTestHooks.$beforeSpawnCheck.withValue(beforeSpawn) {
+            try await HostGitPlumbingCommit.$testAfterPorcelainHeadCheck.withValue(afterCheck) {
+                try await manager.integrate(wt, in: project, into: "main", strategy: .merge)
+            }
+        }
+        try #require(swapped.value == "yes", "HEAD was never swapped")
+        try #require(restored.value == "yes", "HEAD was never put back")
+        guard case .clean(_, let landed) = result else {
+            Issue.record("expected the ship to report the stated limit, got \(result)")
+            return
+        }
+        #expect(landed == journaled)
+        #expect(try SixH.tip("main", in: root) == journaled)
+        #expect(try SixH.tip("other", in: root) != journaled, "the merge was not made on the other branch")
+    }
+
     /// PIN (W4 of round 6g's `alreadyMerged` rule, kept by H3-D161): a target that already holds the chat's journaled tip
     /// (made so before the ship) gets git's "Already up to date": no commit is made, and the ship reports the target
     /// unchanged, which contains the journaled tip. Passes before and after round 6h.
@@ -724,9 +782,12 @@ struct HostGitEndRebaseRoundSixHTests {
         let a = try Data(contentsOf: URL(fileURLWithPath: chat + "/a.txt"))
         let b = try Data(contentsOf: URL(fileURLWithPath: chat + "/b.txt"))
 
-        try await f.trusted {
+        // Round 6i (class T, T6h-6): the call returns its outcome (the branch is no longer optional); the old expectations
+        // below are unchanged, and `.ended` is added (HEAD was named again).
+        let outcome = try await f.trusted {
             try await HostGitPlumbingCommit.endRebaseKeepingChanges(git: GitRunner(), in: chat, branch: "chat")
         }
+        #expect(outcome == .ended)
 
         #expect(!SixH.exists(admin + "/rebase-merge"), "the rebase is still in progress")
         #expect(try SixH.git(["symbolic-ref", "HEAD"], in: chat).out == "refs/heads/chat")

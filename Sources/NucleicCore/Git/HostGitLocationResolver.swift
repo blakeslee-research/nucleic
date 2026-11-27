@@ -54,6 +54,10 @@ enum HostGitLocationResolver {
         if call.readsEveryAdminDirectory, !ResolverNames.adminDirectoriesHoldNoLink(location) {
             return .failure(.linkBelowRoot)
         }
+        // Round 6k (RJ1-1; H3-D219): the same verbs read other worktrees' `HEAD`, `gitdir` and `locked` whole; each is
+        // bounded (`ResolverNames.adminStateFilesRefusal`). Reached only for `updatesOtherRefs` or `readsEveryAdminDirectory`
+        // inside a root (the guard above); not part of the identity or the after-call walks.
+        if let refusal = ResolverNames.adminStateFilesRefusal(location) { return .failure(refusal) }
         return result
     }
 
@@ -683,7 +687,8 @@ enum HostGitLocationResolver {
     ///
     /// Spelling (fix round 3, item 3): `commonDirectory` is in the file system's spelling (`resolve` respelled it). A
     /// recorded entry (or the pending root's `<root>/.git`) matches it exactly, or when the two fold alike (the snapshot's
-    /// fold: canonical composition, lower case) AND the entry, respelled by the rule of `ResolverSpelling`, is it. Unlike a
+    /// fold: the APFS fold, canonical decomposition then the full case fold) AND the entry, respelled by the rule of
+    /// `ResolverSpelling`, is it. Unlike a
     /// comparison against the roots, where folding errs towards "inside" and so refuses more, a fold here would accept
     /// more; the respelling's condition (3) keeps it to one chain of real directories, so on a case-sensitive volume (two
     /// names, two folders) and through a link nothing more is accepted than before.
@@ -818,7 +823,12 @@ private struct ResolverCall {
             guard let sub else { return false }
             switch sub {
             case "show", "get-url", "set-url", "set-branches": return false
-            case "add": return operands.contains { $0 == "-f" || $0 == "--fetch" }
+            // Round 6i (review Y, Y6h-1): `--fetch` as git abbreviates it (`--fe`, measured accepted) and `f` in a short
+            // cluster (`-ft`) fetch too, so they walk the refs as `-f` does.
+            case "add":
+                return operands.contains {
+                    HostGitHardening.spellsLongOption($0, "--fetch") || Self.singleDashClusterHolds($0, UInt8(ascii: "f"))
+                }
             default: return true
             }
         default:
@@ -830,6 +840,15 @@ private struct ResolverCall {
     /// `symbolic-ref <rest>` writes. It reads exactly when it names one ref (one operand) and every option is one of the
     /// reading ones: `-q`/`--quiet`, `--short`/`--no-short`, `--recurse`/`--no-recurse`. Anything else (a second operand,
     /// the new target; `-d`/`--delete`; `-m <reason>`; an option not listed, an abbreviation included) is a write. By bytes.
+    /// Round 6i (Y6h-1; the rule of `HostGitHardening.shortClusterHolds`, which is private there): `argument` is a single-dash
+    /// cluster (`-x…`, not `--`) whose bytes after the `-` hold `letter` before any `=`. Over-inclusive where a byte is
+    /// another option's attached value (more walks only).
+    private static func singleDashClusterHolds(_ argument: String, _ letter: UInt8) -> Bool {
+        let bytes = Array(argument.utf8)
+        guard bytes.count >= 2, bytes[0] == 0x2D, bytes[1] != 0x2D else { return false }
+        return bytes.dropFirst().prefix { $0 != 0x3D }.contains(letter)
+    }
+
     static func symbolicRefWrites(_ rest: [String]) -> Bool {
         let reading = ["-q", "--quiet", "--short", "--no-short", "--recurse", "--no-recurse"]
         var operands = 0
@@ -939,25 +958,28 @@ private enum ResolverPath {
         return Self.path(Array(parts.dropLast()))
     }
 
-    /// Whole components by bytes (`HostPathBytes.isInside`).
-    static func isInside(_ path: String, root: String) -> Bool {
-        HostPathBytes.isInside(path, root: root)
-    }
-
     /// The form a comparison against the agent-writable roots takes on both sides (S2 of review 2): a default APFS
-    /// volume's fold (`HostPathBytes.apfsFoldKey`: canonical decomposition, lower case, `ſ` as `s`), as a string so that
-    /// `isInside` can compare it by bytes. It folds more than the trust snapshot's own fold (which misses `ſ`), so a
-    /// comparison here can only answer "inside" more often, which refuses more.
+    /// volume's fold (`HostPathBytes.apfsFoldKey`: canonical decomposition, then the full Unicode case fold, so `ſ` is `s`
+    /// and `ß` is `ss`; not Swift's lower-casing, which folds less; round 6k), as a string so that it can be compared by
+    /// bytes. It folds more than the trust snapshot's own fold did before round 6i (which missed `ſ`), so a comparison
+    /// here can only answer "inside" more often, which refuses more.
+    /// Round 6i (supervisor's item, H3-D177 / SP-F1): the containment key (`HostPathBytes.containmentKey`: the APFS fold,
+    /// then a leading `/system/volumes/data/<firmlinked entry>` rewritten to `/<entry>`), as the trust snapshot's own fold
+    /// is since 6i-W0. Its users: the remembered "found inside a root" set (`ResolverInside`, an equality against what
+    /// was found inside the roots), the recorded-directory comparison (`isRecordedInTrust`), and single-name folds
+    /// (`ResolverNames.Listing`, `ResolverSpelling`), for which the two folds give the same bytes (a name has no leading
+    /// `/`). For every path not spelled through `/System/Volumes/Data` the bytes are the APFS fold's; for one that is, the
+    /// key can only match more (stricter).
     static func folded(_ path: String) -> String {
         #if DEBUG
         HostGitTrustRootIndex.testFoldCounter?.add()   // round 6h (wiring-C): tests count these folds too, per task
         #endif
-        return HostPathBytes.apfsFoldKey(path).string ?? path
+        return HostPathBytes.containmentKey(path).string ?? path
     }
 
     /// `folded`, as a byte key.
     static func foldKey(_ path: String) -> HostPathBytes.PathKey {
-        HostPathBytes.apfsFoldKey(path)
+        HostPathBytes.containmentKey(path)
     }
 
     /// The same bytes (fix round 4, N9 of delta review 2; `HostPathBytes.same`): where a comparison means "the very path
@@ -1229,7 +1251,7 @@ private enum ResolverFiles {
 ///
 /// The rule (the trust snapshot uses the same call and the same fold for its roots, S2): `realpath(3)` of the path, adopted
 /// only when (1) its bytes differ from the path's, (2) both have the same number of components and each pair is equal once
-/// folded (`ResolverPath.folded`: canonical composition, then lower case), and (3) from the first
+/// folded (`ResolverPath.folded`: the APFS fold, canonical decomposition then the full case fold), and (3) from the first
 /// component whose bytes differ to the last, `lstat` of the given prefix and of the `realpath` prefix both show a real
 /// directory (never a link) with the same device and inode. Else the path is kept as given, and the checks that follow
 /// refuse it or accept it exactly as before.
@@ -1286,8 +1308,9 @@ private enum ResolverSpelling {
 /// Names are looked up the way the volume finds them (fix round 4, D1): every listing is keyed by the folded name (the
 /// snapshot's fold, `ResolverPath.folded`), so on a volume that ignores letter case a `head`, `LOGS` or `OBJECTS` is checked
 /// as the `HEAD`, `logs` or `objects` git opens; a directory in which two entries fold alike, or in which a name is not
-/// ASCII, is refused (no honest git directory has either; the second closes the gap between Swift's lower-casing and the
-/// volume's own case folding, which also takes `ſ` for `s`); `<G>/HEAD` is read by its path whatever the listing says.
+/// ASCII, is refused (no honest git directory has either; the second closes any gap between the app's fold and the
+/// volume's own case folding, which also takes `ſ` for `s`: the fold is a full case fold since round 6k, and the rule
+/// stays for names outside ASCII); `<G>/HEAD` is read by its path whatever the listing says.
 ///
 /// What one `inspect` costs, beyond the rest of the resolver: one directory read of `G`, one of `C` when it is not `G`, one
 /// of `<C>/objects`, one of `<C>/objects/info` and one of `<C>/objects/pack` (at most five; `objects/pack` grows with the
@@ -1335,16 +1358,120 @@ private enum ResolverNames {
     /// Round 6h (review Y, Y6g-3 (a)): `path` is a regular file larger than `HostGitReadRepository.repositoryConfigLimit`,
     /// by `lstat` (no link followed; a link or another kind is the kind checks' business, absent is fine).
     static func exceedsConfigLimit(_ path: String) -> Bool {
+        exceedsSize(path, limit: HostGitReadRepository.repositoryConfigLimit)
+    }
+
+    /// Round 6i (review Y, Y6h-6): the most a loose ref (`refs/…`) may hold, and a reflog (`logs/refs/…`), before the
+    /// location is refused as `unreadableState` (M37). An honest loose ref is one line (an object id or `ref: …`).
+    static let looseRefLimit = 4096
+    static let reflogLimit = 64 << 20
+    /// Round 6j (review Y, Y6i-1; H3-D190; the owner's decision of 2026-11-25): the most `<G>/logs/HEAD` may hold. git reads
+    /// it backwards for a detached HEAD, and a file with no line break costs quadratic time (measured: 16 MiB about 3.3 s,
+    /// 64 MiB about 48 s). An honest HEAD reflog of 16 MiB is about 100,000 entries, beyond what gc keeps for a human pace.
+    static let headReflogLimit = 16 << 20
+    /// Round 6j (Y6i-1; H3-D190): the pseudo-refs in `G` git reads whole (`refs_ref_exists` of the files backend reads the
+    /// file to its end before it parses it; measured on Apple git 2.54: a sparse 2 GiB `CHERRY_PICK_HEAD` cost 2.8-4.4 GB of
+    /// memory), each held to `looseRefLimit`. (Round 6k, RJ1-8; H3-D219: `MERGE_HEAD` is no longer in this list: git reads
+    /// only its first line, measured, and a SHA-256 octopus of 64 parents or more is longer than 4096 bytes.)
+    static let pseudoRefsAtLooseRefLimit = [
+        "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD", "ORIG_HEAD", "AUTO_MERGE",
+    ]
+    /// Round 6k (RJ1-8; H3-D219): the pseudo-refs in `G` held to `reflogLimit` (64 MiB): `FETCH_HEAD` holds one line per
+    /// fetched ref, and `MERGE_HEAD` one per parent of a merge (git reads its first line only; a SHA-256 octopus of 64
+    /// parents or more is longer than 4096 bytes, so it must not be refused at `looseRefLimit`).
+    static let pseudoRefsAtReflogLimit = ["FETCH_HEAD", "MERGE_HEAD"]
+    /// Round 6k (RJ1-1; H3-D219; measured, facts2 B: git reads these state files of `G` whole or line by line, and a
+    /// sparse 2 GiB one cost gigabytes of memory or its time limit): each, when present, a regular file (another kind is
+    /// `linkBelowRoot`: a FIFO held the call until its time limit) of at most its bound, else `unreadableState` (M37').
+    /// - `sequencer/todo`, `rebase-merge/git-rebase-todo`, `rebase-merge/done`: one line per commit of a cherry-pick,
+    ///   revert or rebase (`pick <oid> <subject>`, 100-300 bytes), so 64 MiB (`reflogLimit`) is 200,000 commits or more,
+    ///   beyond the 10,000 entries `rebaseStateEntryLimit` already allows a rebase's folder;
+    /// - `BISECT_START`, `rebase-merge/{head-name,onto}`, `rebase-apply/{head-name,onto}`: one line, a ref name or an
+    ///   object id, so `looseRefLimit` (4096).
+    /// Round 6l (RK2-3; measured on Apple git 2.54: `rebase --abort` read `rebase-merge/orig-head` and `autostash` whole,
+    /// `rebase --quit` read `autostash` whole, 2 GiB of memory for a sparse 2 GiB file; `strategy` was read by neither):
+    /// - `rebase-merge/{orig-head,head,autostash}` and `rebase-apply/{orig-head,autostash}`: one object id each, so
+    ///   `looseRefLimit` (4096). NO blanket limit on the rebase folders: `rebase-apply/` holds the patch files of the
+    ///   commits being applied, which are honestly large; only the names listed here are bounded (the folder walk below
+    ///   checks the kinds of the rest);
+    /// - `rebase-merge/update-refs` (round 6l, RK2-2: git reads it whole for `branch -D` and a fetch into `refs/heads/`,
+    ///   in every worktree, the call's own included): one line per branch the rebase updates, so 1 MiB.
+    static let boundedGitStateFiles: [(path: [String], limit: Int)] = [
+        (["sequencer", "todo"], reflogLimit),
+        (["rebase-merge", "git-rebase-todo"], reflogLimit),
+        (["rebase-merge", "done"], reflogLimit),
+        (["BISECT_START"], looseRefLimit),
+        (["rebase-merge", "head-name"], looseRefLimit),
+        (["rebase-merge", "onto"], looseRefLimit),
+        (["rebase-apply", "head-name"], looseRefLimit),
+        (["rebase-apply", "onto"], looseRefLimit),
+        (["rebase-merge", "orig-head"], looseRefLimit),
+        (["rebase-merge", "head"], looseRefLimit),
+        (["rebase-merge", "autostash"], looseRefLimit),
+        (["rebase-apply", "orig-head"], looseRefLimit),
+        (["rebase-apply", "autostash"], looseRefLimit),
+        (["rebase-merge", "update-refs"], HostGitReadRepository.repositoryConfigLimit),
+    ]
+    /// Round 6l (RK2-2; measured: `git branch -D <branch>` and `git fetch <remote> <src>:refs/heads/<dst>` read the rebase
+    /// state of EVERY worktree whole, 2 GiB for a sparse 2 GiB file, and a FIFO held them until killed; `checkout -b`,
+    /// `worktree add`, `status` and a plain `fetch origin` did not): the files git reads of another worktree's
+    /// `rebase-merge/` and `rebase-apply/` folders, each with its bound, checked inside every `<C>/worktrees/<id>` and,
+    /// from a linked worktree, inside the main worktree's git directory (`<C>` itself). `BISECT_START` of another worktree
+    /// was read by none of the calls measured and is not listed.
+    static let otherWorktreeRebaseFiles: [(folder: String, name: String, limit: Int)] = [
+        ("rebase-merge", "head-name", looseRefLimit),
+        ("rebase-merge", "onto", looseRefLimit),
+        ("rebase-merge", "update-refs", HostGitReadRepository.repositoryConfigLimit),
+        ("rebase-apply", "head-name", looseRefLimit),
+        ("rebase-apply", "onto", looseRefLimit),
+    ]
+    /// Round 6k (RJ1-1; H3-D219): the same rule for files of `C`: `info/grafts` (git reads the whole file, and a line-less
+    /// file costs quadratic time; grafts are deprecated, a few lines when honest) at 1 MiB, the bound of the repository's
+    /// config (`HostGitReadRepository.repositoryConfigLimit`).
+    static let boundedCommonStateFiles: [(path: [String], limit: Int)] = [
+        (["info", "grafts"], HostGitReadRepository.repositoryConfigLimit),
+    ]
+    /// Round 6k (RJ1-1; H3-D219): the files of each `<C>/worktrees/<id>` that git reads for the verbs that list other
+    /// worktrees (`ResolverCall.updatesOtherRefs`, `readsEveryAdminDirectory`): `HEAD` and `gitdir` are one line
+    /// (`looseRefLimit`), `locked` holds a free-text reason (1 MiB, as `info/grafts`).
+    static let adminStateFileLimits: [(name: String, limit: Int)] = [
+        ("HEAD", looseRefLimit), ("gitdir", looseRefLimit), ("locked", HostGitReadRepository.repositoryConfigLimit),
+    ]
+
+    /// Round 6k (RJ1-1; H3-D219): `path` as a bounded state file: nil when it is absent or a regular file of at most
+    /// `limit` bytes, `unreadableState` when it is a regular file over `limit`, `linkBelowRoot` for any other kind (a FIFO
+    /// or a device would hold a read until the call's time limit; a link is followed by git). By `lstat`, nothing opened.
+    static func stateFileRefusal(_ path: String, limit: Int) -> HostGitLocationRefusal? {
+        switch ResolverFiles.entry(at: path) {
+        case .missing: return nil
+        case .regular: return exceedsSize(path, limit: limit) ? .unreadableState : nil
+        default: return .linkBelowRoot
+        }
+    }
+
+    /// Round 6j (review Y, Y6i-3; H3-D191; measured: git silently ignores dot-named files under `refs/heads`): whether git
+    /// never reads an entry of this name as a ref, so the refs walk's SIZE limit skips it (its kind check stays). git's
+    /// loose-ref iteration skips a name that starts with `.` or ends with `.lock`, and no ref name has such a component.
+    /// By bytes: the first byte is `0x2E`, or the last five are `.lock`. A Finder `.DS_Store` (6,148 bytes) is one.
+    static func gitIgnoresRefEntryName(_ name: [UInt8]) -> Bool {
+        if name.first == 0x2E { return true }
+        let lock: [UInt8] = [0x2E, 0x6C, 0x6F, 0x63, 0x6B]
+        return name.count >= lock.count && Array(name.suffix(lock.count)) == lock
+    }
+
+    /// Round 6i: `exceedsConfigLimit`'s rule with any `limit`: `path` is a regular file larger than `limit` bytes, by
+    /// `lstat` (no link followed; a link or another kind is the kind checks' business, absent is fine).
+    static func exceedsSize(_ path: String, limit: Int) -> Bool {
         #if os(Windows)
         guard let attributes = try? FileManager.default.attributesOfItem(atPath: path),
               attributes[.type] as? FileAttributeType == .typeRegular,
               let size = (attributes[.size] as? NSNumber)?.int64Value
         else { return false }
-        return size > Int64(HostGitReadRepository.repositoryConfigLimit)
+        return size > Int64(limit)
         #else
         var info = stat()
         guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return false }
-        return Int64(info.st_size) > Int64(HostGitReadRepository.repositoryConfigLimit)
+        return Int64(info.st_size) > Int64(limit)
         #endif
     }
     /// In `C`: each absent or a regular file.
@@ -1397,6 +1524,143 @@ private enum ResolverNames {
     /// in round 6e's report.
     static func adminDirectoriesHoldNoLink(_ location: HostGitLocation) -> Bool {
         ResolverRefs.treeHoldsNoLink(location.commonDirectory, ["worktrees"], limit: worktreeEntryLimit)
+    }
+
+    /// Round 6k (RJ1-1; H3-D219): the size of the state files in each `<C>/worktrees/<id>` (`adminStateFileLimits`), for
+    /// the verbs that read OTHER worktrees' admin files (`updatesOtherRefs`, `readsEveryAdminDirectory`, inside a root):
+    /// `HEAD` and `gitdir` at 4096 bytes, `locked` at 1 MiB. Each entry of `worktrees` is a real directory (or a regular
+    /// file, which git cannot read anything below and ignores, as `adminDirectoriesHoldNoLink` allows; a link, a FIFO or
+    /// a device is `linkBelowRoot`), there are at most `worktreeEntryLimit` entries (more is `linkBelowRoot` too), and in
+    /// each directory every named file is absent or regular and within its bound (over it `unreadableState`, another kind
+    /// `linkBelowRoot`). Nil when `worktrees` is absent or everything holds; the sizes are not part of the identity or the
+    /// after-call comparison (no `limitingSizes` walk). Names are never decoded: each entry is opened and looked at
+    /// relative to the descriptor of `worktrees` with the bytes `readdir` gave (a name that is not valid UTF-8 is looked at
+    /// like any other), no link followed. Windows: nil (no descriptors; the host-git route is not offered there).
+    ///
+    /// Round 6l (RK2-2; measured, see `otherWorktreeRebaseFiles`): also inside each admin directory, the rebase files
+    /// git reads of another worktree (`rebase-merge/{head-name,onto,update-refs}`, `rebase-apply/{head-name,onto}`: 4096
+    /// bytes, `update-refs` 1 MiB), and, when the call comes from a linked worktree, the same five names under the MAIN
+    /// worktree's git directory (`<C>` itself holds the main worktree's `rebase-merge/` and `rebase-apply/`). The rule
+    /// per file is `stateFileRefusal`'s, by `fstatat` relative to descriptors opened without following a link, nothing
+    /// ever opened for reading: absent is fine, a regular file within its bound is fine, over it `unreadableState`, any
+    /// other kind (a FIFO, a link, a device) `linkBelowRoot`; `rebase-merge` or `rebase-apply` itself must be a real
+    /// directory or absent. Every verb that reaches this function (`updatesOtherRefs`, `readsEveryAdminDirectory`, so
+    /// every form of `branch` and of `fetch`, `checkout`, `switch`, `rebase`, `pull`, `push`, `worktree`, ...) runs it;
+    /// `status` and the other verbs outside those two lists do not.
+    static func adminStateFilesRefusal(_ location: HostGitLocation) -> HostGitLocationRefusal? {
+        #if os(Windows)
+        return nil
+        #else
+        let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+        func openDirectory(_ directory: Int32?, _ path: UnsafePointer<CChar>) -> Int32 {
+            var descriptor: Int32
+            repeat {
+                if let directory { descriptor = openat(directory, path, flags) } else { descriptor = open(path, flags) }
+            } while descriptor < 0 && errno == EINTR
+            return descriptor
+        }
+        /// The rebase files of `otherWorktreeRebaseFiles` below the git directory open as `directory`.
+        func rebaseFilesRefusal(in directory: Int32) -> HostGitLocationRefusal? {
+            for folder in rebaseStateFolders {
+                var kind = stat()
+                guard fstatat(directory, folder, &kind, AT_SYMLINK_NOFOLLOW) == 0 else {
+                    if errno == ENOENT { continue }
+                    return .linkBelowRoot
+                }
+                guard kind.st_mode & S_IFMT == S_IFDIR else { return .linkBelowRoot }
+                let inside = openDirectory(directory, folder)
+                guard inside >= 0 else {
+                    if errno == ENOENT { continue }
+                    return .linkBelowRoot           // replaced by a link (ELOOP) or a file (ENOTDIR) meanwhile
+                }
+                defer { _ = close(inside) }
+                for file in otherWorktreeRebaseFiles where file.folder == folder {
+                    var found = stat()
+                    guard fstatat(inside, file.name, &found, AT_SYMLINK_NOFOLLOW) == 0 else {
+                        if errno == ENOENT || errno == ENOTDIR { continue }
+                        return .linkBelowRoot
+                    }
+                    guard found.st_mode & S_IFMT == S_IFREG else { return .linkBelowRoot }
+                    if Int64(found.st_size) > Int64(file.limit) { return .unreadableState }
+                }
+            }
+            return nil
+        }
+        // The main worktree's rebase state, seen from a linked worktree.
+        if location.isLinkedWorktree, !ResolverPath.sameBytes(location.gitDirectory, location.commonDirectory) {
+            guard let mainDirectory = HostPathBytes.withKernelPath(location.commonDirectory, { openDirectory(nil, $0) }),
+                  mainDirectory >= 0
+            else { return .linkBelowRoot }
+            defer { _ = close(mainDirectory) }
+            if let refusal = rebaseFilesRefusal(in: mainDirectory) { return refusal }
+        }
+        let worktrees = ResolverPath.join(location.commonDirectory, "worktrees")
+        switch ResolverFiles.entry(at: worktrees) {
+        case .missing: return nil
+        case .directory: break
+        default: return .linkBelowRoot
+        }
+        guard let top = HostPathBytes.withKernelPath(worktrees, { openDirectory(nil, $0) }), top >= 0 else {
+            return .linkBelowRoot
+        }
+        defer { _ = close(top) }
+        // The names, read through a duplicate of the descriptor (`closedir` closes the duplicate, not `top`).
+        let listed = dup(top)
+        guard listed >= 0, let stream = fdopendir(listed) else {
+            if listed >= 0 { _ = close(listed) }
+            return .linkBelowRoot
+        }
+        var names: [[CChar]] = []
+        while true {
+            errno = 0
+            guard let item = readdir(stream) else {
+                let failed = errno != 0
+                _ = closedir(stream)
+                if failed { return .linkBelowRoot }
+                break
+            }
+            let name: [CChar] = withUnsafePointer(to: &item.pointee.d_name) { tuple in
+                let raw = UnsafeRawPointer(tuple).assumingMemoryBound(to: CChar.self)
+                return Array(UnsafeBufferPointer(start: raw, count: strlen(raw) + 1))
+            }
+            if name == [0x2E, 0] || name == [0x2E, 0x2E, 0] { continue }
+            guard names.count < worktreeEntryLimit else {
+                _ = closedir(stream)
+                return .linkBelowRoot
+            }
+            names.append(name)
+        }
+        for name in names {
+            var info = stat()
+            guard fstatat(top, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+                if errno == ENOENT { continue }     // removed meanwhile
+                return .linkBelowRoot
+            }
+            switch info.st_mode & S_IFMT {
+            case S_IFDIR: break
+            case S_IFREG: continue                  // git reads nothing below a file
+            default: return .linkBelowRoot
+            }
+            let admin = openDirectory(top, name)
+            guard admin >= 0 else {
+                if errno == ENOENT { continue }
+                return .linkBelowRoot               // replaced by a link (ELOOP) or a file (ENOTDIR) meanwhile
+            }
+            defer { _ = close(admin) }
+            for file in adminStateFileLimits {
+                var found = stat()
+                guard fstatat(admin, file.name, &found, AT_SYMLINK_NOFOLLOW) == 0 else {
+                    if errno == ENOENT || errno == ENOTDIR { continue }
+                    return .linkBelowRoot
+                }
+                guard found.st_mode & S_IFMT == S_IFREG else { return .linkBelowRoot }
+                if Int64(found.st_size) > Int64(file.limit) { return .unreadableState }
+            }
+            // Round 6l (RK2-2): the other worktree's rebase files.
+            if let refusal = rebaseFilesRefusal(in: admin) { return refusal }
+        }
+        return nil
+        #endif
     }
     /// The one name directly inside G or C that may be a link (fix round 3, item 2b): a `hooks` folder shared by a link
     /// is an honest layout, and git neither reads it in the app's calls (`core.hooksPath` is pinned to an empty place)
@@ -1454,9 +1718,9 @@ private enum ResolverNames {
     /// read is `linkBelowRoot`, not `symbolicBranch`, which speaks of the checked-out branch) and recorded under
     /// `namedRefKeyPrefix`, so the after-call check (`changed`) looks at them again. A name that is not a well-formed
     /// `refs/…` name is `linkBelowRoot`.
-    static func inspect(_ location: HostGitLocation, alsoTarget: String?, alsoRefs: [String] = [])
-        -> Result<[String: SessionFileOpen.Identity], HostGitLocationRefusal>
-    {
+    static func inspect(
+        _ location: HostGitLocation, alsoTarget: String?, alsoRefs: [String] = [], limitingSizes: Bool = true
+    ) -> Result<[String: SessionFileOpen.Identity], HostGitLocationRefusal> {
         let git = location.gitDirectory
         let common = location.commonDirectory
         // (a) No entry directly inside G or C is a link, but `hooks` (`linkAllowed`): one directory read of each. Each
@@ -1504,6 +1768,40 @@ private enum ResolverNames {
         for name in commonDirectoryFiles where !absentOr(commonEntries.kind(name), .regular) {
             return .failure(.linkBelowRoot)
         }
+        // Round 6j (review Y, Y6i-1; H3-D190; measured: git reads these whole): a pseudo-ref in `G` over its bound, by
+        // `lstat` (no link followed), is a state Nucleic cannot read (`unreadableState`, M37). Not in the after-call
+        // comparison (`limitingSizes: false`).
+        if limitingSizes {
+            for name in ResolverNames.pseudoRefsAtLooseRefLimit
+            where gitEntries.kind(name) == .regular
+                && exceedsSize(ResolverPath.join(git, name), limit: looseRefLimit)
+            {
+                return .failure(.unreadableState)
+            }
+            for name in ResolverNames.pseudoRefsAtReflogLimit
+            where gitEntries.kind(name) == .regular
+                && exceedsSize(ResolverPath.join(git, name), limit: reflogLimit)
+            {
+                return .failure(.unreadableState)
+            }
+            // Round 6k (RJ1-1; H3-D219): the other state files of `G` git reads whole, each regular or absent and
+            // within its bound (`boundedGitStateFiles`); the same for `info/grafts` in `C`; and `<C>/HEAD` seen from a
+            // linked worktree (git reads it to list the worktrees; `<G>/HEAD` of the call's own checkout is read by the
+            // bounded pointer read below). Any other kind is `linkBelowRoot`, never a read that could hold the call.
+            for file in boundedGitStateFiles {
+                let full = file.path.reduce(git) { ResolverPath.join($0, $1) }
+                if let refusal = stateFileRefusal(full, limit: file.limit) { return .failure(refusal) }
+            }
+            for file in boundedCommonStateFiles {
+                let full = file.path.reduce(common) { ResolverPath.join($0, $1) }
+                if let refusal = stateFileRefusal(full, limit: file.limit) { return .failure(refusal) }
+            }
+            if location.isLinkedWorktree, !ResolverPath.sameBytes(git, common),
+               let refusal = stateFileRefusal(ResolverPath.join(common, "HEAD"), limit: looseRefLimit)
+            {
+                return .failure(refusal)
+            }
+        }
         // Round 6h (review Y, Y6g-3 (a); H3-D169): `<C>/config` and `<G>/config.worktree` no larger than the builder's
         // own bound (`HostGitReadRepository.repositoryConfigLimit`, 1 MiB), by `lstat`. git reads both at start-up in
         // every call made in the repository, the user listing B and the programs probe C included (both run through
@@ -1521,8 +1819,9 @@ private enum ResolverNames {
         // regular file (the descriptor walk of `ResolverRefs`, no link followed, at most `rebaseStateEntryLimit`
         // entries and 32 levels). The app's `rebase --abort` and `rebase --quit` read the state files (`head-name`,
         // `orig-head`, `onto`, …): a FIFO there held the call until its time limit, and a link there made git read
-        // another file as rebase state. `sequencer/` stays unchecked: the app never runs `cherry-pick` or `revert`,
-        // and a link at its top is refused by (a).
+        // another file as rebase state. `sequencer/` is not walked: the app never runs `cherry-pick` or `revert`, and a
+        // link at its top is refused by (a). Round 6k (RJ1-1; H3-D219): its `todo` is bounded above, with the other state
+        // files git reads whole (`boundedGitStateFiles`).
         for folder in rebaseStateFolders {
             guard let kind = gitEntries.kind(folder) else { continue }
             guard kind == .directory else { return .failure(.linkBelowRoot) }
@@ -1541,6 +1840,13 @@ private enum ResolverNames {
         if gitEntries.kind("logs") == .directory {
             let logHead = ResolverFiles.entry(at: ResolverPath.join(ResolverPath.join(git, "logs"), "HEAD"))
             guard logHead == .regular || logHead == .missing else { return .failure(.linkBelowRoot) }
+            // Round 6j (Y6i-1; H3-D190): git reads it backwards for a detached HEAD, one line at a time, so a huge file with
+            // no line break costs quadratic time; bounded at `headReflogLimit` (not in the after-call comparison).
+            if limitingSizes, logHead == .regular,
+               exceedsSize(ResolverPath.join(ResolverPath.join(git, "logs"), "HEAD"), limit: headReflogLimit)
+            {
+                return .failure(.unreadableState)
+            }
             if location.isLinkedWorktree, let admin = adminKey(location) { keys[admin + "/logs"] = kindOnly }
         }
 
@@ -1608,6 +1914,35 @@ private enum ResolverNames {
         for parts in targets + namedTargets where !(chainHolds(parts) && chainHolds(["logs"] + parts)) {
             return .failure(.linkBelowRoot)
         }
+        guard chainHolds(["refs", "stash"]), chainHolds(["logs", "refs", "stash"]) else { return .failure(.linkBelowRoot) }
+        // Round 6i (review Y, Y6h-6; fact Y-F5: a 512 MiB stash reflog made `stash list` hold about 546 MB): git reads a
+        // loose ref and a reflog whole. A regular loose ref over `looseRefLimit` (4 KiB; an honest one is one line) or a
+        // reflog over `reflogLimit` (64 MiB), by `lstat` (no link followed), is refused as a state Nucleic cannot read
+        // (`unreadableState`, M37), as `exceedsConfigLimit` does for the config: HEAD's branch, a ref the call names, the
+        // stash, and their reflogs. The refs walk (`ResolverRefs.check`) applies the same limits to every other entry.
+        // Not in the after-call comparison (`changed`, `limitingSizes: false`): it looks for a change of kind, and an
+        // honest call may grow a reflog.
+        // Round 6j (review Y, Y6i-2): BEFORE the D2 reads below, which read a loose ref through `readPointer` (bounded at
+        // 4 KiB, over it `linkBelowRoot`): after them the check never saw HEAD's branch or a named ref over the limit. The
+        // stash's chain check moved up with it, so the stash is still looked at as a chain first.
+        for parts in targets + namedTargets + [["refs", "stash"]] where limitingSizes {
+            if entry(parts[...]) == .regular,
+               Self.exceedsSize(ResolverPath.join(common, parts.joined(separator: "/")), limit: Self.looseRefLimit)
+            {
+                return .failure(.unreadableState)
+            }
+            let log = ["logs"] + parts
+            // Round 6k (RJ1-3; H3-D219): the stash's reflog is read backwards for `stash@{n}` like `logs/HEAD` (the
+            // curve measured in facts2 B(1)), so it is bounded at `headReflogLimit`; compared by bytes.
+            let isStash = HostPathBytes.same(parts.joined(separator: "/"), "refs/stash")
+            if entry(log[...]) == .regular,
+               Self.exceedsSize(
+                   ResolverPath.join(common, log.joined(separator: "/")),
+                   limit: isStash ? Self.headReflogLimit : Self.reflogLimit)
+            {
+                return .failure(.unreadableState)
+            }
+        }
         // D2: the branch's own loose ref file is no symbolic ref. git follows `ref: <other>` in it and updates the other
         // ref and appends to the other ref's reflog, which nothing here checks (measured on 2.47.3). A missing file (the
         // branch packed, or not yet born) is fine: `packed-refs` holds no symbolic ref. Read by the bounded no-follow read.
@@ -1628,7 +1963,6 @@ private enum ResolverNames {
                   !content.utf8.starts(with: "ref:".utf8)
             else { return .failure(.linkBelowRoot) }
         }
-        guard chainHolds(["refs", "stash"]), chainHolds(["logs", "refs", "stash"]) else { return .failure(.linkBelowRoot) }
         // The fixed directories git never removes: real directories or absent, whatever `HEAD` names.
         for parts in [["refs", "heads"], ["logs", "refs"], ["logs", "refs", "heads"]] {
             guard commonEntries.kind(parts[0]) == .directory else { continue }
@@ -1694,7 +2028,8 @@ private enum ResolverNames {
         let namedRefs = recorded.keys.filter { $0.utf8.starts(with: namedPrefix) }
             .map { String(decoding: Array($0.utf8.dropFirst(namedPrefix.count)), as: UTF8.self) }
             .sorted { Array($0.utf8).lexicographicallyPrecedes(Array($1.utf8)) }
-        guard case .success(let now) = inspect(location, alsoTarget: target, alsoRefs: namedRefs) else { return true }
+        guard case .success(let now) = inspect(location, alsoTarget: target, alsoRefs: namedRefs, limitingSizes: false)
+        else { return true }
         for key in fixedDirectoryKeys(location) where recorded[key] != nil && now[key] == nil { return true }
         return recorded[alternatesKey] != now[alternatesKey]
     }
@@ -1842,9 +2177,10 @@ private enum ResolverNames {
     /// first cannot happen and the fold finds the entry git opens; on one that keeps case two entries such as `logs` and
     /// `LOGS` would leave it open which one is checked, and honest git never makes them (the names this checks are git's
     /// own; another program's file in `.git` colliding with one of them is refused as well, which is right for them: the
-    /// app cannot tell which one git would use on another volume). Outside ASCII, the volume's case folding goes further
-    /// than Swift's lower-casing (`ſ` folds to `s`, so `logſ` would be `logs` to git on such a volume and not to the fold),
-    /// and git writes no such name in these directories.
+    /// app cannot tell which one git would use on another volume). Outside ASCII, the volume's case folding goes beyond
+    /// lower-casing (`ſ` folds to `s`, so `logſ` is `logs` to git on such a volume); the app's fold is the full case fold
+    /// since round 6k and takes it too, a name outside ASCII is refused anyway, and git writes no such name in these
+    /// directories.
     ///
     /// Round 6d (item 12): each name is taken as the bytes `readdir` gives; one that is not valid UTF-8 refuses the
     /// listing (never decoded with a replacement character), and `.`/`..` and the allowed links are compared by bytes.
@@ -1971,7 +2307,7 @@ private enum ResolverRefs {
 
     /// `check(location) == nil`.
     static func holdNoLink(_ location: HostGitLocation) -> Bool {
-        check(location) == nil
+        check(location, limitingSizes: false) == nil
     }
 
     /// Round 6d (item 8b): the same walk over `<base>/<components…>` (an absent start is fine) with its own budget of
@@ -1994,7 +2330,8 @@ private enum ResolverRefs {
     /// stopped with the budget below zero stopped at the bound and nowhere else (as `check`).
     static func treeOutcome(_ base: String, _ components: [String], limit: Int) -> TreeOutcome {
         var budget = limit
-        if walk(base, components, &budget) { return .holds }
+        var oversized = false
+        if walk(base, components, &budget, sizeLimit: nil, oversized: &oversized) { return .holds }
         return budget < 0 ? .tooMany : .refused
     }
 
@@ -2003,22 +2340,35 @@ private enum ResolverRefs {
     /// than `maxEntries` entries is `tooManyRefs` (M24: `git pack-refs --all`, then expire old reflogs); a link, a FIFO,
     /// a device, a folder deeper than `maxDepth` or one that cannot be read stays `linkBelowRoot`. The walk counts an
     /// entry before it looks at it, so a walk that stopped with the budget below zero stopped at the bound and nowhere else.
-    static func check(_ location: HostGitLocation) -> HostGitLocationRefusal? {
+    ///
+    /// Round 6i (review Y, Y6h-6): a regular entry larger than `ResolverNames.looseRefLimit` below `refs`, or than
+    /// `ResolverNames.reflogLimit` below `logs/refs`, by `fstatat` without following, is `unreadableState` (M37): git reads
+    /// a loose ref or a reflog whole.
+    /// `limitingSizes: false` (the identity's and the after-call walk, `holdNoLink`) leaves the sizes out: those walks
+    /// look for a change of kind, and an honest call may grow a reflog.
+    static func check(_ location: HostGitLocation, limitingSizes: Bool = true) -> HostGitLocationRefusal? {
         var budget = maxEntries
-        var starts: [(base: String, components: [String])] = [
-            (location.commonDirectory, ["refs"]), (location.commonDirectory, ["logs", "refs"]),
+        var oversized = false
+        let refs: Int? = limitingSizes ? ResolverNames.looseRefLimit : nil
+        let logs: Int? = limitingSizes ? ResolverNames.reflogLimit : nil
+        var starts: [(base: String, components: [String], sizeLimit: Int?)] = [
+            (location.commonDirectory, ["refs"], refs), (location.commonDirectory, ["logs", "refs"], logs),
         ]
         if location.isLinkedWorktree, !ResolverPath.sameBytes(location.gitDirectory, location.commonDirectory) {
-            starts += [(location.gitDirectory, ["refs"]), (location.gitDirectory, ["logs", "refs"])]
+            starts += [(location.gitDirectory, ["refs"], refs), (location.gitDirectory, ["logs", "refs"], logs)]
         }
-        for start in starts where !walk(start.base, start.components, &budget) {
+        for start in starts
+        where !walk(start.base, start.components, &budget, sizeLimit: start.sizeLimit, oversized: &oversized) {
+            if oversized { return .unreadableState }
             return budget < 0 ? .tooManyRefs : .linkBelowRoot
         }
         return nil
     }
 
     #if os(Windows)
-    private static func walk(_ base: String, _ components: [String], _ budget: inout Int) -> Bool {
+    private static func walk(
+        _ base: String, _ components: [String], _ budget: inout Int, sizeLimit: Int?, oversized: inout Bool
+    ) -> Bool {
         var path = base
         for component in components {
             path = ResolverPath.join(path, component)
@@ -2028,20 +2378,32 @@ private enum ResolverRefs {
             default: return false
             }
         }
-        return walkDirectory(path, depth: 1, &budget)
+        return walkDirectory(path, depth: 1, &budget, sizeLimit: sizeLimit, oversized: &oversized)
     }
 
-    private static func walkDirectory(_ path: String, depth: Int, _ budget: inout Int) -> Bool {
+    private static func walkDirectory(
+        _ path: String, depth: Int, _ budget: inout Int, sizeLimit: Int?, oversized: inout Bool
+    ) -> Bool {
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: path) else { return false }
         for name in names {
             budget -= 1
             guard budget >= 0 else { return false }
             let child = ResolverPath.join(path, name)
             switch ResolverFiles.entry(at: child) {
-            case .regular, .missing:
+            case .regular:
+                if let sizeLimit, !ResolverNames.gitIgnoresRefEntryName(Array(name.utf8)),
+                   ResolverNames.exceedsSize(child, limit: sizeLimit)
+                {
+                    oversized = true
+                    return false
+                }
+                continue
+            case .missing:
                 continue
             case .directory:
-                guard depth < maxDepth, walkDirectory(child, depth: depth + 1, &budget) else { return false }
+                guard depth < maxDepth,
+                      walkDirectory(child, depth: depth + 1, &budget, sizeLimit: sizeLimit, oversized: &oversized)
+                else { return false }
             default:
                 return false
             }
@@ -2061,7 +2423,9 @@ private enum ResolverRefs {
 
     /// Opens `base` and then each of `components` below it without following a link (a link or a file there: refused;
     /// absent: nothing to walk), and walks what it reaches.
-    private static func walk(_ base: String, _ components: [String], _ budget: inout Int) -> Bool {
+    private static func walk(
+        _ base: String, _ components: [String], _ budget: inout Int, sizeLimit: Int?, oversized: inout Bool
+    ) -> Bool {
         var descriptor = retrying { open(base, openFlags) }
         guard descriptor >= 0 else { return false }
         for component in components {
@@ -2071,11 +2435,14 @@ private enum ResolverRefs {
             guard next >= 0 else { return failure == ENOENT }
             descriptor = next
         }
-        return walkDirectory(descriptor, depth: 1, &budget)
+        return walkDirectory(descriptor, depth: 1, &budget, sizeLimit: sizeLimit, oversized: &oversized)
     }
 
-    /// Walks the directory open at `descriptor` (owned from here: `fdopendir`, then `closedir`).
-    private static func walkDirectory(_ descriptor: Int32, depth: Int, _ budget: inout Int) -> Bool {
+    /// Walks the directory open at `descriptor` (owned from here: `fdopendir`, then `closedir`). Round 6i (Y6h-6): with
+    /// `sizeLimit`, a regular entry larger than it sets `oversized` and ends the walk (false).
+    private static func walkDirectory(
+        _ descriptor: Int32, depth: Int, _ budget: inout Int, sizeLimit: Int?, oversized: inout Bool
+    ) -> Bool {
         guard let stream = fdopendir(descriptor) else {
             _ = close(descriptor)
             return false
@@ -2107,6 +2474,22 @@ private enum ResolverRefs {
             }
             switch kind {
             case .regular:
+                // Round 6i (Y6h-6): the size, by `fstatat` without following (only where a limit applies).
+                // Round 6j (Y6i-3, H3-D191): not for a name git never reads as a ref (`.DS_Store`, `x.lock`); the kind check
+                // above stays. `name` carries its terminating NUL.
+                if let sizeLimit,
+                   !ResolverNames.gitIgnoresRefEntryName(name.dropLast().map { UInt8(truncatingIfNeeded: $0) })
+                {
+                    var info = stat()
+                    guard fstatat(dirfd(stream), name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+                        if errno == ENOENT { continue }   // removed meanwhile
+                        return false
+                    }
+                    if Int64(info.st_size) > Int64(sizeLimit) {
+                        oversized = true
+                        return false
+                    }
+                }
                 continue
             case .directory:
                 guard depth < maxDepth else { return false }
@@ -2115,7 +2498,8 @@ private enum ResolverRefs {
                     if errno == ENOENT { continue }       // removed meanwhile
                     return false                          // replaced by a link (ELOOP) or a file (ENOTDIR)
                 }
-                guard walkDirectory(child, depth: depth + 1, &budget) else { return false }
+                guard walkDirectory(child, depth: depth + 1, &budget, sizeLimit: sizeLimit, oversized: &oversized)
+                else { return false }
             default:
                 return false
             }
@@ -2128,4 +2512,10 @@ extension HostGitLocationResolver {
     /// Round 6g (review RC, RC6f-10): whether `symbolic-ref`'s arguments after the verb write (the resolver's own rule,
     /// `ResolverCall.symbolicRefWrites`), for `HostGitHardening`'s read-form test.
     static func symbolicRefWrites(_ rest: [String]) -> Bool { ResolverCall.symbolicRefWrites(rest) }
+
+    #if DEBUG
+    /// Round 6i (supervisor's item, the firmlink fold): records `location` as found inside a root, as `resolve` does for a
+    /// location inside one (`ResolverInside.remember`). Tests only; the set lives for the process.
+    static func testRememberFoundInside(_ location: HostGitLocation) { ResolverInside.remember(location) }
+    #endif
 }

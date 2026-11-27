@@ -565,6 +565,9 @@ private enum DescriptorCalls {
             }
             if name == [46] || name == [46, 46] { continue }   // "." and ".."
             names.append(name + [0])
+            #if DEBUG
+            HostGitDescriptorFiles.testEntriesRead?.note(1)   // round 6i (X6h-2): tests count the names read
+            #endif
         }
         return names
     }
@@ -578,7 +581,8 @@ private enum DescriptorCalls {
 
     /// Round 6h (X6g-1; the package's S8-6): the most listings of the top one removal makes. The top is listed again only
     /// after a pass that moved a folder up (each move-up leaves strictly less depth behind), so an honest tree ends in
-    /// about depth / 16 passes; past this bound the walk ends with its first failure, or `EBUSY`.
+    /// about depth / 16 passes; past this bound the walk ends with its first failure, or `EBUSY`. Round 6i (X6h-2): a pass
+    /// after the first no longer lists the top: it handles only the folders the pass before moved up.
     private static let maxPasses = 10_000
 
     /// Round 6h (X6g-1): what one removal shares below its top: the top's descriptor (where folders are moved up to), its
@@ -587,6 +591,9 @@ private enum DescriptorCalls {
         let top: Int32
         let device: dev_t
         var moves = 0
+        /// Round 6i (review X, X6h-2): the names `moveUp` gave the folders it moved into the top since the last pass
+        /// began (`.nucleic-rm-<UUID>`, NUL-terminated): the only entries the next pass handles.
+        var moved: [[CChar]] = []
 
         init(top: Int32, device: dev_t) {
             self.top = top
@@ -622,12 +629,16 @@ private enum DescriptorCalls {
             // Round 6h (X6g-1): not opened. Moved, by its name in the held parent, into the held top; a later pass of the
             // top walks it like any entry (re-`fstatat`, `O_NOFOLLOW`, identity compared). A link swapped in meanwhile is
             // moved as itself and later unlinked as an entry; nothing on another device is moved (checked above).
-            try moveUp(name, in: directory, to: walk.top)
+            walk.moved.append(try moveUp(name, in: directory, to: walk.top))
             walk.moves += 1
             return false
         }
         // A directory swapped for a link since the `fstatat` fails to open here (`O_NOFOLLOW`) and is not followed.
-        let child = try retrying { openat(directory, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) }
+        // Round 6i (review X, X6h-5): `O_NONBLOCK` too, as every other no-follow open of the walks (a FIFO swapped in
+        // fails `ENOTDIR` at once either way: fact F16; consistency).
+        let child = try retrying {
+            openat(directory, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        }
         noteHeld(1)
         let kept: Bool
         do {
@@ -687,34 +698,40 @@ private enum DescriptorCalls {
     /// A folder moved up that a later failure leaves behind stays in the top as `.nucleic-rm-<UUID>`: every top the app
     /// removes is removed as a whole, so it is part of what that failed removal leaves (reported by the caller as such),
     /// and the next removal of the same top takes it like any other entry.
+    ///
+    /// Round 6i (review X, X6h-2): the top is LISTED ONCE. The first pass handles every listed entry; each later pass
+    /// handles only the folders the previous pass moved up (their fresh names, `RemovalWalk.moved`), never a listing of
+    /// the top again. Round 6h re-listed the whole top on every pass and skipped what was settled, so N failed entries
+    /// cost N reads per pass. Each name is attempted once (a moved name is new, a listed one is unique). The loop ends
+    /// when a pass moved nothing; the bound `maxPasses` (DEBUG: `testMaxPasses`) stays (then the first failure, or
+    /// `EBUSY`). A name another writer makes in the top meanwhile is never chased (the caller's final `rmdir` then fails,
+    /// as before).
     static func emptyTop(_ top: Int32, device: dev_t) throws -> Bool {
         let walk = RemovalWalk(top: top, device: device)
-        var settled: Set<[CChar]> = []
         var first: Error?
         var kept = false
         var passes = 0
-        while true {
+        #if DEBUG
+        let bound = HostGitDescriptorFiles.testMaxPasses ?? maxPasses
+        #else
+        let bound = maxPasses
+        #endif
+        var pending = try entries(of: top)
+        while !pending.isEmpty {
             passes += 1
-            guard passes <= maxPasses else { throw first ?? SessionFileOpen.Failure(code: EBUSY) }
-            let movesBefore = walk.moves
-            let listed: [[CChar]]
-            do {
-                listed = try entries(of: top)
-            } catch {
-                throw first ?? error
-            }
-            for entry in listed where !settled.contains(entry) {
+            guard passes <= bound else { throw first ?? SessionFileOpen.Failure(code: EBUSY) }
+            #if DEBUG
+            HostGitDescriptorFiles.testPasses?.note(1)
+            #endif
+            walk.moved = []
+            for entry in pending {
                 do {
-                    if try removeTree(entry, in: top, depth: 1, walk: walk) {
-                        kept = true
-                        settled.insert(entry)
-                    }
+                    if try removeTree(entry, in: top, depth: 1, walk: walk) { kept = true }
                 } catch {
                     if first == nil { first = error }
-                    settled.insert(entry)
                 }
             }
-            if walk.moves == movesBefore { break }
+            pending = walk.moved
         }
         if let first { throw first }
         return kept
@@ -722,14 +739,17 @@ private enum DescriptorCalls {
 
     /// Round 6h (X6g-1): moves the directory entry `name` (NUL-terminated, as listed) of the folder open at `directory` into
     /// the top folder open at `top` under a fresh name `.nucleic-rm-<UUID>`, never replacing an entry there (`EEXIST`: a
-    /// new name, at most three tries). Throws the errno.
-    static func moveUp(_ name: [CChar], in directory: Int32, to top: Int32) throws {
+    /// new name, at most three tries). Throws the errno. Round 6i (X6h-2): returns the fresh name (NUL-terminated).
+    @discardableResult
+    static func moveUp(_ name: [CChar], in directory: Int32, to top: Int32) throws -> [CChar] {
         var code: Int32 = EEXIST
+        var fresh: [CChar] = []
         for _ in 0..<3 where code == EEXIST {
-            let fresh = Array((".nucleic-rm-" + UUID().uuidString).utf8CString)
+            fresh = Array((".nucleic-rm-" + UUID().uuidString).utf8CString)
             code = renameExclusive(name, in: directory, to: fresh, in: top)
         }
         guard code == 0 else { throw SessionFileOpen.Failure(code: code) }
+        return fresh
     }
 
     /// Round 6h (X6g-1): the exclusive rename of `HostGitDescriptorFiles.renameExclusive(named:in:to:in:)` for
@@ -984,6 +1004,16 @@ extension HostGitDescriptorFiles {
     /// Round 6h (review X, X6g-1): while set, counts the folder descriptors a removal walk holds (its top and every level
     /// it has opened), and keeps their highest number. Release: compiled out.
     @TaskLocal static var testHeldPeak: HostGitHeldPeak? = nil
+
+    /// Round 6i (review X, X6h-2): while set, counts every entry a removal walk reads from a listing (`note(1)` per name;
+    /// `peak` is then the total). Release: compiled out.
+    @TaskLocal static var testEntriesRead: HostGitHeldPeak? = nil
+
+    /// Round 6i (review X, X-T2): while set, the most passes of a removal's top, in place of `DescriptorCalls.maxPasses`.
+    @TaskLocal static var testMaxPasses: Int? = nil
+
+    /// Round 6i (X-T2): while set, counts the passes of a removal's top (`note(1)` per pass; `peak` is the total).
+    @TaskLocal static var testPasses: HostGitHeldPeak? = nil
     #endif
 
     /// Round 6e: removes the entry `name` of `directory` and everything below it, but only when `name` is a real directory

@@ -141,10 +141,15 @@ struct HostGitTypesTests {
         // Round 6h (H3-D159, replacing H3-D142): no command for the user; a git command only for the chat's agent, right
         // after `lead` and followed by `reason`. M50 is deleted.
         let lead = "to run this in its sandbox: "
-        let reason = " In its sandbox the repository is the agent's own, so nothing on your Mac is at stake."
-        let m3Tail = ", so its git settings could come from somewhere else. If you moved the folder yourself, ask the agent "
-            + "of one of this project's chats \(lead)`git worktree repair`.\(reason) Otherwise check the worktree's `.git` "
-            + "file."
+        // Round 6i (class T): M67, and M3's route in the project's own folder without "Otherwise check …" (T6h-8, T6h-14).
+        let reason = " The agent runs it inside the project's sandbox, not with your rights, so the repository's settings "
+            + "and hooks can't start programs on your Mac; what it changes in the repository changes the project's folder "
+            + "on your Mac too."
+        // Round 6j (class T, M3''): the repair finds a moved project folder or a changed pointer, not a moved chat folder.
+        let m3Tail = ", so its git settings could come from somewhere else. If you moved the project's folder yourself, or "
+            + "the chat's `.git` file was changed, ask the agent of one of this project's chats, working in the project's "
+            + "own folder, \(lead)`git worktree repair`.\(reason) If you moved or renamed the chat's own folder, move it "
+            + "back where it was: that repair doesn't find a chat folder that moved."
         let m11 = "Nucleic paused git in this repository: it couldn't prepare the private copy of git settings it runs "
             + "git with, so it didn't run git there ("
 
@@ -157,21 +162,22 @@ struct HostGitTypesTests {
         cases.append((.location(.gitEntryNotRegular, repositoryHash: hash),
              "Nucleic stopped running git in this repository: the worktree's .git is neither a regular file nor a folder, "
                 + "so its git settings could come from somewhere else. If you made it yourself, replace it with the `.git` "
-                + "file or folder git made; otherwise check what put it there."))
+                + "file or folder git made; otherwise ask the agent of one of this project's chats what put it there."))
         // Round 6d (T1, R6-4): M3's variant covers a link or a file git doesn't write; the other causes have their own.
         cases.append((.location(.linkBelowRoot, repositoryHash: hash),
              "Nucleic stopped running git in this repository: its git folder holds a link, or a file of a kind or name "
                 + "git doesn't write there, which Nucleic doesn't accept in a repository agents can change. Nucleic runs "
                 + "no git there until it is removed: if you made it yourself, replace it with a real folder or file; "
-                + "otherwise check what put it there."))
+                + "otherwise ask the agent of one of this project's chats what put it there."))
         // M23 (T1).
         cases.append((.location(.sharedObjectStore, repositoryHash: hash),
              "Nucleic stopped running git in this repository: it borrows its objects from another repository (a shared "
                 + "object store, for example after a clone with `--shared` or `--reference`), which Nucleic doesn't "
                 + "accept in a repository agents can change. If you made it that way yourself, add a fresh clone made "
                 + "without those options as the project instead. Or ask the agent of one of this project's chats "
-                + "\(lead)`git repack -a -d`, and then to delete the `alternates` file in the `info` folder of the "
-                + "`objects` folder inside `.git`; this works only when the other repository lies inside the project."
+                + "\(lead)`git repack -a -d`, and then, only if that succeeded, to delete the `alternates` file in the "
+                + "`info` folder of the `objects` folder inside `.git`; this works only when the other repository lies "
+                + "inside the project."
                 + "\(reason) Then try again."))
         // M24 (T1; round 6h: the agent's route).
         cases.append((.location(.tooManyRefs, repositoryHash: hash),
@@ -204,7 +210,7 @@ struct HostGitTypesTests {
                 + "point at any folder. If you set the project up this way yourself, add the repository that owns that git "
                 + "folder as the project instead. If you didn't, don't move or add the folder the file names: it may not "
                 + "belong to this project; ask the agent of one of this project's chats to put the project's own git "
-                + "folder back in its sandbox."))
+                + "folder back."))   // round 6j (class T): M22', no "in its sandbox"
         // M34 (round 6e, review A2, A2-4c; round 6h: the agent's route).
         cases.append((.location(.lfsStoreTooLarge, repositoryHash: hash),
              "Nucleic didn't run git in this repository: its Git LFS store (the `lfs` folder inside `.git`) holds more "
@@ -212,11 +218,15 @@ struct HostGitTypesTests {
                 + "can change. Ask the agent of one of this project's chats \(lead)`git lfs prune`, which deletes the "
                 + "local copies of Git LFS files that are already pushed and no longer checked out (it needs Git LFS in "
                 + "the sandbox).\(reason) Then try again."))
-        // M37 (round 6f, review RA, S3-2).
+        // M37 (round 6f, review RA, S3-2). Round 6k (class T, H3-D220; RJ1-4): M37'.
         cases.append((.location(.unreadableState, repositoryHash: hash),
-             "Nucleic didn't run git in this repository: it couldn't read a file in the repository's git folder that it "
-                + "checks before running git (the file may not be readable by you, or may be too large). Nucleic runs no "
-                + "git there until it can: check the permissions of the `.git` folder and of the files in it, then try "
+             "Nucleic didn't run git in this repository: a file in the repository's git folder that Nucleic checks "
+                + "before running git couldn't be read, or is much larger than git makes it in normal use. Nucleic runs "
+                + "no git there until that changes. In Finder, open the project's folder, press Shift-Command-Period to "
+                + "show hidden items, and open the `.git` folder: check with Get Info that you can read it and the files "
+                + "in it, and look for a very large file, such as `FETCH_HEAD`, a file in `logs`, or one in "
+                + "`rebase-merge`, `rebase-apply` or `sequencer`. `FETCH_HEAD` can be deleted (git writes it again at the "
+                + "next fetch); for any other file, ask the agent of one of this project's chats to remove it. Then try "
                 + "again."))
         // M38 (round 6f, RB-11; round 6g: `readTimedOut`, one cause).
         cases.append((.location(.readTimedOut, repositoryHash: hash),
@@ -243,7 +253,8 @@ struct HostGitTypesTests {
         cases.append((.quarantined(repositoryHash: hash),
              "Nucleic has stopped running git in this repository until you restart Nucleic: its git settings changed "
                 + "while Nucleic was running git, which is what an attempt to slip a program past Nucleic's checks looks "
-                + "like. Check the repository's git settings, then restart Nucleic."))
+                + "like. Ask the agent of one of this project's chats to show you the repository's git settings, then "
+                + "restart Nucleic."))
         cases.append((.profileUnavailable(.dataRootExposed, repositoryHash: hash),
              m11 + "Nucleic's data folder is inside a sandboxed folder)."))
         cases.append((.profileUnavailable(.unreadableConfig, repositoryHash: hash),
@@ -287,7 +298,8 @@ struct HostGitTypesTests {
                 + "change that setting, so Nucleic could commit files you meant to keep out. Move that file into the "
                 + "repository or name it in your global git config. Change counts keep updating."))
         // Round 6h (H3-D159): the agent's route, no command named.
-        let doItThere = " Ask the agent of one of this project's chats to do it in its sandbox."
+        // Round 6j (class T, H3-D189): no "in its sandbox" outside a text built through `withAgentRoute`.
+        let doItThere = " Ask the agent of one of this project's chats to do it."
         cases.append((.shallowWriteInProfile(flag: hostileFlag),
              "Nucleic didn't run git with that option: that option rewrites the repository's record of a shallow clone, "
                 + "which Nucleic can't do safely through its private copy of the git settings." + doItThere))
@@ -304,29 +316,30 @@ struct HostGitTypesTests {
         cases.append((.partialCloneWrite(repositoryHash: hash),
              "Nucleic didn't change files in this repository: it is a partial clone, and the files it would need are "
                 + "fetched from a remote Nucleic doesn't contact this way (a folder on this Mac, or one that needs this "
-                + "repository's own network settings). Ask the agent of one of this project's chats to do it in its "
-                + "sandbox, or add a full clone (made without `--filter`) as the project instead."))
+                + "repository's own network settings). Ask the agent of one of this project's chats to do it, or add a "
+                + "full clone (made without `--filter`) as the project instead."))   // round 6j (class T): no "in its sandbox"
         // M14 and M14b, corrected in round 6d (R6-5); round 6h: the agent's route, M50 gone.
         cases.append((.stashWithGitlink(repositoryHash: hash),
              "Nucleic didn't merge into this repository: it would first have to set aside the project folder's "
                 + "uncommitted changes, and doing that in a repository with a submodule would run git inside the submodule "
                 + "with settings agents can change. Ask the agent of one of this project's chats to commit those changes "
-                + "or set them aside in its sandbox, then try again."))
+                + "or set them aside, then try again."))   // round 6j (class T): no "in its sandbox"
         cases.append((.mergeWithGitlink(repositoryHash: hash),
              "Nucleic didn't merge in this repository because it has submodules, or because Nucleic couldn't check "
                 + "whether it has any. A merge would run each submodule's own git settings on this Mac, and agents can "
                 + "change those. Updating by fast-forward still works. To merge, ask the agent of one of this project's "
-                + "chats to do the merge in its sandbox."))
+                + "chats to do the merge."))   // round 6j (class T): M14b', no "in its sandbox"
 
         // Round 6d's new refusals.
         // Round 6e (review B, B5): M16 leads with the forms that only store the set-aside changes, names the folder to act
         // in ("the repository's folder" without one; the folder's own pin is in `GitRunnerRoundSixETests`), and gives the
         // pre-2.44 way out for an entry in `packed-refs`.
         // Round 6h (H3-D159): the `--quit` commands are for the chat's agent, in its sandbox.
+        // Round 6k (class T, RJ5-7): M16'', "one of this project's chats, working in the repository's folder,".
         let autostashTail = " in this repository: git set changes aside there (an autostash) and would bring them back "
             + "by itself, which Nucleic doesn't allow in a repository agents can change. To end what is in progress "
-            + "without bringing them back, ask the agent of one of this project's chats, in the repository's folder, "
-            + "\(lead)`git merge --quit`, or, if a rebase is in progress there, \(lead)`git rebase --quit`. The changes "
+            + "without bringing them back, ask the agent of one of this project's chats, working in the repository's "
+            + "folder, \(lead)`git merge --quit`, or, if a rebase is in progress there, \(lead)`git rebase --quit`. The changes "
             + "then stay in the repository's stash list, where the agent can show them or bring them back.\(reason) Then "
             + "try again."
         for (verb, action) in [("merge", "merge"), ("pull", "merge"), ("commit", "commit"), ("rebase", "rebase"),
@@ -336,20 +349,20 @@ struct HostGitTypesTests {
         cases.append((.operationInProgress(.merge, occasion: .turnEnd, repositoryHash: hash),
              "Nucleic didn't commit this chat's work in this repository: a merge is unfinished in the chat's worktree. "
                 + "The chat's changes are still in its worktree, uncommitted; nothing was lost. Ask the agent to finish or "
-                + "abort the merge in its sandbox, then send the chat its next message; Nucleic commits at the end of that "
-                + "turn."))
+                + "abort the merge, then send the chat its next message; Nucleic commits at the end of that "
+                + "turn."))   // round 6j (class T, H3-D189): this and the three below lose "in its sandbox"
         cases.append((.operationInProgress(.cherryPick, occasion: .ship, repositoryHash: hash),
              "Nucleic didn't commit this chat's work in this repository: a cherry-pick is unfinished in the chat's "
                 + "worktree. The chat's changes are still in its worktree, uncommitted; nothing was lost. Ask the agent to "
-                + "finish or abort the cherry-pick in its sandbox, then ship again."))
+                + "finish or abort the cherry-pick, then ship again."))
         cases.append((.operationInProgress(.revert, occasion: .promote, repositoryHash: hash),
              "Nucleic didn't commit this chat's work in this repository: a revert is unfinished in the chat's worktree. "
                 + "The chat's changes are still in its worktree, uncommitted; nothing was lost. Ask the agent to finish or "
-                + "abort the revert in its sandbox, then promote again."))
+                + "abort the revert, then promote again."))
         cases.append((.operationInProgress(.merge, occasion: .snapshot, repositoryHash: hash),
              "Nucleic didn't commit this chat's work in this repository: a merge is unfinished in the chat's worktree. "
                 + "The chat's changes are still in its worktree, uncommitted; nothing was lost. Ask the agent to finish or "
-                + "abort the merge in its sandbox, then try again."))
+                + "abort the merge, then try again."))
         cases.append((.unknownExtension(name: "submodulePathConfig", repositoryHash: hash),
              "Nucleic paused git in this repository: it uses the git extension `submodulePathConfig`, which this version "
                 + "of Nucleic doesn't support, so Nucleic runs no git in this project until an update supports it. Your own "
@@ -415,12 +428,16 @@ struct HostGitTypesTests {
         // Round 6h (wiring A): M51 (§8 of the plan, exact) and the capture limit's refusal (the supervisor's wording,
         // round 6h).
         cases.append((.settingsChangeNotSaved(repositoryHash: hash),
-             "Nucleic didn't save this change to the repository's git settings: they changed while git ran (an agent or "
-                + "another git program wrote the same setting), or Nucleic couldn't lock them in time, so Nucleic kept "
-                + "what is there now. Check the setting and try again."))
-        cases.append((.outputTooLarge,
-             "git printed more than Nucleic reads in one call, so Nucleic stopped it. If that call was changing this "
-                + "repository, it may have stopped partway."))
+             "Nucleic didn't save this change to the repository's git settings, or saved only part of it: they changed "
+                + "while git ran (an agent or another git program wrote the same setting), or Nucleic couldn't lock them "
+                + "in time, so Nucleic kept what is there now. Ask the agent of one of this project's chats to show you "
+                + "the setting, then try again. If the change renamed or removed a remote, git had already moved or "
+                + "removed that remote's branches."))   // round 6j (class T): M51''
+        cases.append((.outputTooLarge,   // round 6j (class T): M81'
+             "Nucleic didn't use the result of a program it ran for this repository: the program printed more than "
+                + "Nucleic reads in one call. If that program was changing the repository, some or all of its change may "
+                + "be in place although Nucleic reports a failure. Ask the agent of one of this project's chats to look "
+                + "at the repository before you try again."))
 
         for (refusal, expected) in cases {
             let text = refusal.description
@@ -685,7 +702,7 @@ struct HostGitTypesTests {
         #expect(text.contains("agents can change those"))
         #expect(text.contains("Updating by fast-forward still works"))
         // Round 6h (H3-D159): the merge is for the chat's agent, in its sandbox.
-        #expect(text.contains("To merge, ask the agent of one of this project's chats to do the merge in its sandbox."))
+        #expect(text.contains("To merge, ask the agent of one of this project's chats to do the merge."))   // round 6j (class T)
         #expect(!text.contains("uncommitted"))
         #expect(!text.contains("/"))
         #expect(!text.contains(hash))

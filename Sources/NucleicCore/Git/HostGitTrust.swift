@@ -23,10 +23,12 @@ enum HostGitTrust {
         HostGitTrustOwners.shared.update(owner) { _ in snapshot }
     }
 
-    /// Unions `projects` into `owner`'s snapshot (launch recovery).
+    /// Unions `projects` into `owner`'s snapshot (launch recovery). Round 6i (H3-D184; SP-R1): the base roots (control
+    /// base, sessions root) are re-derived first (`baseRoots`, fully resolved, added when not held by bytes), so a base
+    /// made after the first merge is held in its `realpath` spelling too.
     static func merge(projects: [Project], by owner: any AnyObject & Sendable) {
         HostGitTrustOwners.shared.update(owner) { prior in
-            if let prior { return prior.merging(projects: projects) }
+            if let prior { return prior.addingFixedRoots(currentBaseRoots()).merging(projects: projects) }
             return HostGitTrustSnapshot.make(
                 projects: projects,
                 controlBase: ProjectCloner.controlBase,
@@ -41,20 +43,21 @@ enum HostGitTrust {
     /// join the owner's prior roots, and a merge keeps every root it is given. So a folder in the set is never exempt
     /// again, whatever project is added there, and a project inside it is never exempt either. A root already held (byte
     /// equal) is not added twice.
+    /// Round 6i (H3-D184; SP-R1): a prior snapshot first gains the re-derived base roots, as in `merge(projects:by:)`;
+    /// (H3-D175) the seeded snapshot keeps the prior host-run hashes (`addingFixedRoots` keeps every set).
     static func merge(projects: [Project], fixedRoots: [String], by owner: any AnyObject & Sendable) {
         HostGitTrustOwners.shared.update(owner) { prior in
-            let start = prior ?? HostGitTrustSnapshot.initial(
+            let start = prior?.addingFixedRoots(currentBaseRoots()) ?? HostGitTrustSnapshot.initial(
                 controlBase: ProjectCloner.controlBase,
                 sessionsRoot: NucleicPaths.storageLocations.sessions.path)
-            var roots = start.agentWritableRoots
-            for root in fixedRoots where !root.isEmpty && !roots.contains(where: { HostPathBytes.same($0, root) }) {
-                roots.append(root)
-            }
-            let seeded = HostGitTrustSnapshot(
-                recordedCommonDirectories: start.recordedCommonDirectories, agentWritableRoots: roots,
-                exemptCommonDirectories: start.exemptCommonDirectories)
-            return seeded.merging(projects: projects)
+            return start.addingFixedRoots(fixedRoots).merging(projects: projects)
         }
+    }
+
+    /// Round 6i (H3-D184): the base roots as they resolve now (`HostGitTrustSnapshot.baseRoots`).
+    private static func currentBaseRoots() -> [String] {
+        HostGitTrustSnapshot.baseRoots(
+            controlBase: ProjectCloner.controlBase, sessionsRoot: NucleicPaths.storageLocations.sessions.path)
     }
 
     /// Tests: wins over the union while set.
@@ -339,12 +342,19 @@ final class HostGitTrustOwners: @unchecked Sendable {
         var seenRoots = Set<HostPathBytes.PathKey>()
         var recorded = Set<String>()
         var exemptCandidates = Set<String>()
+        // Round 6i (H3-D175): a repository whose chats run on the Mac for any owner withholds the agent route.
+        var hostRun = Set<String>()
+        // Round 6j (P3): and who holds each of those hashes (project ids), merged per hash, so that a snapshot taken from the
+        // union still lets a hash leave when the project that held it turns its sandbox on.
+        var holders: [String: Set<ProjectID>] = [:]
         for snapshot in snapshots {
+            for (hash, ids) in snapshot.hostRunHolders { holders[hash, default: []].formUnion(ids) }
             for root in snapshot.agentWritableRoots where seenRoots.insert(HostPathBytes.PathKey(root)).inserted {
                 roots.append(root)
             }
             recorded.formUnion(snapshot.recordedCommonDirectories)
             exemptCandidates.formUnion(snapshot.exemptCommonDirectories)
+            hostRun.formUnion(snapshot.hostRunRepositoryHashes)
         }
         // Both comparisons fold, as the snapshot's own do (review 2, S2; part B fix round 3, item 3): a directory one
         // snapshot exempts in one spelling is not exempt when another records it, in any spelling that folds alike,
@@ -361,13 +371,15 @@ final class HostGitTrustOwners: @unchecked Sendable {
             guard !notExemptSomewhere.contains(folded(common)) else { return false }
             return !unionRoots.isInsideAgentWritableRoot(rootOf(commonDirectory: common))
         }
-        return unionRoots.withCommonDirectories(recorded: recorded, exempt: exempt)
+        return unionRoots.withCommonDirectories(
+            recorded: recorded, exempt: exempt, hostRunRepositoryHashes: hostRun, hostRunHolders: holders)
     }
 
     /// A default APFS volume's fold as bytes (round 6d: `HostPathBytes.apfsFoldKey`, which also takes `ſ` for `s`; it
     /// can only make more directories count as "not exempt somewhere", which removes exemptions, never adds one).
+    /// Round 6i (H3-D177; SP-F1): the containment key, so the `/System/Volumes/Data` name of a folder folds alike too.
     private static func folded(_ path: String) -> HostPathBytes.PathKey {
-        HostPathBytes.apfsFoldKey(path)
+        HostPathBytes.containmentKey(path)
     }
 
     /// The folder above a `.git` last component, by bytes (round 6d); `commonDirectory` itself for any other form.
@@ -430,9 +442,10 @@ private final class HostGitQuarantineSet: @unchecked Sendable {
     }
 
     /// A default APFS volume's fold, as bytes (round 6d: `HostPathBytes.apfsFoldKey`; the old canonical composition and
-    /// `lowercased()` missed `ſ`, which APFS folds to `s`).
+    /// `lowercased()` missed `ſ`, which APFS folds to `s`). Round 6i (H3-D177): the containment key, so a repository
+    /// quarantined under one firmlink name is found under the other (`/System/Volumes/Data/...`) too.
     static func folded(_ path: String) -> HostPathBytes.PathKey {
-        HostPathBytes.apfsFoldKey(path)
+        HostPathBytes.containmentKey(path)
     }
 }
 

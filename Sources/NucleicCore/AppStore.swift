@@ -1291,20 +1291,50 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         /// Z6g-20 d: called by `runMove` after the repair of the copy returned and before its verify; a throw here is a
         /// failed verify (the copy removed, the original kept).
         @TaskLocal static var beforeMoveVerify: (@Sendable () throws -> Void)? = nil
+        /// Round 6i (Z6h-1): called by `runMove` with the destination right before the copy starts (after the destination
+        /// was reserved, or a convert's copy was staged): what a test puts at the destination here (a link an agent of a
+        /// Control chat planted) is in place while the copy runs and when a convert's rename runs.
+        @TaskLocal static var beforeMoveCopy: (@Sendable (_ newRoot: String) -> Void)? = nil
+        /// Round 6i (Z6h-4): while set, `runMove` counts these container names as not stopped by the teardown, in addition
+        /// to what `stopSessions` reported.
+        @TaskLocal static var containersNotStopped: [String]? = nil
+        /// Round 6i (X6h-7): called by `addClonedProject` right before it saves the new project; a throw here is a failed
+        /// save (the clone's folder removed off the main actor, by its identity).
+        @TaskLocal static var beforeProjectSave: (@Sendable () throws -> Void)? = nil
+        /// Round 6j (A6i-1): called by `applyCarriedPatch` before anything of the carry runs, with whether the carry's chat
+        /// holds its input until its first turn (`SessionController.isHoldingInputUntilStart`; false when it has no
+        /// controller).
+        @TaskLocal static var carryHoldObserved: (@Sendable (_ holding: Bool) -> Void)? = nil
+        /// Round 6j (CA-12): while set, the detached removal of the moved project's original in `runMove` fails with this
+        /// errno (`SessionFileOpen.Failure(code:)`) instead of removing anything.
+        @TaskLocal static var originalRemovalFailure: Int32? = nil
+        /// Round 6j (A6i-4, H3-D206): while set, `runMove` counts the containers of the chats of these PROJECTS (by id) as
+        /// not stopped by the teardown (`containersNotStopped` counts names regardless of project).
+        @TaskLocal static var containersNotStoppedForProjects: Set<ProjectID>? = nil
     }
     #endif
 
     /// Round 6h (review X, X6g-5): `removeSetupLeftover(_:expected:)` in a detached task (a descriptor walk over a whole
     /// clone must not hold the main thread), its Bool awaited. DEBUG: the task-local `SetUpTestHooks.leftoverThread` is read
     /// here and bound again inside the detached task.
+    /// Round 6i (review X, X6h-7): so are the trust snapshot a test binds (`HostGitTrust.$override`, which the removal's
+    /// link-free walk reads) and its log capture (`HostGitNotices.$testCapture`, where the removal's `hostgit.setup.leftover`
+    /// line goes): a detached task inherits no task-local, so without them a test's removal ran under the process's own
+    /// trust and logged where the test could not see it. Release: no test value exists, nothing is re-bound.
     nonisolated static func removeSetupLeftoverOffMainActor(
         _ destination: String, expected: SessionFileOpen.Identity
     ) async -> Bool {
         #if DEBUG
         let hook = SetUpTestHooks.leftoverThread
+        let trust = HostGitTrust.$override.get()
+        let capture = HostGitNotices.$testCapture.get()
         return await Task.detached(priority: .utility) {
-            await SetUpTestHooks.$leftoverThread.withValue(hook) {
-                AppStore.removeSetupLeftover(destination, expected: expected)
+            await HostGitTrust.$override.withValue(trust) {
+                await HostGitNotices.$testCapture.withValue(capture) {
+                    await SetUpTestHooks.$leftoverThread.withValue(hook) {
+                        AppStore.removeSetupLeftover(destination, expected: expected)
+                    }
+                }
             }
         }.value
         #else
@@ -4578,14 +4608,19 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
 
     /// git's own stderr where there is any — it names the actual problem ("remote origin already
     /// exists") far better than the wrapping error's `description`.
-    private static func gitRemoteErrorMessage(_ error: any Error) -> String {
+    /// Round 6i (review T, T6h-7; H3-D181): git's words are shown behind a label, escaped and bounded
+    /// (`HostGitRefusal.gitWordsLabel`, M83a), so a remote's stderr cannot pass for the app's own sentence; a failed start
+    /// says only that git could not be started (its message can name a path); anything else is the error's own
+    /// description, which for a `GitError` no longer shows its command line (M83).
+    /// Round 6j (CA-8): internal (was private) for `theRemotesCardShowsGitsLabelledWords`; no behaviour change.
+    static func gitRemoteErrorMessage(_ error: any Error) -> String {
         switch error as? GitError {
         case .commandFailed(_, _, let stderr) where !stderr.isEmpty:
-            return stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-        case .spawnFailed(let message):
-            return message
+            return HostGitRefusal.gitWordsLabel(stderr)
+        case .spawnFailed:
+            return "\(GitError.spawnFailed(""))"
         default:
-            return String(describing: error)
+            return "\(error)"
         }
     }
 
@@ -4821,7 +4856,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             }
             let mcpJSONURL = URL(fileURLWithPath: project.rootPath)
                 .appendingPathComponent(".mcp.json")
-            guard let data = try? Data(contentsOf: mcpJSONURL) else { continue }
+            guard let data = MCPConfigImporter.readRepositoryFile(mcpJSONURL) else { continue }
             do {
                 absorb(
                     try MCPConfigImporter.importMCPJSON(
@@ -6657,7 +6692,18 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // root) is kept and said (M47).
             // A refusal of the clone by the host-git location rule reads as the notice the runner posts for it.
             var text = Self.hostGitSetupRefusalText(error, verb: "clone") ?? "Clone failed: \(error)"
-            if !(error is HostGitRefusal), (try? FileManager.default.attributesOfItem(atPath: destination)) != nil {
+            // Round 6i (review X, X6h-4; H3-D178): only a refusal that PROVES git wrote nothing skips the look at the
+            // destination; a clone whose output passed its limit (`outputTooLarge`) was let finish, so what it made may be
+            // there and is said (M47). Review T, T6h-26: the reservation failure (M54, "nothing was downloaded") already
+            // says nothing was made, and is not also a leftover.
+            let provesNothingWritten = (error as? HostGitRefusal)?.provesNothingWasWritten ?? false
+            var reservationFailed = false
+            if let gitError = error as? GitError, case .commandFailed(_, _, let stderr) = gitError {
+                reservationFailed = HostGitRefusal.isSetupReserveFailure(stderr)
+            }
+            if !provesNothingWritten, !reservationFailed,
+               (try? FileManager.default.attributesOfItem(atPath: destination)) != nil
+            {
                 text += " " + HostGitRefusal.setupLeftoverKeptText(path: destination)
             }
             lastError = text
@@ -6686,6 +6732,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             project.nvrsion = ProjectNvrsion(enabled: true)
         }
         do {
+            #if DEBUG
+            try SetUpTestHooks.beforeProjectSave?()
+            #endif
             try await database.saveProject(project)
             await loadProjects()
             await noteHydrangeaProjectActivity(root: project.rootPath)
@@ -8791,18 +8840,46 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // Round 6f (H3-D124): a clone inside an agent-writable root (the control base is one) is made in the app's staging
         // folder and moved into place when git has finished, so the heartbeat watches that folder grow (an honest loss:
         // it holds every clone staged at the time, so it measures liveness rather than this clone's size).
-        let watched = HostGitTrust.current.isInsideAgentWritableRoot(destination)
+        // Round 6i (spelling audit SP-S3): asked as the runner's own staging decision is, in every spelling of the folder
+        // (`AgentWritableFolders.contains`: lexical, link-free walk, `realpath`, the `/private` twin), not in the home
+        // folder's spelling alone.
+        let watched = AgentWritableFolders.contains(destination)
             ? NucleicPaths.dataRoot.appendingPathComponent("host-git", isDirectory: true)
                 .appendingPathComponent("staging", isDirectory: true).path
             : destination
         let heartbeat = startCopyHeartbeat(id, dest: watched, band: 0.45...0.82, log: log)
+        #if DEBUG
+        // Round 6j (CA-4): a detached task inherits no task-local, so the test values the clone's runner reads (the trust
+        // snapshot, the data root, the runner's capture-limit seams) are read here and bound again inside it, as
+        // `removeSetupLeftoverOffMainActor` does. Release: no test value exists, nothing is re-bound.
+        let testTrust = HostGitTrust.$override.get()
+        let testDataRoot = NucleicPaths.$testDataRoot.get()
+        let testOutputLimit = GitRunner.HostGitTestHooks.capturedOutputLimit
+        let testSparesProbes = GitRunner.HostGitTestHooks.capturedOutputLimitSparesProbes
+        #endif
         do {
             // Host-git plan 3.7 (part J): the local-clone policy is a task-local, which a detached task does not
             // inherit, so it is set inside the detached closure.
             try await Task.detached {
+                #if DEBUG
+                try await HostGitTrust.$override.withValue(testTrust) {
+                    try await NucleicPaths.$testDataRoot.withValue(testDataRoot) {
+                        try await GitRunner.HostGitTestHooks.$capturedOutputLimit.withValue(testOutputLimit) {
+                            try await GitRunner.HostGitTestHooks.$capturedOutputLimitSparesProbes.withValue(
+                                testSparesProbes
+                            ) {
+                                try await HostGitSpawnPolicy.$current.withValue(.allowingLocalClone) {
+                                    try await cloner.clone(from: source, into: destination)
+                                }
+                            }
+                        }
+                    }
+                }
+                #else
                 try await HostGitSpawnPolicy.$current.withValue(.allowingLocalClone) {
                     try await cloner.clone(from: source, into: destination)
                 }
+                #endif
             }.value
         } catch {
             heartbeat.cancel()
@@ -8810,11 +8887,21 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // control base is an agent-writable root, so the clone was staged and the runner left nothing of its own at
             // the destination, and a refusal there (another set-up's folder that won the name, one planted there) names
             // someone else's folder. Something there after a failure that is not a refusal is kept and said (M47).
-            log.line("clone failed: \(error)")
+            log.line("clone failed: \(String(reflecting: error))")
             // A refusal of the clone by the host-git location rule reads as the notice the runner posts for it.
             var text = "Convert to Nucleic Control failed cloning the repo; the original was "
                 + "left untouched. \(Self.hostGitSetupRefusalText(error, verb: "clone") ?? "\(error)")"
-            if !(error is HostGitRefusal), (try? FileManager.default.attributesOfItem(atPath: destination)) != nil {
+            // Round 6i (review X, X6h-4; H3-D178): as in `addClonedProject`: only a refusal that proves git wrote nothing
+            // skips the look at the destination (a clone let finish past its output limit may have left its folder); and,
+            // as there (T6h-26), the reservation failure (M54) is not also a leftover.
+            let provesNothingWritten = (error as? HostGitRefusal)?.provesNothingWasWritten ?? false
+            var reservationFailed = false
+            if let gitError = error as? GitError, case .commandFailed(_, _, let stderr) = gitError {
+                reservationFailed = HostGitRefusal.isSetupReserveFailure(stderr)
+            }
+            if !provesNothingWritten, !reservationFailed,
+               (try? FileManager.default.attributesOfItem(atPath: destination)) != nil
+            {
                 text += " " + HostGitRefusal.setupLeftoverKeptText(path: destination)
             }
             lastError = text
@@ -8929,23 +9016,30 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // could be swapped for a link while it runs and the project's files written into a folder of the user's. Such a
         // destination is refused before anything is stopped or copied (M55). Honest loss: no move into another
         // sandboxed project's folder.
-        // The one exception (supervisor's decision, 6h): a destination whose PARENT is exactly the Nucleic Control base
-        // (`convertProjectToControl` moves into it), compared link-free (`linkFreePath`: no link below a root followed) in
-        // the fold the trust snapshot compares roots in, never by a prefix: a destination deeper inside the control base
-        // (in another Control project's folder) is refused. Residual, stated: the copy of a convert is still made by path
-        // into a folder that the agents of Control chats can write, so such an agent could redirect it while it runs (the
-        // same class of race as git's own writes; closed by the next landing's confinement or a descriptor-based copy).
+        // Round 6i (review Z, Z6h-1; H3-D179, replacing round 6h's control-base exception): a destination whose PARENT is
+        // exactly the Nucleic Control base is a convert (`convertProjectToControl` moves into it), and a convert never
+        // copies into the control base: it copies into the app's own staging folder and moves the copy in by one exclusive
+        // rename between held folders (`runMove`, `isConvert`). The parent is compared link-free (`linkFreePath`: no link
+        // below a root followed) in the containment fold (`HostPathBytes.containmentKey`), never by a prefix, so a
+        // destination deeper inside the control base (in another Control project's folder) is no convert and is refused.
+        // Every other destination is asked about by the link-free walk of its PARENT (spelling audit SP-S2: the deepest
+        // existing ancestor resolved through links let an agent's link below a root lead outside it); a parent the walk
+        // refuses (a link or a missing folder below a root) counts as inside.
         let moveTrust = HostGitTrust.current
-        if moveTrust.isInsideAgentWritableRoot(ProjectControlCache.resolveDeepestExisting(newRoot)) {
-            let parentKey = HostPathBytes.parent(newRoot)
-                .flatMap { HostGitLocationResolver.linkFreePath($0, trust: moveTrust) }
-                .map(HostPathBytes.apfsFoldKey)
-            let controlBaseKey = HostGitLocationResolver.linkFreePath(ProjectCloner.controlBase, trust: moveTrust)
-                .map(HostPathBytes.apfsFoldKey)
-            guard let parentKey, parentKey == controlBaseKey else {
-                lastError = Self.moveIntoAgentFolderText(projectName: project.name)
-                return
-            }
+        let walkedParent = HostPathBytes.parent(newRoot).flatMap {
+            HostGitLocationResolver.linkFreePath($0, trust: moveTrust)
+        }
+        let insideAgentFolder = walkedParent.map { moveTrust.isInsideAgentWritableRoot($0) } ?? true
+        let walkedControlBase = HostGitLocationResolver.linkFreePath(ProjectCloner.controlBase, trust: moveTrust)
+        let isConvert: Bool
+        if let walkedParent, let walkedControlBase {
+            isConvert = HostPathBytes.containmentKey(walkedParent) == HostPathBytes.containmentKey(walkedControlBase)
+        } else {
+            isConvert = false
+        }
+        if insideAgentFolder && !isConvert {
+            lastError = Self.moveIntoAgentFolderText(projectName: project.name)
+            return
         }
         if let existing = projects.first(where: {
             $0.id != id && GitWorktreeManager.canonical($0.rootPath) == canonNew
@@ -8958,7 +9052,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         log.line("move requested: \(oldRoot) → \(newRoot)")
         moveLogs[id] = log
         moves[id] = MoveProgress(fraction: 0, phase: "Preparing…", updatedAt: now())
-        let task = Task { await self.runMove(id, project: project, oldRoot: oldRoot, newRoot: newRoot, log: log) }
+        let task = Task {
+            await self.runMove(id, project: project, oldRoot: oldRoot, newRoot: newRoot, isConvert: isConvert, log: log)
+        }
         moveTasks[id] = { task.cancel() }
         await task.value
         moveTasks[id] = nil
@@ -8972,7 +9068,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// paths are persisted the move has effectively committed, so it runs to completion past that
     /// point. Any cancel/failure before commit removes the partial copy and rebuilds the
     /// controllers at the untouched source.
-    private func runMove(_ id: ProjectID, project: Project, oldRoot: String, newRoot: String, log: MoveLog) async {
+    ///
+    /// Round 6i (Z6h-1, H3-D179): `isConvert` (the destination's parent is the Nucleic Control base, `moveProject`'s
+    /// guard) makes step 3 stage the copy in the app's data folder and move it into the control base by one exclusive
+    /// rename (`ProjectRelocator.stageConvertCopy`, `renameStagedCopy`); every other step is the move's own.
+    private func runMove(
+        _ id: ProjectID, project: Project, oldRoot: String, newRoot: String, isConvert: Bool, log: MoveLog
+    ) async {
         let relocator = ProjectRelocator(log: log)
 
         // 1. Stop the project's live sessions (leave their worktrees on disk — they move
@@ -8980,7 +9082,37 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         reportMove(id, 0.05, "Pausing chats…")
         let sessions = (try? await database.loadSessions(projectID: id)) ?? []
         log.line("phase: Pausing \(sessions.count) chat(s)")
-        await stopSessions(sessions)
+        // Round 6i (review Z, Z6h-4; H3-D185): the copy reads the source by path, so nothing that can still write it may
+        // run meanwhile. The chats of every OTHER project whose folder contains this one (their containers mount the whole
+        // folder) are stopped too, and a teardown that reports a container that did not stop stops the move before the
+        // copy (M70); `loadSessions()` rebuilds every stopped chat, as on every other path that ends the move.
+        // Round 6j (review A, A6i-4; H3-D206): and the chats of every project whose root lies INSIDE the moved folder (a
+        // project registered at `<oldRoot>/sub`: its containers mount that folder, which the copy reads).
+        var notStopped = await stopSessions(sessions)
+        for other in projects where other.id != id && (
+            ProjectControlCache.evaluate(
+                path: oldRoot, controlBase: other.rootPath, resolve: ProjectControlCache.defaultResolver)
+            || ProjectControlCache.evaluate(
+                path: other.rootPath, controlBase: oldRoot, resolve: ProjectControlCache.defaultResolver))
+        {
+            let around = (try? await database.loadSessions(projectID: other.id)) ?? []
+            log.line("phase: Pausing \(around.count) chat(s) of a project around or inside this one")
+            notStopped += await stopSessions(around)
+            #if DEBUG
+            if SetUpTestHooks.containersNotStoppedForProjects?.contains(other.id) == true {
+                notStopped.append("nucleic-test-container-of-another-project")
+            }
+            #endif
+        }
+        #if DEBUG
+        if let forced = SetUpTestHooks.containersNotStopped { notStopped += forced }
+        #endif
+        guard notStopped.isEmpty else {
+            log.line("move stopped before the copy: \(notStopped.count) sandbox container(s) did not stop")
+            await loadSessions()
+            lastError = Self.moveStoppedContainerRunningText(projectName: project.name)
+            return
+        }
         // Round 6f (review RB-5, H3-D137): only worktrees git lists (`-z`, `linkedWorktrees`) AND Nucleic records (a
         // session's worktree path) are repaired: a registration an agent planted in the admin folder can name any folder
         // of the user's, and the repair writes a `.git` file there. Not limited to the old root: a recorded worktree under
@@ -9016,7 +9148,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             } catch let failure as SessionFileOpen.Failure where failure.isMissing {
                 continue  // no folder there: nothing to repair
             } catch {
-                log.line("move stopped before the copy: a chat's worktree folder is not a plain folder (\(error))")
+                log.line("move stopped before the copy: a chat's worktree folder is not a plain folder "
+                    + "(\(String(reflecting: error)))")
                 await loadSessions()
                 lastError = Self.moveWorktreeNotPlainText(projectName: project.name)
                 return
@@ -9047,6 +9180,16 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // project: `rewrite` returns them unchanged). The repair points them at the copy in place, so a move that fails
         // after the repair points them back at the original before the copy is removed (`relinkOutsideWorktrees`).
         let outsideWorktrees = zip(oldWorktrees, newWorktrees).filter { HostPathBytes.same($0.0, $0.1) }.map { $0.0 }
+        // Round 6j (supervisor addendum "title lookup", P-7): each chat's recorded worktree rewritten into the moved tree
+        // NOW, while the original exists, by the same call that made `newWorktrees`: the M46c' titles below are looked up
+        // in it after the original is removed, when `rewrite`'s resolution of a removed path depends on its spelling
+        // (Foundation keeps `/private/var/…` for a removed path but strips it for an existing one, so a chat recorded in
+        // the other spelling than the root's was no longer found and its title was missing).
+        let titledNewWorktrees: [(title: String, path: String?)] = sessions.map { session in
+            (session.title, session.worktreePath.map {
+                ProjectRelocator.rewrite(path: $0, oldRoot: oldRoot, newRoot: newRoot)
+            })
+        }
         log.line("linked worktrees: recorded \(oldWorktrees.count), outside the project \(outsideWorktrees.count), "
             + "listed by git \(listedWorktrees.count)")
 
@@ -9078,27 +9221,86 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // every removal of the copy below is by that identity (`removeNewCopy`): a folder this move did not make is never
         // removed. Round 6g took the identity after the copy, which named the other folder when the copy failed because
         // something was already there.
+        // Round 6i (review Z, Z6h-1; H3-D179): a convert (`isConvert`) reserves nothing in the control base, a folder every
+        // Control chat can write. Its copy is staged in the app's own data folder (`stageConvertCopy`: the staging root's
+        // rule, the call folder `<pid>-<uuid>`, the copy's top folder made 0700, the control base held link-free); a
+        // staging folder on another volume than the control base refuses before anything is copied (M71), any other
+        // failure says why (M69). The copy then fills the staged folder (by path: the folder is the app's), and one
+        // exclusive rename between the held folders moves it in below (`renameStagedCopy`). A rename keeps the inode, so
+        // `newIdentity` is the staged folder's identity from the start, and every removal of the copy after the rename is
+        // by it (`removeNewCopy`), as for a move. Repair and verify cannot run on the staged copy (the repair writes the
+        // FINAL absolute paths into `<path>/.git` and `gitdir`), so they run after the rename, in the pending scope of
+        // `newRoot`, as for a move. Windows: no staging (Nucleic Control is not offered there): today's path.
+        #if os(Windows)
+        let stagesTheCopy = false
+        #else
+        let stagesTheCopy = isConvert
+        #endif
         #if DEBUG
         SetUpTestHooks.beforeMoveReservation?(newRoot)
         #endif
         let newIdentity: SessionFileOpen.Identity
-        do {
-            newIdentity = try ProjectRelocator.reserveDestination(newRoot)
-        } catch {
-            log.line("move stopped before the copy: the destination could not be created (\(error))")
-            await loadSessions()
-            lastError = "Move failed; the original was left untouched. \(error)"
-            return
+        var staged: ProjectRelocator.StagedConvert?
+        if stagesTheCopy {
+            do {
+                // Round 6j (A6i-6, H3-D205): the source folder's mode, flags and dates go with the staged copy, applied
+                // after its rename (`renameStagedCopy`).
+                let made = try ProjectRelocator.stageConvertCopy(
+                    name: HostPathBytes.lastComponent(newRoot), dataRoot: NucleicPaths.dataRoot,
+                    controlBase: ProjectCloner.controlBase, source: oldRoot)
+                staged = made
+                newIdentity = made.copyIdentity
+            } catch ProjectRelocator.StagedConvertFailure.acrossVolumes {
+                log.line("convert stopped before the copy: the staging folder is on another volume than the control base")
+                await loadSessions()
+                lastError = Self.convertStagingAcrossVolumesText(projectName: project.name)
+                return
+            } catch {
+                log.line("convert stopped before the copy: the staged copy could not be prepared "
+                    + "(\(String(reflecting: error)))")
+                await loadSessions()
+                let reason: String
+                if let failure = error as? ProjectRelocator.StagedConvertFailure,
+                   case .unavailable(let code) = failure
+                {
+                    reason = String(cString: strerror(code))
+                } else {
+                    reason = Self.moveFailureReason(error)
+                }
+                // Round 6j (review T, T6i-9): nothing was copied yet, and M69b says so; M69 stays for the rename below.
+                lastError = Self.convertStagingFailedText(projectName: project.name, reason: reason)
+                return
+            }
+        } else {
+            do {
+                newIdentity = try ProjectRelocator.reserveDestination(newRoot)
+            } catch {
+                log.line("move stopped before the copy: the destination could not be created "
+                    + "(\(String(reflecting: error)))")
+                await loadSessions()
+                lastError = Self.moveFailedText(error)
+                return
+            }
+        }
+        /// Round 6i: the staged copy of a convert that failed or was cancelled before its rename, removed by its identity
+        /// through the held call folder, off the main actor (a whole project's walk); what stays is in the app's staging
+        /// folder, for the launch sweep.
+        func removeStagedCopy(_ copy: ProjectRelocator.StagedConvert) async {
+            await Task.detached { relocator.removeStagedCopy(copy) }.value
         }
         // Round 6g (review RD, RD6f-6; H3-D137 revised): every removal of the copy goes through descriptors, its parent
         // opened link-free, and only while the folder is still this one (`ProjectRelocator.remove(_:expected:)`); never by
         // path. A copy that was replaced, or whose removal failed, is kept and said (M47). Off the main actor, as before.
         func removeNewCopy(_ text: String) async -> String {
             do {
-                try await Task.detached { try relocator.remove(newRoot, expected: newIdentity) }.value
+                // Round 6k (H3-D222; k-move-unlock: this argument): the NEW copy's top may carry the original's read-only
+                // mode or lock flags (the convert applies them right after its rename), so its removal unlocks it first.
+                try await Task.detached {
+                    try relocator.remove(newRoot, expected: newIdentity, clearingTopLocks: true)
+                }.value
                 return text
             } catch {
-                log.line("kept the new copy at \(newRoot): \(error)")
+                log.line("kept the new copy at \(newRoot): \(String(reflecting: error))")
             }
             return text + " " + HostGitRefusal.setupLeftoverKeptText(path: newRoot)
         }
@@ -9114,30 +9316,71 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 log.line("relinked \(outsideWorktrees.count - notRelinked.count) worktree(s) outside the project to the "
                     + "original; not relinked: \(notRelinked.count)")
             } catch {
-                log.line("could not relink the worktrees outside the project to the original: \(error)")
+                log.line("could not relink the worktrees outside the project to the original: \(String(reflecting: error))")
             }
         }
-        let heartbeat = startCopyHeartbeat(id, dest: newRoot, band: 0.45...0.72, log: log)
+        // Round 6i: what the copy fills: the reserved destination, or a convert's staged folder (what the heartbeat watches).
+        let copyTarget = staged?.copyPath ?? newRoot
+        #if DEBUG
+        SetUpTestHooks.beforeMoveCopy?(newRoot)
+        #endif
+        let heartbeat = startCopyHeartbeat(id, dest: copyTarget, band: 0.45...0.72, log: log)
         var copyFailure: (any Error)?
         do {
-            try await Task.detached { try relocator.copyContents(from: oldRoot, into: newRoot) }.value
+            // Round 6j (A6i-6, H3-D205): a staged copy's top folder takes only its ACL and extended attributes here.
+            let takingTopMetadata = staged == nil
+            try await Task.detached {
+                try relocator.copyContents(from: oldRoot, into: copyTarget, takingTopMetadata: takingTopMetadata)
+            }.value
         } catch {
             copyFailure = error
         }
         heartbeat.cancel()
         if let copyFailure {
-            let text = await removeNewCopy("Move failed; the original was left untouched. \(copyFailure)")  // the partial copy
+            // Round 6j (review T, T6i-8): the failure's words, never a Swift dump (`moveFailureReason`).
+            let failed = Self.moveFailedText(copyFailure)
+            let text: String
+            if let staged {
+                await removeStagedCopy(staged)
+                text = failed
+            } else {
+                text = await removeNewCopy(failed)  // the partial copy
+            }
             await loadSessions()            // rebuild controllers at the untouched source
-            log.line("copy failed: \(copyFailure)")
+            log.line("copy failed: \(String(reflecting: copyFailure))")
             lastError = text
             return
         }
         if Task.isCancelled {
-            let text = await removeNewCopy("Move canceled — the original is unchanged.")
+            let text: String
+            if let staged {
+                await removeStagedCopy(staged)
+                text = "Move canceled — the original is unchanged."
+            } else {
+                text = await removeNewCopy("Move canceled — the original is unchanged.")
+            }
             await loadSessions()
-            log.line("cancelled after copy; the partial copy at \(newRoot) was removed unless a line above says it was kept")
+            log.line("cancelled after copy; the partial copy at \(copyTarget) was removed unless a line above says it was kept")
             lastError = text
             return
+        }
+        // Round 6i (Z6h-1, H3-D179): the convert's one exclusive rename into the held control base. `EEXIST` (a folder of
+        // that name, or a link an agent planted there, appeared meanwhile) moves nothing and writes nothing there: the
+        // staged copy is removed and the convert says why (M69); any other failure likewise, with the system's reason.
+        if let staged {
+            do {
+                try ProjectRelocator.renameStagedCopy(staged)
+            } catch {
+                let code = (error as? SessionFileOpen.Failure)?.code ?? EIO
+                await removeStagedCopy(staged)
+                log.line("convert stopped: the staged copy could not be moved into Nucleic Control (errno \(code))")
+                await loadSessions()
+                lastError = Self.convertIntoControlFailedText(
+                    projectName: project.name,
+                    reason: code == EEXIST ? Self.convertDestinationTakenReason : String(cString: strerror(code)))
+                return
+            }
+            log.line("convert: the staged copy was moved into Nucleic Control")
         }
         log.line("copy complete")
         // Round 6h (Z6g-17): the recorded worktrees the repair skipped (their entry gone or unreadable); said after the move
@@ -9163,9 +9406,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             if !skipped.isEmpty { log.line("worktrees not relinked (entry not found or unreadable): \(skipped.count)") }
         } catch {
             if repaired { await relinkOutsideWorktrees() }
-            let text = await removeNewCopy("Move failed; the original was left untouched. \(error)")
+            let text = await removeNewCopy(Self.moveFailedText(error))
             await loadSessions()
-            log.line("repair/verify failed: \(error)")
+            log.line("repair/verify failed: \(String(reflecting: error))")
             lastError = text
             return
         }
@@ -9282,25 +9525,91 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         do {
             // Round 6g (review RD, RD6f-6): through descriptors, its parent opened link-free, and only while the folder is
             // still the one identified before the copy (`oldIdentity`); never by path.
-            try await Task.detached { try relocator.remove(oldRoot, expected: oldIdentity) }.value
+            #if DEBUG
+            let forcedRemovalFailure = SetUpTestHooks.originalRemovalFailure
+            #else
+            let forcedRemovalFailure: Int32? = nil
+            #endif
+            try await Task.detached {
+                if let forcedRemovalFailure { throw SessionFileOpen.Failure(code: forcedRemovalFailure) }
+                try relocator.remove(oldRoot, expected: oldIdentity)
+            }.value
             log.line("removed original source")
         } catch {
-            log.line("could not remove original: \(error)")
-            lastError = "Moved to \(newRoot), but the original at \(oldRoot) couldn't be "
-                + "removed: \(error.localizedDescription). Delete it manually."
+            log.line("could not remove original: \(String(reflecting: error))")
+            // Round 6i (review T, T6h-25): M88 ("move it to the Trash", not "Delete it manually"); the error's words
+            // escaped and bounded, as every reason taken from an error is.
+            // Round 6j (review T, T6i-8): the words are the error's own description (`errno 13 (Permission denied)` for
+            // the descriptor removal's failure), never `localizedDescription`, which is Foundation's dump of a Swift error
+            // that is not a `LocalizedError` ("…(NucleicCore.SessionFileOpen.Failure error 1.)").
+            lastError = Self.moveOriginalNotRemovedText(
+                newRoot: newRoot, oldRoot: oldRoot,
+                reason: GitRecoveryText.escaped("\(error)", limit: 300))
             return
         }
         // Round 6h (review Z, Z6g-17): the move is complete; the chats whose worktree the repair could not relink are said
         // (M46c) when no other text was set above.
+        // Round 6i (review T, T6h-19): with the titles of those chats (M46c'): the sessions whose recorded worktree,
+        // rewritten into the moved tree, is one the repair skipped (by bytes).
+        // Round 6j (P-7, addendum "title lookup"): looked up in `titledNewWorktrees`, rewritten while the original existed,
+        // so every chat the repair skipped is named, its admin entry gone or not, whatever spelling its path was recorded in.
         if !skipped.isEmpty {
-            lastError = Self.moveWorktreesNotRelinkedText(newRoot: newRoot, count: skipped.count)
+            let skippedTitles = titledNewWorktrees.filter { chat in
+                skipped.contains { path in HostPathBytes.same(path, chat.path) }
+            }.map(\.title)
+            lastError = Self.moveWorktreesNotRelinkedText(
+                newRoot: newRoot, count: skipped.count, chatTitles: skippedTitles)
         }
+    }
+
+    /// Round 6j (review T, T6i-8): the words of a failed move's or convert's error for its banner, escaped and bounded
+    /// (300): a copy's `CocoaError` (and every `LocalizedError`) by its `localizedDescription`; the descriptor calls'
+    /// `SessionFileOpen.Failure` by its own description (`errno 13 (Permission denied)`) and a location refusal by its
+    /// words, because Foundation's `localizedDescription` of a Swift error that is not a `LocalizedError` is a dump
+    /// ("…(NucleicCore.SessionFileOpen.Failure error 1.)"). No new sentence: the words are the error's.
+    /// Round 6k (RJ3-3; k-move-words: the last arm): a Swift error that is neither gives its own description (a
+    /// `LocalizedError`'s, else its `description`: `GitPromotionError` is one), never Foundation's dump; an error Foundation
+    /// made (`CocoaError`, `POSIXError`, a plain `NSError`) keeps its `localizedDescription`.
+    /// Round 6l (RK3-3; l-move-cancel: the first arm): a cancellation (`CancellationError`, e.g. the move cancelled during
+    /// the repair or the verify) gives the product's existing words for a cancelled git operation, "the operation was
+    /// cancelled" (End Rebase, Z6i-8), never the dump `CancellationError()`. No new sentence.
+    nonisolated static func moveFailureReason(_ error: any Error) -> String {
+        let words: String
+        if error is CancellationError {
+            words = "the operation was cancelled"
+        } else if let failure = error as? SessionFileOpen.Failure {
+            words = failure.description
+        } else if let refusal = error as? HostGitLocationRefusal {
+            words = refusal.rawValue
+        } else if let described = (error as? LocalizedError)?.errorDescription {
+            words = described
+        } else if error is CocoaError || error is POSIXError || type(of: error) is NSError.Type {
+            words = (error as NSError).localizedDescription
+        } else {
+            words = String(describing: error)
+        }
+        return GitRecoveryText.escaped(words, limit: 300)
+    }
+
+    /// Round 6l correction (RL-5; l2-cancel-text): the move's banner for a failure, "Move failed; the original was left
+    /// untouched. " and the reason of `moveFailureReason`. The reason of a cancellation starts a sentence here, so its
+    /// first letter is a capital ("… untouched. The operation was cancelled"); `moveFailureReason` itself keeps the
+    /// lowercase words, which also stand inside the parentheses of M69b and after the colon of End Rebase's banner. Every
+    /// other reason is composed as it was.
+    nonisolated static func moveFailedText(_ error: any Error) -> String {
+        let reason = Self.moveFailureReason(error)
+        let words = error is CancellationError
+            ? String(reason.prefix(1)).uppercased() + String(reason.dropFirst()) : reason
+        return "Move failed; the original was left untouched. \(words)"
     }
 
     /// Stop the given sessions' live controllers (shutdown, drop observer + controller)
     /// and tear down any sandbox containers — without touching their worktrees. Shared by
     /// `deleteProject` and `moveProject`.
-    private func stopSessions(_ sessions: [Session]) async {
+    /// Round 6i (review Z, Z6h-4; H3-D185): returns the names of the containers whose teardown reported that they did not
+    /// stop (still reported to the user as before, `reportSandboxCleanupFailures`), so a move can stop before its copy.
+    @discardableResult
+    private func stopSessions(_ sessions: [Session]) async -> [String] {
         var failedContainers: [String] = []
         for session in sessions {
             // Release any file locks before the controller goes away. Critical for moveProject:
@@ -9326,6 +9635,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             await clearMCPContainerStatus(session.id)
         }
         reportSandboxCleanupFailures(failedContainers)
+        return failedContainers
     }
 
     /// Copy each session's Claude Code native transcript JSONL from its old cwd-derived
@@ -9861,8 +10171,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let stderr = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
         // git's wording for the unmerged refusal — the one failure a forced delete resolves.
         if !force, stderr.localizedCaseInsensitiveContains("not fully merged") { return .notMerged }
+        // Round 6i (review T, T6h-7; H3-D181): git's words behind their label, escaped and bounded (M83a), or M89 when git
+        // gave none; never the command line.
         return .failed(stderr.isEmpty
-            ? "git branch -\(force ? "D" : "d") \(branch) failed." : stderr)
+            ? HostGitRefusal.branchDeleteFailedNoReason : HostGitRefusal.gitWordsLabel(stderr))
     }
 
     /// The project whose full pull-request browser the detail pane is showing, or `nil`. Identity
@@ -12988,11 +13300,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // await any in-flight fold for this project (each turn's fold chains onto the stored task).
         await nvrsionSummaryFold[projectID]?.value
         let summary = await nvrsionTrunk.changeSummary(trunkPath: project.resolvedTrunkPath)
-        switch await nvrsionTrunk.promote(
+        let outcome = await nvrsionTrunk.promote(
             root: project.rootPath, trunkPath: project.resolvedTrunkPath,
             trunkBranch: nvrsion.trunkBranch, base: base,
             message: Self.nvrsionPromoteMessage(summary: summary, base: base))
-        {
+        // Round 6i (review T, T6h-11; H3-D186): whatever the outcome, the repository's journal records are listed into the
+        // recovery list now (a promotion that retained set-aside changes or needs the user shows its item at once, not at
+        // the next launch; a settled one leaves it), as after every integration.
+        await refreshGitRecoveryItems(repositoryRoot: project.rootPath)
+        switch outcome {
         case .promoted(let sha):
             lastError = nil
             // The trunk is now squashed into base and resynced onto it — nothing left to integrate,
@@ -13055,11 +13371,14 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         }
         let base = project.defaultBranch.value
         let label = summary.title.isEmpty ? sessionID.rawValue : summary.title
-        switch await nvrsionTrunk.promoteSession(
+        let outcome = await nvrsionTrunk.promoteSession(
             root: project.rootPath, trunkPath: project.resolvedTrunkPath,
             trunkBranch: nvrsion.trunkBranch, base: base, session: sessionID,
             message: "nvrsion: promote chat \"\(label)\" to \(base)")
-        {
+        // Round 6i (review T, T6h-11; H3-D186): as after a whole-trunk promotion, the recovery list is refreshed from the
+        // repository's records whatever the outcome.
+        await refreshGitRecoveryItems(repositoryRoot: project.rootPath)
+        switch outcome {
         case .promoted(let sha):
             lastError = nil
             // Sibling chats may still hold work on the trunk, so recompute pending from git rather
@@ -17624,6 +17943,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 QueuedAttachment(filename: $0.0.filename, relativePath: $0.1)
             }
             return (augmented, refs)
+        } catch is CancellationError {
+            // Round 6j (review T, T6i-8): a cancelled attachment shows no banner (nothing failed that the user must act on).
+            return (text, [])
         } catch {
             lastError = "Attaching files failed: \(error.localizedDescription)"
             return (text, [])
@@ -23275,13 +23597,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // runs `git status` inside every populated submodule, under that submodule's own settings. An untracked nested
         // repository (listed as `<dir>/`) is left out; `add -N` would add it as a submodule. Any failed step, or a
         // refusal of the checked copy (which posts its own notice), carries nothing, never part of the changes.
-        var patch: String?
+        // Round 6i (X-(f), H3-D176): the patch is BYTES from the diff to the apply, never decoded: a file that is not UTF-8
+        // (Latin-1 text, say) reaches `git apply` exactly as git printed it.
+        var patch: Data?
         if carryChanges, let source = persistedSessionRecords[alert.sessionID]?.worktreePath {
             let carryTrust = HostGitTrust.current   // the runner's inert probe under the repository's lock (S-B)
             patch = try? await HostGitStaging.withCheckedIndex(
                 workTree: source, trust: carryTrust, dataRoot: NucleicPaths.dataRoot,
                 probe: await GitRunner().inertProbe(trust: carryTrust)
-            ) { (indexPath, _) -> String? in
+            ) { (indexPath, _) -> Data? in
                 let git = GitRunner()
                 let index = ["GIT_INDEX_FILE": indexPath]
                 let listed = try await git.run(["ls-files", "-z", "-o", "--exclude-standard"], in: source, env: index)
@@ -23308,29 +23632,66 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                         env: index.merging(["GIT_LITERAL_PATHSPECS": "1"]) { current, _ in current })
                     guard added.ok else { return nil }
                 }
-                let result = try await git.run(["diff", "HEAD", "--binary"], in: source, env: index)
+                // Round 6i (H3-D178): an explicit capture limit. Honest binary patches of a day's work reach tens of MiB
+                // (`--binary` holds every changed binary file whole, base85); 512 MiB is the bound, past it the carry
+                // carries nothing (`outputTooLarge` is thrown, `try?` above), never a cut patch.
+                let result = try await git.runBytes(
+                    ["diff", "HEAD", "--binary"], in: source, env: index, outputLimit: 512 << 20)
                 guard result.ok, !result.stdout.isEmpty else { return nil }
                 return result.stdout
             }
         }
 
         // 2/3. Stand-in first so the pane flips immediately, then the real chat.
+        // Round 6i (X6h-1, H3-D176 (4)): the chat is created WITHOUT its first turn (`startRun: false`), the carry lands,
+        // and only then does the agent start, so the new chat's own agent cannot plant anything in its worktree between
+        // the carry's path check and git's write. (What else can write that folder then is stated at `applyCarriedPatch`.)
+        // The `catch` is `startChat`'s, then this flow's own failure, as before.
         let title = beginPendingNewChat(
             in: target, message: alert.carriedPrompt,
             auto: target.isNucleicControlled || defaultAuto)
-        guard let newID = await startChat(
-            in: target, message: alert.carriedPrompt, title: title)
-        else {
+        let firstMessage = alert.carriedPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let newID: SessionID
+        // Round 6j (A6i-1, H3-D194): with a carried prompt the new chat HOLDS its input from creation to step 4b, so input
+        // sent to it during the carry (typed, or from a paired phone or peer Mac) is queued behind the carried prompt
+        // instead of starting the agent before the walk and git's write (and then dropping the prompt, `start` being a
+        // no-op while a run exists). `onRegistered` is synchronous and the hold is the controller's (an actor), so the
+        // hold is set right after `createSession` returns and the chat is revealed only after it; with no carried prompt
+        // the chat is revealed at registration as before (no hold).
+        var revealAtRegistration: (@MainActor (SessionID) -> Void)?
+        if firstMessage.isEmpty {
+            revealAtRegistration = { [weak self] id in
+                guard let self else { return }
+                self.openSessionID = id
+            }
+        }
+        do {
+            newID = try await createSession(
+                in: target, title: title, prompt: firstMessage, startRun: false,
+                onRegistered: revealAtRegistration)
+        } catch {
+            lastError = "New chat failed: \(error)"
+            failPendingNewChat("New chat failed: \(error)")
             clearPendingNewChat()
             markProjectMisrouteFailed(alert, "Couldn't start a chat in “\(target.name)”.")
             return
         }
+        if !firstMessage.isEmpty {
+            await controllers[newID]?.holdInputUntilStart()
+        }
+        openSessionID = newID
 
         // 4. Land the carried diff. A failed apply is expected often enough to plan for — the two
         // repos have different layouts — so the patch is *left on disk* in the new worktree rather
         // than thrown away with the chat that produced it.
         if let patch, let destination = persistedSessionRecords[newID]?.worktreePath {
             await applyCarriedPatch(patch, to: destination, session: newID)
+        }
+
+        // 4b. Round 6i (H3-D176 (4)): now the first turn, exactly as `createSession` starts it when `startRun` is true.
+        if !firstMessage.isEmpty {
+            await controllers[newID]?.start(prompt: AgentInput(text: firstMessage))
+            maybeNameSession(newID, firstMessage: firstMessage)
         }
 
         // 5. Only now is the misrouted chat expendable.
@@ -23361,15 +23722,43 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// patch on its standard input from the bytes held here (`apply --3way` with no file named), and a clean apply
     /// removes the file relative to the held `.nucleic` (`CarriedPatchFile.remove`). A failed apply keeps the file, as
     /// before, for the user and the agent to read. One form for every repository, whatever its trust state.
+    ///
+    /// Round 6i (X6h-1, X-(f), H3-D176): git's own link check does NOT protect this apply. `apply --3way` implies
+    /// `--index`, and with `--index` git checks a path's leading components against the INDEX only, so an untracked link
+    /// `out` in the new worktree made git create or replace files outside it (measured, MF-X1, also through standard input
+    /// and the checked index copy, also one level deeper). So, before git runs, `carriedPatchPathsArePlain` lists every
+    /// path the held bytes touch (`git apply --numstat -z`, forward and reversed, so both names of a rename or copy; it
+    /// writes nothing) and walks each from the HELD worktree folder without following a link: every leading component a
+    /// real folder on the worktree's device, or missing (then the rest is missing too); the last one missing or a regular
+    /// file. Anything else (a link, a FIFO, a device, a folder at the last component, another volume) refuses the carry
+    /// with the "couldn't be applied" note (M82 appended); the patch file is kept. The patch is `Data` end to end.
+    /// The new chat's agent has not started yet (`restartInCorrectProject` creates the chat with `startRun: false`). What
+    /// can still write the folder between the walk and git's write: the other chats of the same project (their containers
+    /// mount the whole project folder, which holds the default worktree base) and, for a Nucleic Control target, every
+    /// Control chat (the shared container mounts the control base): a link planted in that instant is the AU-1 class,
+    /// left to landing 1b. Loss: carried changes that touch a symbolic link itself are not applied (kept as the patch).
     func applyCarriedPatch(
-        _ patch: String, to worktree: String, session: SessionID
+        _ patch: Data, to worktree: String, session: SessionID
     ) async {
-        // The same bytes `String.write(…, encoding: .utf8)` wrote before; git is fed the same bytes.
-        let bytes = Data(patch.utf8)
+        #if DEBUG
+        // Round 6j (A6i-1): what the carry's chat says about its input hold while the carry runs (row j-carry-hold-wire).
+        if let observe = SetUpTestHooks.carryHoldObserved {
+            let holding = await controllers[session]?.isHoldingInputUntilStart ?? false
+            observe(holding)
+        }
+        #endif
+        // Round 6i (X-(f)): the bytes `diff HEAD --binary` printed, unchanged; git is fed exactly these.
+        let bytes = patch
         guard let written = await Self.writeCarriedPatch(bytes, into: worktree) else {
             await controllers[session]?.note(
                 "Couldn't carry the changes from the previous chat into this worktree.",
                 icon: "exclamationmark.triangle")
+            return
+        }
+        // Round 6i (X6h-1, H3-D176 (2)): every path the patch touches must be plain below the held worktree before git
+        // writes anything; otherwise the carry stops here with the patch kept on disk.
+        guard await Self.carriedPatchPathsArePlain(bytes, worktree: worktree) else {
+            await controllers[session]?.note(Self.carriedPatchNotAppliedNote, icon: "exclamationmark.triangle")
             return
         }
         // Round 6h (wiring A; W2's S8-12): `apply --3way` reads and writes the index (it implies `--index`), so it runs on
@@ -23382,8 +23771,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // Round 6h (6h-wiring-D): standard input, never the file's path: what git applies is exactly the bytes held here,
         // whatever an agent puts at `.nucleic/carried-changes.patch` meanwhile. `runStreamingInput` goes through the same
         // host-git rule as `run` (`prepareSpawn`, the staging refusal, the after-call check); the same default capture
-        // limit (`outputLimit` nil: 256 MiB per stream) and the same 600 s default bound (an idle bound there, re-armed by
-        // each chunk git takes; after the last chunk it bounds git's own exit, as `run`'s did the whole call).
+        // limit (`outputLimit` nil: `GitRunner.defaultOutputLimit` per stream) and the same 600 s default bound (an idle
+        // bound there, re-armed by each chunk git takes; after the last chunk it bounds git's own exit, as `run`'s did the
+        // whole call).
         let result = try? await HostGitStaging.withCheckedIndex(
             workTree: worktree, trust: carryTrust, dataRoot: NucleicPaths.dataRoot,
             probe: await GitRunner().inertProbe(trust: carryTrust)
@@ -23391,12 +23781,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             try await GitRunner().runStreamingInput(
                 ["apply", "--3way"], in: worktree, env: ["GIT_INDEX_FILE": indexPath]
             ) { sink in
-                var offset = bytes.startIndex
-                while offset < bytes.endIndex {
-                    let end = bytes.index(offset, offsetBy: 64 * 1024, limitedBy: bytes.endIndex) ?? bytes.endIndex
-                    try await sink.write(bytes.subdata(in: offset..<end))
-                    offset = end
-                }
+                try await Self.streamCarriedPatch(bytes, to: sink)
             }
         }
         if let result, result.ok {
@@ -23405,11 +23790,327 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 "Brought your uncommitted changes over from the previous chat.",
                 icon: "arrow.turn.down.right")
         } else {
-            await controllers[session]?.note(
-                "Your uncommitted changes couldn't be applied here — they're saved as "
-                    + "`\(Self.carriedPatchName)` in this worktree.",
-                icon: "exclamationmark.triangle")
+            await controllers[session]?.note(Self.carriedPatchNotAppliedNote, icon: "exclamationmark.triangle")
         }
+    }
+
+    /// The note of a carry that was not applied: the existing sentence, then (round 6i, T6h-23) M82, the safe way to use
+    /// the kept patch (`HostGitRefusal.carriedPatchNoteTail`). Internal for the tests.
+    static var carriedPatchNotAppliedNote: String {
+        "Your uncommitted changes couldn't be applied here — they're saved as "
+            + "`\(carriedPatchName)` in this worktree." + " " + HostGitRefusal.carriedPatchNoteTail
+    }
+
+    /// Round 6i: hands `bytes` to a streaming git call in 64 KiB chunks (the apply and the two path listings).
+    nonisolated private static func streamCarriedPatch(_ bytes: Data, to sink: GitStreamingInputSink) async throws {
+        var offset = bytes.startIndex
+        while offset < bytes.endIndex {
+            let end = bytes.index(offset, offsetBy: 64 * 1024, limitedBy: bytes.endIndex) ?? bytes.endIndex
+            try await sink.write(bytes.subdata(in: offset..<end))
+            offset = end
+        }
+    }
+
+    /// Round 6i (X6h-1, H3-D176 (2)): whether every path the carried patch `bytes` touches is plain below `worktree`, so
+    /// that `git apply --3way` can write none of them through a link. Off the main actor (nonisolated, async; task-local
+    /// values kept). POSIX:
+    /// 1. The paths: `git apply --numstat -z` with the bytes on standard input, run twice, forward and with `-R`. It
+    ///    applies nothing (`--numstat` turns the apply off). Measured (git 2.47.3; apply.c's `numstat_patch_list` has one
+    ///    name per patch): the listing names ONE path per file, the new name of a rename or copy; the reversed listing
+    ///    names the old one; the union is every path. A failed call, an output over 16 MiB, a listing that is not valid
+    ///    UTF-8 (U+FFFD in the decoded output) or that `CarriedPatchPaths.parse` refuses → false (`reason=list`).
+    /// 2. Round 6j (A6i-2, H3-D193, measured facts2 §A): before anything is opened, the listed paths are compared WITH
+    ///    EACH OTHER (`CarriedPatchPaths.writesBelowAnotherPath`, pure): when one listed path, folded as a default APFS
+    ///    volume folds names (`HostPathBytes.apfsFoldKey`: Unicode form and case), is a leading part (whole components)
+    ///    of another listed path, the patch makes or changes X and also writes below X under a spelling the disk treats
+    ///    as X → false (`reason=prefix`). git's own guard compares those names by bytes (ASCII case only with
+    ///    `core.ignorecase=true`), so a link `café` and a file `cafe\u{301}/a.txt` made by the same patch, or `OUT` and
+    ///    `out/a.txt` with `core.ignorecase=false`, let `apply --3way` write through the patch's own new link, with no
+    ///    race; the walk below cannot see it (neither path exists yet). Loss: a carried change that turns a file or a
+    ///    link into a folder in one patch is not applied (kept as the patch file).
+    /// 2b. Round 6l (H3-D227, measured facts4 A4): no dependence on Unicode tables in the dangerous case. The fold above
+    ///    models the disk's name rules, and any model can lag the kernel (two Unicode 16 letters, U+105C9 and U+105E4,
+    ///    are decomposed by the kernel and not by Foundation, so a link `U+105C9` and a file `U+105D2 U+0307/a.txt` were
+    ///    two keys and one name, and `apply --3way` wrote outside). So when the patch CREATES a symbolic link or changes
+    ///    an entry INTO one (`CarriedPatchPaths.createsSymbolicLink`: git's `new file mode 120000` or `new mode 120000`
+    ///    header line, or, read as hardening, a line that starts `index ` and ends ` 120000`) and ANY listed path holds a byte of 0x80 or more (`CarriedPatchPaths.holdsNonASCII`) → false
+    ///    (`reason=nonascii-link`). For all-ASCII names the fold is exact (equal on disk exactly when equal after ASCII
+    ///    lower-casing). After the `prefix` check (whose refusals keep their reason), before anything is opened. A link
+    ///    that already exists in the worktree is the walk's (`reason=link`; a rename or copy OF one too: the `-R` listing
+    ///    names its source). Loss: a carried change that makes a link while any of its paths is not ASCII is not
+    ///    applied (kept as the patch file).
+    /// 3. The worktree is opened and HELD link-free (`WorktreeFolders.open(_, creating: false)`; else false,
+    ///    `reason=worktree`); each path is walked from that descriptor (`CarriedPatchPaths.check`), never by path. A path
+    ///    listed twice is walked once per distinct SPELLING (bytes, `CarriedPatchPaths.pathsToWalk`; round 6j, A6i-3).
+    /// One log line for a refusal,
+    /// `hostgit.carry.paths refused=1 reason=<list|prefix|nonascii-link|worktree|name|link|kind|device>`, never a path.
+    /// Windows: true (no descriptor walk there; the apply runs as before).
+    nonisolated static func carriedPatchPathsArePlain(_ bytes: Data, worktree: String) async -> Bool {
+        #if os(Windows)
+        return true
+        #else
+        func refuse(_ reason: String) -> Bool {
+            HostGitNotices.log("hostgit.carry.paths refused=1 reason=\(reason)", dedupeKey: nil)
+            return false
+        }
+        var paths: [String] = []
+        for reversed in [false, true] {
+            let args = ["apply", "--numstat", "-z"] + (reversed ? ["-R"] : [])
+            let listed: GitCommandResult
+            do {
+                listed = try await GitRunner().runStreamingInput(args, in: worktree, outputLimit: 16 << 20) { sink in
+                    try await Self.streamCarriedPatch(bytes, to: sink)
+                }
+            } catch {
+                return refuse("list")
+            }
+            guard listed.ok, !listed.stdout.unicodeScalars.contains("\u{FFFD}"),
+                  let found = CarriedPatchPaths.parse(listed.stdout)
+            else { return refuse("list") }
+            paths += found
+        }
+        // Round 6j (A6i-2, H3-D193): a path below another listed path, under any spelling the disk folds together.
+        if CarriedPatchPaths.writesBelowAnotherPath(paths) { return refuse("prefix") }
+        // Round 6l (H3-D227): a patch that makes a link, with any listed path not ASCII (no Unicode table decides this).
+        if CarriedPatchPaths.createsSymbolicLink(bytes) && CarriedPatchPaths.holdsNonASCII(paths) {
+            return refuse("nonascii-link")
+        }
+        let tree: HostGitHeldDirectory
+        do {
+            tree = try WorktreeFolders.open(worktree, creating: false)
+        } catch {
+            return refuse("worktree")
+        }
+        for path in CarriedPatchPaths.pathsToWalk(paths) {
+            let verdict = withExtendedLifetime(tree) {
+                CarriedPatchPaths.check(path, from: tree.descriptor, device: tree.identity.device)
+            }
+            if let reason = verdict { return refuse(reason) }
+        }
+        return true
+        #endif
+    }
+
+    /// Round 6i (X6h-1, H3-D176): the paths of a carried patch, as `git apply --numstat -z` lists them, and the walk of
+    /// one path below the held worktree. Internal for the tests (`AppStoreRoundSixITests`). Pure but for the walk's
+    /// `fstatat`/`openat` relative to the descriptor it is given.
+    enum CarriedPatchPaths {
+        /// The paths of one `--numstat -z` listing (git's bytes, decoded), in order, or nil when the listing is not of
+        /// the form. The form: records each ended by NUL; a record is `<added>\t<deleted>\t<path>` where `<added>` and
+        /// `<deleted>` are each one or more ASCII digits or exactly `-` (a binary file), and `<path>` is everything after
+        /// the SECOND tab (a path may itself hold tabs, newlines and any byte but NUL: `-z` does not quote). A record
+        /// whose path part is empty is the two-name form `git diff --numstat -z` uses for a rename or copy (`<a>\t<d>\t`
+        /// NUL `<old>` NUL `<new>` NUL): the next two fields are both paths, each non-empty. Refused (nil): an empty
+        /// listing; a listing not ended by NUL (cut short); a record without two tabs; a count that is neither digits nor
+        /// `-`; a two-name record without two following non-empty fields. Never drops a path it saw: reading a field as
+        /// a path when unsure only adds a walk.
+        static func parse(_ output: String) -> [String]? {
+            let bytes = Array(output.utf8)
+            guard !bytes.isEmpty, bytes.last == HostPathBytes.nul else { return nil }
+            let fields = HostPathBytes.splitAtNUL(bytes)
+            let tab: UInt8 = 0x09
+            func isCount(_ field: ArraySlice<UInt8>) -> Bool {
+                guard !field.isEmpty else { return false }
+                if field.elementsEqual([HostPathBytes.dash]) { return true }
+                return field.allSatisfy { (0x30...0x39).contains($0) }
+            }
+            var paths: [String] = []
+            var index = 0
+            while index < fields.count {
+                let record = fields[index][...]
+                guard let first = record.firstIndex(of: tab),
+                      let second = record[record.index(after: first)...].firstIndex(of: tab),
+                      isCount(record[..<first]), isCount(record[record.index(after: first)..<second])
+                else { return nil }
+                let rest = record[record.index(after: second)...]
+                if !rest.isEmpty {
+                    paths.append(String(decoding: rest, as: UTF8.self))
+                    index += 1
+                    continue
+                }
+                guard index + 2 < fields.count, !fields[index + 1].isEmpty, !fields[index + 2].isEmpty else {
+                    return nil
+                }
+                paths.append(String(decoding: fields[index + 1], as: UTF8.self))
+                paths.append(String(decoding: fields[index + 2], as: UTF8.self))
+                index += 3
+            }
+            return paths.isEmpty ? nil : paths
+        }
+
+        /// Round 6j (A6i-2, H3-D193; switch of the decision): true when one of `paths` (relative, `/`-separated, as the
+        /// listings give them), folded as a default APFS volume folds names, is a PROPER leading part of another of
+        /// `paths`: "the patch makes or changes X and also writes below X", under any spelling the disk treats as X.
+        /// Pure, no system call. The rule:
+        /// - Each path is cut at the byte 0x2F only (`HostPathBytes.components`, empty pieces dropped, so a leading or
+        ///   doubled `/` changes nothing) and EACH COMPONENT is folded with `HostPathBytes.apfsFoldKey` (canonical
+        ///   decomposition, then case: ASCII, U+017F, U+212A and Unicode's lower-case mapping, plus the case-fold-only
+        ///   Greek letters of H3-D209). The part is folded, never a slice of a folded whole: decomposition changes lengths.
+        ///   `apfsFoldKey` is the app's one model of "the same name on a default (case-insensitive, normalization-
+        ///   insensitive) APFS volume". No difference from APFS is known by measurement (facts4; round 6l keeps the dotless
+        ///   `ı` apart from `i` and `I`, as APFS does, and decomposes the two Todhri letters U+105C9 and U+105E4 as the
+        ///   kernel does), but the model is by measurement, not by proof: a name the model keeps apart and the disk
+        ///   merges (a lag) would make this check miss, which is why H3-D227 (`createsSymbolicLink`) does not depend on it.
+        /// - A leading part is whole components: for `a/b/c` the parts `a` and `a/b` (folded, joined by `/`) are looked up
+        ///   among the folded whole paths; `ab/c` has no part `a`. Only PROPER parts are looked up, so a path listed twice
+        ///   (in both listings, or under two spellings of the same whole path) never matches itself.
+        /// Examples (each true): `café` (U+00E9) with `cafe\u{301}/a.txt`; `OUT` with `out/a.txt`; `OUT` with `OUT/a.txt`.
+        /// False: `dir/a` with `dir/b`; `a` with `ab/c`; `caf\u{E9}/x` with `cafe\u{301}/x` (two spellings of one whole
+        /// path: both are walked, `pathsToWalk`). O(total bytes × components) at most; listings are at most 16 MiB.
+        static func writesBelowAnotherPath(_ paths: [String]) -> Bool {
+            #if DEBUG
+            if testFoldLags { return false }
+            #endif
+            let folded: [[[UInt8]]] = paths.map { path in
+                HostPathBytes.components(path, omittingEmpty: true).map { HostPathBytes.apfsFoldKey($0).bytes }
+            }
+            let wholes = Set(folded.map { parts in
+                HostPathBytes.PathKey(bytes: Array(parts.joined(separator: [HostPathBytes.slash])))
+            })
+            for parts in folded where parts.count > 1 {
+                var leading: [UInt8] = []
+                for (position, part) in parts.dropLast().enumerated() {
+                    if position > 0 { leading.append(HostPathBytes.slash) }
+                    leading.append(contentsOf: part)
+                    if wholes.contains(HostPathBytes.PathKey(bytes: leading)) { return true }
+                }
+            }
+            return false
+        }
+
+        /// Round 6j (A6i-3): `paths` without repeats, in order, a repeat being the SAME BYTES (`HostPathBytes.PathKey`),
+        /// never Swift `String` equality (canonical equivalence, which merges the precomposed and the decomposed spelling
+        /// of one path, so the second spelling would never be walked). The walk's list; internal for the tests.
+        static func pathsToWalk(_ paths: [String]) -> [String] {
+            var seen = Set<HostPathBytes.PathKey>()
+            return paths.filter { seen.insert(HostPathBytes.PathKey($0)).inserted }
+        }
+
+        /// Round 6l (H3-D227): true when the patch makes a symbolic link or turns an entry into one: a LINE of `patch`
+        /// (at offset 0, or right after a line feed 0x0A) that is exactly the ASCII bytes `new file mode 120000` or
+        /// `new mode 120000`, followed by a line feed, a carriage return, or the end of the data. By bytes, never
+        /// decoded. Why no content can forge such a line: the patch is git's own output (`restartInCorrectProject` runs
+        /// `diff HEAD --binary`, the runner adding `--no-ext-diff --no-textconv --no-color`), where a content line starts
+        /// with a space, `+`, `-` or `\` (an empty context line under `diff.suppressBlankEmpty` holds no byte at all), a
+        /// binary section is base85 lines that hold no space, and a name with a line feed is quoted in git's header
+        /// lines. A deleted link (`deleted file mode 120000`) is not a match. Pure; one pass over the bytes.
+        ///
+        /// Round 6l correction (RL-1, RL-2; measured, facts5): three patterns, each at a line start, the line ending at a
+        /// line feed, a carriage return, or the end of the data:
+        /// 1. the line is exactly `new file mode 120000`;
+        /// 2. the line is exactly `new mode 120000`;
+        /// 3. the line starts with `index ` and ends with ` 120000` (git's `index <old>..<new> 120000` line, which
+        ///    carries the mode of an entry whose mode does not change). Git 2.54.0 was measured NOT to create a link
+        ///    from a block that has only this line (it refuses the block: "does not exist in index"), in every form
+        ///    tried, so this pattern is read as hardening against a later git, not as a measured need. It costs no
+        ///    honest patch: a block with that line either names a link that already exists in the target (which the
+        ///    walk of the listed paths refuses anyway) or is refused by git itself.
+        /// A rename or a copy OF a link that already exists in the target makes a new link and has NO pattern at all (no
+        /// mode line, no index line for a 100% rename): it is caught only by the walk of the listed paths, whose `-R`
+        /// listing names the source (`CarriedPatchPaths.check` answers `link`), so that walk must stay.
+        /// The scan is sound only for the app's OWN diff output (`%06o` modes, a line feed after each header line).
+        /// `git apply` also accepts other spellings of a mode line (a trailing space or tab after the mode, `0120000`),
+        /// which this scan does not see: a stored or foreign patch (for example the kept `.nucleic/carried-changes.patch`,
+        /// which an agent can write) must never be judged by this scan.
+        static func createsSymbolicLink(_ patch: Data) -> Bool {
+            let headers: [[UInt8]] = [Array("new file mode 120000".utf8), Array("new mode 120000".utf8)]
+            let indexLineStart: [UInt8] = Array("index ".utf8)
+            let indexLineEnd: [UInt8] = Array(" 120000".utf8)
+            return patch.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Bool in
+                let count = raw.count
+                func isLine(_ header: [UInt8], at start: Int) -> Bool {
+                    let end = start + header.count
+                    guard end <= count else { return false }
+                    for offset in 0..<header.count where raw[start + offset] != header[offset] { return false }
+                    return end == count || raw[end] == 0x0A || raw[end] == 0x0D
+                }
+                // Pattern 3: the line starts with `index ` and its last bytes (before LF, CR or the end) are ` 120000`.
+                func isIndexLine(at start: Int) -> Bool {
+                    guard start + indexLineStart.count <= count else { return false }
+                    for offset in 0..<indexLineStart.count where raw[start + offset] != indexLineStart[offset] {
+                        return false
+                    }
+                    var end = start
+                    while end < count && raw[end] != 0x0A && raw[end] != 0x0D { end += 1 }
+                    let tail = end - indexLineEnd.count
+                    guard tail >= start else { return false }
+                    for offset in 0..<indexLineEnd.count where raw[tail + offset] != indexLineEnd[offset] { return false }
+                    return true
+                }
+                var start = 0
+                while start < count {
+                    if headers.contains(where: { isLine($0, at: start) }) || isIndexLine(at: start) { return true }
+                    var next = start
+                    while next < count && raw[next] != 0x0A { next += 1 }
+                    start = next + 1
+                }
+                return false
+            }
+        }
+
+        /// Round 6l (H3-D227): true when any of `paths` holds, in its UTF-8, a byte of 0x80 or more (a name that is not
+        /// all ASCII). Pure.
+        static func holdsNonASCII(_ paths: [String]) -> Bool {
+            paths.contains { path in path.utf8.contains { $0 >= 0x80 } }
+        }
+
+        #if DEBUG
+        /// Round 6l (H3-D227), tests only: when true, `writesBelowAnotherPath` answers false, and nothing else changes
+        /// (not `HostPathBytes.apfsFoldKey`, not any other user of the fold). It stands for the premise of H3-D227: a
+        /// model of the disk's name folding that lags the kernel (as Foundation's decomposition lagged it for U+105C9
+        /// and U+105E4, facts4 A4), so that the `nonascii-link` refusal can be proven on its own. No production path
+        /// reads it (DEBUG only; default false).
+        @TaskLocal static var testFoldLags = false
+        #endif
+
+        #if !os(Windows)
+        /// Walks `path` (relative, `/`-separated) from the folder open at `tree`, whose device is `device`, following no
+        /// link. nil when the path is plain: every component but the last is a real folder on `device` (opened
+        /// `O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK`, its device checked again on the descriptor) or missing (then the rest
+        /// is missing: fine), and the last is missing or a regular file. Otherwise the reason: `name` (an empty, `.` or
+        /// `..` component, or a NUL), `link` (a symbolic link at any component), `device` (a folder on another device),
+        /// `kind` (anything else: a file or FIFO where a folder is needed, a folder, FIFO, socket or device at the last
+        /// component, an entry that cannot be examined). At most one descriptor of its own is open at a time; every one
+        /// is closed before it returns. `tree` stays the caller's.
+        static func check(_ path: String, from tree: Int32, device: UInt64) -> String? {
+            let parts = HostPathBytes.components(path)
+            guard !parts.isEmpty, parts.allSatisfy({ HostPathBytes.isComponent($0) }) else { return "name" }
+            var current = tree
+            var owned: Int32 = -1
+            defer { if owned >= 0 { HostGitDescriptorFiles.close(owned) } }
+            for (position, part) in parts.enumerated() {
+                guard let kernel = HostPathBytes.kernelPath(part) else { return "name" }
+                var info = stat()
+                if fstatat(current, kernel, &info, AT_SYMLINK_NOFOLLOW) != 0 {
+                    // Missing: this component and everything below it do not exist; git creates them as folders and a
+                    // file of its own (a link planted after this walk is the stated AU-1 race).
+                    return errno == ENOENT ? nil : "kind"
+                }
+                let kind = info.st_mode & S_IFMT
+                if kind == S_IFLNK { return "link" }
+                if position == parts.count - 1 { return kind == S_IFREG ? nil : "kind" }
+                guard kind == S_IFDIR else { return "kind" }
+                guard UInt64(truncatingIfNeeded: info.st_dev) == device else { return "device" }
+                let next = openat(current, kernel, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+                guard next >= 0 else {
+                    let code = errno
+                    if code == ENOENT { return nil }
+                    return code == ELOOP ? "link" : "kind"
+                }
+                var opened = stat()
+                guard fstat(next, &opened) == 0, (opened.st_mode & S_IFMT) == S_IFDIR,
+                      UInt64(truncatingIfNeeded: opened.st_dev) == device
+                else {
+                    HostGitDescriptorFiles.close(next)
+                    return "device"
+                }
+                if owned >= 0 { HostGitDescriptorFiles.close(owned) }
+                owned = next
+                current = next
+            }
+            return nil
+        }
+        #endif
     }
 
     /// Round 6h (6h-wiring-D): the carried patch `writeCarriedPatch` wrote, for its removal after a clean apply. POSIX:
@@ -23476,8 +24177,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 let code = errno
                 guard code == EEXIST else { return (descriptor: -1, code: code) }
             }
+            // Round 6i (X6h-5): `O_NONBLOCK`, so a FIFO planted at `.nucleic` answers at once (`ENOTDIR`) whatever order the
+            // kernel checks the flags in, as the descriptor walks do; a directory is not affected by it.
             let descriptor = openat(
-                worktreeFolder.descriptor, carriedPatchFolderName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                worktreeFolder.descriptor, carriedPatchFolderName,
+                O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
             return descriptor >= 0 ? (descriptor: descriptor, code: 0) : (descriptor: -1, code: errno)
         }
         guard opened.descriptor >= 0 else {
@@ -30016,6 +30720,11 @@ extension AppStore: SyncHostBridge {
     func noteTransferLanding(
         _ id: SessionID, on peerDeviceID: String, originProjectID: ProjectID
     ) async {
+        // Round 6j (review A, A6i-5; H3-D207; switch of the decision): the session has left this Mac (each of the three
+        // hand-away commits calls this: the lease's `.finalize` and `.committedButUnconfirmed`, and the recovered
+        // transfer), so a takeover recorded here no longer stops a standby placement of it (this Mac may be its standby
+        // again).
+        CodexStandbyRollouts.shared.release(session: id)
         guard isCloudRunnerHost(peerDeviceID) else { return }
         // Pull the runner's fresh list first so the mirror caches the arrived row's summary for an
         // immediate (and next-launch) render; the fold works either way once presence catches up.

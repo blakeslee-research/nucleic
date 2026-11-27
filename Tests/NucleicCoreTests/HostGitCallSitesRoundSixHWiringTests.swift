@@ -482,6 +482,7 @@ struct HostGitThrownPorcelainRoundSixHWiringTests {
         let mainTip = try WB.tip("main", in: repo.root)
         let planted = WBBox(false)
         let removed = WBBox(false)
+        let capture = HostGitLogCapture()
         let atSite: @Sendable (String, String) -> Void = { site, _ in
             guard site == "integrate.rebase", !planted.value else { return }
             try? Data((mainTip + "\n").utf8).write(to: URL(fileURLWithPath: plant))
@@ -489,6 +490,10 @@ struct HostGitThrownPorcelainRoundSixHWiringTests {
         }
         let atSpawn: @Sendable (String) -> Void = { _ in
             guard planted.value, !removed.value else { return }
+            // Round 6i (class T): since H3-D182 (Z6h-2) the ship spawns reads between the site and the rebase (the chat
+            // branch's tip), so "the next spawn" is no longer the journal's first look. The plant goes at the first spawn
+            // AFTER the runner refused the rebase (its M16 notice is posted then), which is the journal's first look.
+            guard capture.notices.contains(where: { $0.kind == .autostashPresent }) else { return }
             try? FileManager.default.removeItem(atPath: plant)
             removed.set(true)
         }
@@ -497,7 +502,7 @@ struct HostGitThrownPorcelainRoundSixHWiringTests {
         do {
             _ = try await HostGitPlumbingCommit.$testAfterPorcelainHeadCheck.withValue(atSite) {
                 try await GitRunner.HostGitTestHooks.$beforeSpawnCheck.withValue(atSpawn) {
-                    try await HostGitNotices.$testCapture.withValue(HostGitLogCapture()) {
+                    try await HostGitNotices.$testCapture.withValue(capture) {
                         try await manager.integrate(wt, in: project, into: "main", strategy: .rebase)
                     }
                 }
@@ -652,9 +657,12 @@ struct HostGitSigningNoteRoundSixHWiringTests {
     }
 
     /// A chat tip of 2 MiB (a huge message) that carries a signature header lands by fast-forward; its object is not read
-    /// past 1 MiB, so it reads as unsigned and no "signed commit" note is posted. The ship itself lands.
-    /// Revert: WorktreeManager.swift `commitIsSigned`: `outputLimit: 1 << 20` removed (the runner's 256 MiB default; a
-    /// `cat-file` outside the profile keeps 8 MiB) → the object is read whole and the note is posted.
+    /// past 1 MiB, so it reads as unsigned. The ship itself lands.
+    /// Round 6i (Z6h-6; class T, supervisor's grant): the rebase arm never posts the note any more (a commit this call did
+    /// not create is not vouched for), so the proof of the limit moved to `commitIsSigned` itself, which is asked directly
+    /// (it is what `integrate` asks for a commit it created). The ship is still run, and still reports no note.
+    /// Revert (row i-signed-limit): WorktreeManager.swift `commitIsSigned`: `outputLimit: 1 << 20` removed (a `cat-file`
+    /// outside the profile keeps 8 MiB) → the object is read whole and the direct answer is `true`.
     @Test func aCommitObjectOverOneMiBGivesNoSigningNote() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
@@ -664,6 +672,7 @@ struct HostGitSigningNoteRoundSixHWiringTests {
         let manager = GitWorktreeManager()
         let wt = try await manager.create(for: .generate(), in: project, base: "main", slug: "wb-signed-big")
         let id = try Self.signedLookingTip(of: wt, bodyBytes: 2 << 20, scratch: scratch)
+        #expect(await manager.commitIsSigned(id, in: wt.path) == false, "a commit object over 1 MiB was read whole")
         let noted = WBBox<String?>(nil)
         let result = try await manager.integrate(
             wt, in: project, into: "main", strategy: .rebase, onSigned: { commit in noted.set(commit) })
@@ -675,8 +684,12 @@ struct HostGitSigningNoteRoundSixHWiringTests {
         #expect(noted.value == nil, "a commit object over 1 MiB was read whole")
     }
 
-    /// Pin: the same commit with a short message gives the note (the header is recognised; the test above proves the
-    /// limit, not a broken reading).
+    /// The same commit with a short message: `commitIsSigned` recognises the header (the test above proves the limit, not a
+    /// broken reading), but the rebase arm lands a commit this call did not create, so NO note is posted.
+    /// Round 6i (Z6h-6; class T, supervisor's grant): the old expectation was `noted.value == id` (the note, for a rebase
+    /// of a chat tip that merely looked signed); it is now `nil`: the plan's own inversion for the rebase arm. The positive
+    /// statement (a commit this call created DOES give the note) is `onlyACommitThisCallMadeIsCalledSigned`
+    /// (HostGitCallSitesRoundSixITests). The header-recognition pin is kept as the direct `commitIsSigned == true`.
     @Test func aSignedLookingCommitGivesTheNote() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
@@ -686,6 +699,7 @@ struct HostGitSigningNoteRoundSixHWiringTests {
         let manager = GitWorktreeManager()
         let wt = try await manager.create(for: .generate(), in: project, base: "main", slug: "wb-signed-small")
         let id = try Self.signedLookingTip(of: wt, bodyBytes: 0, scratch: scratch)
+        #expect(await manager.commitIsSigned(id, in: wt.path), "the header was not recognised")
         let noted = WBBox<String?>(nil)
         let result = try await manager.integrate(
             wt, in: project, into: "main", strategy: .rebase, onSigned: { commit in noted.set(commit) })
@@ -694,7 +708,7 @@ struct HostGitSigningNoteRoundSixHWiringTests {
             return
         }
         #expect(landed == id)
-        #expect(noted.value == id)
+        #expect(noted.value == nil, "a rebase landed a commit this call did not create, and it was called signed")
     }
 }
 

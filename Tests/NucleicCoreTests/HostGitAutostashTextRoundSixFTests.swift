@@ -55,7 +55,9 @@ struct HostGitAutostashTextRoundSixFTests {
         let merge = HostGitRecoveryTexts.autostashKept(subject: "this repository")
         let rebase = HostGitRecoveryTexts.rebaseAutostashKept(subject: "this repository")
         #expect(merge.contains(agentMergeQuit))
-        #expect(rebase.contains("Choose \(HostGitRecoveryTexts.endRebaseAction) in the list of interrupted git operations"))
+        // Round 6i (class T): M16b-rebase'.
+        #expect(rebase.contains(
+            "Choose \(HostGitRecoveryTexts.endRebaseAction) on its item in the list of interrupted git operations"))
         #expect(gitCommands(in: rebase).isEmpty)
     }
 
@@ -89,10 +91,12 @@ struct HostGitAutostashTextRoundSixFTests {
         }
         let plain = HostGitRefusal.autostashText(verb: "pull", subject: "this repository", folder: "/r/project/repo")
         #expect(plain.hasPrefix("Nucleic didn't merge in this repository: git set changes aside there"))
-        #expect(plain.contains("ask the agent of one of this project's chats, in the folder \u{201C}repo\u{201D}, "
+        // Round 6i (class T, T6h-14): the agent of the chat that works in that folder. Round 6k (class T, RJ5-7, M16''):
+        // the agent of one of this project's chats, working in that folder.
+        #expect(plain.contains("ask the agent of one of this project's chats, working in the folder \u{201C}repo\u{201D}, "
             + agentMergeQuit))
         let none = HostGitRefusal.autostashText(verb: "stash", subject: "this repository")
         #expect(none.hasPrefix("Nucleic didn't run git in this repository"))
-        #expect(none.contains("in the repository's folder, " + agentMergeQuit))
+        #expect(none.contains("in the repository's folder, " + agentMergeQuit))   // round 6k (class T): M16'' comma
     }
 }

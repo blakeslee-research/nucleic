@@ -185,7 +185,9 @@ struct HostGitCarriedPatchRoundSixHTests {
             await f.apply(patch, to: f.repo, store: store, capture: capture)
         }
 
-        #expect(record.verbs == ["apply"], "the seam did not see the apply: \(record.verbs)")
+        // Round 6i (class T, X6h-1/H3-D176): two `apply --numstat -z` listings (forward and `-R`) now precede the apply,
+        // each with the held bytes on standard input; the apply is the third call. Still exact.
+        #expect(record.verbs == ["apply", "apply", "apply"], "the seam did not see the apply: \(record.verbs)")
         #expect(try String(contentsOfFile: f.repo + "/README.md", encoding: .utf8) == "# carried\n")
         #expect(CarriedPatchFixture.kind(f.repo + "/swapped.txt") == nil, "git read the patch by its path")
         withExtendedLifetime(store) {}
@@ -299,7 +301,9 @@ private final class CarriedPatchFixture {
         await NucleicPaths.$testDataRoot.withValue(dataRoot) {
             await HostGitTrust.$override.withValue(trust) {
                 await HostGitNotices.$testCapture.withValue(capture) {
-                    await store.applyCarriedPatch(patch, to: workTree, session: SessionID(rawValue: "6hwd-carried"))
+                    // Round 6i (class T, H3-D176): `applyCarriedPatch` takes the patch's bytes.
+                    await store.applyCarriedPatch(
+                        Data(patch.utf8), to: workTree, session: SessionID(rawValue: "6hwd-carried"))
                 }
             }
         }

@@ -233,10 +233,17 @@ enum HostGitExecutables {
         let developerDirectory = ProcessInfo.processInfo.environment["DEVELOPER_DIR"]
         let key = "\(paths.xcrun)\u{1F}\(selection)\u{1F}\(developerDirectory ?? "")"
         if let known = HostGitExecutableCache.shared.xcrunResult(forKey: key) { return known }
+        // Round 6i (review Y §7 X3): an `xcrun --find git` of this selection that failed or timed out less than
+        // `versionBackoff` ago (Y6g-9's window) is not run again: nil at once (today's spawn failure). Before, a hanging
+        // `xcrun` added its whole bound (10 s) to every call. A success clears it (`record(xcrunResult:forKey:)`).
+        if HostGitExecutableCache.shared.xcrunFailedRecently(forKey: key, within: HostGitExecutables.versionBackoff) {
+            return nil
+        }
         // Round 6f (integration 5a open item c, H3-D138): one `xcrun --find git` per selection at a time; callers that
-        // arrive while it runs await it. A failure is still not cached (the next caller after it runs `xcrun` again).
+        // arrive while it runs await it.
         let xcrun = paths.xcrun
         return await HostGitExecutableInFlight.shared.xcrunLookup(key: key) { () async -> String? in
+            // Could not even make the empty directory: nothing ran, nothing remembered.
             guard let cwd = try? HostGitExecutables.emptyWorkingDirectory() else { return nil }
             var environment = HostGitExecutables.probeEnvironment(searchPath: searchPath)
             if let developerDirectory { environment["DEVELOPER_DIR"] = developerDirectory }
@@ -244,12 +251,21 @@ enum HostGitExecutables {
                 xcrun, ["--find", "git"], environment: environment, cwd: cwd, timeout: HostGitExecutables.lookupTimeout)
             // Round 6g (review RB, RB6f-2): the time-out line from this task (the first caller's task-local values).
             if captured.timedOut { HostGitExecutables.logTimeout(what: "xcrun") }
-            guard let output = captured.result, output.status == 0 else { return nil }
+            guard let output = captured.result, output.status == 0 else {
+                // Round 6i (X3): a time-out or a failed run is remembered (a program that could not start is not).
+                if captured.timedOut || captured.result != nil {
+                    HostGitExecutableCache.shared.recordXcrunFailure(forKey: key)
+                }
+                return nil
+            }
             let line = output.output.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
             let candidate = line.trimmingCharacters(in: .whitespaces)
             guard candidate.hasPrefix("/"), HostGitExecutablePaths.isExecutableRegularFile(candidate),
                   let resolved = HostGitExecutablePaths.realPath(candidate), !trust.isInsideAgentWritableRoot(resolved)
-            else { return nil }
+            else {
+                HostGitExecutableCache.shared.recordXcrunFailure(forKey: key)
+                return nil
+            }
             HostGitExecutableCache.shared.record(xcrunResult: resolved, forKey: key)
             return resolved
         }
@@ -328,7 +344,24 @@ private final class HostGitExecutableCache: @unchecked Sendable {
     }
 
     func record(xcrunResult: String, forKey key: String) {
-        lock.withLock { xcrunResults[key] = xcrunResult }
+        lock.withLock {
+            xcrunResults[key] = xcrunResult
+            xcrunFailures[key] = nil
+        }
+    }
+
+    /// Round 6i (review Y §7 X3): when the last `xcrun --find git` of a selection key failed or timed out.
+    private var xcrunFailures: [String: Date] = [:]
+
+    func recordXcrunFailure(forKey key: String) {
+        lock.withLock { xcrunFailures[key] = Date() }
+    }
+
+    func xcrunFailedRecently(forKey key: String, within window: TimeInterval) -> Bool {
+        lock.withLock {
+            guard let at = xcrunFailures[key] else { return false }
+            return Date().timeIntervalSince(at) < window
+        }
     }
 }
 

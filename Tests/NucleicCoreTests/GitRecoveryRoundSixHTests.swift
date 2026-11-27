@@ -527,13 +527,15 @@ struct GitRecoveryEndRebaseListRoundSixHTests {
         let refusal = HostGitRefusal.settingsChangeNotSaved(repositoryHash: "0badc0de")
         #expect(GitRecoveryText.endRebaseFailureText(refusal).hasPrefix("Nucleic couldn't end the rebase: "))
         #expect(GitRecoveryText.endRebaseFailureText(refusal)
-            .contains(GitRecoveryText.escaped(refusal.description, limit: 200)))
+            .contains(GitRecoveryText.escaped(refusal.description, limit: 2000)))
 
-        let hostile = "fatal: \u{1B}[31mbad\u{1B}[0m\n\u{202E}" + String(repeating: "x", count: 600)
+        // Round 6k (RJ5-3, H3-D221; class T, tightening only): git's own words: 300 (the sentence's prefix "Nucleic couldn't
+        // end the rebase: " is 33 code points); the app's refusals: 2000 (the refusal expectation above is unchanged).
+        let hostile = "fatal: \u{1B}[31mbad\u{1B}[0m\n\u{202E}" + String(repeating: "x", count: 3000)
         let bounded = GitRecoveryText.endRebaseFailureText(
             GitError.commandFailed(command: "git rebase --quit", status: 128, stderr: hostile))
         #expect(!bounded.contains("\u{1B}") && !bounded.contains("\n") && !bounded.contains("\u{202E}"))
-        #expect(bounded.hasSuffix("\u{2026}") && bounded.unicodeScalars.count < 260)
+        #expect(bounded.hasSuffix("\u{2026}") && bounded.unicodeScalars.count < 360)
     }
 }
 
@@ -542,6 +544,19 @@ struct GitRecoveryEndRebaseListRoundSixHTests {
 @MainActor
 @Suite("round 6h (W6): End Rebase through the store", .serialized, .isolatedContainerSettings)
 struct GitRecoveryEndRebaseStoreRoundSixHTests {
+    /// Round 6i (H3-D180; class T): End Rebase acts only in a worktree the app's own database records as a chat's, so the
+    /// tests that expect it to act record one first: the project (its root is the fixture's main checkout) and a chat
+    /// whose worktree and branch are the ones given.
+    private func recordChat(_ f: W6Fixture, in store: AppStore, worktree: String, branch: String) async throws {
+        let moment = Date(timeIntervalSince1970: 1_700_000_000)
+        let project = Project(name: "6hw6 project", rootPath: f.work, defaultBranch: "main", createdAt: moment)
+        try await store.database.saveProject(project)
+        try await store.database.saveSession(Session(
+            id: SessionID(rawValue: "6hw6-chat-\(UUID().uuidString.prefix(8).lowercased())"), projectID: project.id,
+            backend: .claudeCode, title: "6hw6 chat", worktreePath: worktree, branch: branch,
+            transcriptPath: f.scratch + "/6hw6-chat.jsonl", createdAt: moment, updatedAt: moment))
+    }
+
     /// H3-D170's proof, through the store's action (the git half has its own tests, W4's). In a chat worktree inside an
     /// agent-writable root, a `rebase --autostash` stopped on a conflict holding `b.txt`'s change as its autostash; the item
     /// is the one launch recovery lists. End Rebase: the rebase is over (no `rebase-merge`), HEAD names the chat's branch,
@@ -561,6 +576,8 @@ struct GitRecoveryEndRebaseStoreRoundSixHTests {
         let a = try Data(contentsOf: URL(fileURLWithPath: chat + "/a.txt"))
         let b = try Data(contentsOf: URL(fileURLWithPath: chat + "/b.txt"))
         let store = try f.makeStore()
+        // Round 6i (class T): the chat the item's folder belongs to is recorded in the store's database.
+        try await recordChat(f, in: store, worktree: chat, branch: "chat")
         store.gitRecovery.items = [item]
         store.lastError = nil
 
@@ -597,24 +614,37 @@ struct GitRecoveryEndRebaseStoreRoundSixHTests {
     @Test(.hostGitTestTrust) func aFailedEndRebaseKeepsTheItemAndSaysWhy() async throws {
         let f = try W6Fixture()
         defer { f.remove() }
-        let record = W6Records.integrate(
-            common: f.common, target: f.work, source: f.work, branch: "main", strategy: "rebase", phase: .integrating)
-        let reason = HostGitAutostashKept(verb: "rebase").recoveryReason
-        let item = try #require(GitRecoveryScanner.item(for: .deferred(record, reason), repository: f.journal.commonDir))
+        // Round 6i (class T): the item is the one of a real stopped rebase in a recorded chat's worktree (End Rebase now
+        // acts only there, and only while `rebase-merge/head-name` names the item's branch), so the failure has to come
+        // from git itself: a hook, right before the `rebase --quit` call spawns, takes the rebase state away (as a rebase
+        // that was ended meanwhile would be), and git refuses `--quit` with no rebase in progress.
+        let (chat, admin) = try f.stoppedRebase()
+        let (item, record) = try f.rebaseItem(chat: chat, admin: admin)
         try f.plant(record)
         let store = try f.makeStore()
+        try await recordChat(f, in: store, worktree: chat, branch: "chat")
         store.gitRecovery.items = [item]
-        let head = try W6Git.run(["rev-parse", "HEAD"], in: f.work).out
+        let head = try W6Git.run(["rev-parse", "HEAD"], in: chat).out
+        let takeTheRebaseAway: @Sendable (String) -> Void = { verb in
+            if verb == "rebase" { try? FileManager.default.removeItem(atPath: admin + "/rebase-merge") }
+        }
 
-        let ended = try await f.trusted { await store.endGitRecoveryRebase(item.id) }
+        let ended = try await f.trusted {
+            await NucleicCore.GitRunner.HostGitTestHooks.$beforeSpawnCheck.withValue(takeTheRebaseAway) {
+                await store.endGitRecoveryRebase(item.id)
+            }
+        }
 
         #expect(!ended)
         #expect(store.gitRecovery.items.map(\.id) == [item.id])
+        #expect(store.gitRecovery.items.first?.endsRebase == true)
         let error = try #require(store.lastError)
         #expect(error.hasPrefix("Nucleic couldn't end the rebase: "), "\(error)")
         #expect(!error.contains("git rebase") && !error.contains("commandFailed"), "\(error)")
-        #expect(try W6Git.run(["rev-parse", "HEAD"], in: f.work).out == head)
-        #expect(try W6Git.run(["symbolic-ref", "HEAD"], in: f.work).out == "refs/heads/main")
+        // The repository is as it was: HEAD names the same commit and was not pointed back at the branch.
+        #expect(try W6Git.run(["rev-parse", "HEAD"], in: chat).out == head)
+        #expect(try W6Git.run(["symbolic-ref", "-q", "HEAD"], in: chat, allowFailure: true).status != 0,
+                "HEAD was pointed at a branch")
         // Not an End Rebase item, or an item that is gone: refused without touching git, with the generic text.
         store.lastError = nil
         #expect(await store.endGitRecoveryRebase("gop-not-listed") == false)
@@ -648,6 +678,9 @@ struct GitRecoveryEndRebaseStoreRoundSixHTests {
         let item = try #require(GitRecoveryScanner.item(for: .deferred(record, reason), repository: a.journal.commonDir))
         #expect(item.endsRebase && item.checkoutPath == otherChat)
         let store = try a.makeStore()
+        // Round 6i (class T): the database records the folder as A's chat worktree (it is what the swap leads away from),
+        // so the target check passes and only the check of the folder's repository stands between the item and B's rebase.
+        try await recordChat(a, in: store, worktree: otherChat, branch: "chat")
         store.gitRecovery.items = [item]
         store.lastError = nil
         // A is inside an agent-writable root; B is the user's own repository (recorded, exempt, outside every root), where
@@ -925,16 +958,49 @@ struct GitRecoveryNoCommandRoundSixHTests {
                 ("newer build warning", GitRecoveryPresentation.newerBuildDiscardWarning),
                 ("action failed", GitRecoveryPresentation.actionFailedText),
                 ("End Rebase", HostGitRecoveryTexts.endRebaseAction),
+                // Round 6i (T-§6b, H3-D180, H3-D181): the End Rebase texts, the Acknowledge messages of both rows and the
+                // Git menu's tooltip are strings the list and the chat show too.
+                ("End Rebase confirm title", HostGitRecoveryTexts.endRebaseConfirmTitle(chat: "Demo \u{201C}chat\u{201D}\n\tone")),
+                ("End Rebase confirm text", HostGitRecoveryTexts.endRebaseConfirmText(folder: f.work + "/.nucleic/worktrees/chat")),
+                ("End Rebase refused", HostGitRecoveryTexts.endRebaseRefusedText),
+                ("End Rebase no branch", HostGitRecoveryTexts.endRebaseNoBranchText),
+                ("End Rebase not acknowledged", HostGitRecoveryTexts.endRebaseNotAcknowledgedText),
+                ("End Rebase head not restored", HostGitRecoveryTexts.endRebaseHeadNotRestoredText(
+                    reason: GitError.commandFailed(command: "git symbolic-ref HEAD refs/heads/chat", status: 128,
+                                                   stderr: "fatal: cannot lock ref").description)),
+                ("End Rebase summary", HostGitRecoveryTexts.endRebaseSummary(source: "nucleic/chat")),
+                ("End Rebase no chat summary", HostGitRecoveryTexts.endRebaseNoChatSummary(source: "nucleic/chat")),
+                ("acknowledge message, End Rebase row", GitRecoveryPresentation.acknowledgeConfirmationText(endsRebase: true)),
+                ("acknowledge message, other rows", GitRecoveryPresentation.acknowledgeConfirmationText(endsRebase: false)),
+                ("Git menu tooltip", AppStore.gitMenuHelp),
             ]
             strings += fixed.map { (label: $0.0, text: $0.1) }
             let errors: [Error] = [
                 GitError.commandFailed(command: "git rebase --quit", status: 128, stderr: "fatal: No rebase in progress?"),
                 GitError.commandFailed(command: "git symbolic-ref HEAD refs/heads/chat", status: 1, stderr: ""),
                 GitError.timedOut(command: "git rebase --quit", seconds: 30),
+                GitError.spawnFailed("git rebase --quit: no such file"),
                 HostGitRefusal.settingsChangeNotSaved(repositoryHash: "0badc0de"),
             ]
             for (index, error) in errors.enumerated() {
                 strings.append(("End Rebase failure \(index)", GitRecoveryText.endRebaseFailureText(error)))
+            }
+            // Round 6i (T6h-18, H3-D181): what every error of the walk says about itself, as a banner shows it (`"\(error)"`),
+            // and every text of the End Rebase outcomes built from it, holds no command, no case name and no argument list:
+            // the command is in `debugDescription`, which is for logs only. FAILS with `GitError` described as before
+            // (6i-W0's revert: `description` back to the synthesized dump).
+            var errorStrings: [(label: String, text: String)] = []
+            for (index, error) in errors.enumerated() {
+                errorStrings.append(("error \(index): description", "\(error)"))
+                errorStrings.append(("error \(index): localized", error.localizedDescription))
+                errorStrings.append(("error \(index): End Rebase failure", GitRecoveryText.endRebaseFailureText(error)))
+                errorStrings.append(("error \(index): head not restored", HostGitRecoveryTexts.endRebaseHeadNotRestoredText(
+                    reason: "\(error)")))
+                strings.append(("error \(index): description", "\(error)"))
+            }
+            for (label, text) in errorStrings {
+                #expect(!text.contains("git rebase") && !text.contains("git symbolic-ref") && !text.contains("commandFailed")
+                        && !text.contains("timedOut(") && !text.contains("spawnFailed("), "\(label): \(text)")
             }
 
             #expect(strings.count > 60)

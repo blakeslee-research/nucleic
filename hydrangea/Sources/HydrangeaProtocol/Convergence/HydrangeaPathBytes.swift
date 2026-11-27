@@ -256,13 +256,45 @@ package enum HydrangeaPathBytes {
         0xFEFF,
     ]
 
+    /// h3-sdk-fix-10 (TW-S6i-3b, H3-D236; facts4 A4, measured on macOS 27.2 over 3,721 table pairs): the canonical
+    /// decompositions APFS applies to a name and Foundation's `decomposedStringWithCanonicalMapping` lacks: U+105C9
+    /// (Todhri letter EI) to U+105D2 U+0307 and U+105E4 (Todhri letter U) to U+105DA U+0307. The list is by MEASUREMENT,
+    /// not by proof; a Foundation that already decomposes them changes nothing (the replaced text is decomposed again,
+    /// to the same scalars). To add an entry, add one `case` line. nil for every other scalar.
+    static func kernelOnlyDecomposition(_ scalar: Unicode.Scalar) -> String? {
+        switch scalar.value {
+        case 0x105C9: return "\u{105D2}\u{0307}"
+        case 0x105E4: return "\u{105DA}\u{0307}"
+        default: return nil
+        }
+    }
+
     /// One NAME (no `/`) as a folding Mac volume compares it: canonical decomposition, then Unicode case folding
     /// (which maps U+017F LONG S to `s` and U+212A KELVIN SIGN to `k`, both of which APFS takes for the ASCII letter),
     /// then decomposition again; HFS+'s ignored code points dropped. Two names whose folds are equal may open the same
     /// entry on APFS (case-insensitive, normalisation-insensitive) or HFS+. Wider than either volume (it also folds
     /// `ß` to `ss`): use it to REFUSE a name that may be a protected one, never to decide that two names are one.
+    ///
+    /// h3-sdk-fix-10 (TW-S6i-3b, H3-D236): before the first decomposition, each scalar of `kernelOnlyDecomposition` (a
+    /// decomposition APFS applies and Foundation's NFD lacks) is replaced by its decomposed spelling, so the letter and
+    /// its parts fold alike. Only a name holding a byte of 0xF0 or more is looked at (every such scalar is a four-byte
+    /// one); any other name goes straight to the NFD as before. U+0131 is left to Foundation.
     package static func fold<S: StringProtocol>(_ name: S) -> String {
-        let decomposed = String(name).decomposedStringWithCanonicalMapping
+        let text = String(name)
+        let decomposed: String
+        if text.utf8.contains(where: { $0 >= 0xF0 }) {
+            var replaced = String.UnicodeScalarView()
+            for scalar in text.unicodeScalars {
+                if let spelled = kernelOnlyDecomposition(scalar) {
+                    replaced.append(contentsOf: spelled.unicodeScalars)
+                } else {
+                    replaced.append(scalar)
+                }
+            }
+            decomposed = String(replaced).decomposedStringWithCanonicalMapping
+        } else {
+            decomposed = text.decomposedStringWithCanonicalMapping
+        }
         let folded = decomposed.folding(options: [.caseInsensitive], locale: nil).decomposedStringWithCanonicalMapping
         var scalars = String.UnicodeScalarView()
         for scalar in folded.unicodeScalars where !hfsIgnorable.contains(scalar.value) {

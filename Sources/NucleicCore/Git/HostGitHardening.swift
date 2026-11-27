@@ -97,8 +97,7 @@ enum HostGitHardening {
     /// Round 6h (S8-12, parity with the package's h3-sdk-fix-9; the abbreviation rule of H3-D148): whether a call stages,
     /// checks out or otherwise writes index content through the repository's filters, so that it gets row g's markers
     /// and is refused while the profile's staging is unavailable (`HostGitReadLocation.stagingUnavailable`, M11b/M27).
-    /// A superset of matching `stagingVerbs` exactly (the runner's `HostGitArgs.matchesAny` until the wiring step swaps
-    /// it for this function): every one of the 18 forms, its flag also as git's parser reads it (`apply --ind` is
+    /// A superset of matching `stagingVerbs` exactly (the runner's former `HostGitArgs.matchesAny`, deleted in round 6i): every one of the 18 forms, its flag also as git's parser reads it (`apply --ind` is
     /// `--index`, `update-index --ad` is `--add`: `spellsLongOption`; `read-tree -mu` holds `-u`: `shortClusterHolds`),
     /// anywhere among the arguments; plus `stagingFormsBeyondTheSharedList` and `update-index` with a path
     /// (`updateIndexStagesAPath`). Over-inclusion only adds row g's checks and that refusal. Pure.
@@ -111,12 +110,14 @@ enum HostGitHardening {
     /// name, in its format:
     /// - `apply -3` / `--3way`: implies `--index` unless `--cached` (git's documentation), so it writes the index and the
     ///   work tree; `-3` also counts inside a short cluster (`-R3`; `-p3`/`-C3` too: over-inclusive only). The app sends
-    ///   `apply --3way <patch>` (`AppStore.applyCarriedPatch`).
+    ///   `apply --3way` reading the patch on standard input (`AppStore.applyCarriedPatch`).
     /// - `apply --cached`: writes the index.
     /// - `checkout-index`: writes work-tree files through the smudge filter (every form).
     /// - `pull`: merges or rebases into the index and the work tree (every form).
+    /// - `bisect` (round 6j, Y6i-7; the package's R9-6): `bisect start <bad> <good>`, `good`, `bad`, `skip` and `reset`
+    ///   check out through the smudge filter (every form: `bisect run` is refused by the profile anyway).
     private static let stagingFormsBeyondTheSharedList = [
-        "apply --3way", "apply -3", "apply --cached", "checkout-index", "pull",
+        "apply --3way", "apply -3", "apply --cached", "checkout-index", "pull", "bisect",
     ]
 
     /// `isStagingCall` for the verb and the arguments after it.
@@ -138,6 +139,13 @@ enum HostGitHardening {
             guard let first = words.first, HostPathBytes.same(first, verb) else { continue }
             if words.dropFirst().allSatisfy(given) { return true }
         }
+        // Round 6i (review X §7c): `clean -x`/`-X` (in any short cluster: `-ffdX`) reads the exclude files, which the
+        // profile's staging check covers; the app's own `clean -ffdX -- <paths>` (WorktreeManager) is such a call.
+        if HostPathBytes.same(verb, "clean"),
+           HostGitArgv.beforeDoubleDash(rest).contains(where: { shortClusterHolds($0, 0x78) || shortClusterHolds($0, 0x58) })
+        {
+            return true
+        }
         return HostPathBytes.same(verb, "update-index") && updateIndexStagesAPath(rest)
     }
 
@@ -149,20 +157,41 @@ enum HostGitHardening {
     /// refused while staging is unavailable; an abbreviation stays staging, the safe direction). An option's separate
     /// value (`--cacheinfo <mode> <object> <path>`, `--index-version <n>`) reads as a path: over-inclusive only.
     /// `--refresh` and `--really-refresh` without a path stay as they were (they compare; they store no object).
+    ///
+    /// Round 6i (review Y, Y6h-3): `--force-remove` is read IN ORDER, as git applies it: it holds for the paths after it,
+    /// until an argument of at least 6 bytes that is a prefix of `--no-force-remove` clears it. A path, `--stdin`,
+    /// `--again` or `-g` met while it does not hold is staging. Round 6h let any `--force-remove` anywhere make the whole
+    /// call not staging (`update-index f --force-remove`, `--force-remove --no-force-remove f`).
     private static func updateIndexStagesAPath(_ rest: [String]) -> Bool {
-        guard !rest.contains(where: { HostPathBytes.same($0, "--force-remove") }) else { return false }
+        var forceRemove = false
         var optionsEnded = false
+        let clearing = Array("--no-force-remove".utf8)
         for argument in rest {
-            if optionsEnded { return true }
+            if optionsEnded {
+                if !forceRemove { return true }
+                continue
+            }
             if HostPathBytes.same(argument, "--") {
                 optionsEnded = true
                 continue
             }
-            if !HostPathBytes.startsWithDash(argument) || HostPathBytes.same(argument, "-") { return true }
+            if HostPathBytes.same(argument, "--force-remove") {
+                forceRemove = true
+                continue
+            }
+            let bytes = Array(argument.utf8)
+            if bytes.count >= 6, clearing.starts(with: bytes) {
+                forceRemove = false
+                continue
+            }
+            if !HostPathBytes.startsWithDash(argument) || HostPathBytes.same(argument, "-") {
+                if !forceRemove { return true }
+                continue
+            }
             if spellsLongOption(argument, "--stdin") || spellsLongOption(argument, "--again")
                 || shortClusterHolds(argument, 0x67)   // `g`
             {
-                return true
+                if !forceRemove { return true }
             }
         }
         return false
@@ -286,7 +315,8 @@ enum HostGitHardening {
     ///
     /// Round 6h (H3-D168): every located call of a repository that is not exempt runs with `GIT_ADVICE=0` (AU-4), and such
     /// a call that is an inert query (the unprofiled reads and the runner's probes) with `GIT_TRACE2`, `GIT_TRACE2_EVENT`
-    /// and `GIT_TRACE2_PERF` set to `0` (Y6g-5), all locked over the caller's environment (`baseEnvironment`).
+    /// and `GIT_TRACE2_PERF` set to `0` (Y6g-5), all locked over the caller's environment (`baseEnvironment`). Round 6i
+    /// (review Y §7 X2): a call with no location gets both locks too.
     static func prepare(_ request: HostGitSpawnRequest) -> Result<HostGitPreparedCommand, HostGitRefusal> {
         let args = request.arguments
         // Round 6d (review 10): the verb and its index from one reading (`HostGitArgv`, by bytes), so the verb placed in
@@ -831,7 +861,7 @@ enum HostGitHardening {
 
     /// Round 6g (review RB, RB6f-1): `identity` in gpg's and gpgsm's exact-match form, `<address>`. Round 6h (review Y,
     /// Y6g-10): the address git itself would put into the commit's identity (`gitCleanedAddress`), so `" me@x. "` is
-    /// `<me@x>` and `<me@x>` stays `<me@x>`; an address that cleans to nothing is `<>` (no key matches it: the commit
+    /// `<me@x.>` (round 6i, Y-F4: git keeps the dot) and `<me@x>` stays `<me@x>`; an address that cleans to nothing is `<>` (no key matches it: the commit
     /// fails rather than sign with a key nobody chose). By bytes.
     private static func exactAddressForm(_ identity: String) -> String {
         "<" + String(decoding: gitCleanedAddress(identity), as: UTF8.self) + ">"
@@ -840,8 +870,11 @@ enum HostGitHardening {
     /// Round 6h (review Y, Y6g-10): `address` as git's `strbuf_addstr_without_crud` (ident.c) cleans an identity's email
     /// before it uses it: "crud" bytes (≤ 0x20, `.`, `,`, `:`, `;`, `<`, `>`, `"`, `\`, `'`) dropped at both ends, then
     /// every `<`, `>` and line feed inside dropped. By bytes; every byte dropped is ASCII, so the rest stays valid UTF-8.
+    /// Round 6i (fact Y-F4, measured by integration 6c on git 2.54): the crud set is git's `crud()`: a byte ≤ 0x20 or one
+    /// of `,` `:` `;` `<` `>` `"` `\` `'`. `.` is NOT crud: git keeps a trailing dot (`me@x. ` is `<me@x.>`), so the pin
+    /// names the commit's own address.
     private static func gitCleanedAddress(_ address: String) -> [UInt8] {
-        let crudMarks: [UInt8] = [0x2E, 0x2C, 0x3A, 0x3B, 0x3C, 0x3E, 0x22, 0x5C, 0x27]
+        let crudMarks: [UInt8] = [0x2C, 0x3A, 0x3B, 0x3C, 0x3E, 0x22, 0x5C, 0x27]
         func crud(_ byte: UInt8) -> Bool {
             byte <= 0x20 || crudMarks.contains(byte)
         }
@@ -1384,12 +1417,23 @@ enum HostGitHardening {
     /// branch` with no `--`. (3) git parses options after operands too (`worktree add <dir> -b <name>`), so every argument
     /// is read before the decision: an explicit name anywhere is checked, and the derived name (the first operand's last
     /// component) only when no `-b`, `-B`, `--detach`/`-d` or `--orphan` was given.
+    ///
+    /// Round 6i (review Y, Y6h-4; fact Y-F3): with no `-b`, `-B`, `-d`/`--detach` or `--orphan` (exact or as git
+    /// abbreviates them) and exactly two operands, a second operand (the commit-ish) whose first byte is `-` is refused:
+    /// git's guess of a remote branch then runs a child `git branch` with that word as an option (`-m` re-pointed the main
+    /// checkout's branch, measured).
+    ///
+    /// Round 6j (review Y, Y6i-4; H3-D192; supersedes the exemption of round 6i's rule): the options no longer matter to
+    /// that rule. A second operand that starts with `-` is refused after any options (measured on Apple git 2.54: `-b nb`,
+    /// `--detach --no-detach` and `--orphan --no-orphan` let git rename the current branch), and `--no-detach` and
+    /// `--no-orphan` (exact or abbreviated) clear the exemption of the DERIVED name that `--detach` and `--orphan` set.
     private static func forwardedBranchName(verb: String, rest: [String]) -> String? {
         guard verb == "worktree", let first = rest.first, HostPathBytes.same(first, "add") else { return nil }
         var index = 1
         var optionsEnded = false
         var namesNoDerivedBranch = false
         var path: String?
+        var operands: [String] = []
         while index < rest.count {
             let argument = rest[index]
             index += 1
@@ -1404,6 +1448,15 @@ enum HostGitHardening {
                     namesNoDerivedBranch = true
                     continue
                 }
+                // Round 6j (review Y, Y6i-4; H3-D192): git's `--detach` and `--orphan` are booleans, so `--no-detach` and
+                // `--no-orphan` exist and the last one wins: after one of them git derives the branch name again. Any
+                // spelling (exact or an abbreviation) clears what an earlier option set; over-refusal only.
+                if ["--no-detach", "--no-orphan"].contains(where: { HostPathBytes.same($0, argument) })
+                    || spellsLongOption(argument, "--no-detach") || spellsLongOption(argument, "--no-orphan")
+                {
+                    namesNoDerivedBranch = false
+                    continue
+                }
                 if ["--detach", "-d", "--orphan"].contains(where: { HostPathBytes.same($0, argument) })
                     || ArgBytes.hasPrefix(argument, "--orphan=")
                 {
@@ -1416,8 +1469,13 @@ enum HostGitHardening {
                 }
                 if HostPathBytes.startsWithDash(argument), !HostPathBytes.same(argument, "-") { continue }
             }
+            operands.append(argument)
             if path == nil { path = argument }
         }
+        // Round 6j (H3-D192; measured: `-b nb`, `--detach --no-detach` and `--orphan --no-orphan` all let git rename the
+        // current branch): a second operand that starts with `-` is refused whatever the options before it say (the
+        // `-b`/`--detach` exemption of round 6i is gone). No ref name starts with `-`, so an honest call loses nothing.
+        if operands.count >= 2, operands[1].utf8.first == 0x2D { return "worktree add" }
         guard !namesNoDerivedBranch, let path else { return nil }
         var bytes = Array(path.utf8)[...]
         while bytes.last == HostPathBytes.slash { bytes = bytes.dropLast() }
@@ -1638,6 +1696,12 @@ enum HostGitHardening {
             if !exempt, request.profileKind == .inertQuery { locked.merge(trace2Disabled) { _, new in new } }
         } else {
             removed += ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_OBJECT_DIRECTORY"]
+            // Round 6i (review Y §7 X2): a call with no location (an `init` or `clone` into an agent-writable root, and
+            // every other no-location call) gets the same two locks: there is no exempt repository for it, so always.
+            if !exempt {
+                locked["GIT_ADVICE"] = "0"
+                locked.merge(trace2Disabled) { _, new in new }
+            }
         }
         if request.profileKind == .inertQuery {
             locked["GIT_NO_LAZY_FETCH"] = "1"
@@ -1702,7 +1766,8 @@ enum HostGitHardening {
         case "tag":
             return before.contains { $0 == "-l" || $0 == "--list" }
         case "hash-object":
-            return !before.contains("-w")
+            // Round 6i (review Y (a), C-4): `-w` also inside a short cluster (`-wt`, `-tw`) writes the object.
+            return !before.contains { HostPathBytes.same($0, "-w") || shortClusterHolds($0, 0x77) }
         default:
             return false
         }
@@ -1791,33 +1856,101 @@ enum HostGitHardening {
     }
 
     /// The source of a fetch, pull, clone or ls-remote: its first positional argument.
+    ///
+    /// Round 6i (review Y, Y6h-2; fact Y-F1): a classification that LOOSENS (a bundle source gets `file` and no
+    /// `--upload-pack` pin) loosens only when every option before the source is known exactly FOR THIS VERB. Round 6h
+    /// skipped a value after any option of one shared list, abbreviations included, so options that are booleans for
+    /// `ls-remote` (`--t`, `--re`, `-b`) took the remote's name as their value and a later absolute file was read as a
+    /// bundle. Now: `--end-of-options` or `--` makes the next argument the source; an exact member of the verb's value
+    /// options skips its value (`--x=v` of a long one is one argument); an exact member of the verb's boolean options is
+    /// one argument; ANY other argument starting with `-` (an abbreviation, a cluster, an option not listed here) answers
+    /// nil: no bundle (the call keeps the pin and gets no `file`). The lists are git 2.56's documented options.
     private static func sourceArgument(verb: String, rest: [String]) -> String? {
-        let takesValue: Set<String> = [
-            "-o", "--origin", "-b", "--branch", "-u", "--upload-pack", "--reference", "--reference-if-able",
-            "--separate-git-dir", "--depth", "-c", "--config", "--template", "-j", "--jobs", "--server-option",
-            "--shallow-since", "--shallow-exclude", "--deepen", "--negotiation-tip", "--refmap",
-            "--recurse-submodules-default", "--filter", "--bundle-uri", "--sort",
-        ]
-        // Round 6h (Y6g-4, the abbreviation rule): a value-taking long option as git abbreviates it (`--dep` is `--depth`)
-        // and a short cluster ending in a value-taking letter (`-qo`) take the next argument too. Before, that value was
-        // read as the source, and a regular file outside every root there made the call a bundle fetch: no
-        // `--upload-pack` pin and `file` allowed. Over-inclusive only (fewer calls read as bundles).
-        let shortValued = takesValue.filter { !ArgBytes.hasPrefix($0, "--") }
-        func valued(_ argument: String) -> Bool {
-            if takesValue.contains(argument) { return true }
-            if takesValue.contains(where: { ArgBytes.hasPrefix($0, "--") && spellsLongOption(argument, $0) }) { return true }
-            let bytes = Array(argument.utf8)
-            guard bytes.count > 2, bytes[0] == 0x2D, bytes[1] != 0x2D, let last = bytes.last else { return false }
-            return shortValued.contains { Array($0.utf8) == [0x2D, last] }
-        }
+        let (takesValue, flags) = sourceOptions(verb: verb)
         var index = 0
         while index < rest.count {
             let argument = rest[index]
-            if argument == "--" { return index + 1 < rest.count ? rest[index + 1] : nil }
+            if argument == "--" || argument == "--end-of-options" {
+                return index + 1 < rest.count ? rest[index + 1] : nil
+            }
             if !HostPathBytes.startsWithDash(argument) || argument == "-" { return argument }
-            index += valued(argument) ? 2 : 1
+            if takesValue.contains(argument) {
+                index += 2
+                continue
+            }
+            if flags.contains(argument) {
+                index += 1
+                continue
+            }
+            if ArgBytes.hasPrefix(argument, "--") {
+                let name = ArgBytes.split(argument, atFirst: ArgBytes.equals).head
+                if !HostPathBytes.same(name, argument), takesValue.contains(name) || flags.contains(name) {
+                    index += 1
+                    continue
+                }
+            }
+            return nil
         }
         return nil
+    }
+
+    /// Round 6i (Y6h-2): `sourceArgument`'s exact option lists for `verb`: the options that take a separate value, and the
+    /// options that take none (a long one of either list may also come as `--x=v`). Empty for any other verb.
+    private static func sourceOptions(verb: String) -> (takesValue: Set<String>, flags: Set<String>) {
+        let transferValues: Set<String> = [
+            "-o", "--server-option", "--upload-pack", "--depth", "--deepen", "--shallow-since", "--shallow-exclude",
+            "-j", "--jobs", "--negotiation-tip", "--refmap", "--recurse-submodules-default", "--filter",
+        ]
+        let fetchFlags: Set<String> = [
+            "-q", "--quiet", "-v", "--verbose", "--progress", "--no-progress", "--all", "--atomic", "-a", "--append",
+            "-f", "--force", "-k", "--keep", "-p", "--prune", "-P", "--prune-tags", "--no-prune", "-n", "--no-tags",
+            "-t", "--tags", "--no-recurse-submodules", "--recurse-submodules", "--no-write-fetch-head",
+            "--write-fetch-head", "--update-shallow", "--unshallow", "--dry-run", "-u", "--update-head-ok",
+            "--show-forced-updates", "--no-show-forced-updates", "-4", "--ipv4", "-6", "--ipv6", "--set-upstream",
+            "--no-auto-maintenance", "--auto-maintenance", "--no-auto-gc", "--auto-gc", "--porcelain",
+        ]
+        switch verb {
+        case "fetch":
+            return (transferValues, fetchFlags)
+        case "pull":
+            let mergeValues: Set<String> = ["-s", "--strategy", "-X", "--strategy-option", "--cleanup"]
+            let mergeFlags: Set<String> = [
+                "-r", "--rebase", "--no-rebase", "--ff", "--no-ff", "--ff-only", "--squash", "--no-squash", "--commit",
+                "--no-commit", "-e", "--edit", "--no-edit", "--autostash", "--no-autostash", "--stat", "--no-stat",
+                "--verify-signatures", "--no-verify-signatures", "--signoff", "--no-signoff", "--log", "--no-log",
+                "--allow-unrelated-histories", "--verify", "--no-verify",
+            ]
+            // Round 6j (review Y, Y6i-6): git's `pull` declares `-j`/`--jobs` with an OPTIONAL argument (PARSE_OPT_OPTARG), so
+            // `pull -j origin <file>` has `origin` as the repository: for `pull` they take no separate value (`--jobs=n` is
+            // still one argument).
+            let jobs: Set<String> = ["-j", "--jobs"]
+            return (
+                transferValues.subtracting(jobs).union(mergeValues),
+                fetchFlags.union(mergeFlags).union(jobs))
+        case "clone":
+            let values: Set<String> = [
+                "-o", "--origin", "-b", "--branch", "-u", "--upload-pack", "--reference", "--reference-if-able",
+                "--separate-git-dir", "--depth", "-c", "--config", "--template", "-j", "--jobs", "--server-option",
+                "--shallow-since", "--shallow-exclude", "--filter", "--bundle-uri", "--ref-format", "--revision",
+            ]
+            let flags: Set<String> = [
+                "-q", "--quiet", "-v", "--verbose", "--progress", "--no-progress", "--bare", "--mirror", "-n",
+                "--no-checkout", "-l", "--local", "--no-local", "-s", "--shared", "--no-hardlinks", "--dissociate",
+                "--single-branch", "--no-single-branch", "--no-tags", "--tags", "--recurse-submodules",
+                "--no-recurse-submodules", "--shallow-submodules", "--no-shallow-submodules", "--remote-submodules",
+                "--no-remote-submodules", "--also-filter-submodules", "--sparse", "--reject-shallow",
+                "--no-reject-shallow", "-4", "--ipv4", "-6", "--ipv6",
+            ]
+            return (values, flags)
+        case "ls-remote":
+            let flags: Set<String> = [
+                "-h", "--heads", "-b", "--branches", "-t", "--tags", "--refs", "-q", "--quiet", "--exit-code",
+                "--get-url", "--symref",
+            ]
+            return (["-o", "--server-option", "--upload-pack", "--sort"], flags)
+        default:
+            return ([], [])
+        }
     }
 }
 

@@ -243,12 +243,83 @@ public enum MCPConfigImporter: Sendable {
         return result
     }
 
+    /// The most bytes of a repository's `.mcp.json` Nucleic reads (round 6i, K-5); a larger file is not read.
+    static let repositoryFileLimit = 1 << 20
+
+    /// Reads a repository's tool-configuration file (`.mcp.json`) safely (round 6i, K-5): the folder is opened link-free
+    /// from `/`, the file is opened without waiting for a writer, only a regular file of at most
+    /// `repositoryFileLimit` bytes is read, and a final link at the name is followed only when the folder is NOT inside
+    /// an agent-writable folder (an exempt folder keeps today's behaviour). Nil when there is nothing safe to read: the
+    /// file is missing, a link, a pipe, a folder, too large or unreadable. Never blocks.
+    public static func readRepositoryFile(_ url: URL) -> Data? {
+        if case .data(let data) = readRepositoryFileResult(url) { return data }
+        return nil
+    }
+
+    /// Round 6j (K2-5; j-mcp-note): what one read of a repository's `.mcp.json` came to: its bytes, or why there are none
+    /// (the typed failure of the descriptor read: `.missing`, `.notPlain` (a link, or a worktree reached through one),
+    /// `.notRegular`, `.tooLarge`, ...).
+    enum RepositoryFileRead: Sendable, Equatable {
+        case data(Data)
+        case failure(HostFileFailure)
+    }
+
+    /// The same read as `readRepositoryFile`, with its failure kept. Never blocks.
+    static func readRepositoryFileResult(_ url: URL) -> RepositoryFileRead {
+        #if os(Windows)
+        if let data = try? Data(contentsOf: url) { return .data(data) }
+        return .failure(.missing)
+        #else
+        let folder = url.deletingLastPathComponent().path
+        do {
+            return .data(try SmallFileReads.readRegularFile(
+                named: url.lastPathComponent, inFolder: folder, limit: repositoryFileLimit,
+                finalLinkAllowed: !AgentWritableFolders.contains(folder)))
+        } catch let failure as HostFileFailure {
+            return .failure(failure)
+        } catch {
+            return .failure(.failed(EIO))
+        }
+        #endif
+    }
+
+    /// The default reader of `importAll` and of `MCPLaunchResolver`: a `.mcp.json` goes through `readRepositoryFile`;
+    /// every other file (the user's own home files) keeps the plain read.
+    public static func defaultFileReader(_ url: URL) -> Data? {
+        if url.lastPathComponent == ".mcp.json" { return readRepositoryFile(url) }
+        return try? Data(contentsOf: url)
+    }
+
+    /// The warning for a `.mcp.json` that `readRepositoryFile` refused (M63), or nil when there is nothing to say. Derived
+    /// from the typed failure of the descriptor read (round 6j, K2-5), never from a second look at the path by
+    /// `lstat` (which follows a link in a parent folder and saw a plain file the read had refused): `.notPlain` (a link at the
+    /// name or above it), `.notRegular` (a pipe, a device, a folder) and `.tooLarge` say M63; `.missing` says nothing, and
+    /// nor does a read that gave bytes or failed for a reason of the system (permission, I/O).
+    static func repositoryFileNote(for read: RepositoryFileRead, folder: String) -> String? {
+        switch read {
+        case .data:
+            return nil
+        case .failure(let failure):
+            switch failure {
+            case .notPlain, .notRegular, .tooLarge:
+                return HostWriteTexts.mcpFileNotPlain(folder: folder)
+            case .missing, .exists, .cancelled, .failed:
+                return nil
+            }
+        }
+    }
+
+    /// `repositoryFileNote(for:folder:)` of one read of `url` (the caller took no read of its own).
+    static func repositoryFileNote(_ url: URL) -> String? {
+        repositoryFileNote(for: readRepositoryFileResult(url), folder: url.deletingLastPathComponent().path)
+    }
+
     public static func importAll(
         home: URL,
         projectPath: String?,
         worktree: String?,
         projectID: UUID?,
-        fileReader: (URL) -> Data? = { try? Data(contentsOf: $0) },
+        fileReader: (URL) -> Data? = MCPConfigImporter.defaultFileReader,
         environment: [String: String] = defaultEnvironment()
     ) -> MCPImportResult {
         var result = MCPImportResult()
@@ -277,6 +348,8 @@ public enum MCPConfigImporter: Sendable {
                 } catch {
                     result.warnings.append("Could not import \(mcpURL.path): \(error)")
                 }
+            } else if let note = repositoryFileNote(mcpURL) {
+                result.warnings.append(note)
             }
         }
 

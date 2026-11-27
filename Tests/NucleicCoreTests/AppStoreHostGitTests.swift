@@ -530,24 +530,30 @@ struct AppStoreHostGitTests {
         let ownTools = " Your own git tools would run programs that this repository's settings and hooks name, and agents "
             + "can change those; that includes a shell prompt that shows the git status of the folder it is in. Don't use "
             + "your own git in this repository."
+        // Round 6i (class T): M3's banner route (run in the project's own folder; M67; no "Otherwise check …"), and F3's
+        // sentence for Nucleic Control too (T6h-24): every banner that carries F3 now carries it in both cases, and both
+        // cases stay pinned word for word.
         let m3 = "Nucleic stopped running git in “Demo”: this chat's worktree no longer points at the project's own "
-            + "git folder, so its git settings could come from somewhere else. If you moved the folder yourself, ask the "
-            + "agent of one of this project's chats to run this in its sandbox: `git worktree repair`. In its sandbox the "
-            + "repository is the agent's own, so nothing on your Mac is at stake. Otherwise check the worktree's `.git` "
-            + "file."
+            + "git folder, so its git settings could come from somewhere else. If you moved the project's folder "
+            + "yourself, or the chat's `.git` file was changed, ask the agent of one of this project's chats, working in "
+            + "the project's own folder, to run this in its sandbox: `git worktree repair`. The agent runs it inside the "
+            + "project's sandbox, not with your rights, so the repository's settings and hooks can't start programs on "
+            + "your Mac; what it changes in the repository changes the project's folder on your Mac too. If you moved or "
+            + "renamed the chat's own folder, move it back where it was: that repair doesn't find a chat folder that "
+            + "moved."   // round 6j (class T): M3'' (T6i-S3)
         func text(_ notice: HostGitNotice, _ name: String = "Demo", controlled: Bool = true) -> String {
             AppStore.hostGitNoticeText(notice, projectName: name, isNucleicControlled: controlled)
         }
         // M3 shows for the refusal codes it is true for; with no code (what the runner posts today) a sentence true for
         // every location refusal shows instead (pointer, `.git` entry that is not a plain file or folder, something in the
         // git folder Nucleic does not accept), which keeps the `git worktree repair` advice and F3's sentence.
-        #expect(text(jNotice(.locationRefused, detail: "pointer-mismatch")) == m3)
+        #expect(text(jNotice(.locationRefused, detail: "pointer-mismatch")) == m3 + ownTools)
         // Round 6d (wired through `HostGitNoticeTexts.text`): a `.git` of the wrong kind has its own M3 sentence, which
         // no longer recommends `git worktree repair`.
         let m3Entry = "Nucleic stopped running git in “Demo”: the worktree's .git is neither a regular file nor a folder, "
             + "so its git settings could come from somewhere else. If you made it yourself, replace it with the `.git` "
-            + "file or folder git made; otherwise check what put it there."
-        #expect(text(jNotice(.locationRefused, detail: "git-entry-not-regular")) == m3Entry)
+            + "file or folder git made; otherwise ask the agent of one of this project's chats what put it there."
+        #expect(text(jNotice(.locationRefused, detail: "git-entry-not-regular")) == m3Entry + ownTools)
         #expect(text(jNotice(.locationRefused, detail: "git-entry-not-regular"), controlled: false) == m3Entry + ownTools)
         #expect(text(jNotice(.locationRefused, detail: "pointer-mismatch"), controlled: false) == m3 + ownTools)
         let general = text(jNotice(.locationRefused))
@@ -558,11 +564,12 @@ struct AppStoreHostGitTests {
         let lead = HostGitRefusal.agentCommandLead
         #expect(general.contains("\(lead)`git worktree repair`"))
         #expect(text(jNotice(.locationRefused, detail: "no-such-code")) == general)
-        #expect(text(jNotice(.locationRefused), controlled: false) == general + ownTools)
+        #expect(text(jNotice(.locationRefused), controlled: false) == general)
+        #expect(general.hasSuffix(ownTools))
         // M5: its quarantine sentence always, F3's sentence outside Nucleic Control; M1 too; M8, M10, M14 never.
         let m5 = text(jNotice(.identityChanged))
-        #expect(m5.hasSuffix("Nucleic has stopped running git in this repository until you restart it."))
-        #expect(text(jNotice(.identityChanged), controlled: false) == m5 + ownTools)
+        #expect(m5.hasSuffix("Nucleic has stopped running git in this repository until you restart it." + ownTools))
+        #expect(text(jNotice(.identityChanged), controlled: false) == m5)
         #expect(text(jNotice(.configRefused, keys: ["core.sshcommand"]), controlled: false).hasSuffix(ownTools))
         for kind in [HostGitNotice.Kind.unsupportedLayout, .indexRefused, .stashGitlink] {
             #expect(!text(jNotice(kind), controlled: false).contains("Your own git tools"))
@@ -585,7 +592,7 @@ struct AppStoreHostGitTests {
         #expect(text(jNotice(.indexRefused, detail: "no-such-code"))
             == "Nucleic didn't commit or save changes in “Demo”: its git index lists a file outside the project or is in a "
                 + "form Nucleic can't check, which agents can cause. Nothing was committed, saved or pushed. Ask the agent "
-                + "of one of this project's chats to look at that index in its sandbox.")
+                + "of one of this project's chats to look at that index.")   // round 6j (class T): no "in its sandbox"
         // The index check posts verb `commit` for a commit, a stash and the carried changes alike, so no index text names
         // a verb: each says "commit or save changes", whatever verb arrives.
         for verb in ["commit", "stash", "merge", "carry", "-"] {
@@ -612,7 +619,7 @@ struct AppStoreHostGitTests {
         let mergeSentence = "Nucleic didn't merge in “Demo” because it has submodules, or because Nucleic couldn't "
             + "check whether it has any. A merge would run each submodule's own git settings on this Mac, and agents "
             + "can change those. Updating by fast-forward still works. To merge, ask the agent of one of this project's "
-            + "chats to do the merge in its sandbox."   // round 6h (H3-D159): the agent's route, M50 gone
+            + "chats to do the merge."   // round 6h (H3-D159): the agent's route, M50 gone; round 6j (class T): no "in its sandbox"
         for verb in ["merge", "pull", "-", "commit"] {
             #expect(text(jNotice(.mergeGitlink, verb: verb)) == mergeSentence)
         }

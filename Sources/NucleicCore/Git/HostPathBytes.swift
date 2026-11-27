@@ -287,26 +287,247 @@ enum HostPathBytes {
         (0x41...0x5A).contains(byte) ? byte + 0x20 : byte
     }
 
-    /// A key that is equal for two names a default APFS volume treats as one: canonical decomposition, then lower case
-    /// with U+017F as `s`; returned as bytes (`PathKey`), so it is never compared by canonical equivalence again.
+    /// A key that is equal for two names a default APFS volume treats as one; returned as bytes (`PathKey`), so it is
+    /// never compared by canonical equivalence again. Use it for "same folder?" and "inside?" keys, never as a path to open.
     ///
-    /// Exact for names made of ASCII, U+017F and U+212A (see `isProtectedName`) and for canonical equivalence. For other
-    /// letters it uses Unicode's lower-case mapping, which differs from APFS's folding for a few letters (final sigma,
-    /// Cherokee); such a key merges or splits a rare spelling. Use it for "same folder?" keys where merging more is the
-    /// safe side, never as a path to open. Example: `apfsFoldKey("Projects") == apfsFoldKey("project\u{17F}")` and
-    /// `apfsFoldKey("\u{E9}") == apfsFoldKey("E\u{301}")`.
+    /// Round 6k (H3-D214; RJ3-1, measured on APFS, facts3 §A): FULL case folding, as APFS does: `ß`/`ss`, `ẞ`/`ss`, the
+    /// ligatures (`ﬀ`/`ff`, `ﬁ`/`fi`, `ﬆ`/`st`), `ŉ`/`ʼn`, `և`/`եւ`, `µ`/`μ` and U+1C80-U+1C88 (the Cyrillic forms) are
+    /// one name on APFS, and one key here. The rule, per scalar of the canonical decomposition (NFD) of `name`:
+    /// 0. BEFORE the decomposition: a scalar of `kernelOnlyDecomposition` (a canonical decomposition the kernel applies and
+    ///    Foundation's NFD lacks; round 6l) is replaced by its decomposed spelling, so both spellings get one key;
+    /// 1. ASCII (lower case), U+017F as `s` and U+212A as `k` (`simpleFoldToASCII`, as `isProtectedName`);
+    /// 1b. U+0131 (dotless `ı`) as itself (round 6l, below);
+    /// 2. else the explicit table `caseFoldOnly` (the simple folds that lower-casing misses);
+    /// 3. else the full fold: for each scalar of its lower-case mapping, for each scalar of THAT one's upper-case mapping,
+    ///    the scalars of the lower-case mapping (Swift's per-scalar mappings are the FULL ones: `ß` upper-cases to `SS`).
+    /// When step 3 changed any scalar (gave other scalars than the lower-case mapping alone), the collected text is
+    /// decomposed (NFD) once more before its UTF-8 bytes form the key; otherwise the bytes are taken as collected, so every
+    /// name the round-6j fold already handled alike keeps the same key, and an ASCII name costs what it cost before.
+    ///
+    /// Dotless `ı` (U+0131) keeps its own key (round 6l; RK1-1, measured: APFS keeps `i`/`ı` and `I`/`ı` as TWO
+    /// names, because Unicode lists that mapping only as a Turkic special, which the kernel does not apply). Step 3 alone
+    /// would merge them (`ı` → `I` → `i`), and `ProjectCloner.compare` asks this key whether a folder is inside the app's
+    /// control folder, a question whose "yes" lets Delete Project remove the folder: a look-alike path spelled with `ı`
+    /// must not count. Keeps apart, as APFS does: the ignorable code points (zero-width non-joiner, zero-width space,
+    /// byte-order mark, soft hyphen), `I`/`İ` (U+0130, whose NFD is `I` + U+0307, one name with `i` + U+0307) and `i`/`ı`.
+    /// What this key merges that the disk keeps apart: by measurement (facts4 A1, A6: 3,721 table pairs, 1,959 colliding
+    /// single scalars), nothing known. What it keeps apart that the disk merges: by measurement, nothing known once
+    /// `kernelOnlyDecomposition` is applied (that list is by measurement, not by proof).
+    ///
+    /// Examples: `apfsFoldKey("Projects") == apfsFoldKey("project\u{17F}")`, `apfsFoldKey("\u{E9}") ==
+    /// apfsFoldKey("E\u{301}")`, `apfsFoldKey("a\u{3C2}") == apfsFoldKey("a\u{3C3}")`, `apfsFoldKey("stra\u{DF}e") ==
+    /// apfsFoldKey("STRASSE")`, `apfsFoldKey("\u{B5}") == apfsFoldKey("\u{3BC}")` and `apfsFoldKey("\u{131}") !=
+    /// apfsFoldKey("i")`.
     static func apfsFoldKey(_ name: String) -> PathKey {
         // `decomposedStringWithCanonicalMapping` is Unicode normalisation (NFD), not a path API, and gives the same result
-        // on every platform.
+        // on every platform. `Unicode.Scalar.Properties.lowercaseMapping`/`uppercaseMapping` are the standard library's
+        // own Unicode tables (no ICU, no locale), the same on Darwin and Linux.
         var bytes: [UInt8] = []
-        for scalar in name.decomposedStringWithCanonicalMapping.unicodeScalars {
+        var changedByFullFold = false
+        for scalar in decomposed(name).unicodeScalars {
             if let ascii = simpleFoldToASCII(scalar) {
                 bytes.append(ascii)
+            } else if scalar.value == 0x0131 {
+                // Dotless i: kept as it is (its UTF-8, 0xC4 0xB1), not folded to `i` as step 3 would.
+                bytes.append(contentsOf: [0xC4, 0xB1])
+            } else if let folded = caseFoldOnly(scalar) {
+                bytes.append(contentsOf: Array(String(Character(folded)).utf8))
             } else {
-                bytes.append(contentsOf: Array(scalar.properties.lowercaseMapping.utf8))
+                let lower = scalar.properties.lowercaseMapping
+                let folded = fullCaseFold(lower)
+                if !folded.utf8.elementsEqual(lower.utf8) { changedByFullFold = true }
+                bytes.append(contentsOf: Array(folded.utf8))
             }
         }
-        return PathKey(bytes: bytes)
+        guard changedByFullFold else { return PathKey(bytes: bytes) }
+        // The collected bytes are valid UTF-8 (each piece is the UTF-8 of a `String`), so this decoding is lossless.
+        let collected = String(decoding: bytes, as: UTF8.self)
+        return PathKey(bytes: Array(collected.decomposedStringWithCanonicalMapping.utf8))
+    }
+
+    /// Round 6l: `name` in canonical decomposition (NFD), after each scalar of `kernelOnlyDecomposition` has been
+    /// replaced by its decomposed spelling. The replacement comes BEFORE the NFD, so Foundation orders the marks that follow
+    /// (`U+105C9 U+0323` and `U+105D2 U+0323 U+0307` meet at one text). A name with no byte of 0xF0 or more (every table
+    /// scalar is a four-byte one; ASCII included) goes straight to the NFD, as before.
+    private static func decomposed(_ name: String) -> String {
+        guard name.utf8.contains(where: { $0 >= 0xF0 }) else { return name.decomposedStringWithCanonicalMapping }
+        var replaced = String.UnicodeScalarView()
+        for scalar in name.unicodeScalars {
+            if let spelled = kernelOnlyDecomposition(scalar) {
+                replaced.append(contentsOf: spelled.unicodeScalars)
+            } else {
+                replaced.append(scalar)
+            }
+        }
+        return String(replaced).decomposedStringWithCanonicalMapping
+    }
+
+    /// Round 6l: the canonical decompositions the macOS kernel applies to a name and Foundation's
+    /// `decomposedStringWithCanonicalMapping` lacks, so the whole letter and its parts are ONE name on disk but would be two
+    /// keys. The entries come from the fold sweep of round 6k (`h3-int-6f-facts4.md` A4, measured on macOS 27.2: 3,721 table
+    /// pairs, exactly two one-name pairs the key kept apart): U+105C9 (Todhri letter EI) to U+105D2 U+0307 and U+105E4
+    /// (Todhri letter U) to U+105DA U+0307, both decomposed in Unicode 16 (UnicodeData 16.0.0). The list is by MEASUREMENT,
+    /// not by proof: it is as long as the sweep found, and a Foundation that already decomposes these two changes nothing
+    /// (the replaced text is decomposed again, to the same scalars). To add an entry, add one `case` line: the scalar, and
+    /// its decomposed spelling. nil for every other scalar.
+    static func kernelOnlyDecomposition(_ scalar: Unicode.Scalar) -> String? {
+        switch scalar.value {
+        case 0x105C9: return "\u{105D2}\u{0307}"
+        case 0x105E4: return "\u{105DA}\u{0307}"
+        default: return nil
+        }
+    }
+
+    /// Round 6k (H3-D214): step 3 of `apfsFoldKey`, applied to a scalar's lower-case mapping `lower`: for each scalar `a`
+    /// of `lower`, for each scalar `b` of `a`'s upper-case mapping, the scalars of `b`'s lower-case mapping. Examples:
+    /// `ß` → `SS` → `ss`; `ﬁ` → `FI` → `fi`; `ŉ` → `ʼN` → `ʼn`; `և` → `ԵՒ` → `եւ`; `µ` → `Μ` → `μ`. (U+0131 never reaches this
+    /// step: `apfsFoldKey` keeps it as it is.)
+    private static func fullCaseFold(_ lower: String) -> String {
+        var result = String.UnicodeScalarView()
+        for small in lower.unicodeScalars {
+            for capital in small.properties.uppercaseMapping.unicodeScalars {
+                result.append(contentsOf: capital.properties.lowercaseMapping.unicodeScalars)
+            }
+        }
+        return String(result)
+    }
+
+    /// Round 6j (H3-D209; S6i-3; measured on APFS, facts2 D): the code points whose simple CASE FOLD differs from their
+    /// lower-case mapping (the lower-case mapping leaves each of them alone), so a case-insensitive APFS treats the two
+    /// spellings as one name while `lowercaseMapping` kept two keys: U+03C2 (final sigma) to U+03C3, U+03D0 to U+03B2,
+    /// U+03D1 to U+03B8, U+03D5 to U+03C6, U+03D6 to U+03C0, U+03F0 to U+03BA, U+03F1 to U+03C1, U+03F5 to U+03B5 and
+    /// U+0345 (combining Greek ypogegrammeni) to U+03B9. Round 6k (H3-D214; RJ5-5, measured on APFS, facts3 §A): also
+    /// U+00B5 (micro sign) to U+03BC, and U+1C80-U+1C88 (Cyrillic rounded and tall forms) to U+0432, U+0434, U+043E,
+    /// U+0441, U+0442, U+0442, U+044A, U+0463 and U+A64B. Those ten are redundant with the full fold of `apfsFoldKey`
+    /// (step 3 reaches the same scalars); kept as the explicit list of simple folds lower-casing misses. Applied to a
+    /// scalar of the NFD text. U+0131 (dotless i) is NOT here: APFS keeps it apart from `i` (measured: two entries); it has
+    /// its own arm in `apfsFoldKey` (round 6l), which keeps it as it is. nil for every other scalar.
+    static func caseFoldOnly(_ scalar: Unicode.Scalar) -> Unicode.Scalar? {
+        switch scalar.value {
+        case 0x03C2: return Unicode.Scalar(UInt32(0x03C3))
+        case 0x03D0: return Unicode.Scalar(UInt32(0x03B2))
+        case 0x03D1: return Unicode.Scalar(UInt32(0x03B8))
+        case 0x03D5: return Unicode.Scalar(UInt32(0x03C6))
+        case 0x03D6: return Unicode.Scalar(UInt32(0x03C0))
+        case 0x03F0: return Unicode.Scalar(UInt32(0x03BA))
+        case 0x03F1: return Unicode.Scalar(UInt32(0x03C1))
+        case 0x03F5: return Unicode.Scalar(UInt32(0x03B5))
+        case 0x0345: return Unicode.Scalar(UInt32(0x03B9))
+        case 0x00B5: return Unicode.Scalar(UInt32(0x03BC))
+        case 0x1C80: return Unicode.Scalar(UInt32(0x0432))
+        case 0x1C81: return Unicode.Scalar(UInt32(0x0434))
+        case 0x1C82: return Unicode.Scalar(UInt32(0x043E))
+        case 0x1C83: return Unicode.Scalar(UInt32(0x0441))
+        case 0x1C84: return Unicode.Scalar(UInt32(0x0442))
+        case 0x1C85: return Unicode.Scalar(UInt32(0x0442))
+        case 0x1C86: return Unicode.Scalar(UInt32(0x044A))
+        case 0x1C87: return Unicode.Scalar(UInt32(0x0463))
+        case 0x1C88: return Unicode.Scalar(UInt32(0xA64B))
+        default: return nil
+        }
+    }
+
+    // MARK: Containment keys (round 6i, H3-D177; spelling audit SP-F1)
+
+    /// The firmlinked names below `/System/Volumes/Data` that macOS also shows at the top of the disk (the measured
+    /// `/usr/share/firmlinks` of macOS 27.2), in the folded spelling `apfsFoldKey` gives (they are ASCII, so folding is
+    /// plain lower case). A fixed list: a newer macOS that adds a firmlink is a stated limit (H3-D177). Internal for tests.
+    static let firmlinkedEntries: [String] = [
+        "appleinternal", "applications", "library", "users", "volumes", "cores", "opt", "pkg", "private", "usr/local",
+        "system/library/caches", "system/library/assets", "system/library/preinstalledassets",
+        "system/library/assetsv2", "system/library/preinstalledassetsv2", "system/library/speech",
+        "system/library/coreservices/coretypes.bundle/contents/library", "usr/libexec/cups", "usr/share/snmp",
+    ]
+
+    /// `apfsFoldKey("/System/Volumes/Data")`'s bytes, computed once: `/system/volumes/data` (20 bytes; the fold of ASCII
+    /// is ASCII lower case, nothing decomposes).
+    private static let dataVolumePrefix: [UInt8] = apfsFoldKey("/System/Volumes/Data").bytes
+
+    /// The firmlinked entries as bytes, each preceded by `/` (so a match is `<prefix>/<entry>`).
+    private static let firmlinkedEntryBytes: [[UInt8]] = firmlinkedEntries.map { [slash] + Array($0.utf8) }
+
+    /// The containment key of `path`: `apfsFoldKey(path)`, then a leading `/system/volumes/data/<firmlinked entry>` (in
+    /// the folded spelling) rewritten to `/<entry>` when the entry is followed by `/` or the end. Pure; no system call.
+    ///
+    /// Why (H3-D177, SP-F1, measured): `/Users/u/A` and `/System/Volumes/Data/Users/u/A` name one folder through a
+    /// firmlink, not a link, so `realpath` keeps whichever spelling it was given; without this rewrite a project nested in
+    /// an agent-writable root under the other spelling was compared as outside it (and could be exempt). Every
+    /// containment question (the root index, `HostGitTrustWalk.isInsideAny`, the owners' union filter) folds both sides
+    /// through this one function, so roots and asked paths agree whatever spelling either came in. Equality of NAMES
+    /// keeps `apfsFoldKey`.
+    ///
+    /// Examples: `containmentKey("/System/Volumes/Data/Users/u/A")` equals `containmentKey("/Users/u/A")`;
+    /// `containmentKey("/System/Volumes/Data/Other/x")` keeps its prefix; `containmentKey("/System/Volumes/Data/Usersx")`
+    /// keeps its prefix (the entry must end at `/` or the end).
+    static func containmentKey(_ path: String) -> PathKey {
+        let folded = apfsFoldKey(path).bytes
+        let prefix = dataVolumePrefix
+        guard folded.count > prefix.count, folded.starts(with: prefix) else { return PathKey(bytes: folded) }
+        let rest = folded[prefix.count...]
+        for entry in firmlinkedEntryBytes where rest.starts(with: entry) {
+            let end = rest.startIndex + entry.count
+            if end == rest.endIndex || rest[end] == slash {
+                return PathKey(bytes: Array(rest))
+            }
+        }
+        return PathKey(bytes: folded)
+    }
+
+    /// Round 6j (H3-D208; S6i-2): the short names (each `/<entry>`, folded) that a root whose containment key is `key`
+    /// also holds through the firmlinks: for every entry `e` whose long name `/system/volumes/data/<e>` has `key` as a
+    /// prefix by whole components (equal to it, or followed by `/` there), `/<e>`. A root `/System/Volumes/Data` (or
+    /// `/System`, `/System/Volumes`, `/System/Volumes/Data/usr`, `/System/Volumes/Data/System/Library`) holds
+    /// `/System/Volumes/Data/Users/u/B`, and so it holds `/Users/u/B`, which `containmentKey` rewrites to a key none of
+    /// those roots is a prefix of. A root that is the single byte `/` or empty holds everything already: `[]`. Pure.
+    static func firmlinkAliases(ofRootKey key: [UInt8]) -> [[UInt8]] {
+        guard key.count > 1 else { return [] }
+        var aliases: [[UInt8]] = []
+        for entry in firmlinkedEntryBytes {
+            let long = dataVolumePrefix + entry
+            guard long.starts(with: key), long.count == key.count || long[key.count] == slash else { continue }
+            aliases.append(entry)
+        }
+        return aliases
+    }
+
+    /// Round 6k (H3-D215; RJ5-2): the other firmlink spelling of the absolute path `path`, or nil. Pure; no system call.
+    ///
+    /// Components are cut at 0x2F (empty ones dropped). (i) When there are at least four, the first three fold
+    /// (`apfsFoldKey`) to `system`, `volumes`, `data` and the components after them begin with a firmlinked entry
+    /// (`firmlinkedEntries`, each split at `/`, compared component by component on folded bytes, whole components): the
+    /// path without those three components. (ii) Else, when the leading components begin with a firmlinked entry the same
+    /// way: `/System/Volumes/Data/` followed by the path. (iii) Else (a relative path, `/`, any other folder) nil. The
+    /// returned components keep their GIVEN bytes (nothing is folded in the result: the runner hashes raw bytes).
+    ///
+    /// Examples: `firmlinkTwin("/System/Volumes/Data/Users/u/R/.git")` is `"/Users/u/R/.git"` and back;
+    /// `firmlinkTwin("/private/tmp/x")` is `"/System/Volumes/Data/private/tmp/x"`; `firmlinkTwin("/tmp/x")` is nil (`/tmp`
+    /// is a link, not a firmlinked entry); `firmlinkTwin("/System/Volumes/Data/Other/x")` is nil.
+    static func firmlinkTwin(_ path: String) -> String? {
+        guard path.utf8.first == slash else { return nil }
+        let parts = components(path, omittingEmpty: true)
+        let volumePrefix: [[UInt8]] = [Array("system".utf8), Array("volumes".utf8), Array("data".utf8)]
+        if parts.count >= 4,
+           zip(parts.prefix(3), volumePrefix).allSatisfy({ apfsFoldKey($0).bytes == $1 }),
+           beginsWithFirmlinkedEntry(parts.dropFirst(3)) {
+            return "/" + parts.dropFirst(3).joined(separator: "/")
+        }
+        if beginsWithFirmlinkedEntry(parts[...]) {
+            return "/System/Volumes/Data/" + parts.joined(separator: "/")
+        }
+        return nil
+    }
+
+    /// The firmlinked entries, each as its folded components (`usr/local` is `[usr, local]`).
+    private static let firmlinkedEntryComponents: [[[UInt8]]] = firmlinkedEntries.map { entry in
+        components(bytes: Array(entry.utf8), omittingEmpty: true)
+    }
+
+    /// True when the first components of `parts`, folded, are the components of one firmlinked entry (whole components).
+    private static func beginsWithFirmlinkedEntry(_ parts: ArraySlice<String>) -> Bool {
+        firmlinkedEntryComponents.contains { entry in
+            parts.count >= entry.count
+                && zip(parts.prefix(entry.count), entry).allSatisfy { apfsFoldKey($0).bytes == $1 }
+        }
     }
 
     // MARK: git's `-z` output
