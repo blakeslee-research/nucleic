@@ -97,6 +97,92 @@ struct ConversationCompactionTests {
         #expect(handover.hasSuffix("Goal: ship it."))
     }
 
+    // MARK: - Orchestra supervisors
+
+    /// Worker ids and reports reach a supervisor only in its Orchestra tools' results, so a
+    /// supervisor's transcript keeps those (clipped) while every other tool result stays out.
+    @Test func supervisorTranscriptKeepsOrchestraToolResultsOnly() {
+        let plan = ToolCall(
+            toolCallID: "p1", name: MCPApprovalServer.qualifiedOrchestraPlanToolName,
+            input: .object(["plan": .string("split the header work")]))
+        let supervise = ToolCall(
+            toolCallID: "s1", name: MCPApprovalServer.qualifiedOrchestraSuperviseToolName,
+            input: .object([:]))
+        let read = ToolCall(
+            toolCallID: "r1", name: "Read", input: .object(["file_path": .string("a.swift")]))
+        let longReport = "report " + String(repeating: "y", count: 10_000)
+        let events = [
+            event(.toolCallStarted(plan), seq: 1),
+            event(.toolResult(ToolResult(
+                toolCallID: "p1",
+                content: .array([.object([
+                    "type": .string("text"),
+                    "text": .string(#"{"workers":[{"worker_id":"w-123","task":"header"}]}"#),
+                ])]),
+                isError: false)), seq: 2),
+            event(.toolCallStarted(read), seq: 3),
+            event(.toolResult(ToolResult(
+                toolCallID: "r1", content: .string("FILE BODY"), isError: false)), seq: 4),
+            event(.toolCallStarted(supervise), seq: 5),
+            event(.toolResult(ToolResult(
+                toolCallID: "s1", content: .string(longReport), isError: false)), seq: 6),
+        ]
+
+        let supervisor = ConversationCompactionPrompt.transcript(
+            from: events, orchestraSupervisor: true)
+        #expect(supervisor.contains(#"- result: {"workers":[{"worker_id":"w-123","task":"header"}]}"#))
+        #expect(supervisor.contains("- result: report yyy"))
+        #expect(!supervisor.contains(String(repeating: "y", count: 5_000)))
+        #expect(!supervisor.contains("FILE BODY"))
+
+        // An ordinary chat keeps none of them.
+        let ordinary = ConversationCompactionPrompt.transcript(from: events)
+        #expect(!ordinary.contains("w-123"))
+        #expect(!ordinary.contains("report yyy"))
+    }
+
+    @Test func supervisorRequestAddsTheOrchestraCoverageList() {
+        let ordinary = ConversationCompactionPrompt.request(transcript: "T")
+        let supervisor = ConversationCompactionPrompt.request(
+            transcript: "T", orchestraSupervisor: true)
+        #expect(!ordinary.contains("Orchestra supervisor"))
+        #expect(supervisor.contains(ConversationCompactionPrompt.orchestraSupervisorInstructions))
+        #expect(supervisor.contains("worker_id"))
+        #expect(supervisor.hasSuffix("--- CONVERSATION ---\nT\n--- END CONVERSATION ---"))
+    }
+
+    /// The roster comes from Nucleic's records, not the summarizer, so the ids are exact; it tells
+    /// the compacted supervisor not to dispatch listed work again.
+    @Test func rosterListsWorkersWithExactIdsAfterTheSummary() {
+        let roster = ConversationCompactionPrompt.orchestraRoster([
+            .init(workerID: "w-1", task: "header", group: "batch impl", state: "running"),
+            .init(workerID: "w-2", task: "migrate", group: nil, state: "done"),
+        ])
+        #expect(roster?.contains("- `w-1`: header (batch impl), running") == true)
+        #expect(roster?.contains("- `w-2`: migrate, done") == true)
+        #expect(roster?.contains("dispatch nothing") == true)
+        #expect(ConversationCompactionPrompt.orchestraRoster([]) == nil)
+
+        let handover = ConversationCompactionPrompt.handover(
+            summary: "Goal: ship it.", model: .haiku, roster: roster)
+        let summaryAt = handover.range(of: "Goal: ship it.")?.lowerBound
+        let rosterAt = handover.range(of: "## Orchestra workers")?.lowerBound
+        #expect(summaryAt != nil && rosterAt != nil && summaryAt! < rosterAt!)
+    }
+
+    @Test func rosterStatesReadInPlainWords() {
+        #expect(ConversationCompactionPrompt.rosterState(status: .running, archived: false)
+            == "running")
+        #expect(ConversationCompactionPrompt.rosterState(status: .queued, archived: false)
+            == "queued")
+        #expect(ConversationCompactionPrompt.rosterState(status: .awaitingInput, archived: false)
+            == "done")
+        #expect(ConversationCompactionPrompt.rosterState(status: .error, archived: false)
+            == "failed")
+        #expect(ConversationCompactionPrompt.rosterState(status: .finished, archived: true)
+            == "archived")
+    }
+
     // MARK: - Summarizer CLI
 
     @Test func claudeLaneUsesTheMediatedLoginAndStripsABlankAPIKey() {

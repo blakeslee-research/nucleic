@@ -527,7 +527,7 @@ import HydrangeaTestSupport
         #expect(worker?.hasPrefix(lead) == true)
         // The rest of each description is still there after the lead.
         #expect(plan?.contains("Submit your delegation plan") == true)
-        #expect(worker?.contains("Spawn ONE Nucleic-managed worker") == true)
+        #expect(worker?.contains("Spawn one Nucleic-managed worker") == true)
         let blocking = try await description("nucleic_worker", token: "blocking")
         #expect(blocking?.contains("BLOCKING") == true)
         #expect(blocking?.contains(lead) == false)

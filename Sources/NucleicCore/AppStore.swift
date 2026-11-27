@@ -23169,6 +23169,30 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// Compact a chat's context: the Settings-chosen small model (`ConversationCompactionModel`)
     /// summarizes the transcript, the chat's native conversation restarts on the same engine, and
     /// the summary rides the user's next message. The visible transcript keeps everything.
+    /// The workers an Orchestra supervisor has spawned, as a compacted handover lists them: the
+    /// direct children in `summaries` (whose `spawnedBySessionID` is the supervisor), with each
+    /// one's task title, plan placement, and state from Nucleic's own records.
+    func orchestraRosterEntries(
+        for supervisorID: SessionID
+    ) -> [ConversationCompactionPrompt.OrchestraRosterEntry] {
+        summaries
+            .filter { $0.spawnedBySessionID == supervisorID }
+            .map { worker in
+                let group: String?
+                if let sequence = worker.orchestraSequence {
+                    group = "sequence \(sequence.name), step \(sequence.step) of \(sequence.count)"
+                } else if let batch = worker.orchestraBatch {
+                    group = "batch \(batch.name)"
+                } else {
+                    group = nil
+                }
+                return ConversationCompactionPrompt.OrchestraRosterEntry(
+                    workerID: worker.id.rawValue, task: worker.title, group: group,
+                    state: ConversationCompactionPrompt.rosterState(
+                        status: worker.status, archived: worker.archived))
+            }
+    }
+
     public func compactSession(_ sessionID: SessionID) async {
         guard openHostID == nil, let controller = controllers[sessionID],
               !compactingSessionIDs.contains(sessionID)
@@ -23179,10 +23203,17 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             snapshot.isBetweenTurns && snapshot.pendingApprovals.isEmpty
                 && !snapshot.session.status.isTerminal
         }
-        guard eligible(await controller.snapshot) else {
+        let before = await controller.snapshot
+        guard eligible(before) else {
             compactionFailures[sessionID] = "Wait for the agent to finish, then compact."
             return
         }
+        // An Orchestra supervisor's summary must keep its plan and worker roster, or the compacted
+        // chat dispatches the same work again: its transcript keeps the Orchestra tool results,
+        // the summarizer gets the Orchestra coverage list, and the handover carries the roster
+        // from Nucleic's own records.
+        let orchestraSupervisor = OrchestrationMode.isOrchestra(before.session.effort)
+            && before.session.spawnedBySessionID == nil
         guard let model = ConversationCompactionModel.current.resolved(connected: connectedProviders)
         else {
             compactionFailures[sessionID] =
@@ -23195,7 +23226,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
 
         let events = await controller.transcriptSoFar()
         let transcript = await Task.detached(priority: .userInitiated) {
-            ConversationCompactionPrompt.transcript(from: events)
+            ConversationCompactionPrompt.transcript(
+                from: events, orchestraSupervisor: orchestraSupervisor)
         }.value
         // Host-run `claude` reads its own credential store, so hand it the login the user signed
         // into through Nucleic, exactly as a chat turn does.
@@ -23206,7 +23238,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let summary: String
         do {
             summary = try await ConversationCompactor(
-                model: model, oauthTokenProvider: tokenProvider
+                model: model, oauthTokenProvider: tokenProvider,
+                orchestraSupervisor: orchestraSupervisor
             ).summarize(transcript: transcript)
         } catch {
             compactionFailures[sessionID] =
@@ -23228,10 +23261,14 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 + "\(AgentPluginRegistryError.notInstalled(latest.session.backend))"
             return
         }
+        let roster = orchestraSupervisor
+            ? ConversationCompactionPrompt.orchestraRoster(orchestraRosterEntries(for: sessionID))
+            : nil
         do {
             try await controller.compactContext(
                 backend: newBackend,
-                summary: ConversationCompactionPrompt.handover(summary: summary, model: model),
+                summary: ConversationCompactionPrompt.handover(
+                    summary: summary, model: model, roster: roster),
                 modelLabel: model.label)
         } catch {
             await newBackend.shutdown()

@@ -87,17 +87,69 @@ public enum ConversationCompactionPrompt {
         wording) and drop pleasantries, narration and anything already reflected in the code.
         """
 
+    /// Added to ``instructions`` when the chat being compacted is an Orchestra supervisor. The
+    /// supervisor's own prompt carries the same list under "Compact instructions" for Claude Code's
+    /// auto-compaction, but this summarizer runs as a separate one-shot CLI turn that never sees
+    /// that prompt. A summary that loses the worker roster leads the supervisor to dispatch the
+    /// same work again, which is the costliest way an Orchestra run can go wrong.
+    public static let orchestraSupervisorInstructions = """
+        This conversation is an Orchestra supervisor: the agent plans the user's work and \
+        delegates it to Nucleic-managed workers rather than doing it itself. Also cover: (7) the \
+        current plan; (8) every worker the agent dispatched, with its worker_id, task label, \
+        batch or sequence, write scope, and last known state (running, waiting on an answer, \
+        completed, failed, or archived), and for each completed or failed worker the substance \
+        of its report; (9) worker questions the agent has not answered. Worker ids and reports \
+        appear in the records of its nucleic_* tool calls and their results below; copy ids \
+        exactly, and call a worker finished only where a report says so.
+        """
+
+    /// The Orchestra tools whose results a supervisor's transcript keeps: dispatch results carry
+    /// the worker ids, and supervise results carry the workers' questions and reports. Matched on
+    /// the bare tool name so a provider's own prefix (`mcp__nucleic__…`) doesn't matter.
+    static let orchestraResultToolNames: Set<String> = [
+        MCPApprovalServer.orchestraPlanToolName,
+        MCPApprovalServer.orchestraWorkerToolName,
+        MCPApprovalServer.legacyOrchestraWorkerToolName,
+        MCPApprovalServer.orchestraSuperviseToolName,
+        MCPApprovalServer.orchestraReplyToWorkerToolName,
+        MCPApprovalServer.orchestraUpdateWorkerToolName,
+        MCPApprovalServer.orchestraArchiveSubsessionToolName,
+    ]
+
+    /// Characters kept from one Orchestra tool result. A supervise result can carry several full
+    /// worker reports; the summary needs their substance, not every line.
+    static let orchestraResultCharacterLimit = 4_000
+
+    static func isOrchestraResultTool(_ name: String) -> Bool {
+        orchestraResultToolNames.contains { bare in
+            name == bare || name.hasSuffix("__" + bare) || name.hasSuffix("." + bare)
+        }
+    }
+
     /// The transcript as compact Markdown. Tool results are dropped (they are the bulk of a long
-    /// session and the agent can re-run them); a failed result is kept as a one-line error.
+    /// session and the agent can re-run them); a failed result is kept as a one-line error. For an
+    /// Orchestra supervisor (`orchestraSupervisor`), the results of its Orchestra tools are kept,
+    /// clipped: they are the only place worker ids and reports appear, and unlike a file read they
+    /// cannot be re-run.
     public static func transcript(
-        from events: [AgentEvent], maxCharacters: Int = maxTranscriptCharacters
+        from events: [AgentEvent], maxCharacters: Int = maxTranscriptCharacters,
+        orchestraSupervisor: Bool = false
     ) -> String {
         func clip(_ text: String, _ limit: Int) -> String {
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard trimmed.count > limit else { return trimmed }
             return String(trimmed.prefix(limit)) + " […]"
         }
+        func text(of content: JSONValue) -> String {
+            if let string = content.stringValue { return string }
+            if let parts = content.arrayValue {
+                return parts.map { $0["text"]?.stringValue ?? $0.canonicalString() }
+                    .joined(separator: "\n")
+            }
+            return content.canonicalString()
+        }
 
+        var orchestraCallIDs: Set<String> = []
         var lines: [String] = []
         for event in events {
             switch event.kind {
@@ -109,8 +161,16 @@ public enum ConversationCompactionPrompt {
                 if !text.isEmpty { lines += ["", "## Agent", text] }
             case .toolCallStarted(let call) where call.parentToolCallID == nil:
                 lines.append("- tool: " + (HeuristicSummary.actionDescription(call) ?? call.name))
+                if orchestraSupervisor && isOrchestraResultTool(call.name) {
+                    orchestraCallIDs.insert(call.toolCallID)
+                }
             case .fileChange(let change):
                 lines.append("- file \(change.kind.rawValue): \(change.path)")
+            case .toolResult(let result) where orchestraCallIDs.contains(result.toolCallID):
+                let body = clip(text(of: result.content), orchestraResultCharacterLimit)
+                if !body.isEmpty {
+                    lines.append((result.isError ? "- tool error: " : "- result: ") + body)
+                }
             case .toolResult(let result) where result.isError:
                 lines.append("- tool error: " + clip(result.content.stringValue ?? "", 300))
             default:
@@ -129,20 +189,82 @@ public enum ConversationCompactionPrompt {
     }
 
     /// The text handed to the summarizing model on stdin.
-    public static func request(transcript: String) -> String {
-        "\(instructions)\n\n--- CONVERSATION ---\n\(transcript)\n--- END CONVERSATION ---"
+    public static func request(transcript: String, orchestraSupervisor: Bool = false) -> String {
+        let instructions = orchestraSupervisor
+            ? "\(instructions)\n\n\(orchestraSupervisorInstructions)" : instructions
+        return "\(instructions)\n\n--- CONVERSATION ---\n\(transcript)\n--- END CONVERSATION ---"
     }
 
-    /// The pending-handover text the next turn carries.
-    public static func handover(summary: String, model: ConversationCompactionModel) -> String {
-        """
-        # Compacted conversation summary
+    /// One worker of an Orchestra supervisor, as Nucleic's own records hold it when the chat is
+    /// compacted.
+    public struct OrchestraRosterEntry: Sendable, Equatable {
+        public let workerID: String
+        public let task: String
+        /// The batch or sequence it was dispatched in ("batch impl", "sequence migrate, step 2 of
+        /// 3"), or nil for a one-off worker.
+        public let group: String?
+        /// Plain-language state ("running", "done", "failed", "archived").
+        public let state: String
 
-        > Your earlier context with the user was compacted by \(model.label). This summary is \
-        everything you remember of it; the repository is exactly as you left it.
+        public init(workerID: String, task: String, group: String?, state: String) {
+            self.workerID = workerID
+            self.task = task
+            self.group = group
+            self.state = state
+        }
+    }
 
-        \(summary.trimmingCharacters(in: .whitespacesAndNewlines))
-        """
+    /// The worker list a compacted supervisor's handover carries, written from Nucleic's records
+    /// rather than by the summarizing model, so the ids are exact whatever the summary says. Nil
+    /// when the supervisor has no workers.
+    public static func orchestraRoster(_ entries: [OrchestraRosterEntry]) -> String? {
+        guard !entries.isEmpty else { return nil }
+        var lines = [
+            "## Orchestra workers (from Nucleic's records)",
+            "",
+            "> The workers this chat had dispatched when it was compacted, with their exact ids. "
+                + "Use these ids to re-bind, archive, or update a worker, and dispatch nothing "
+                + "listed here as running or done again. A running worker's questions and "
+                + "result arrive through `nucleic_supervise`.",
+            "",
+        ]
+        for entry in entries {
+            var line = "- `\(entry.workerID)`: \(entry.task)"
+            if let group = entry.group { line += " (\(group))" }
+            line += ", \(entry.state)"
+            lines.append(line)
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    /// The plain-language state a roster line gives a worker.
+    public static func rosterState(status: SessionStatus, archived: Bool) -> String {
+        if archived { return "archived" }
+        switch status {
+        case .idle, .provisioning, .queued: return "queued"
+        case .running: return "running"
+        case .awaitingApproval: return "running, waiting on an approval"
+        case .awaitingInput, .finished: return "done"
+        case .interrupted: return "interrupted"
+        case .error: return "failed"
+        }
+    }
+
+    /// The pending-handover text the next turn carries. `roster` (an Orchestra supervisor's worker
+    /// list from ``orchestraRoster(_:)``) follows the summary.
+    public static func handover(
+        summary: String, model: ConversationCompactionModel, roster: String? = nil
+    ) -> String {
+        var text = """
+            # Compacted conversation summary
+
+            > Your earlier context with the user was compacted by \(model.label). This summary is \
+            everything you remember of it; the repository is exactly as you left it.
+
+            \(summary.trimmingCharacters(in: .whitespacesAndNewlines))
+            """
+        if let roster { text += "\n\n" + roster }
+        return text
     }
 }
 
@@ -167,14 +289,19 @@ public struct ConversationCompactor: Sendable {
     /// into through Nucleic and is exactly what a stale external login breaks — the same reason
     /// `ClaudeCodeBackend` injects `CLAUDE_CODE_OAUTH_TOKEN` into every host-run chat turn.
     public var oauthTokenProvider: (@Sendable () async -> String?)?
+    /// The chat being compacted is an Orchestra supervisor: the summary also covers its plan and
+    /// workers (``ConversationCompactionPrompt/orchestraSupervisorInstructions``).
+    public var orchestraSupervisor: Bool
 
     public init(
         model: ConversationCompactionModel, deadlineSeconds: Double = 300,
-        oauthTokenProvider: (@Sendable () async -> String?)? = nil
+        oauthTokenProvider: (@Sendable () async -> String?)? = nil,
+        orchestraSupervisor: Bool = false
     ) {
         self.model = model
         self.deadlineSeconds = deadlineSeconds
         self.oauthTokenProvider = oauthTokenProvider
+        self.orchestraSupervisor = orchestraSupervisor
     }
 
     /// The Claude lane's CLI arguments. The summary is pure text, so no tools and no session file
@@ -253,7 +380,8 @@ public struct ConversationCompactor: Sendable {
         defer { killer.cancel() }
 
         // Written off the cooperative pool: a pipe write blocks once the child's buffer fills.
-        let request = ConversationCompactionPrompt.request(transcript: transcript)
+        let request = ConversationCompactionPrompt.request(
+            transcript: transcript, orchestraSupervisor: orchestraSupervisor)
         Task.detached {
             try? handle.writeLine(Data(request.utf8))
             handle.closeStdin()
