@@ -103,7 +103,8 @@ public enum HydrangeaAnchorRefError: Error, Sendable, Equatable {
 /// actually persisted.
 ///
 /// Every git op here is read-only against *user-visible* state: the session's real index is
-/// only read (`write-tree`), the worktree tree is built through a throwaway `GIT_INDEX_FILE`,
+/// only read (`write-tree` runs on a validated copy of it, never on the index itself), the
+/// worktree tree is built through a throwaway `GIT_INDEX_FILE`,
 /// and the anchor commits live under hidden `refs/nucleic/hydrangea/*` refs that porcelain never
 /// shows. The §16 producer test pins this (porcelain + HEAD + index checksum unchanged).
 public actor HydrangeaSnapshotter {
@@ -480,14 +481,17 @@ public actor HydrangeaSnapshotter {
 
     // MARK: - Two-tree capture (shared by the session and root-checkout streams)
 
-    /// The pair of trees one capture records: what is staged (built from the repository's REAL
-    /// index, read-only) and what is on disk (built through a scratch index, so the real one is
-    /// never written). Both streams record exactly this pair; they differ only in *which* scratch
-    /// index the working-file tree goes through and in what an unmerged real index means.
+    /// The pair of trees one capture records: what is staged (built from a validated copy of the
+    /// repository's REAL index, which is only read) and what is on disk (built through a scratch
+    /// index, so the real one is never written). Both streams record exactly this pair; they differ
+    /// only in *which* scratch index the working-file tree goes through and in what an unmerged
+    /// (or an unavailable: empty or missing beside a non-empty HEAD) real index means.
     struct TwoTreeSnapshot: Sendable, Equatable {
-        /// The staged tree, or nil when the real index is unmerged and the policy tolerates it.
+        /// The staged tree, or nil when the real index is unmerged or unavailable and the policy
+        /// tolerates it.
         let indexTree: String?
-        /// True only in that tolerated case — restore then leaves everything unstaged.
+        /// True only in that tolerated case — restore then stages every change: the index equals
+        /// the working-files tree.
         let indexUnavailable: Bool
         /// The working-files tree, built through the policy's scratch index.
         let worktreeTree: String
@@ -498,7 +502,9 @@ public actor HydrangeaSnapshotter {
     enum TwoTreeIndexPolicy: Sendable, Equatable {
         /// The persistent per-session scratch index, reused tick after tick for its stat cache,
         /// and the deliberate single-tree fallback: an unmerged real index still captures working
-        /// files, and restore leaves them all unstaged. This is the session stream's long-standing
+        /// files, and restore stages every change: the index equals the working-files tree. (The
+        /// index round records an empty or missing index beside a non-empty HEAD the same way.)
+        /// This is the session stream's long-standing
         /// behavior and is preserved verbatim.
         case persistentSession
         /// A throwaway index created for this one observation and deleted with its `.lock` on
@@ -539,24 +545,54 @@ public actor HydrangeaSnapshotter {
     /// an existing persistent index is converged by `add -A` regardless of what it held, so the
     /// seed only matters on the first tick (and on every fresh-validation observation, which is
     /// always a first tick by construction).
+    ///
+    /// The index round: the staged tree comes from ``stagedTreeFromCopy(worktree:seedTip:)``, `write-tree` on a copy of
+    /// the real index whose bytes were checked first; the real index is only read, never written or locked. A real
+    /// index that cannot be read whole and intact throws (nothing is recorded). A MISSING real index beside a non-empty
+    /// HEAD tree, and an empty staged tree beside a non-empty HEAD tree and a non-empty working-files tree
+    /// (``HydrangeaStagedTree/standsForUnavailableIndex(staged:worktree:headTree:)``), are "index unavailable" for the
+    /// session (`indexTree` nil, `indexUnavailable` true, exactly as an unmerged index) and a refusal for the root
+    /// policies (an ordinary `GitError`), never an empty staged state. A missing index on an empty HEAD tree is the empty
+    /// tree, git's own meaning of it.
     private func buildTwoTreeSnapshot(
         worktree wt: String, seedTip: String, policy: TwoTreeIndexPolicy
     ) async throws -> TwoTreeSnapshot {
         try Self.requireOwnGitEntry(wt)   // review SF5: no capture of the repository above `wt`
-        // Index tree from the REAL index (read-only; may refresh its cache-tree).
+        #if DEBUG
+        let keepsEmptyStagedTree = Self.testKeepsEmptyStagedTree
+        #else
+        let keepsEmptyStagedTree = false
+        #endif
+        // Index tree from a checked COPY of the real index (the real one is only read).
         var indexUnavailable = false
         var indexTree: String?
-        let wtResult = try await git.run(["write-tree"], in: wt)
-        if wtResult.ok {
-            indexTree = wtResult.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        } else if wtResult.stderr.contains("unmerged") {
+        switch try await stagedTreeFromCopy(worktree: wt, seedTip: seedTip) {
+        case .tree(let tree):
+            indexTree = tree
+        case .unmerged:
             guard policy == .persistentSession else {
                 throw HydrangeaProjectCaptureError.ineligible(.unmergedIndex)
             }
-            indexUnavailable = true  // capture working files anyway; restore leaves all unstaged
-        } else {
-            throw GitError.commandFailed(
-                command: "git write-tree", status: wtResult.status, stderr: wtResult.stderr)
+            indexUnavailable = true  // capture working files anyway; restore stages every change
+        case .missingIndex:
+            // No index file on three reads: never handed to `write-tree` (git would print the empty tree and CREATE
+            // an empty index at that path). Beside a non-empty HEAD tree it is "unavailable", never "empty".
+            let headTree = try await git.checked(
+                ["rev-parse", "--verify", "--end-of-options", "\(seedTip)^{tree}"], in: wt)
+            if !HydrangeaStagedTree.isEmptyTree(headTree), !keepsEmptyStagedTree {
+                guard policy == .persistentSession else {
+                    throw GitError.commandFailed(
+                        command: "git write-tree", status: 0,
+                        stderr: "hydrangea: the index is missing beside a non-empty HEAD\n")
+                }
+                indexUnavailable = true
+            } else {
+                guard let empty = HydrangeaStagedTree.emptyTree(forObjectIDHexLength: seedTip.utf8.count) else {
+                    throw GitError.commandFailed(
+                        command: "git write-tree", status: 128, stderr: "hydrangea: unknown object format\n")
+                }
+                indexTree = empty
+            }
         }
 
         // Worktree tree via a scratch index — never touch the real index. The session's scratch
@@ -600,9 +636,116 @@ public actor HydrangeaSnapshotter {
         }
         try await GeneratedOutputGuard.stageAll(in: wt, git: git, env: scratchEnv)
         let worktreeTree = try await git.checked(["write-tree"], in: wt, env: scratchEnv)
+
+        // The index round (D-IDX-3, D-IDX-4): an index that exists, passed the checks and holds no entry, beside a
+        // non-empty HEAD tree and a non-empty working-files tree, is the shape an emptied index leaves: "unavailable"
+        // for the session, a refusal for the root policies. An empty index beside an empty work tree, or on an empty
+        // HEAD tree, is recorded as it is.
+        if let staged = indexTree, HydrangeaStagedTree.isEmptyTree(staged), !keepsEmptyStagedTree {
+            let headTree = try await git.checked(
+                ["rev-parse", "--verify", "--end-of-options", "\(seedTip)^{tree}"], in: wt)
+            if HydrangeaStagedTree.standsForUnavailableIndex(
+                staged: staged, worktree: worktreeTree, headTree: headTree)
+            {
+                guard policy == .persistentSession else {
+                    throw GitError.commandFailed(
+                        command: "git write-tree", status: 0,
+                        stderr: "hydrangea: the index is empty beside a non-empty HEAD and work tree\n")
+                }
+                indexTree = nil
+                indexUnavailable = true
+            }
+        }
         return TwoTreeSnapshot(
             indexTree: indexTree, indexUnavailable: indexUnavailable, worktreeTree: worktreeTree)
     }
+
+    /// What ``stagedTreeFromCopy(worktree:seedTip:)`` found in the real index.
+    private enum StagedSource {
+        /// `write-tree` of the checked copy.
+        case tree(String)
+        /// The index holds unmerged entries (the policy decides, as before the index round).
+        case unmerged
+        /// No index file on all three reads (nothing was copied, `write-tree` did not run).
+        case missingIndex
+    }
+
+    /// The staged tree from a checked copy of `wt`'s real index (the index round, D-IDX-1 and D-IDX-2). The real index
+    /// `<git directory>/index` is only read, through one descriptor, by ``HydrangeaStagedTree/readIndex(atPath:hashLength:)``
+    /// (no lock, no write); exactly the bytes that passed its checks are written to a NEW file in the package's own
+    /// folder (`HostGitSDKProfile.scratchIndexPath`, purpose `staged`, a fresh name per capture: two captures of chats
+    /// sharing one worktree can interleave) and `write-tree` runs with `GIT_INDEX_FILE` naming that file, which exists
+    /// and holds those bytes when git opens it. The copy and its `.lock` are removed on every exit. No extra process: the
+    /// git directory comes from the runner's own in-process resolver, the object format from the length of the seed
+    /// tip, a full object id git printed for this repository (40 hex digits SHA-1, 64 SHA-256).
+    ///
+    /// Throws when the real index cannot be read whole and intact (a torn, changing, damaged, oversized or non-regular
+    /// file), and when `write-tree` fails or prints anything on its standard error, exit 0 included (git does not check an
+    /// index's trailing hash and reports most damage that way). The call's environment is
+    /// ``stagedWriteTreeEnvironment(copy:)``: the copy and every git trace variable off, so an inherited `GIT_TRACE=1` cannot
+    /// make an honest capture throw.
+    private func stagedTreeFromCopy(worktree wt: String, seedTip: String) async throws -> StagedSource {
+        guard case .success(let found?) = HostGitHardening.location(cwd: wt, args: ["write-tree"]) else {
+            throw HostGitSDKRefusal.profileUnavailable
+        }
+        let realIndex = found.gitDirectory + "/index"
+        let hashLength = seedTip.utf8.count == 40 ? 20 : seedTip.utf8.count == 64 ? 32 : 0
+        guard hashLength != 0 else {
+            throw GitError.commandFailed(
+                command: "git write-tree", status: 128, stderr: "hydrangea: unknown object format\n")
+        }
+        guard case .bytes(let bytes) = try await HydrangeaStagedTree.readIndex(
+            atPath: realIndex, hashLength: hashLength)
+        else { return .missingIndex }
+        guard let copy = HostGitSDKProfile.scratchIndexPath(gitDirectory: found.gitDirectory, purpose: "staged") else {
+            throw HostGitSDKRefusal.profileUnavailable
+        }
+        defer {
+            try? FileManager.default.removeItem(atPath: copy)
+            try? FileManager.default.removeItem(atPath: copy + ".lock")
+        }
+        try HydrangeaStagedTree.writeCopy(bytes, to: copy)
+        #if DEBUG
+        if let hook = Self.testAfterStagedCopy { await hook(realIndex, copy) }
+        #endif
+        let result = try await git.run(["write-tree"], in: wt, env: Self.stagedWriteTreeEnvironment(copy: copy))
+        let stderr = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        if result.ok, stderr.isEmpty {
+            return .tree(result.stdout.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        if !result.ok, result.stderr.contains("unmerged") { return .unmerged }
+        throw GitError.commandFailed(command: "git write-tree", status: result.status, stderr: result.stderr)
+    }
+
+    /// The git trace switches (`GIT_TRACE*`, `GIT_TRACE2*`): each prints trace lines on standard error with exit 0.
+    private static let gitTraceSwitches = [
+        "GIT_TRACE", "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF", "GIT_TRACE_PERFORMANCE", "GIT_TRACE_SETUP",
+        "GIT_TRACE_PACK_ACCESS", "GIT_TRACE_PACKET", "GIT_TRACE_REFS", "GIT_TRACE_SHALLOW", "GIT_TRACE_FSMONITOR",
+        "GIT_TRACE_CURL",
+    ]
+
+    /// The environment of the one `write-tree` call on the copy at `copy`: `GIT_INDEX_FILE` naming the copy, and every
+    /// trace switch of ``gitTraceSwitches`` set to `"0"` (off). The call's rule is "exit 0 and an empty standard error"
+    /// (git prints trace lines on standard error with exit 0 for a process that inherited a trace variable, and every
+    /// capture would then throw), so no trace variable may reach it. The runner merges the caller's values over the
+    /// inherited ones for a located, profiled call and locks none of these keys there (`HostGitHardening.prepare`:
+    /// inherited, then the locked keys, then the caller's, then the locked keys again; `trace2Disabled` is locked only
+    /// for an inert or an unlocated call), so these values win. Internal so the tests can read it.
+    static func stagedWriteTreeEnvironment(copy: String) -> [String: String] {
+        var environment = ["GIT_INDEX_FILE": copy]
+        for name in gitTraceSwitches { environment[name] = "0" }
+        return environment
+    }
+
+    #if DEBUG
+    /// Tests only (the index round): runs after the staged copy is written and before `write-tree` reads it, with the
+    /// real index's path and the copy's. Task-local.
+    @TaskLocal static var testAfterStagedCopy: (@Sendable (_ realIndex: String, _ copy: String) async -> Void)? = nil
+
+    /// Tests only (the index round): records an empty or missing index as the empty staged tree, as an app older than
+    /// the index round did, so a test can make such a snapshot and restore it. Task-local.
+    @TaskLocal static var testKeepsEmptyStagedTree: Bool = false
+    #endif
 
     // MARK: - Root checkout (nil-session worktreeSnapshot)
 
@@ -909,7 +1052,8 @@ public actor HydrangeaSnapshotter {
         let porcelainDigest: String
         /// The staged tree. Never nil: an unmerged real index is refused before this is built.
         let indexTree: String
-        /// Digest of the real index file's bytes, taken after `write-tree` completed.
+        /// Digest of the real index file's bytes, taken after `write-tree` (on the validated copy)
+        /// completed.
         let indexFileDigest: String
         /// The working-files tree, built through a fresh throwaway index.
         let worktreeTree: String
@@ -953,10 +1097,11 @@ public actor HydrangeaSnapshotter {
             throw HydrangeaProjectCaptureError.ineligible(.unmergedIndex)
         }
 
-        // Steps 5 and 6. Porcelain bytes first (it may refresh the real index), then both trees,
-        // then the real index file's digest — which is what "after `write-tree` has completed"
-        // requires. The scratch work in between cannot touch the real index: it runs entirely
-        // under `GIT_INDEX_FILE`.
+        // Steps 5 and 6. Porcelain bytes first (`GIT_OPTIONAL_LOCKS=0`: it no longer refreshes the
+        // real index), then both trees, then the real index file's digest — which is what "after
+        // `write-tree` has completed" requires. Nothing in between touches the real index: the
+        // staged tree's `write-tree` runs on a validated copy, the scratch work entirely under
+        // `GIT_INDEX_FILE`.
         let porcelainDigest = try await rootPorcelainDigest(rootPath: rootPath)
         let trees = try await buildTwoTreeSnapshot(
             worktree: rootPath, seedTip: seedTip ?? tipSHA, policy: policy)

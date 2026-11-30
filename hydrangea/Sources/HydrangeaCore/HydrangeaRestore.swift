@@ -43,8 +43,9 @@ public struct HydrangeaRestore: Sendable {
         public let branchTipSHA: String
         public let baseSHA: String?
         public let worktreePath: String
-        /// The snapshot was captured with an unmerged index (spec §6.1 step 2) — everything
-        /// restored unstaged; surface the honest note.
+        /// The snapshot was captured with an unmerged index (spec §6.1 step 2), or with an empty or
+        /// missing index beside a non-empty HEAD (the index round) — restore stages every change:
+        /// the index equals the working-files tree; surface the honest note.
         public let indexUnavailable: Bool
 
         public init(
@@ -202,8 +203,18 @@ public struct HydrangeaRestore: Sendable {
         // untracked-at-snapshot files materialize (they are tracked in wtTree).
         try await git.checked(["read-tree", "-u", "-m", tip, wtTree], in: worktreePath)
 
-        // Step 6: replay the staged/unstaged split (D10).
-        if let idxTree = target.manifest.indexTreeSHA {
+        // Step 6: replay the staged/unstaged split (D10). The index round (D-IDX-5): an empty staged
+        // tree beside a non-empty working-files tree and a non-empty tip tree is an index that was
+        // emptied or missing at capture (an app older than the index round recorded it so); it is
+        // not replayed, so the index stays as step 5 left it (every change staged), never emptied.
+        var skipsEmptyStagedTree = false
+        if let idxTree = target.manifest.indexTreeSHA, HydrangeaStagedTree.isEmptyTree(idxTree) {
+            let headTree = try await git.checked(
+                ["rev-parse", "--verify", "--end-of-options", "\(tip)^{tree}"], in: worktreePath)
+            skipsEmptyStagedTree = HydrangeaStagedTree.standsForUnavailableIndex(
+                staged: idxTree, worktree: wtTree, headTree: headTree)
+        }
+        if let idxTree = target.manifest.indexTreeSHA, !skipsEmptyStagedTree {
             try await git.checked(["read-tree", idxTree], in: worktreePath)
             // Best effort: non-zero just reports files whose stat differs.
             _ = try? await git.run(["update-index", "--refresh"], in: worktreePath)
@@ -211,7 +222,8 @@ public struct HydrangeaRestore: Sendable {
 
         return RestoredSession(
             branch: branch, branchTipSHA: tip, baseSHA: target.manifest.baseSHA,
-            worktreePath: worktreePath, indexUnavailable: target.manifest.indexUnavailable)
+            worktreePath: worktreePath,
+            indexUnavailable: target.manifest.indexUnavailable || skipsEmptyStagedTree)
     }
 
     // MARK: - §10 restore points
@@ -665,9 +677,17 @@ public struct HydrangeaRestore: Sendable {
                 branch: target.manifest.branch ?? "HEAD", existing: headSHA)
         }
 
-        // The same two replay steps §9.1 steps 5–6 perform, byte for byte.
+        // The same two replay steps §9.1 steps 5–6 perform, byte for byte, the index round's skip of
+        // an empty staged tree beside a non-empty working-files tree and tip tree included (D-IDX-5).
         try await git.checked(["read-tree", "-u", "-m", tip, wtTree], in: worktreePath)
-        if let idxTree = target.manifest.indexTreeSHA {
+        var skipsEmptyStagedTree = false
+        if let idxTree = target.manifest.indexTreeSHA, HydrangeaStagedTree.isEmptyTree(idxTree) {
+            let headTree = try await git.checked(
+                ["rev-parse", "--verify", "--end-of-options", "\(tip)^{tree}"], in: worktreePath)
+            skipsEmptyStagedTree = HydrangeaStagedTree.standsForUnavailableIndex(
+                staged: idxTree, worktree: wtTree, headTree: headTree)
+        }
+        if let idxTree = target.manifest.indexTreeSHA, !skipsEmptyStagedTree {
             try await git.checked(["read-tree", idxTree], in: worktreePath)
             // Best effort: non-zero just reports files whose stat differs.
             _ = try? await git.run(["update-index", "--refresh"], in: worktreePath)

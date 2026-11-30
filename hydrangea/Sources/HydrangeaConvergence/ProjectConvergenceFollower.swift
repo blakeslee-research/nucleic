@@ -174,11 +174,23 @@ public struct ProjectConvergenceFollower: Sendable {
         let markerRef = Self.appliedRefPrefix + Self.refComponent(pin.sourceDeviceID)
         try await refuseHugeMarker(markerRef, rootPath)
         let lastAppliedTree = try await resolve("\(markerRef)^{tree}", in: rootPath)
+        // The index round (D-IDX-5): an empty staged tree beside a non-empty working-files tree and
+        // a non-empty tip tree is an index that was emptied or missing at capture; it is treated as
+        // unavailable (the branch below), never installed as an empty index.
+        var pinnedIndexTree = objects.indexTreeSHA
+        if let indexTree = pinnedIndexTree, HydrangeaStagedTree.isEmptyTree(indexTree) {
+            let tipTree = try await treeOf(tip, in: rootPath)
+            if HydrangeaStagedTree.standsForUnavailableIndex(
+                staged: indexTree, worktree: objects.worktreeTreeSHA, headTree: tipTree)
+            {
+                pinnedIndexTree = nil
+            }
+        }
         let targetIndexTree: String
-        if let indexTree = objects.indexTreeSHA {
+        if let indexTree = pinnedIndexTree {
             targetIndexTree = indexTree
         } else {
-            // An unmerged index at capture: stage nothing beyond the tip.
+            // An unmerged or unavailable index at capture: stage nothing beyond the tip.
             targetIndexTree = try await treeOf(tip, in: rootPath)
         }
 

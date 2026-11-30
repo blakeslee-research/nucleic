@@ -726,7 +726,8 @@ extension HostGitSDKProfile {
     /// augmenter's output only, review M2), the `index` folder created through a descriptor of the root, mode 0700, owned
     /// by the process's user; a link at the root or at `index` refuses (nil). `purpose` is one of a closed set:
     /// `snapshot` and `root-probe` are persistent (one file per git directory, kept for their stat cache);
-    /// `validation` and `convergence` get a fresh UUID suffix on every call (the caller removes the file). Nil for any
+    /// `validation`, `convergence` and `staged` (the capture's copy of a real index, written once and handed to
+    /// `write-tree`) get a fresh UUID suffix on every call (the caller removes the file). Nil for any
     /// other purpose, when no root is usable, or when the folder lies inside the repository of `gitDirectory`.
     package static func scratchIndexPath(gitDirectory: String, purpose: String) -> String? {
         guard ScratchIndexes.persistent.contains(purpose) || ScratchIndexes.unique.contains(purpose),
@@ -760,7 +761,7 @@ extension HostGitSDKProfile {
     /// The scratch indexes' closed set of purposes and their folder.
     private enum ScratchIndexes {
         static let persistent: Set<String> = ["snapshot", "root-probe"]
-        static let unique: Set<String> = ["validation", "convergence"]
+        static let unique: Set<String> = ["validation", "convergence", "staged"]
 
         /// `<root>/index`, opened without following a link, 0700 and the process user's.
         static func folder(root: String) -> SDKDir? {

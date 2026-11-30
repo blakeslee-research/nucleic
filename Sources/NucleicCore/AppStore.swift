@@ -11259,14 +11259,32 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         }
     }
 
-    /// The transcript note for files autoship left out of a ship (`ShipExclusion`): they stay in
-    /// the chat's checkout, uncommitted, and a manual Integrate still lands them if they're wanted.
+    /// The transcript note for files autoship left out of a ship (`ShipExclusion.landingKeptOut`): they stay in the
+    /// chat's checkout, uncommitted, and one the chat had committed is taken out of the branch too. A listed file is
+    /// kept (it lands) only when its name alone is why it is listed and either the trunk has tracked that path before or
+    /// a `.gitignore` that is part of the tree re-includes it with a `!` rule. The note receives only paths, not the
+    /// reason each was kept out, so its opt-in sentence is worded to be true for every path: a file kept out ONLY for
+    /// its name lands once such a rule names it, and a rule cannot reach inside an ignored folder (the sentence says both;
+    /// "only for its name" leaves out a file kept out for sitting in a generated-output folder or for its size, which no
+    /// rule helps either). It is left out when every listed path is a
+    /// key or credential name, which never land through this path (the note says so instead). The note does not send the
+    /// user to a manual Integrate.
     nonisolated static func keptOutNote(_ paths: [String]) -> String {
         let list = paths.prefix(5).joined(separator: ", ")
         let more = paths.count > 5 ? " and \(paths.count - 5) more" : ""
-        return "\(NoteEvent.autoshipPrefix) kept \(paths.count == 1 ? "1 file" : "\(paths.count) files") "
+        var note = "\(NoteEvent.autoshipPrefix) kept \(paths.count == 1 ? "1 file" : "\(paths.count) files") "
             + "out of the branch (build output or local-only files): \(list)\(more). "
             + "They stay in this chat's checkout, uncommitted."
+        // A key or credential name is never relaxed by a `.gitignore` rule or by the trunk's history, so the opt-in is
+        // offered only when some listed path could use it; the paths named in the list are all the note receives.
+        let credentials = paths.filter(ShipExclusion.isCredentialName)
+        if credentials.count < paths.count {
+            note += " If this chat had committed one of them, it is taken out of the branch too. "
+                + "A file kept out only for its name lands once a .gitignore re-include rule "
+                + "(a line starting with \"!\") names it; a rule cannot reach inside an ignored folder."
+        }
+        if !credentials.isEmpty { note += " Key and credential files never land." }
+        return note
     }
 
     /// Land a finished worker's edits in the chat that spawned it, and report what happened in one

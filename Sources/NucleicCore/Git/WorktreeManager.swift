@@ -640,7 +640,10 @@ public actor GitWorktreeManager: WorktreeManaging {
 
     public func shippableFiles(of worktree: Worktree, into target: GitRef) async throws -> [String] {
         let unmerged = try await unmergedFiles(of: worktree, into: target)
-        let unshippable = await ShipExclusion.unshippable(unmerged, in: worktree.path, git: git)
+        // The landing's own decision (`finalizeForShip` asks the same function), so "anything to ship?" agrees with it:
+        // a file a `.gitignore` re-includes, or the target once tracked, counts as work like any other edit.
+        let unshippable = await ShipExclusion.landingKeptOut(
+            unmerged, in: worktree.path, target: try Self.operand(target.value), git: git, env: [:])
         guard !unshippable.isEmpty else { return unmerged }
         // Only a file the target lacks is kept out; one it already tracks ships like any edit.
         let inTarget = try await blobSHAs(of: worktree, ref: target, paths: unshippable)
@@ -918,10 +921,19 @@ public actor GitWorktreeManager: WorktreeManaging {
                 ["diff", "--cached", "--name-only", "-z", "--no-renames", "--diff-filter=A", "--end-of-options",
                  mergeBase, "--"],
                 in: worktree.path, env: env)
-            let keptOut = await ShipExclusion.unshippable(added, in: worktree.path, git: git)
+            // What the landing leaves out of the branch: the names `ShipExclusion` rejects, minus what the repository
+            // says belongs (a `.gitignore` in the tree re-includes it with `!`, or the target has tracked that path
+            // before), and never a key or credential name. Reads only (two `check-ignore` queries, one `log` walk per
+            // chunk of candidates, and a `check-attr` for a file over the size limit; plus the `rev-parse` that finds the
+            // graft file's path), inside this body like their neighbours, so under the index guard's lock; any failure of
+            // any of them keeps the file out, as before. A bad target operand asks no history (the merge base above fell
+            // back the same way).
+            let keptOut = await ShipExclusion.landingKeptOut(
+                added, in: worktree.path, target: (try? Self.operand(target.value)) ?? "", git: git, env: env)
             if !keptOut.isEmpty {
                 // Index only: the files stay in the checkout, now untracked. One the agent committed
-                // leaves the branch in the commit below, so the target never receives it.
+                // that is still kept out here leaves the branch in the commit below, so the target never
+                // receives it (`keptOutNote` tells the user so).
                 // `update-index --force-remove`, never `rm` (finding MF3 of the fifth H3 delta review):
                 // `rm` checks a submodule entry by running `git status` inside the populated submodule,
                 // with that submodule's own config, so its filters would run on this Mac; `update-index`
@@ -1777,7 +1789,10 @@ public actor GitWorktreeManager: WorktreeManaging {
         // An untracked file autoship would keep out (`ShipExclusion`) is not work to push.
         let untracked = try await untrackedPaths(in: worktree.path)
         if !untracked.isEmpty {
-            let keptOut = await ShipExclusion.unshippable(untracked, in: worktree.path, git: git)
+            // The landing's decision with the fork point as the trunk (the push gate has none): a file a `.gitignore`
+            // re-includes, or the history before the fork point tracked, is work to push, as it is work to ship.
+            let keptOut = await ShipExclusion.landingKeptOut(
+                untracked, in: worktree.path, target: (try? Self.operand(worktree.baseSHA)) ?? "", git: git, env: [:])
             if keptOut.count < untracked.count { return true }
         }
 
