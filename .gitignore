@@ -87,8 +87,6 @@ windows/**/bin/
 # Run logs from the spike/provisioning scripts (e.g. spike-linux-base.log) — transcripts of a
 # local run, never a deliverable. No .log file in the tree is tracked.
 *.log
-# Exception: the two hooks.log fixtures are read by the step-boundary tests and must stay tracked.
-!hydrangea/Tests/HydrangeaPluginClaudeTests/Fixtures/**/hooks.log
 
 # Linux verification scratch (docs/WINDOWS_PORT.md "Execution status" environment notes):
 # a user-space Swift toolchain + SwiftPM scratch + shim libs staged in-worktree because the
