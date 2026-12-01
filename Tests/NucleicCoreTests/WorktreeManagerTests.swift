@@ -1348,3 +1348,98 @@ struct WorktreeManagerLaneTests {
         #expect(listing.contains(".lanes/peer-chat"))
     }
 }
+
+// MARK: - H3: where `cleanBuildArtifacts` may run git
+
+/// `git clean -ffdX` with the artifact pathspecs runs only in a folder that is a work tree of its own: a `.git` entry in
+/// the folder (guard (i)), and the work tree the resolver finds for the call is the folder itself (guard (ii)).
+@Suite("WorktreeManager — build-artifact clean runs only at a work tree of its own", .localGitTransport)
+struct WorktreeManagerCleanGuardTests {
+    /// A folder with no `.git` under a repository whose `.gitignore` names the artifact directories: nothing in it is
+    /// deleted through that repository. Temporary folder: `GitTestRepo`'s `nucleic-tests-<uuid>` under the system
+    /// temporary directory.
+    /// Revert (proof): the guards out (the function as it was) deletes `bin/`, `build/`, `dist/` and the nested repository.
+    @Test func aFolderWithoutAGitEntryIsLeftAloneWhateverRepositoryLiesAbove() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        try repo.write(".gitignore", "bin/\nbuild/\ndist/\nnode_modules/\n*.o\n")
+        let folder = (repo.root as NSString).appendingPathComponent(".nucleic/worktrees/plain")
+        let files = ["bin/run", "build/Makefile", "dist/app.js", "build/nested/.git/HEAD", "node_modules/m/index.js", "x.o"]
+        for file in files { try repo.write(file, "keep\n", in: folder) }
+
+        try await GitWorktreeManager().cleanBuildArtifacts(
+            in: Worktree(sessionID: .generate(), path: folder, branch: "b", baseSHA: "0", createdAt: Date()))
+
+        let gone = files.filter { !FileManager.default.fileExists(atPath: (folder as NSString).appendingPathComponent($0)) }
+        #expect(gone.isEmpty, "deleted: \(gone)")
+    }
+
+    /// A `.git` entry that is a dangling link (an entry, but no repository): the hardened call refuses it as before and
+    /// nothing is cleaned; the guards do not turn the refusal into a silent skip.
+    @Test func aDanglingGitLinkStillReachesTheHardenedCall() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let folder = (repo.container as NSString).appendingPathComponent("linked-entry")
+        try repo.write("build/out.txt", "keep\n", in: folder)
+        try FileManager.default.createSymbolicLink(
+            atPath: (folder as NSString).appendingPathComponent(".git"), withDestinationPath: folder + "/nowhere")
+
+        let capture = HostGitLogCapture()
+        var failed = false
+        do {
+            try await HostGitNotices.$testCapture.withValue(capture) {
+                try await GitWorktreeManager().cleanBuildArtifacts(
+                    in: Worktree(sessionID: .generate(), path: folder, branch: "b", baseSHA: "0", createdAt: Date()))
+            }
+        } catch { failed = true }
+
+        #expect(failed, "the refusal was swallowed")
+        #expect(capture.lines.map(\.line).contains { $0.hasPrefix("hostgit.location.refused") && $0.contains("verb=clean") })
+        #expect(FileManager.default.fileExists(atPath: folder + "/build/out.txt"))
+    }
+
+    /// A healthy worktree reached through a link above every root (the resolver follows it, so the work tree it names is
+    /// the folder's resolved spelling) must pass the comparison of guard (ii) and be cleaned.
+    @Test func aHealthyWorktreeReachedThroughALinkIsStillCleaned() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        try repo.write(".gitignore", "build/\n")
+        try await repo.run(["add", ".gitignore"])
+        try await repo.run(["commit", "-m", "ignore build"])
+        let manager = GitWorktreeManager()
+        let project = repo.project()
+        let wt = try await manager.create(for: .generate(), in: project, base: "main", slug: "through-a-link")
+        try repo.write("build/out.o", "generated", in: wt.path)
+        let alias = (repo.container as NSString).appendingPathComponent("alias")
+        try FileManager.default.createSymbolicLink(
+            atPath: alias, withDestinationPath: (wt.path as NSString).deletingLastPathComponent)
+        let viaLink = Worktree(
+            sessionID: wt.sessionID, path: (alias as NSString).appendingPathComponent((wt.path as NSString).lastPathComponent),
+            branch: wt.branch, baseSHA: wt.baseSHA, createdAt: wt.createdAt)
+
+        try await manager.cleanBuildArtifacts(in: viaLink)
+
+        #expect(!FileManager.default.fileExists(atPath: (wt.path as NSString).appendingPathComponent("build")))
+    }
+
+    /// Guard (i) on its own: a folder with no `.git` inside an agent-writable root (here a folder below the redirected
+    /// control base) is not a repository the resolver can name: it would refuse the clean as `no-repository`, a throw the
+    /// sweeper retries every minute. With guard (i) the call returns without running git. Temporary folder:
+    /// `<redirected control base>/nucleic-tests-<uuid>` (a temporary folder; `requireRedirectedControlBase` refuses
+    /// anything near the real `~/.nucleic`), removed at the end.
+    /// Revert (proof): guard (i) out (the `lstat` closure of `cleanMayRun` answering `true`): the call throws.
+    @Test func aGitlessFolderInsideARootIsSkippedAndNotRefused() async throws {
+        TestProcessGuards.install()
+        let container = (ProjectCloner.controlBase as NSString).appendingPathComponent("nucleic-tests-\(UUID().uuidString)")
+        try GitTestRepo.requireRedirectedControlBase(parent: ProjectCloner.controlBase, container: container)
+        defer { try? FileManager.default.removeItem(atPath: container) }
+        let folder = (container as NSString).appendingPathComponent("gitless")
+        try FileManager.default.createDirectory(atPath: folder + "/build", withIntermediateDirectories: true)
+        try Data("keep".utf8).write(to: URL(fileURLWithPath: folder + "/build/out.txt"))
+
+        try await GitWorktreeManager().cleanBuildArtifacts(
+            in: Worktree(sessionID: .generate(), path: folder, branch: "b", baseSHA: "0", createdAt: Date()))
+
+        #expect(FileManager.default.fileExists(atPath: folder + "/build/out.txt"))
+    }
+}
