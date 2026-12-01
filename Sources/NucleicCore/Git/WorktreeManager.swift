@@ -281,7 +281,8 @@ public protocol WorktreeManaging: Sendable {
     func discard(_ worktree: Worktree, in project: Project, force: Bool) async throws
     func reconcile(_ project: Project, expected: [Worktree]) async throws -> [Orphan]
     /// Remove ignored, generated build/dependency output from an idle linked checkout while
-    /// preserving tracked files, ordinary untracked work, and unrelated ignored files.
+    /// preserving tracked files, ordinary untracked work, and unrelated ignored files. It may return normally
+    /// having cleaned nothing, when the folder has no `.git` entry or git would resolve another work tree for it.
     func cleanBuildArtifacts(in worktree: Worktree) async throws
     /// Free the disk a worktree occupies. `deletingBranch` decides whether the session's branch
     /// goes with it: `false` (the default everywhere but the opt-in cleanup policy) keeps the
@@ -2224,6 +2225,10 @@ public actor GitWorktreeManager: WorktreeManaging {
     /// (`.env`), local fixtures, and editor state alongside generated output; limiting the clean
     /// to well-known artifact pathspecs keeps those intact. Both root and recursive pathspecs are
     /// supplied so monorepo package outputs are reclaimed too.
+    ///
+    /// H3: git runs only in a folder that is a work tree of its own (`cleanMayRun`): a chat folder with no `.git`
+    /// entry is left alone, whatever repository lies above it (the project's, which excludes `.nucleic/`, would
+    /// call everything in the folder "ignored" and delete it). Skipped, this returns normally: nothing was cleaned.
     public func cleanBuildArtifacts(in worktree: Worktree) async throws {
         guard FileManager.default.fileExists(atPath: worktree.path) else { return }
         let pathspecs = Self.buildArtifactDirectoryNames.flatMap { name in
@@ -2237,7 +2242,57 @@ public actor GitWorktreeManager: WorktreeManaging {
         ]
         // -X: ignored paths only; -d: directories; -ff: permit generated directories that
         // contain a nested repository (some dependency managers leave those behind).
-        try await git.checked(["clean", "-ffdX", "--"] + pathspecs, in: worktree.path)
+        let arguments = ["clean", "-ffdX", "--"] + pathspecs
+        guard Self.cleanMayRun(in: worktree.path, arguments: arguments) else { return }
+        try await git.checked(arguments, in: worktree.path)
+    }
+
+    /// The two guards of `cleanBuildArtifacts`, both required, checked without running git:
+    /// (i) `lstat(<folder>/.git)` finds an entry (of any kind: what a link or a pointer file does with it is the
+    /// hardened call's business, as before); (ii) the work tree the hardened resolver finds for THIS call (the very
+    /// argument list, `HostGitLocationResolver.resolve` with the current trust and no caller environment) is exactly
+    /// the folder, byte for byte, in the resolver's canonical form: `checkWorkTree(<folder>)` gives that form (lexical
+    /// path, the file system's spelling, links followed only above every agent-writable root, so a temporary folder
+    /// behind `/var` -> `/private/var` is the same on both sides). A refusal by the resolver passes (ii): the
+    /// hardened call refuses it as it always did and runs nothing; only a call that WOULD run git, in a work tree that
+    /// is not the folder (or in none), fails it. (ii) is the second line: with a `.git` entry in the folder the
+    /// resolver takes the folder itself, so (ii) differs from (i) when the kernel and the resolver read the path
+    /// differently (a `..` component after a link) or when the entry changes between (i) and the resolve; app-made
+    /// paths hold no `..`, so neither case is reachable today, and (ii) is a second line.
+    /// A failed guard writes one log line per folder per process, constant text and no path, and nothing else.
+    private static func cleanMayRun(in path: String, arguments: [String]) -> Bool {
+        let hasGitEntry = HostPathBytes.withKernelPath((path as NSString).appendingPathComponent(".git")) { kernel -> Bool in
+            var info = stat()
+            return lstat(kernel, &info) == 0
+        } ?? false
+        var allowed = hasGitEntry
+        if hasGitEntry {
+            let trust = HostGitTrust.current
+            switch HostGitLocationResolver.resolve(cwd: path, args: arguments, callerEnvironment: [:], trust: trust) {
+            case .failure:
+                allowed = true
+            case .success(let found):
+                var same = false
+                if let tree = found?.workTree,
+                   case .success(let own) = HostGitLocationResolver.checkWorkTree(path, trust: trust),
+                   let ownTree = own.workTree
+                {
+                    same = tree.utf8.elementsEqual(ownTree.utf8)
+                }
+                allowed = same
+            }
+        }
+        if !allowed {
+            struct Logged {
+                nonisolated(unsafe) static var folders: Set<String> = []
+                static let lock = NSLock()
+            }
+            let first = Logged.lock.withLock { Logged.folders.insert(path).inserted }
+            if first {
+                gitWorktreeLog.notice("build-artifact clean skipped in a chat folder that is not a work tree of its own")
+            }
+        }
+        return allowed
     }
 
     /// Reclaim the disk a worktree occupies, so an archived session that's been idle past the
