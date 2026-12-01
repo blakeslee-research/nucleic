@@ -768,8 +768,12 @@ struct HydrangeaProjectMaterializer: Sendable {
         _ request: HydrangeaProjectMaterializationRequest
     ) async throws {
         if request.repositoryAlreadyExists {
+            // h3-sdk-int-4 (assigned correction two), h3-sdk-fix-7: every read here without the profile is bounded by
+            // the runner's cap for reads without the profile (`HostGitHardening.unprofiledReadTimeout`); a timeout
+            // throws `HostGitSDKRefusal.readTimedOut`.
             let inside = try await git.run(
-                ["rev-parse", "--is-inside-work-tree"], in: request.repositoryPath)
+                ["rev-parse", "--is-inside-work-tree"], in: request.repositoryPath,
+                timeout: HostGitHardening.unprofiledReadTimeout)
             guard inside.ok else {
                 throw HydrangeaMaterializationError.repositoryUnavailable(request.repositoryPath)
             }
@@ -809,7 +813,8 @@ struct HydrangeaProjectMaterializer: Sendable {
 
     private func commonGitDirectory(at repoPath: String) async throws -> String {
         let result = try await git.run(
-            ["rev-parse", "--path-format=absolute", "--git-common-dir"], in: repoPath)
+            ["rev-parse", "--path-format=absolute", "--git-common-dir"], in: repoPath,
+            timeout: HostGitHardening.unprofiledReadTimeout)
         let value = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         guard result.ok, !value.isEmpty else {
             throw HydrangeaMaterializationError.repositoryUnavailable(
@@ -891,7 +896,8 @@ struct HydrangeaProjectMaterializer: Sendable {
     /// while its symbolic HEAD resolves to the new one, so materialization parks the incoming tip
     /// under the hidden namespace instead.
     func liveCheckedOutBranchRefs(in repoPath: String) async throws -> Set<String> {
-        let listed = try await git.run(["worktree", "list", "--porcelain"], in: repoPath)
+        let listed = try await git.run(
+            ["worktree", "list", "--porcelain"], in: repoPath, timeout: HostGitHardening.unprofiledReadTimeout)
         guard listed.ok else {
             throw HydrangeaMaterializationError.refInstallFailed(
                 "cannot inspect live worktrees at \(repoPath)")
@@ -1026,7 +1032,8 @@ extension HydrangeaService {
                     "the applied marker's objects are no longer present at \(repositoryPath)")
             }
             let common = try await git.run(
-                ["rev-parse", "--path-format=absolute", "--git-common-dir"], in: repositoryPath)
+                ["rev-parse", "--path-format=absolute", "--git-common-dir"], in: repositoryPath,
+                timeout: HostGitHardening.unprofiledReadTimeout)
             let commonDirectory = common.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
             guard common.ok, !commonDirectory.isEmpty else {
                 throw HydrangeaMaterializationError.repositoryUnavailable(

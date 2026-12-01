@@ -115,4 +115,64 @@ import Testing
         let plain = try #require(CommandSummary.classify(argv: ["/usr/bin/grep", "x"]))
         #expect(CommandLabelRedaction.redact(plain.command) == "grep")
     }
+
+    // MARK: - Model-proxy lease keys (`hpl1_` + base64url)
+
+    private static let leaseKey = "hpl1_Ab-9_xYz0123456789ABCDEFGHIJKLMNOPQRSTUVWXY"
+
+    @Test func redactsABareLeaseKeyWhereverItAppears() {
+        let key = Self.leaseKey
+        #expect(CommandLabelRedaction.redact("echo \(key)") == "echo <redacted>")
+        #expect(
+            CommandLabelRedaction.redact("curl -H Authorization:\(key) x")
+                == "curl -H Authorization:<redacted> x")
+        // Inside a word, behind a name that is not secret, and in a longer line.
+        #expect(CommandLabelRedaction.redact("prefix\(key)suffix run") == "prefix<redacted> run")
+        #expect(CommandLabelRedaction.redact("FOO=\(key) run") == "FOO=<redacted> run")
+        // A bare prefix with no key body is not a key.
+        #expect(CommandLabelRedaction.redact("grep hpl1_") == "grep hpl1_")
+    }
+
+    @Test func redactsTheLeaseHeaderLineWhateverItsValueLooksLike() {
+        #expect(
+            CommandLabelRedaction.redact("X-Hydrangea-Proxy-Lease: \(Self.leaseKey)")
+                == "X-Hydrangea-Proxy-Lease: <redacted>")
+        #expect(
+            CommandLabelRedaction.redact("x-hydrangea-proxy-lease:not-a-known-format")
+                == "x-hydrangea-proxy-lease:<redacted>")
+        // Other header lines around it survive; a literal `\n` separator ends the value.
+        #expect(
+            CommandLabelRedaction.redact(#"X-Trace: one\nX-Hydrangea-Proxy-Lease: \#(Self.leaseKey)\nX-B: 2"#)
+                == #"X-Trace: one\nX-Hydrangea-Proxy-Lease: <redacted>\nX-B: 2"#)
+    }
+
+    @Test func redactsTheCustomHeadersEnvironmentAssignment() {
+        let key = Self.leaseKey
+        // The shape a spawn environment dump or `env` command line takes: the value is quoted
+        // because it holds a space, and may carry other header lines.
+        #expect(
+            CommandLabelRedaction.redact(#"env ANTHROPIC_CUSTOM_HEADERS="X-Hydrangea-Proxy-Lease: \#(key)" claude"#)
+                == "env ANTHROPIC_CUSTOM_HEADERS=<redacted> claude")
+        #expect(
+            CommandLabelRedaction.redact("declare -x ANTHROPIC_CUSTOM_HEADERS='X-Trace: one\nX-Hydrangea-Proxy-Lease: \(key)'")
+                == "declare -x ANTHROPIC_CUSTOM_HEADERS=<redacted>")
+        // The name alone is sensitive: a value that does not look like a key is still dropped.
+        #expect(
+            CommandLabelRedaction.redact("anthropic_custom_headers=whatever run")
+                == "anthropic_custom_headers=<redacted> run")
+        #expect(
+            CommandLabelRedaction.redact(argv: ["declare", "-x", "ANTHROPIC_CUSTOM_HEADERS=X-Hydrangea-Proxy-Lease:\(key)"])
+                == "declare -x ANTHROPIC_CUSTOM_HEADERS=<redacted>")
+        // Neighbouring variables keep their values.
+        #expect(
+            CommandLabelRedaction.redact("env ANTHROPIC_BASE_URL=http://127.0.0.1:1 claude")
+                == "env ANTHROPIC_BASE_URL=http://127.0.0.1:1 claude")
+    }
+
+    @Test func leaseKeyRedactionIsIdempotent() {
+        let line = "env ANTHROPIC_CUSTOM_HEADERS=x X-Hydrangea-Proxy-Lease: \(Self.leaseKey) \(Self.leaseKey)"
+        let once = CommandLabelRedaction.redact(line)
+        #expect(!once.contains("hpl1_"))
+        #expect(CommandLabelRedaction.redact(once) == once)
+    }
 }

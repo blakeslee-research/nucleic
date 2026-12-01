@@ -919,6 +919,9 @@ public final class HydrashellEventLog {
         seq: UInt64, at: Date, sessionID: SessionID, environment: HydrashellEnvironment = .agent,
         shellID: String = "", kind: MCPApprovalServer.ShellReportCall.Kind
     ) -> HydrashellEvent {
+        func redactedArgv(_ argv: [String]) -> [String] {
+            argv.map { CommandLabelRedaction.redact($0) }
+        }
         func event(
             _ k: HydrashellEvent.Kind, _ summary: String, detail: String? = nil,
             details: HydrashellEvent.Details, preview: String? = nil,
@@ -933,7 +936,11 @@ public final class HydrashellEventLog {
         }
 
         switch kind {
-        case .execStart(let argv, let cwd, _, let pipeline):
+        case .execStart(let rawArgv, let cwd, _, let pipeline):
+            // An agent can print its own environment (`echo "$ANTHROPIC_CUSTOM_HEADERS"`) or pass a
+            // header to curl, so argv is redacted before it becomes a row, a stored detail or a
+            // pipeline stage: each element, so the summary and `.command(argv:)` agree.
+            let argv = redactedArgv(rawArgv)
             // The same row shape as a finished command, minus the two facts nobody knows yet: the
             // exit code reads 0 because nothing has failed (the row shows no exit at all until the
             // command returns), and the duration is nil because it is still being spent.
@@ -942,7 +949,8 @@ public final class HydrashellEventLog {
                 details: .command(
                     argv: argv, cwd: cwd, exitCode: 0, durationMs: nil, pipeline: pipeline),
                 isRunning: true)
-        case .exec(let argv, let cwd, let exitCode, let durationMs, let pipeline):
+        case .exec(let rawArgv, let cwd, let exitCode, let durationMs, let pipeline):
+            let argv = redactedArgv(rawArgv)  // see `.execStart`
             var detail = "in \(cwd)"
             if exitCode != 0 { detail += " · exit \(exitCode)" }
             if let ms = durationMs { detail += " · \(formatDuration(ms))" }
@@ -1038,11 +1046,15 @@ public final class HydrashellEventLog {
 
     /// hydrashell sends previews base64-encoded so arbitrary bytes survive JSON. Non-UTF-8 payloads
     /// (a binary redirect) decode to nil rather than mojibake — the row still shows the byte count.
+    ///
+    /// The text is redacted again here: hydrashell redacts in-guest, but its rules do not know the
+    /// proxy lease key (`hpl1_…` or the `X-Hydrangea-Proxy-Lease` header line), which a command that
+    /// prints its environment would put in a preview.
     nonisolated private static func decode(_ base64: String) -> String? {
         guard !base64.isEmpty, let data = Data(base64Encoded: base64),
             let text = String(data: data, encoding: .utf8), !text.isEmpty
         else { return nil }
-        return text
+        return CommandLabelRedaction.redact(text)
     }
 
     /// Shared with the Hydrashell Viewer so a row's inline byte count and its payload inspector's header

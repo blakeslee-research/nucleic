@@ -187,7 +187,7 @@ private final class LingeringFatalErrorBackend: AgentBackend, @unchecked Sendabl
 @MainActor
 // Serialized + isolated settings for the same reasons as AppStoreTests: @MainActor timing
 // assertions, and controlled-project registration touching the container-service settings.
-@Suite("Orchestra worker slots — cancellation", .serialized, .isolatedContainerSettings)
+@Suite("Orchestra worker slots — cancellation", .serialized, .isolatedContainerSettings, .hostGitTestTrust)
 struct OrchestraWorkerSlotTests {
     private func makeStore(
         repo: GitTestRepo, backend: @escaping @Sendable (Session) -> any AgentBackend

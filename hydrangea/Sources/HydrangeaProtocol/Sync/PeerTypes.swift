@@ -128,6 +128,15 @@ public struct PeerWireObservation: Sendable, Codable, Equatable, Hashable {
     /// must stop receiving guest roster entries. `nil` ⇒ not observed (a handshake from before the
     /// field was recorded), which callers read as `false`.
     public var lastAdvertisedCanHoldGuests: Bool?
+    /// Whether the peer's most recent handshake advertised `canHoldVaultEntries` (credential vault plan §6.1). Live, not
+    /// sticky, like `lastAdvertisedCanHoldGuests`. Informational only: the transport gates vault traffic on the bit of the
+    /// live connection, never on this record. `nil` ⇒ not observed, read as `false`.
+    public var lastAdvertisedCanHoldVaultEntries: Bool?
+    /// Whether the host's most recent `Welcome` advertised `canHostVaultExecutors` (credential vault plan §6.2). A host
+    /// fact, so only the welcome observation writes it (the inbound `Hello` path leaves it nil). Live, not sticky.
+    /// Informational only: a broker opens the fill view on the bit of the live connection, never on this record.
+    /// `nil` ⇒ not observed, read as `false`.
+    public var lastAdvertisedCanHostVaultExecutors: Bool?
 
     public init(
         canOpenSealedV2At: Date? = nil,
@@ -139,7 +148,9 @@ public struct PeerWireObservation: Sendable, Codable, Equatable, Hashable {
         channel: ReleaseChannel? = nil,
         hydrangeaStorage: WireHydrangeaStoragePresence? = nil,
         observedAt: Date? = nil,
-        lastAdvertisedCanHoldGuests: Bool? = nil
+        lastAdvertisedCanHoldGuests: Bool? = nil,
+        lastAdvertisedCanHoldVaultEntries: Bool? = nil,
+        lastAdvertisedCanHostVaultExecutors: Bool? = nil
     ) {
         self.canOpenSealedV2At = canOpenSealedV2At
         self.lastAdvertisedCanOpenSealedV2 = lastAdvertisedCanOpenSealedV2
@@ -152,6 +163,8 @@ public struct PeerWireObservation: Sendable, Codable, Equatable, Hashable {
         self.hydrangeaStorage = hydrangeaStorage
         self.observedAt = observedAt
         self.lastAdvertisedCanHoldGuests = lastAdvertisedCanHoldGuests
+        self.lastAdvertisedCanHoldVaultEntries = lastAdvertisedCanHoldVaultEntries
+        self.lastAdvertisedCanHostVaultExecutors = lastAdvertisedCanHostVaultExecutors
     }
 
     /// Fold a fresh handshake observation onto this record. This is the **single** place the
@@ -205,6 +218,10 @@ public struct PeerWireObservation: Sendable, Codable, Equatable, Hashable {
         // not record it (nil) keeps what is known instead of reading as a regression.
         lastAdvertisedCanHoldGuests =
             observed.lastAdvertisedCanHoldGuests ?? lastAdvertisedCanHoldGuests
+        lastAdvertisedCanHoldVaultEntries =
+            observed.lastAdvertisedCanHoldVaultEntries ?? lastAdvertisedCanHoldVaultEntries
+        lastAdvertisedCanHostVaultExecutors =
+            observed.lastAdvertisedCanHostVaultExecutors ?? lastAdvertisedCanHostVaultExecutors
         observedAt = observed.observedAt ?? observedAt
     }
 
@@ -240,6 +257,8 @@ public struct PeerWireObservation: Sendable, Codable, Equatable, Hashable {
         case lastAdvertisedCanRestoreHydrangeaRetainedRootsV1
         case negotiatedWireDialect, channel, hydrangeaStorage, observedAt
         case lastAdvertisedCanHoldGuests
+        case lastAdvertisedCanHoldVaultEntries
+        case lastAdvertisedCanHostVaultExecutors
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -261,6 +280,10 @@ public struct PeerWireObservation: Sendable, Codable, Equatable, Hashable {
         self.observedAt = try c.decodeIfPresent(Date.self, forKey: .observedAt)
         self.lastAdvertisedCanHoldGuests =
             try c.decodeIfPresent(Bool.self, forKey: .lastAdvertisedCanHoldGuests)
+        self.lastAdvertisedCanHoldVaultEntries =
+            try c.decodeIfPresent(Bool.self, forKey: .lastAdvertisedCanHoldVaultEntries)
+        self.lastAdvertisedCanHostVaultExecutors =
+            try c.decodeIfPresent(Bool.self, forKey: .lastAdvertisedCanHostVaultExecutors)
     }
 }
 
@@ -475,6 +498,13 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
     /// a guest roster entry to a client that did not set it. Encoded only when `true`, so every
     /// existing `Hello` stays byte-identical. Omitted ⇒ `false`.
     public let canHoldGuests: Bool
+    /// T3 (tenancy plan §7.1): this node enforces the guest rules at every serving site. It gates traffic: a node never sends a
+    /// guest roster entry to a peer that did not set it. Implies `canHoldGuests`. Encoded only when true; omitted means false.
+    public let canEnforceGuests: Bool
+    /// V2 (credential vault plan §6.1): this client holds, replicates and audits `vault-entry/<uuid>` records. The same bit
+    /// as `WireCapabilities.canHoldVaultEntries`, carried on `Hello`. It gates traffic: a host never sends a vault kind or a
+    /// `vault.audit` cast to a client that did not set it. Encoded only when true; omitted means false.
+    public let canHoldVaultEntries: Bool
 
     public init(
         mesh: Int = 0, canHost: Bool = false, canRunAgents: Bool = false,
@@ -499,7 +529,9 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         canPageHydrangeaRetentionRoots: Bool = false,
         canDigestHydrangeaHeads: Bool = false,
         canReceiveByteStrings: Bool = false,
-        canHoldGuests: Bool = false
+        canHoldGuests: Bool = false,
+        canEnforceGuests: Bool = false,
+        canHoldVaultEntries: Bool = false
     ) {
         self.mesh = mesh
         self.canHost = canHost
@@ -527,6 +559,8 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         self.canDigestHydrangeaHeads = canDigestHydrangeaHeads
         self.canReceiveByteStrings = canReceiveByteStrings
         self.canHoldGuests = canHoldGuests
+        self.canEnforceGuests = canEnforceGuests
+        self.canHoldVaultEntries = canHoldVaultEntries
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -552,6 +586,8 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         case canDigestHydrangeaHeads
         case canReceiveByteStrings
         case canHoldGuests
+        case canEnforceGuests
+        case canHoldVaultEntries
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -601,6 +637,8 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         self.canReceiveByteStrings =
             try c.decodeIfPresent(Bool.self, forKey: .canReceiveByteStrings) ?? false
         self.canHoldGuests = try c.decodeIfPresent(Bool.self, forKey: .canHoldGuests) ?? false
+        self.canEnforceGuests = try c.decodeIfPresent(Bool.self, forKey: .canEnforceGuests) ?? false
+        self.canHoldVaultEntries = try c.decodeIfPresent(Bool.self, forKey: .canHoldVaultEntries) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -652,6 +690,12 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         }
         if canHoldGuests {
             try c.encode(true, forKey: .canHoldGuests)
+        }
+        if canEnforceGuests {
+            try c.encode(true, forKey: .canEnforceGuests)
+        }
+        if canHoldVaultEntries {
+            try c.encode(true, forKey: .canHoldVaultEntries)
         }
     }
 }

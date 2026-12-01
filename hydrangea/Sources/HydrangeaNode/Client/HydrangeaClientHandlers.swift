@@ -12,21 +12,32 @@ extension HydrangeaNode {
     }
 
     func clientCredentialManifest(generationID: UInt64) async -> CredentialManifest? {
-        guard currentCommittedClient(expectedGenerationID: generationID) != nil,
-              let delegate = delegates.credentials
-        else { return nil }
+        guard currentCommittedClient(expectedGenerationID: generationID) != nil else { return nil }
+        // Credential vault plan §6.1 (W4, path 1): the vault's descriptors ride beside the app's,
+        // and nothing vault comes back from the delegate.
+        let vaultActive = await vaultIsActive()
+        let delegate = delegates.credentials
+        guard delegate != nil || vaultActive else { return nil }
         guard let tombstones = await credentialTombstones() else { return nil }
-        guard let manifest = await delegate.credentialManifest(tombstones: tombstones),
-              currentCommittedClient(expectedGenerationID: generationID) != nil
-        else { return nil }
+        var base: CredentialManifest?
+        if let delegate {
+            base = await delegate.credentialManifest(tombstones: tombstones.withoutVaultKinds)
+            guard currentCommittedClient(expectedGenerationID: generationID) != nil else {
+                return nil
+            }
+        }
+        guard base != nil || vaultActive else { return nil }
+        let vault = await vaultManifestPart()
+        guard currentCommittedClient(expectedGenerationID: generationID) != nil else { return nil }
+        let appRecords = (base?.records ?? []).filter { !$0.kind.isVaultEntry }
         return CredentialManifest(
-            records: manifest.records.filter { record in
+            records: (appRecords + (vault?.descriptors ?? [])).filter { record in
                 !tombstones.suppresses(kind: record.kind, updatedAt: record.updatedAt)
             },
-            leases: manifest.leases,
-            sealingPublicKey: manifest.sealingPublicKey,
+            leases: (base?.leases ?? []).filter { !$0.kind.isVaultEntry },
+            sealingPublicKey: base?.sealingPublicKey ?? vault?.sealingPublicKey,
             tombstones: tombstones,
-            landedProjectKeyRevisions: manifest.landedProjectKeyRevisions)
+            landedProjectKeyRevisions: base?.landedProjectKeyRevisions)
     }
 
     /// Answers a `credentialNeeded` whose requester is not known — a transport that cannot tell us
@@ -53,31 +64,49 @@ extension HydrangeaNode {
             need, requester: (deviceID: deviceID, kind: kind), generationID: generationID)
     }
 
+    /// Credential vault plan §6.1 (W4, paths 2 and 3): the vault kinds of an authenticated need go
+    /// to the replicator, which also learns the requester's sealing key from it; the identity-free
+    /// path seals no vault kind (row S1). The delegate is called only with the other kinds, and not
+    /// at all when none remain.
     private func sealCredentials(
         _ need: WireCredentialNeed,
         requester: (deviceID: String, kind: PeerKind)?,
         generationID: UInt64
     ) async -> SealedCredentialEnvelope? {
-        guard currentCommittedClient(expectedGenerationID: generationID) != nil,
-              let delegate = delegates.credentials
-        else { return nil }
+        guard currentCommittedClient(expectedGenerationID: generationID) != nil else { return nil }
+        let vaultActive = await vaultIsActive()
+        let delegate = delegates.credentials
+        guard delegate != nil || vaultActive else { return nil }
         guard let tombstones = await credentialTombstones() else { return nil }
-        let sealed: SealedCredentialEnvelope?
-        if let requester {
-            sealed = await delegate.sealCredentials(
-                for: need,
-                requestedBy: requester.deviceID,
-                kind: requester.kind,
-                tombstones: tombstones)
-        } else {
-            sealed = await delegate.sealCredentials(
-                for: need,
-                tombstones: tombstones)
+        let vaultKinds = need.kinds.filter(\.isVaultEntry)
+        let otherKinds = need.kinds.filter { !$0.isVaultEntry }
+        var records: [SealedCredentialRecord] = []
+        if let requester, vaultActive {
+            records += await vaultAnswerNeed(
+                vaultKinds, sealingKey: need.sealingPublicKey, from: requester.deviceID)
+        } else if !vaultKinds.isEmpty {
+            logVaultDropped(
+                "need of \(vaultKinds.count) kind(s)", from: requester?.deviceID,
+                reason: requester == nil ? "unauthenticated" : "vaultOff")
         }
-        guard let envelope = sealed,
-              currentCommittedClient(expectedGenerationID: generationID) != nil
-        else { return nil }
-        let records = envelope.records.filter { record in
+        if let delegate, !otherKinds.isEmpty {
+            let rest = WireCredentialNeed(kinds: otherKinds, sealingPublicKey: need.sealingPublicKey)
+            let sealed: SealedCredentialEnvelope?
+            if let requester {
+                sealed = await delegate.sealCredentials(
+                    for: rest,
+                    requestedBy: requester.deviceID,
+                    kind: requester.kind,
+                    tombstones: tombstones.withoutVaultKinds)
+            } else {
+                sealed = await delegate.sealCredentials(
+                    for: rest,
+                    tombstones: tombstones.withoutVaultKinds)
+            }
+            records += (sealed?.records ?? []).filter { !$0.kind.isVaultEntry }
+        }
+        guard currentCommittedClient(expectedGenerationID: generationID) != nil else { return nil }
+        records = records.filter { record in
             !tombstones.suppresses(kind: record.kind, updatedAt: record.updatedAt)
         }
         return records.isEmpty ? nil : SealedCredentialEnvelope(records: records)
@@ -108,17 +137,30 @@ extension HydrangeaNode {
             envelope, producer: (deviceID: deviceID, kind: kind), generationID: generationID)
     }
 
+    /// Credential vault plan §6.1 (W4, paths 4 and 5): vault records go to the replicator with the
+    /// authenticated sender (the identity-free path is refused there, row S1); the delegate sees
+    /// only the other kinds.
     private func landCredentialUpdate(
         _ envelope: SealedCredentialEnvelope,
         producer: (deviceID: String, kind: PeerKind)?,
         generationID: UInt64
     ) async {
-        guard currentCommittedClient(expectedGenerationID: generationID) != nil,
-              let delegate = delegates.credentials
-        else { return }
+        guard currentCommittedClient(expectedGenerationID: generationID) != nil else { return }
         guard let tombstones = await credentialTombstones() else { return }
+        let vaultRecords = envelope.records.filter { $0.kind.isVaultEntry }
+        if !vaultRecords.isEmpty,
+           await !vaultReceive(
+               vaultRecords, from: producer?.deviceID, fromHost: true, tombstones: tombstones)
+        {
+            logVaultDropped(
+                "\(vaultRecords.count) record(s)", from: producer?.deviceID, reason: "vaultOff")
+        }
+        guard let delegate = delegates.credentials,
+              currentCommittedClient(expectedGenerationID: generationID) != nil
+        else { return }
         let filtered = SealedCredentialEnvelope(records: envelope.records.filter { record in
-            !tombstones.suppresses(kind: record.kind, updatedAt: record.updatedAt)
+            !record.kind.isVaultEntry
+                && !tombstones.suppresses(kind: record.kind, updatedAt: record.updatedAt)
         })
         guard !filtered.records.isEmpty else { return }
         if let producer {
@@ -126,9 +168,10 @@ extension HydrangeaNode {
                 filtered,
                 from: producer.deviceID,
                 kind: producer.kind,
-                tombstones: tombstones)
+                tombstones: tombstones.withoutVaultKinds)
         } else {
-            _ = await delegate.landCredentialUpdate(filtered, tombstones: tombstones)
+            _ = await delegate.landCredentialUpdate(
+                filtered, tombstones: tombstones.withoutVaultKinds)
         }
     }
 
@@ -140,19 +183,26 @@ extension HydrangeaNode {
         await landCredentialRevocation(
             tombstones,
             excluding: deviceID,
-            generationID: generationID)
+            generationID: generationID,
+            vaultFromHost: true)
     }
 
+    /// Credential vault plan §6.1 (W4): this host's need goes to every connecting client, so it
+    /// carries no vault kind; the replicator asks each vault-holding client on its own
+    /// (`SyncHost.pushCredentialNeed`).
     func hostCredentialNeed(generationID: UInt64) async -> WireCredentialNeed? {
         guard currentCommittedServer(expectedGenerationID: generationID) != nil,
               let delegate = delegates.credentials
         else { return nil }
         guard let tombstones = await credentialTombstones() else { return nil }
-        let need = await delegate.credentialNeed(tombstones: tombstones)
+        let need = await delegate.credentialNeed(tombstones: tombstones.withoutVaultKinds)
         guard currentCommittedServer(expectedGenerationID: generationID) != nil else {
             return nil
         }
-        return need
+        guard let need else { return nil }
+        let kinds = need.kinds.filter { !$0.isVaultEntry }
+        guard kinds.count != need.kinds.count else { return need }
+        return WireCredentialNeed(kinds: kinds, sealingPublicKey: need.sealingPublicKey)
     }
 
     func hostRunnerPoolCredential(generationID: UInt64) async -> WireRunnerPoolCredential? {
@@ -162,6 +212,9 @@ extension HydrangeaNode {
         return await delegates.credentials?.runnerPoolCredential()
     }
 
+    /// The post-hello tombstone push (W4, path 12) carries vault tombstones too: part W1's
+    /// `deliverCredentialRevocation` filter keeps them from a peer without the bit, and T3 from a
+    /// guest.
     func hostCredentialTombstones(generationID: UInt64) async -> [CredentialTombstone]? {
         guard currentCommittedServer(expectedGenerationID: generationID) != nil else {
             return nil
@@ -200,54 +253,99 @@ extension HydrangeaNode {
         return await delegates.credentials?.providerAuthStatuses() ?? []
     }
 
+    /// Credential vault plan §6.1 (W4, path 6): vault records go to the replicator with the
+    /// authenticated sender; the delegate sees only the other kinds.
     func hostLandCredentialProvision(
         _ envelope: SealedCredentialEnvelope,
         from deviceID: String,
         generationID: UInt64
     ) async {
-        guard currentCommittedServer(expectedGenerationID: generationID) != nil,
-              let delegate = delegates.credentials
-        else { return }
+        guard currentCommittedServer(expectedGenerationID: generationID) != nil else { return }
         guard let tombstones = await credentialTombstones() else { return }
+        let vaultRecords = envelope.records.filter { $0.kind.isVaultEntry }
+        if !vaultRecords.isEmpty,
+           await !vaultReceive(vaultRecords, from: deviceID, fromHost: false, tombstones: tombstones)
+        {
+            logVaultDropped("\(vaultRecords.count) record(s)", from: deviceID, reason: "vaultOff")
+        }
+        guard let delegate = delegates.credentials,
+              currentCommittedServer(expectedGenerationID: generationID) != nil
+        else { return }
         let filtered = SealedCredentialEnvelope(records: envelope.records.filter { record in
-            !tombstones.suppresses(kind: record.kind, updatedAt: record.updatedAt)
+            !record.kind.isVaultEntry
+                && !tombstones.suppresses(kind: record.kind, updatedAt: record.updatedAt)
         })
         guard !filtered.records.isEmpty else { return }
         _ = await delegate.landCredentialProvision(
             filtered,
             from: deviceID,
-            tombstones: tombstones)
+            tombstones: tombstones.withoutVaultKinds)
     }
 
+    /// Credential vault plan §6.1 (W4, path 7, and table T): vault tombstones pass the replicator's
+    /// sender rules unless they are this device's own deletion (`vaultLocalDeletion`, row T1);
+    /// vault freshness comes from the replicator, not the delegate; the delegate deletes only app
+    /// material, and the replicator removes the vault's (row T6). `vaultFromHost` names the side the
+    /// sender is on for row T4 (true: our host; false: our client; nil: either).
     func landCredentialRevocation(
         _ incoming: [CredentialTombstone],
         excluding deviceID: String?,
-        generationID: UInt64
+        generationID: UInt64,
+        vaultFromHost: Bool? = nil,
+        vaultLocalDeletion: Bool = false
     ) async {
         guard !incoming.isEmpty,
               let server = currentCommittedServer(expectedGenerationID: generationID)
         else { return }
-        let kinds = Array(Set(incoming.map(\.kind))).sorted { $0.rawValue < $1.rawValue }
-        let stamps = await delegates.credentials?.credentialRevisionStamps(for: kinds) ?? []
+        var accepted = incoming.filter { !$0.kind.isVaultEntry }
+        let vaultIncoming = incoming.filter { $0.kind.isVaultEntry }
+        if !vaultIncoming.isEmpty {
+            if let honoured = await vaultAcceptTombstones(
+                vaultIncoming, from: deviceID, fromHost: vaultFromHost, local: vaultLocalDeletion)
+            {
+                accepted += honoured
+            } else {
+                logVaultDropped(
+                    "\(vaultIncoming.count) tombstone(s)", from: deviceID, reason: "vaultOff")
+            }
+        }
+        guard !accepted.isEmpty,
+              currentCommittedServer(expectedGenerationID: generationID) != nil
+        else { return }
+        let kinds = Array(Set(accepted.map(\.kind))).sorted { $0.rawValue < $1.rawValue }
+        let appKinds = kinds.filter { !$0.isVaultEntry }
+        var stamps: [HydrangeaCredentialRevisionStamp] = []
+        if !appKinds.isEmpty {
+            stamps = await delegates.credentials?.credentialRevisionStamps(for: appKinds) ?? []
+        }
+        let vaultStamps = await vaultRevisionStamps(for: kinds.filter(\.isVaultEntry))
         guard currentCommittedServer(expectedGenerationID: generationID) != nil else { return }
         let freshness = Dictionary(
-            stamps.map { ($0.kind, $0.updatedAt) },
+            stamps.filter { !$0.kind.isVaultEntry }.map { ($0.kind, $0.updatedAt) }
+                + vaultStamps.map { ($0.key, $0.value) },
             uniquingKeysWith: max)
-        let absorbed = incoming.map { stone in
+        let absorbed = accepted.map { stone in
             freshness[stone.kind].map(stone.absorbing(freshness:)) ?? stone
         }
         let fresh: [CredentialTombstone]
         do {
-            fresh = try await persistenceCoordinator.recordCredentialTombstones(absorbed)
+            fresh = try await persistenceCoordinator.recordCredentialTombstonesKeepingVaultKinds(absorbed)
         } catch {
             // The coordinator reports the failed gate and completes live-failure teardown.
             return
         }
         guard !fresh.isEmpty else { return }
-        await delegates.credentials?.deleteCredentialMaterial(
-            HydrangeaCredentialDeletionBatch(tombstones: fresh))
+        let appFresh = fresh.filter { !$0.kind.isVaultEntry }
+        if !appFresh.isEmpty {
+            await delegates.credentials?.deleteCredentialMaterial(
+                HydrangeaCredentialDeletionBatch(tombstones: appFresh))
+        }
+        let vaultFresh = fresh.filter { $0.kind.isVaultEntry }
+        if !vaultFresh.isEmpty {
+            await vaultApplyDeletions(vaultFresh, from: vaultLocalDeletion ? nil : deviceID)
+        }
         guard currentCommittedServer(expectedGenerationID: generationID) != nil else { return }
-        await server.host.broadcastCredentialRevocation(fresh, excluding: deviceID)
+        await server.host.broadcastCredentialRevocationKeepingVaultKinds(fresh, excluding: deviceID)
         if let client = currentCommittedClient(expectedGenerationID: generationID) {
             await client.runtime.pushCredentialRevocation(fresh)
         }
@@ -303,7 +401,7 @@ extension HydrangeaNode {
         generationID: UInt64
     ) async {
         guard currentCommittedClient(expectedGenerationID: generationID) != nil else { return }
-        let presenceChanged = ingestRunnerPresence(event)
+        let presenceChanged = ingestRunnerPresence(event, from: deviceID)
         await serverDependencies.clientDependencies.castMigrationPort.ingest(
             event,
             from: deviceID)

@@ -29,6 +29,7 @@ struct StepHandoffTests {
             id: backend.sessionID, projectID: .generate(), backend: .claudeCode,
             backendSessionID: "native-1", title: "step handoff", status: .idle,
             transcriptPath: url.path, createdAt: Self.now, updatedAt: Self.now)
+        TestProcessGuards.install()
         let controller = SessionController(
             session: session, backend: backend, transcript: writer, conversational: true,
             now: { Self.now })
@@ -186,7 +187,10 @@ struct StepHandoffTests {
         let home = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("codex-home-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: home) }
-        let relative = "sessions/2026/10/13/rollout-thread-1.jsonl"
+        // Round 6d (S1-1): a rollout path is the exact shape Codex writes (`CodexRolloutPath`), and the thread id that ends
+        // the file name must be the session's backend id; the old fixture names (`rollout-thread-1.jsonl`) are refused.
+        let thread = "01a11dc6-5adf-7b42-be22-7ed16e3e3521"
+        let relative = "sessions/2026/10/13/rollout-2026-10-13T10-00-00-\(thread).jsonl"
         let rollout = home.appendingPathComponent(relative)
         try FileManager.default.createDirectory(
             at: rollout.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -195,7 +199,7 @@ struct StepHandoffTests {
             sessionID: SessionID(rawValue: "s"), backend: .codex,
             turn: .init(turnIndex: 1, nativeTurnID: "turn-1"), stepIndex: 1,
             native: .init(
-                backendSessionID: "thread-1", relativePath: relative, byteLength: 9,
+                backendSessionID: thread, relativePath: relative, byteLength: 9,
                 sha256: nil, boundary: .codexFunctionCallOutput(callID: "call_1")),
             pendingToolCall: nil, pendingApprovals: [],
             worktree: .init(path: "/wt", branch: nil, headCommit: nil, uncommittedDigest: nil),
@@ -221,7 +225,10 @@ struct StepHandoffTests {
     }
 
     @Test func onlyARolloutUnderSessionsMayLand() {
-        #expect(AppStore.isSafeCodexRelativePath("sessions/2026/10/13/rollout-a.jsonl"))
+        // Round 6d (S1-1): only the exact shape Codex writes is accepted; `rollout-a.jsonl` is not one.
+        #expect(AppStore.isSafeCodexRelativePath(
+            "sessions/2026/10/13/rollout-2026-10-13T10-00-00-01a11dc6-5adf-7b42-be22-7ed16e3e3521.jsonl"))
+        #expect(!AppStore.isSafeCodexRelativePath("sessions/2026/10/13/rollout-a.jsonl"))
         #expect(!AppStore.isSafeCodexRelativePath("sessions/../auth.json"))
         #expect(!AppStore.isSafeCodexRelativePath("state_5.sqlite"))
         #expect(!AppStore.isSafeCodexRelativePath("sessions//rollout.jsonl"))

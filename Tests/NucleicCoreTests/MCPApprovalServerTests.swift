@@ -491,6 +491,56 @@ import HydrangeaTestSupport
         #expect(text?.contains(#""depends_on_worker_id":"w4""#) == true)
     }
 
+    /// Fable 5.2 delegates as readily as its prompts invite, so both of the supervisor's dispatch
+    /// tools open with what a worker costs (Anthropic's recommended shape: cost first, then when
+    /// delegating pays, then how to brief). The blocking worker shape is spawned by a worker, not by
+    /// a supervisor planning a fan-out, and stays a plain Task drop-in.
+    @Test func supervisorDispatchToolsLeadWithWorkerCost() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        await server.register(token: "sup") { _ in .deny(message: "n/a") }
+        await server.registerOrchestraSupervise(token: "sup") { _ in
+            OrchestraSuperviseResult(events: [], remainingRunning: 0)
+        }
+        await server.registerOrchestraWorker(token: "sup") { _ in
+            .spawned(workerID: SessionID(rawValue: "w1"), title: "t", model: "m")
+        }
+        await server.registerOrchestraPlan(token: "sup") { _ in .dispatched(batches: []) }
+        await server.register(token: "blocking") { _ in .deny(message: "n/a") }
+        await server.registerOrchestraWorker(token: "blocking") { _ in
+            .spawned(workerID: SessionID(rawValue: "w2"), title: "t", model: "m")
+        }
+
+        func description(_ tool: String, token: String) async throws -> String? {
+            let tools = (try await post(
+                ["jsonrpc": "2.0", "id": 1, "method": "tools/list"], port: port, token: token)
+                .body?["result"]?["tools"]?.arrayValue ?? [])
+            return tools.first { $0["name"]?.stringValue == tool }?["description"]?.stringValue
+        }
+
+        let lead = MCPApprovalServer.orchestraDelegationCostLead
+        let plan = try await description("nucleic_delegate_plan", token: "sup")
+        let worker = try await description("nucleic_worker", token: "sup")
+        #expect(plan?.hasPrefix(lead) == true)
+        #expect(worker?.hasPrefix(lead) == true)
+        // The rest of each description is still there after the lead.
+        #expect(plan?.contains("Submit your delegation plan") == true)
+        #expect(worker?.contains("Spawn one Nucleic-managed worker") == true)
+        let blocking = try await description("nucleic_worker", token: "blocking")
+        #expect(blocking?.contains("BLOCKING") == true)
+        #expect(blocking?.contains(lead) == false)
+
+        // The lead prices a worker, asks for few end-to-end tasks, and makes verify-only workers
+        // the exception.
+        let text = lead.lowercased()
+        #expect(text.hasPrefix("cost first"))
+        #expect(text.contains("number of workers is the main cost"))
+        #expect(text.contains("few, substantial tasks"))
+        #expect(text.contains("only job is to explore for, re-check, review, or verify"))
+    }
+
     /// The write scope is the *only* thing separating two Orchestra workers editing one file (their
     /// locks are the supervisor's, LOCKING §11), so it has to survive the wire: declared on both
     /// dispatch tools, parsed per task, and tolerant of the bare-string form a model will inevitably
@@ -1982,14 +2032,39 @@ import HydrangeaTestSupport
     }
 
     @Test func controlSocketPathIsShortStableAndOffTmp() {
+        // Under the run's data root (a test run always has one: `scripts/lib/run-tests.sh` makes a
+        // short throwaway root, the data-root seam routes `run/` through `NucleicPaths`): the socket
+        // is `<root>/run/<name>.sock`, under the AF_UNIX `sun_path` cap, and stable per name.
         let path = ApprovalServerRegistry.controlSocketPath(for: "nucleic-control-claude")
-        // App-owned runtime dir, NOT `/tmp` — the OS can reap `/tmp` out from under a long-lived
-        // listener, which used to permanently brick the shared control server.
-        #expect(path.hasSuffix("/Nucleic/run/nucleic-control-claude.sock"))
-        #expect(!path.hasPrefix("/tmp/"))
+        #expect(path == NucleicPaths.runDirectory.path + "/nucleic-control-claude.sock")
+        #expect(path.hasSuffix("/run/nucleic-control-claude.sock"))
         #expect(path.utf8.count < 104)  // AF_UNIX sun_path cap
         // Stable per logical container name, so the server and the relay always agree where to meet.
         #expect(path == ApprovalServerRegistry.controlSocketPath(for: "nucleic-control-claude"))
+        // Every shared control container's sockets (control and token proxy) fit under this root.
+        for name in ContainerManager.allSharedControlContainerNames {
+            for socket in [
+                ApprovalServerRegistry.controlSocketPath(for: name),
+                ApprovalServerRegistry.proxySocketPath(for: name),
+            ] {
+                #expect(socket.utf8.count < 104, "\(socket) exceeds the AF_UNIX sun_path cap")
+            }
+        }
+        // The DEFAULT root (no override): `<Application Support>/Nucleic`, spelled here as
+        // `NucleicPaths.dataRoot` spells it, given to the path only through the task-local seam.
+        // App-owned runtime dir, NOT `/tmp` — the OS can reap `/tmp` out from under a long-lived
+        // listener, which used to permanently brick the shared control server.
+        let defaultRoot = (FileManager.default.urls(
+            for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true))
+            .appendingPathComponent("Nucleic", isDirectory: true)
+        let defaultPath = NucleicPaths.$testDataRoot.withValue(defaultRoot) {
+            ApprovalServerRegistry.controlSocketPath(for: "nucleic-control-claude")
+        }
+        #expect(defaultPath.hasSuffix("/Nucleic/run/nucleic-control-claude.sock"))
+        #expect(!defaultPath.hasPrefix("/tmp/"))
+        #expect(!defaultPath.hasPrefix("/private/tmp/"))
+        #expect(defaultPath.utf8.count < 104)  // AF_UNIX sun_path cap
     }
 
     // MARK: - Cancellation propagation into in-flight handler tasks

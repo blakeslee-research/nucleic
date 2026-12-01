@@ -43,8 +43,9 @@ public struct HydrangeaRestore: Sendable {
         public let branchTipSHA: String
         public let baseSHA: String?
         public let worktreePath: String
-        /// The snapshot was captured with an unmerged index (spec §6.1 step 2) — everything
-        /// restored unstaged; surface the honest note.
+        /// The snapshot was captured with an unmerged index (spec §6.1 step 2), or with an empty or
+        /// missing index beside a non-empty HEAD (the index round) — restore stages every change:
+        /// the index equals the working-files tree; surface the honest note.
         public let indexUnavailable: Bool
 
         public init(
@@ -202,8 +203,18 @@ public struct HydrangeaRestore: Sendable {
         // untracked-at-snapshot files materialize (they are tracked in wtTree).
         try await git.checked(["read-tree", "-u", "-m", tip, wtTree], in: worktreePath)
 
-        // Step 6: replay the staged/unstaged split (D10).
-        if let idxTree = target.manifest.indexTreeSHA {
+        // Step 6: replay the staged/unstaged split (D10). The index round (D-IDX-5): an empty staged
+        // tree beside a non-empty working-files tree and a non-empty tip tree is an index that was
+        // emptied or missing at capture (an app older than the index round recorded it so); it is
+        // not replayed, so the index stays as step 5 left it (every change staged), never emptied.
+        var skipsEmptyStagedTree = false
+        if let idxTree = target.manifest.indexTreeSHA, HydrangeaStagedTree.isEmptyTree(idxTree) {
+            let headTree = try await git.checked(
+                ["rev-parse", "--verify", "--end-of-options", "\(tip)^{tree}"], in: worktreePath)
+            skipsEmptyStagedTree = HydrangeaStagedTree.standsForUnavailableIndex(
+                staged: idxTree, worktree: wtTree, headTree: headTree)
+        }
+        if let idxTree = target.manifest.indexTreeSHA, !skipsEmptyStagedTree {
             try await git.checked(["read-tree", idxTree], in: worktreePath)
             // Best effort: non-zero just reports files whose stat differs.
             _ = try? await git.run(["update-index", "--refresh"], in: worktreePath)
@@ -211,7 +222,8 @@ public struct HydrangeaRestore: Sendable {
 
         return RestoredSession(
             branch: branch, branchTipSHA: tip, baseSHA: target.manifest.baseSHA,
-            worktreePath: worktreePath, indexUnavailable: target.manifest.indexUnavailable)
+            worktreePath: worktreePath,
+            indexUnavailable: target.manifest.indexUnavailable || skipsEmptyStagedTree)
     }
 
     // MARK: - §10 restore points
@@ -665,9 +677,17 @@ public struct HydrangeaRestore: Sendable {
                 branch: target.manifest.branch ?? "HEAD", existing: headSHA)
         }
 
-        // The same two replay steps §9.1 steps 5–6 perform, byte for byte.
+        // The same two replay steps §9.1 steps 5–6 perform, byte for byte, the index round's skip of
+        // an empty staged tree beside a non-empty working-files tree and tip tree included (D-IDX-5).
         try await git.checked(["read-tree", "-u", "-m", tip, wtTree], in: worktreePath)
-        if let idxTree = target.manifest.indexTreeSHA {
+        var skipsEmptyStagedTree = false
+        if let idxTree = target.manifest.indexTreeSHA, HydrangeaStagedTree.isEmptyTree(idxTree) {
+            let headTree = try await git.checked(
+                ["rev-parse", "--verify", "--end-of-options", "\(tip)^{tree}"], in: worktreePath)
+            skipsEmptyStagedTree = HydrangeaStagedTree.standsForUnavailableIndex(
+                staged: idxTree, worktree: wtTree, headTree: headTree)
+        }
+        if let idxTree = target.manifest.indexTreeSHA, !skipsEmptyStagedTree {
             try await git.checked(["read-tree", idxTree], in: worktreePath)
             // Best effort: non-zero just reports files whose stat differs.
             _ = try? await git.run(["update-index", "--refresh"], in: worktreePath)
@@ -856,26 +876,56 @@ public struct HydrangeaRestore: Sendable {
             }
         }
 
-        let traversal = try await git.run(
+        // h3-sdk-fix-9 (S8-1): the traversal prints one line per reachable object (41 bytes each for SHA-1), so its
+        // honest size has no bound; it goes to a scratch file (the runner's redirected limit, 16 GiB, bounds it; past
+        // that the restore fails closed with the runner's refusal) and is read back one chunk at a time, never whole.
+        // The scratch folder is made new (a fresh name, not made if it exists), as the snapshotter makes its own, and
+        // removed on every way out of this function.
+        let manager = FileManager.default
+        let scratch = manager.temporaryDirectory
+            .appendingPathComponent("hydrangea-verify-\(UUID().uuidString)", isDirectory: true)
+        try manager.createDirectory(
+            at: scratch, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? manager.removeItem(at: scratch) }
+        let listing = scratch.appendingPathComponent("objects")
+        let traversal = try await git.runRedirected(
             ["rev-list", "--objects", "--no-object-names", "--missing=print"] + tips,
-            in: repoPath)
+            in: repoPath, stdoutFile: listing)
         guard traversal.ok else {
             let reason = traversal.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
             throw HydrangeaRestoreError.connectivityCheckFailed(
                 reason.isEmpty ? "rev-list exited \(traversal.status)" : reason)
         }
-        for rawLine in traversal.stdout.split(whereSeparator: { $0 == "\n" || $0 == "\r" }) {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            if line.isEmpty { continue }
+        func check(_ bytes: ArraySlice<UInt8>) throws {
+            let line = String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { return }
             if line.hasPrefix("?") {
                 throw HydrangeaRestoreError.connectivityCheckFailed(
                     "object \(line.dropFirst()) is missing from the applied history")
             }
             guard Self.isObjectID(line) else {
                 throw HydrangeaRestoreError.connectivityCheckFailed(
-                    "unreadable rev-list output: \(line)")
+                    "unreadable rev-list output: \(line.prefix(200))")
             }
         }
+        let reader = try FileHandle(forReadingFrom: listing)
+        defer { try? reader.close() }
+        var pending: [UInt8] = []
+        while let chunk = try reader.read(upToCount: 1 << 20), !chunk.isEmpty {
+            try Task.checkCancellation()
+            pending.append(contentsOf: chunk)
+            var start = pending.startIndex
+            while let end = pending[start...].firstIndex(where: { $0 == 0x0A || $0 == 0x0D }) {
+                try check(pending[start..<end])
+                start = end + 1
+            }
+            pending.removeSubrange(..<start)
+            // One object ID per line: a "line" this long is no rev-list output (and is never held whole).
+            guard pending.count <= 4096 else {
+                throw HydrangeaRestoreError.connectivityCheckFailed("unreadable rev-list output: an overlong line")
+            }
+        }
+        try check(pending[...])
     }
 
     /// A bare object ID as `--no-object-names` prints one: lowercase hex, SHA-1 or SHA-256 wide.

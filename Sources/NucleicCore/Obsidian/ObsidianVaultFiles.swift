@@ -70,6 +70,10 @@ public actor ObsidianVaultFiles {
     public static let protectedRoots: Set<String> = [".obsidian", ".trash"]
 
     public let rootURL: URL
+    /// The vault folder as given (standardized, links NOT resolved): round 6i (K-8) asks the trust snapshot about both
+    /// this and the resolved `rootURL`, because a folder that was a link when the store was built is still a folder an
+    /// agent can swap.
+    private let configuredURL: URL
     private let fileManager: FileManager
 
     public init(rootURL: URL, fileManager: FileManager = .default) throws {
@@ -78,14 +82,26 @@ public actor ObsidianVaultFiles {
         guard fileManager.fileExists(atPath: root.path, isDirectory: &isDirectory),
               isDirectory.boolValue
         else { throw ObsidianError.invalidVaultConfiguration("Vault directory does not exist: \(root.path)") }
+        self.configuredURL = rootURL.standardizedFileURL
         self.rootURL = root
         self.fileManager = fileManager
+    }
+
+    /// Round 6i (K-8): the direct-file tier checks a path and then uses it by name, which cannot be made safe inside a
+    /// folder an agent can change, so it serves a vault only when neither its configured nor its resolved path is inside
+    /// one. Asked at every operation (a project sandboxed after the store was cached is covered). The bridge tier is
+    /// untouched.
+    private func requireDirectAccess() throws {
+        guard ObsidianDirectFiles.allowed(vaultPaths: [configuredURL.path, rootURL.path]) else {
+            throw ObsidianError.invalidVaultConfiguration(HostWriteTexts.obsidianVaultInsideAgentFolder)
+        }
     }
 
     public func list(
         path: String? = nil, recursive: Bool = true,
         include: @Sendable (ObsidianFileEntry) -> Bool = { _ in true }
     ) throws -> [ObsidianFileEntry] {
+        try requireDirectAccess()
         let base = try resolvedExisting(path ?? "", allowRoot: true)
         var isDirectory: ObjCBool = false
         guard fileManager.fileExists(atPath: base.path, isDirectory: &isDirectory),
@@ -97,6 +113,7 @@ public actor ObsidianVaultFiles {
     }
 
     public func read(_ path: String) throws -> ObsidianFileRead {
+        try requireDirectAccess()
         let url = try resolvedExisting(path)
         let data = try Data(contentsOf: url)
         guard let content = String(data: data, encoding: .utf8) else {
@@ -113,6 +130,7 @@ public actor ObsidianVaultFiles {
         _ path: String, content: String, mode: ObsidianWriteMode,
         ifMatch: String? = nil, createDirs: Bool = false
     ) throws -> ObsidianFileStat {
+        try requireDirectAccess()
         let destination = try resolvedDestination(path, createDirs: createDirs)
         let exists = fileManager.fileExists(atPath: destination.path)
         if mode == .create, exists { throw ObsidianError.conflict(expected: "missing", found: "exists") }
@@ -139,6 +157,7 @@ public actor ObsidianVaultFiles {
     /// absent from this API so a fallback can never bypass Obsidian's recovery semantics.
     @discardableResult
     public func deleteToTrash(_ path: String, ifMatch: String? = nil) throws -> String {
+        try requireDirectAccess()
         let source = try resolvedExisting(path)
         if let ifMatch {
             let found = ObsidianContentHash.etag(try Data(contentsOf: source))
@@ -159,7 +178,8 @@ public actor ObsidianVaultFiles {
     }
 
     public func stat(_ path: String) throws -> ObsidianFileStat {
-        try statURL(resolvedExisting(path))
+        try requireDirectAccess()
+        return try statURL(resolvedExisting(path))
     }
 
     public func search(

@@ -27,9 +27,11 @@ struct RemoteAccessSection: View {
     @Environment(AppStore.self) private var store
     @State private var showPairing = false
 
-    /// Paired phones (Macs get their own section below).
+    /// Paired phones (Macs get their own section below). A guest is never listed here, whatever
+    /// kind it declares: guests have their own group, so a guest that says it is a phone or a Mac
+    /// cannot pass as one.
     private var pairedPhones: [PairedDevice] {
-        store.pairedDevices.filter { $0.kind != .mac }
+        store.pairedDevices.filter { $0.kind != .mac && !$0.isGuest }
     }
 
     var body: some View {
@@ -70,6 +72,7 @@ struct RemoteAccessSection: View {
                 // and leaving — folded into this section now that "Remote access" and
                 // "Mesh" are one. Only meaningful while the meshing service runs.
                 MeshMacsView(showPairing: $showPairing)
+                GuestsGroupView()
                 FailureDomainField()
             } else if let off = store.hydrangeaMeshOffState {
                 // Remote access is wanted but the server is down *now* — a persistence gate failed
@@ -313,9 +316,10 @@ private struct RunnerSection: View {
                             // A running runner whose mesh identity this Mac hasn't paired can't
                             // take dispatches — "online" in the pool is not "in the mesh".
                             // Provision adopts it (pull pairing → join) rather than booting more.
+                            // A runner held as a grantless guest is not joined either (T3).
                             if instance.state == "ready", !instance.stale,
                                let room = instance.roomId,
-                               !store.pairedDevices.contains(where: { $0.deviceID == room }) {
+                               !store.runnerIdentityIsJoined(room) {
                                 Text("not in mesh — Provision to link")
                                     .font(.caption).foregroundStyle(.orange)
                             }
@@ -585,14 +589,17 @@ private struct MeshMacsView: View {
     @State private var showEvacuate = false
     @State private var confirmLeave = false
 
+    /// Member Macs only: a guest that declares `mac` is not one of the user's Macs and is listed
+    /// in the Guests group instead.
     private var pairedMacs: [PairedDevice] {
-        store.pairedDevices.filter { $0.kind == .mac }
+        store.pairedDevices.filter { $0.kind == .mac && !$0.isGuest }
     }
 
     /// A cloud runner is also a mesh member, even though it is not rendered in the Mac list.
-    /// Use the membership predicate here so it cannot expose a redundant join action.
+    /// Use the membership predicate here so it cannot expose a redundant join action. A guest
+    /// declaring a session-owning kind is not a member, so it neither hides "Join mesh…" nor counts.
     private var isMeshMember: Bool {
-        store.pairedDevices.contains { $0.kind.canOwnSessions }
+        store.pairedDevices.contains { !$0.isGuest && $0.kind.canOwnSessions }
     }
 
     /// Per-Mac consent for §5.1 key delivery. Off still lets individual projects be allowed from
@@ -701,7 +708,9 @@ private struct MeshMacsView: View {
             Button("Leave mesh", role: .destructive) { Task { await store.leaveMesh() } }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This leaves the group, forgetting all \(pairedMacs.count) mesh Mac\(pairedMacs.count == 1 ? "" : "s") and dropping every mesh connection. Your sessions stop appearing on those Macs, and theirs stop appearing here. The other members drop this Mac too. You can re-join anytime.")
+            let guestCount = store.guestPins.count
+            Text("This leaves the group, forgetting all \(pairedMacs.count) mesh Mac\(pairedMacs.count == 1 ? "" : "s") and dropping every mesh connection. Your sessions stop appearing on those Macs, and theirs stop appearing here. The other members drop this Mac too. You can re-join anytime."
+                 + (guestCount == 0 ? "" : " Leaving also revokes \(guestCount == 1 ? "the 1 guest" : "all \(guestCount) guests") this Mac knows, on this Mac and on the Macs connected right now, and closes \(guestCount == 1 ? "its" : "their") connections. A Mac that isn't connected right now won't hear of it. Pair \(guestCount == 1 ? "it" : "them") again from a Mac that stays."))
         }
         .sheet(isPresented: $showPairMac) {
             PairMacSheet()
@@ -710,6 +719,90 @@ private struct MeshMacsView: View {
             EvacuationSheet()
         }
     }
+}
+
+/// The Guests group (tenancy plan §7.1): devices paired with limited rights, apart from the Macs
+/// and phones above, whatever kind they declare. Each row shows the rights it holds (rights this
+/// build does not act on are marked), its projects and its grant revision, with Edit and Revoke.
+/// A guest no Mac has confirmed, which T3 holds when a node other than a Mac introduced it, reads
+/// "Waiting for a Mac to confirm" and offers Confirm in place of Edit. Hidden while there is none.
+private struct GuestsGroupView: View {
+    @Environment(AppStore.self) private var store
+    @State private var editing: GuestEditTarget?
+    @State private var projectNames: [String: String] = [:]
+
+    var body: some View {
+        let guests = store.guestPins
+        if !guests.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Guests").font(.callout.weight(.semibold))
+                    Text("Devices with limited rights. A guest can do only what its rights say, whatever it claims to be.")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                ForEach(guests, id: \.deviceID) { guest in
+                    guestRow(guest)
+                }
+            }
+            .task(id: guests.map(\.deviceID)) {
+                projectNames = GuestGrantSummary.names(await store.guestProjectKeys())
+            }
+            .sheet(item: $editing) { target in
+                GuestGrantEditSheet(device: target.device)
+            }
+        }
+    }
+
+    private func guestRow(_ guest: PairedDevice) -> some View {
+        let online = store.inboundConnectedDeviceIDs.contains(guest.deviceID)
+        let waiting = guest.grant == nil
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                Label(guest.label, systemImage: "person.badge.key")
+                Circle()
+                    .fill(online ? Color.green : Color.secondary.opacity(0.4))
+                    .frame(width: 7, height: 7)
+                Spacer()
+                Button(waiting ? "Confirm…" : "Edit…") { editing = GuestEditTarget(device: guest) }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel(
+                        waiting ? "Confirm \(guest.label) as a guest" : "Edit rights for \(guest.label)")
+                Button("Revoke") { Task { await store.revokeDevice(guest.deviceID) } }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.red)
+                    .accessibilityLabel("Revoke \(guest.label)")
+            }
+            .font(.callout)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(GuestGrantSummary.declaredKindText(guest))
+                if waiting {
+                    Label("Waiting for a Mac to confirm", systemImage: "hourglass")
+                        .foregroundStyle(.orange)
+                    Text("It was introduced by something other than one of your Macs, so it can't do anything yet. Confirm makes it a guest. To make it a member, pair it with one of your Macs.")
+                } else {
+                    Text(GuestGrantSummary.rightsText(guest.grant))
+                    if let projects = GuestGrantSummary.projectsText(guest.grant, names: projectNames) {
+                        Text("Projects: \(projects)")
+                    }
+                    if let kinds = GuestGrantSummary.kindsText(guest.grant) {
+                        Text("Credentials: \(kinds)")
+                    }
+                    if let revision = GuestGrantSummary.revisionText(guest.grant) {
+                        Text(revision)
+                    }
+                }
+            }
+            .font(.caption).foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+/// The guest an Edit or Confirm sheet is open for.
+private struct GuestEditTarget: Identifiable {
+    let device: PairedDevice
+    var id: String { device.deviceID }
 }
 
 /// The joining Mac's paste-a-link pairing flow (mesh P4). There is no URL-scheme handler —
@@ -730,6 +823,23 @@ private struct PairMacSheet: View {
                  + "joins you to the whole group, not just that one Mac.")
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+            // The other Mac's sheet shows the fingerprint of this Mac's key and asks its user to
+            // compare it with what the joining device shows: this is that. It is the first 16
+            // characters of this Mac's host ID, the same value that Mac derives from the key.
+            if let fingerprint = PairingFingerprintText.ownFingerprint(hostID: store.syncHostID) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("This Mac's key fingerprint")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Text(fingerprint)
+                        .font(.system(.callout, design: .monospaced))
+                        .textSelection(.enabled)
+                    Text("The other Mac shows this when it asks whether to add this one. Check that it matches.")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("This Mac's key fingerprint \(fingerprint)")
+            }
             TextField("Join link", text: $code, prompt: Text("nucleic://pair?d=…"))
                 .autocorrectionDisabled()
                 .disabled(pairing)
@@ -1018,8 +1128,9 @@ private struct ConnectionTransportSection: View {
 }
 
 /// Renders the active pairing QR (`store.pairingQR`) for the phone to scan — or, for a
-/// sibling Mac, the same payload as a copyable link (mesh P4). Also hosts the confirm
-/// dialog a Mac pairing raises: the code came from this window, so the user is right here.
+/// sibling Mac, the same payload as a copyable link (mesh P4). Also hosts the pairing sheet a
+/// new device raises (`PairingRequestSheet`): the code came from this window, so the user is
+/// right here.
 struct PairingQRSheet: View {
     @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
@@ -1120,26 +1231,41 @@ struct PairingQRSheet: View {
                 store.lastError = nil
             }
         }
-        .alert(
-            "Let “\(store.pendingMacPairRequest?.label ?? "another Mac")” join?",
-            isPresented: Binding(
-                get: { store.pendingMacPairRequest != nil },
-                // Presentation is not a trust decision. If the system dismisses the alert without
-                // invoking Cancel, the node's fail-closed timeout remains authoritative.
-                set: { _ in }),
-            presenting: store.pendingMacPairRequest
+        // Every new device, whatever kind it declares, meets the pairing sheet (tenancy plan §4):
+        // Member or Guest, with the rights and projects for a guest. While this sheet is open it
+        // presents it, over the QR, so answering cannot close the pairing window: this sheet's
+        // `onDismiss` (in `RemoteAccessSection`) ends pairing and declines a pending request. When
+        // this sheet is not open the main window presents it instead (`AppWidePairingSheet`);
+        // `PairingSheetPresenter` lets exactly one of them do it, so it is never up twice.
+        .sheet(item: Binding<MacPairRequest?>(
+            get: {
+                guard let request = store.pendingMacPairRequest,
+                      PairingSheetPresenter.shared.isClaimant(.qrSheet, for: request.requestID)
+                else { return nil }
+                return request
+            },
+            // Presentation is not a trust decision. The sheet cannot be dismissed by the system
+            // (`interactiveDismissDisabled`); only its buttons answer, and the node's fail-closed
+            // timeout remains authoritative.
+            set: { _ in })
         ) { request in
-            Button("Join") {
-                store.answerPendingMacPairing(true, requestID: request.requestID)
+            PairingRequestSheet(request: request)
+        }
+        .onAppear {
+            // Count this sheet as open before claiming, so no main window claims in between.
+            PairingSheetPresenter.shared.qrSheetAppeared()
+            if let request = store.pendingMacPairRequest {
+                PairingSheetPresenter.shared.claim(request.requestID, for: .qrSheet)
             }
-            Button("Cancel", role: .cancel) {
-                store.answerPendingMacPairing(false, requestID: request.requestID)
+        }
+        .onChange(of: store.pendingMacPairRequest?.requestID) {
+            if let request = store.pendingMacPairRequest {
+                PairingSheetPresenter.shared.claim(request.requestID, for: .qrSheet)
             }
-        } message: { request in
-            Text("The name is supplied by the joining Mac. Key fingerprint: "
-                 + "\(request.fingerprint). Verify it out of band before choosing Join. "
-                 + "Joining grants the same control of this Mac's sessions an iPhone has, and "
-                 + "every Mac here stays connected for hand-offs.")
+        }
+        .onDisappear {
+            PairingSheetPresenter.shared.qrSheetDisappeared()
+            PairingSheetPresenter.shared.release(.qrSheet)
         }
     }
 

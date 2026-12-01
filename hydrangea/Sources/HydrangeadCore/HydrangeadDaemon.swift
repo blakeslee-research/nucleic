@@ -74,6 +74,11 @@ public final class HydrangeadDaemon: @unchecked Sendable {
     private var kindResolution: HydrangeadNodeKindResolution?
     private var gateEvents: Task<Void, Never>?
     private let gateEventCounter = HydrangeadEventCounter()
+    private var nodeEventDrain: Task<Void, Never>?
+    private let nodeEventCounter = HydrangeadEventCounter()
+    /// The node's mesh view (node tenancy T4), what the `mesh*` control verbs read through: built
+    /// after the node starts, ended by ``stop()``. Read it through ``meshView``.
+    private var meshViewStorage: HydrangeaNodeView?
 
     public init(
         configuration: HydrangeadConfiguration, configurationPath: String? = nil,
@@ -220,9 +225,26 @@ public final class HydrangeadDaemon: @unchecked Sendable {
         return node
     }
 
+    /// The node's mesh view (node tenancy T4), once the node started and until ``stop()``.
+    var meshView: HydrangeaNodeView? { lock.withLock { meshViewStorage } }
+
+    /// The mesh view, or `nodeUnavailable` when there is none: the control socket opens after the
+    /// view is built, so a request meets none only while ``stop()`` runs. (Over the socket
+    /// `nodeUnavailable` otherwise means a remote host is not connected, which the view layer
+    /// reports as `hostNotConnected`.)
+    func requireMeshView() throws -> HydrangeaNodeView {
+        guard let view = meshView else {
+            throw ControlError(code: .nodeUnavailable, message: "the node is not running")
+        }
+        return view
+    }
+
     /// Create the directories, build and start the node, and open the tool endpoint and control
     /// sockets.
     public func start() async throws {
+        // A configuration built in code skips `load`, which is where a file is validated; refuse it
+        // here, before anything is created or claimed.
+        try configuration.validate()
         let fm = FileManager.default
         // A socket path past `sun_path` would fail to bind with a bare EINVAL; say why up front.
         if let problem = configuration.socketPathProblems.first {
@@ -293,7 +315,14 @@ public final class HydrangeadDaemon: @unchecked Sendable {
             self.hostID = hostID
             self.node = node
         }
+        // Before `node.start()`: the stream buffers without bound until something reads it, so the
+        // drain is in place before the first event the start itself yields.
+        startNodeEventDrain(node)
         await node.start()
+        // The mesh view the control socket's `mesh*` verbs read through (node tenancy T4). It
+        // never reads `node.events`: the drain above is that stream's one reader.
+        let meshView = HydrangeaNodeView(node: node)
+        lock.withLock { self.meshViewStorage = meshView }
 
         if containerProvider != nil, let gate {
             await gate.install(
@@ -332,10 +361,34 @@ public final class HydrangeadDaemon: @unchecked Sendable {
     /// How many kernel gate events the daemon has drained.
     public var gateEventsSeen: Int { gateEventCounter.value }
 
+    /// Read and discard the node's event stream. The stream is unbounded and its one reader is the
+    /// macOS app, so in a daemon nothing else would ever empty it: every peer snapshot and client
+    /// diagnostics event would stay buffered for the life of the process. Nothing is logged per event.
+    private func startNodeEventDrain(_ node: HydrangeaNode) {
+        let counter = nodeEventCounter
+        let stream = node.events
+        let task = Task {
+            for await _ in stream { counter.add(1) }
+        }
+        lock.withLock { nodeEventDrain = task }
+    }
+
+    /// How many node events the daemon has drained and discarded.
+    var nodeEventsDrained: Int { nodeEventCounter.value }
+
+    /// Whether the node-event drain task exists (it is dropped by ``stop()``).
+    var nodeEventDrainRunning: Bool { lock.withLock { nodeEventDrain != nil } }
+
     public func stop() async {
         let (control, legacy, node) = lock.withLock { (self.control, self.legacyControl, self.node) }
         control?.stop()
         legacy?.stop()
+        // The mesh view ends every follow and wakes every parked `mesh*` read (node tenancy T4).
+        let view = lock.withLock { () -> HydrangeaNodeView? in
+            defer { meshViewStorage = nil }
+            return meshViewStorage
+        }
+        await view?.stop()
         // The agents the daemon runs end with it, and their logs close for any reader still parked.
         await sessionController.stopAll()
         // Containers do not outlive the daemon that gates them: their subjects would stay
@@ -347,6 +400,11 @@ public final class HydrangeadDaemon: @unchecked Sendable {
         await oauthCredentials.stopTimer()
         await toolServer.stop()
         await node?.stop()
+        // After the node stops, so the events its stop yields are still drained.
+        lock.withLock { () -> Task<Void, Never>? in
+            defer { nodeEventDrain = nil }
+            return nodeEventDrain
+        }?.cancel()
         lock.withLock {
             self.control = nil
             self.legacyControl = nil

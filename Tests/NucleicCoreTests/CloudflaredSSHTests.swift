@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaRuntime
 import Testing
 
 @testable import NucleicCore
@@ -213,4 +214,198 @@ struct CloudflaredSSHTests {
         let legacy = Data(#"{"enabled":true,"idleTimeoutSeconds":900}"#.utf8)
         #expect(try JSONDecoder().decode(ProjectSandbox.self, from: legacy).sshOverCloudflared == false)
     }
+
+    // MARK: - names the container planted (E1, round 3)
+
+    #if !os(Windows)
+    private final class LogRecorder: HydrangeaLogSink, @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: [String] = []
+        var lines: [String] { lock.withLock { stored } }
+        func log(_ level: HydrangeaLogLevel, _ message: String) {
+            lock.withLock { stored.append(message) }
+        }
+        /// A `Bool`, so a failure never prints the text it looked for.
+        func mentions(_ text: String) -> Bool { lines.contains { $0.contains(text) } }
+    }
+
+    /// Whether any regular file under `root` holds `needle` (links are not followed).
+    private func someFile(under root: String, contains needle: Data) -> Bool {
+        let names = FileManager.default.enumerator(atPath: root)?.allObjects as? [String] ?? []
+        return names.contains { name in
+            let path = (root as NSString).appendingPathComponent(name)
+            guard ClaudeSessionHomeScrub.entryKind(atPath: path) == .regularFile,
+                  let data = try? Data(contentsOf: URL(fileURLWithPath: path))
+            else { return false }
+            return data.range(of: needle) != nil
+        }
+    }
+
+    private static let removedAtSSH = "SSH config: removed a link or special entry at .ssh"
+    private static let removedAtConfig = "SSH config: removed a link or special entry at .ssh/config"
+
+    @Test("A link planted at .ssh/config is removed unread: its target is byte-identical, its content appears nowhere in the home, and the home's config is ours alone",
+          arguments: [true, false])
+    func aLinkAtConfigIsNotFollowed(withStanza: Bool) throws {
+        let home = tempHome()
+        let host = tempHome()
+        defer {
+            try? FileManager.default.removeItem(atPath: home)
+            try? FileManager.default.removeItem(atPath: host)
+        }
+        let secret = Data("SENT-host-file-\(UUID().uuidString)".utf8)
+        let target = (host as NSString).appendingPathComponent("host-credentials")
+        try secret.write(to: URL(fileURLWithPath: target))
+        let sshDir = (home as NSString).appendingPathComponent(".ssh")
+        try FileManager.default.createDirectory(atPath: sshDir, withIntermediateDirectories: true)
+        let config = sshConfigPath(home)
+        try FileManager.default.createSymbolicLink(atPath: config, withDestinationPath: target)
+        let log = LogRecorder()
+
+        CloudflaredSSH.writeUserSSHConfig(
+            stanza: withStanza ? CloudflaredSSH.configStanza(host: "box.example.com") : nil,
+            homeDir: home, log: log)
+
+        #expect(try Data(contentsOf: URL(fileURLWithPath: target)) == secret)
+        #expect(!someFile(under: home, contains: secret))
+        if withStanza {
+            // A regular file now, holding only our block.
+            #expect(ClaudeSessionHomeScrub.entryKind(atPath: config) == .regularFile)
+            let text = try String(contentsOfFile: config, encoding: .utf8)
+            #expect(text == CloudflaredSSH.managedBlock(
+                CloudflaredSSH.configStanza(host: "box.example.com")))
+        } else {
+            #expect(ClaudeSessionHomeScrub.entryKind(atPath: config) == .absent)
+        }
+        #expect(log.lines == [Self.removedAtConfig])
+        #expect(!log.mentions(home) && !log.mentions(host))
+    }
+
+    @Test("A link planted at .ssh is removed, never followed: nothing is written into its target directory, whose own config is byte-identical",
+          arguments: [true, false])
+    func aLinkAtSSHIsNotFollowed(withStanza: Bool) throws {
+        let home = tempHome()
+        let host = tempHome()
+        defer {
+            try? FileManager.default.removeItem(atPath: home)
+            try? FileManager.default.removeItem(atPath: host)
+        }
+        let secret = Data("SENT-host-ssh-\(UUID().uuidString)".utf8)
+        let targetDirectory = (host as NSString).appendingPathComponent("elsewhere")
+        try FileManager.default.createDirectory(
+            atPath: targetDirectory, withIntermediateDirectories: true)
+        let targetConfig = (targetDirectory as NSString).appendingPathComponent("config")
+        try secret.write(to: URL(fileURLWithPath: targetConfig))
+        let sshDir = (home as NSString).appendingPathComponent(".ssh")
+        try FileManager.default.createSymbolicLink(atPath: sshDir, withDestinationPath: targetDirectory)
+        let log = LogRecorder()
+
+        CloudflaredSSH.writeUserSSHConfig(
+            stanza: withStanza ? CloudflaredSSH.configStanza(host: "box.example.com") : nil,
+            homeDir: home, log: log)
+
+        #expect(try Data(contentsOf: URL(fileURLWithPath: targetConfig)) == secret)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: targetDirectory) == ["config"])
+        #expect(!someFile(under: home, contains: secret))
+        if withStanza {
+            // A real directory now, with a config of ours in it.
+            #expect(ClaudeSessionHomeScrub.entryKind(atPath: sshDir) == .other)
+            #expect(ClaudeSessionHomeScrub.entryKind(atPath: sshConfigPath(home)) == .regularFile)
+            #expect(try String(contentsOfFile: sshConfigPath(home), encoding: .utf8)
+                == CloudflaredSSH.managedBlock(CloudflaredSSH.configStanza(host: "box.example.com")))
+        } else {
+            #expect(ClaudeSessionHomeScrub.entryKind(atPath: sshDir) == .absent)
+        }
+        #expect(log.lines == [Self.removedAtSSH])
+        #expect(!log.mentions(home) && !log.mentions(host))
+    }
+
+    @Test("A FIFO at .ssh/config or at .ssh is removed without being opened: the call returns, and ours replaces it",
+          .timeLimit(.minutes(1)))
+    func aFifoIsRemovedWithoutBeingOpened() throws {
+        let atConfig = tempHome()
+        defer { try? FileManager.default.removeItem(atPath: atConfig) }
+        try FileManager.default.createDirectory(
+            atPath: (atConfig as NSString).appendingPathComponent(".ssh"),
+            withIntermediateDirectories: true)
+        #expect(mkfifo(sshConfigPath(atConfig), 0o600) == 0)
+        let configLog = LogRecorder()
+        CloudflaredSSH.writeUserSSHConfig(
+            stanza: CloudflaredSSH.configStanza(host: "box.example.com"), homeDir: atConfig,
+            log: configLog)
+        #expect(ClaudeSessionHomeScrub.entryKind(atPath: sshConfigPath(atConfig)) == .regularFile)
+        #expect(configLog.lines == [Self.removedAtConfig])
+
+        let atSSH = tempHome()
+        defer { try? FileManager.default.removeItem(atPath: atSSH) }
+        let sshDir = (atSSH as NSString).appendingPathComponent(".ssh")
+        #expect(mkfifo(sshDir, 0o600) == 0)
+        let sshLog = LogRecorder()
+        CloudflaredSSH.writeUserSSHConfig(
+            stanza: CloudflaredSSH.configStanza(host: "box.example.com"), homeDir: atSSH,
+            log: sshLog)
+        #expect(ClaudeSessionHomeScrub.entryKind(atPath: sshConfigPath(atSSH)) == .regularFile)
+        #expect(sshLog.lines == [Self.removedAtSSH])
+    }
+
+    @Test("A directory at .ssh/config is removed as the scrub removes such entries, and ours replaces it")
+    func aDirectoryAtConfigIsRemoved() throws {
+        let home = tempHome()
+        defer { try? FileManager.default.removeItem(atPath: home) }
+        try FileManager.default.createDirectory(
+            atPath: (sshConfigPath(home) as NSString).appendingPathComponent("inner"),
+            withIntermediateDirectories: true)
+        let log = LogRecorder()
+
+        CloudflaredSSH.writeUserSSHConfig(
+            stanza: CloudflaredSSH.configStanza(host: "box.example.com"), homeDir: home, log: log)
+
+        #expect(ClaudeSessionHomeScrub.entryKind(atPath: sshConfigPath(home)) == .regularFile)
+        #expect(log.lines == [Self.removedAtConfig])
+    }
+
+    @Test("An ordinary config logs nothing and keeps its foreign lines and modes (the link guard changes nothing for it)")
+    func anOrdinaryConfigIsHandledAsBefore() throws {
+        let home = tempHome()
+        defer { try? FileManager.default.removeItem(atPath: home) }
+        let sshDir = (home as NSString).appendingPathComponent(".ssh")
+        try FileManager.default.createDirectory(
+            atPath: sshDir, withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700])
+        try "Host other\n  User someone\n".write(
+            toFile: sshConfigPath(home), atomically: true, encoding: .utf8)
+        let log = LogRecorder()
+
+        CloudflaredSSH.writeUserSSHConfig(
+            stanza: CloudflaredSSH.configStanza(host: "box.example.com"), homeDir: home, log: log)
+
+        let text = try String(contentsOfFile: sshConfigPath(home), encoding: .utf8)
+        #expect(text == "Host other\n  User someone\n"
+            + CloudflaredSSH.managedBlock(CloudflaredSSH.configStanza(host: "box.example.com")))
+        let attributes = try FileManager.default.attributesOfItem(atPath: sshConfigPath(home))
+        #expect(attributes[.posixPermissions] as? Int == 0o600)
+        #expect(log.lines.isEmpty)
+    }
+
+    @Test("A config larger than the read bound is left exactly as it is, and one closed line says so")
+    func anOversizedConfigIsLeftUntouched() throws {
+        let home = tempHome()
+        defer { try? FileManager.default.removeItem(atPath: home) }
+        try FileManager.default.createDirectory(
+            atPath: (home as NSString).appendingPathComponent(".ssh"),
+            withIntermediateDirectories: true)
+        let big = Data(repeating: UInt8(ascii: "#"), count: CloudflaredSSH.configReadLimit + 1)
+        try big.write(to: URL(fileURLWithPath: sshConfigPath(home)))
+        let log = LogRecorder()
+
+        CloudflaredSSH.writeUserSSHConfig(
+            stanza: CloudflaredSSH.configStanza(host: "box.example.com"), homeDir: home, log: log)
+        CloudflaredSSH.writeUserSSHConfig(stanza: nil, homeDir: home, log: log)
+
+        #expect(try Data(contentsOf: URL(fileURLWithPath: sshConfigPath(home))) == big)
+        let line = "SSH config: left unchanged (too large or not readable as a regular file)"
+        #expect(log.lines == [line, line])
+        #expect(!log.mentions(home))
+    }
+    #endif
 }

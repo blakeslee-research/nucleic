@@ -5,7 +5,7 @@ import HydrangeaProtocol
 @testable import NucleicCore
 
 /// Mesh P5 — git bundle round-trip + repo-shape/identity probes against real temp repos.
-@Suite struct TransferGitTests {
+@Suite(.localGitTransport) struct TransferGitTests {
 
     /// A source worktree with a committed change bundles, and the destination (a clone sharing
     /// the base commit) verifies + fetches + checks it out with byte-identical contents.

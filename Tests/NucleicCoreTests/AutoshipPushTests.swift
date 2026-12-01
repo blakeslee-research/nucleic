@@ -6,7 +6,7 @@ import Testing
 /// End-to-end autoship in **push** mode: drive a real worktree at a real remote (a bare repo on
 /// disk, so no credentials or network are involved) and prove the `.push` ship destination
 /// publishes the session's own branch, merges nothing, and refuses to force away a moved remote.
-@Suite("Autoship push — git-backed, through the queue")
+@Suite("Autoship push — git-backed, through the queue", .localGitTransport)
 struct AutoshipPushTests {
     private func manager() -> GitWorktreeManager {
         GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })

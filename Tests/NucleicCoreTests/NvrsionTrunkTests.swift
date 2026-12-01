@@ -615,7 +615,7 @@ struct NvrsionTrunkTests {
             Issue.record("second land failed"); return
         }
         let tr2 = try await repo.revParse("refs/heads/\(trunkBranch)")
-        #expect(try await repo.run(["merge", "--no-edit", "side"], in: trunkPath).ok == false)
+        #expect(try await repo.plain(["merge", "--no-edit", "side"], in: trunkPath) == 1)  // plain git: a conflict (exit 1)
         #expect(try await repo.run(["rev-parse", "-q", "--verify", "MERGE_HEAD"], in: trunkPath).ok)
 
         // Reproduce the exact reported symptom: a path-scoped land can't commit during the merge.
@@ -772,5 +772,60 @@ struct NvrsionTrunkTests {
             root: repo.root, trunkPath: trunkPath, trunkBranch: trunkBranch, base: "main",
             session: idle, branchName: "nucleic/promote-idle", message: "promote idle")
             == .nothingToPromote)
+    }
+}
+
+// MARK: - The batched blob lookup (integration round 4a, performance)
+
+@Suite("NvrsionTrunk: the batched blob lookup answers as the per-path one")
+struct NvrsionBlobLookupBatchTests {
+    /// `blobShas` (one `ls-tree` per argument batch for paths in plain canonical form, the per-path `rev-parse` for every
+    /// other path) gives, for every path of a mixed set, exactly what the per-path `blobSha` gives: files, folders beside
+    /// files inside them, absent paths, a path below a file, names with a space, a leading dash, a `*`, a leading `:`, a
+    /// name outside ASCII in both normal forms, and the odd spellings (`./`, `//`, a trailing or leading `/`, `..`, empty,
+    /// `.`). Protects `blobShas` and `batchesBlobLookup` (the guard that keeps every non-canonical path on the per-path call).
+    @Test func batchedLookupAnswersAsThePerPathCall() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let trunk = NvrsionTrunk()
+        let trunkPath = repo.project().resolvedTrunkPath
+        try await trunk.ensureTrunk(
+            root: repo.root, trunkPath: trunkPath, trunkBranch: "nucleic/trunk", base: "main")
+        let files = [
+            "a.txt", "dir/b.txt", "dir/sub/c.txt", "with space.txt", "-dash.txt", "star*.txt", ":colon.txt",
+            "\u{00FC}ber.txt",
+        ]
+        for file in files { try repo.write(file, "\(file)\n", in: trunkPath) }
+        // The fixture's commit is the test's own set-up, not the app's: plain git.
+        #expect(try await repo.plain(["add", "-A"], in: trunkPath) == 0)
+        #expect(try await repo.plain(["commit", "-q", "-m", "fixture"], in: trunkPath) == 0)
+
+        let queried = files + [
+            "dir", "dir/sub", "absent.txt", "dir/absent.txt", "a.txt/x", "u\u{0308}ber.txt",
+            "./a.txt", "dir//b.txt", "dir/", "/a.txt", "dir/../a.txt", "..", ".", "",
+        ]
+        // In the order given, position by position: two Unicode spellings of one name are equal `String`s but git answers
+        // them apart, so nothing here is keyed by `String`.
+        let batched = await trunk.blobShas(trunkPath: trunkPath, paths: queried)
+        #expect(batched.count == queried.count)
+        var answer: [[UInt8]: String?] = [:]
+        for (index, path) in queried.enumerated() where index < batched.count {
+            let single = await trunk.blobSha(trunkPath: trunkPath, path: path)
+            #expect(batched[index] == single, "\(Array(path.unicodeScalars)): batched \(String(describing: batched[index])), per path \(String(describing: single))")
+            answer[Array(path.utf8)] = batched[index]
+        }
+        // The fixture means what it should: files and folders found, absent paths absent.
+        for path in ["a.txt", "dir/b.txt", "dir", "dir/sub", "with space.txt", "-dash.txt", "star*.txt"] {
+            #expect(!((answer[Array(path.utf8)] ?? nil) ?? "").isEmpty, "\(path)")
+        }
+        for path in ["absent.txt", "dir/absent.txt", "a.txt/x"] { #expect((answer[Array(path.utf8)] ?? nil) == "", "\(path)") }
+        // Which paths take the batch.
+        for path in ["a.txt", "dir/b.txt", "dir", "with space.txt", "-dash.txt", "star*.txt", "absent.txt"] {
+            #expect(NvrsionTrunk.batchesBlobLookup(path), "\(path)")
+        }
+        for path in [":colon.txt", "\u{00FC}ber.txt", "./a.txt", "dir//b.txt", "dir/", "/a.txt", "dir/../a.txt", "..", ".", "",
+                     "tab\there", "new\nline"] {
+            #expect(!NvrsionTrunk.batchesBlobLookup(path), "\(path.debugDescription)")
+        }
     }
 }

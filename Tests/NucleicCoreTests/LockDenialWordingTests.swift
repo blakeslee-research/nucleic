@@ -32,7 +32,7 @@ func stopDirective(in text: String) -> String? {
 /// The agent-facing wording of a lock refusal, at the two gates that can be driven without a live
 /// backend: the shared raw-shell seam and the Codex `PreToolUse` hook. The Claude and Grok edit
 /// gates read from the same `ArbitrationOutcome` and are worded to match.
-@Suite("Lock denial wording")
+@Suite("Lock denial wording", .hostGitTestTrust)
 struct LockDenialWordingTests {
     /// Both generic contention refusals must say what happened and what to do next — and must not
     /// tell the agent to stop. These fire only when the *user* deferred or declined an overlapping
@@ -108,7 +108,7 @@ struct LockDenialWordingTests {
 /// contending, and nobody cancelled anything. `LockManagerTests` covered the `LockManager` return
 /// value but never the sentence the agent reads, which is how it survived.
 @MainActor
-@Suite("Update-on-grant conflict notice", .serialized, .isolatedContainerSettings)
+@Suite("Update-on-grant conflict notice", .serialized, .isolatedContainerSettings, .hostGitTestTrust)
 struct UpdateOnGrantConflictNoticeTests {
     private func waitFor(_ condition: @escaping () -> Bool, timeoutMs: Int = 5000) async {
         var elapsed = 0

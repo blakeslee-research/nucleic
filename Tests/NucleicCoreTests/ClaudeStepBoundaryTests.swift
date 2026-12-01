@@ -5,7 +5,10 @@ import Testing
 @testable import NucleicCore
 
 /// Claude's A4 step boundary (`ClaudeStepBoundary`), driven by the F4 spike's recorded evidence
-/// (`scripts/spikes/claude-midturn-resume/results/`): the hook order of a real run, its
+/// (`scripts/spikes/claude-midturn-resume/results/`, the four files of the `h-predefer2` run these
+/// tests read copied under `Fixtures/claude-midturn-resume/h-predefer2`: `halt.events.nostream.jsonl`,
+/// `session_id`, `transcript-at-halt.jsonl` and the hook log as `hooks.log.txt`, which a `.log` name
+/// would have kept out of every checkout): the hook order of a real run, its
 /// `tool_deferred` result line and the session JSONL it left behind. The boundary's pure half (hook
 /// parsing and answers, the tracker, settings merge, the resume plan) moved with its tests into
 /// `HydrangeaPluginClaudeTests` (platform plan A2 P9d); what stays here drives the host's control
@@ -13,9 +16,7 @@ import Testing
 @Suite struct ClaudeStepBoundaryTests {
     private static let results = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()  // NucleicCoreTests
-        .deletingLastPathComponent()  // Tests
-        .deletingLastPathComponent()  // repo root
-        .appendingPathComponent("scripts/spikes/claude-midturn-resume/results", isDirectory: true)
+        .appendingPathComponent("Fixtures/claude-midturn-resume", isDirectory: true)
 
     private static let session = SessionID(rawValue: "claude-step-session")
     private static let worktree = "/tmp/f4-run/hostA/work"
@@ -57,7 +58,7 @@ import Testing
         }
         // The hook log is the ground truth for which hooks fired, in which order.
         let log = try String(
-            contentsOf: results.appendingPathComponent("\(run)/hooks.log"), encoding: .utf8)
+            contentsOf: results.appendingPathComponent("\(run)/hooks.log.txt"), encoding: .utf8)
         let fired = log.split(separator: "\n").filter { $0.contains("PreToolUse #") }
             .compactMap { $0.split(separator: " ").first { $0.hasPrefix("id=") }?.dropFirst(3) }
             .map(String.init)

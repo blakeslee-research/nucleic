@@ -5,7 +5,7 @@ import HydrangeaCore
 
 @testable import HydrangeaTransfer
 
-@Suite struct TransferRepositoryTests {
+@Suite(.localGitTransport) struct TransferRepositoryTests {
     struct Fixture {
         let root: URL
         let sourceRepository: URL
@@ -27,13 +27,15 @@ import HydrangeaCore
         let worktree = root.appendingPathComponent("source-worktree")
         let destination = root.appendingPathComponent("destination")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        // h3-sdk-fix-4-p2 decision 10: the runner's `init` needs an existing target folder.
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: false)
         let git = GitRunner()
         _ = try await git.checked(["init", "-b", "main", source.path], in: root.path)
         _ = try await git.checked(["config", "user.email", "tests@example.invalid"], in: source.path)
         _ = try await git.checked(["config", "user.name", "Hydrangea Tests"], in: source.path)
         try Data("base\n".utf8).write(to: source.appendingPathComponent("base.txt"))
         _ = try await git.checked(["add", "-A"], in: source.path)
-        _ = try await git.checked(["commit", "-m", "base"], in: source.path)
+        _ = try await git.checked(["commit", "--allow-empty", "-m", "base"], in: source.path)
         let base = try await git.checked(["rev-parse", "HEAD"], in: source.path)
         let branch = "nucleic/portable-transfer"
         _ = try await git.checked(
@@ -42,7 +44,7 @@ import HydrangeaCore
         _ = try await git.checked(["config", "user.name", "Hydrangea Tests"], in: worktree.path)
         try Data("payload\n".utf8).write(to: worktree.appendingPathComponent("payload.txt"))
         _ = try await git.checked(["add", "-A"], in: worktree.path)
-        _ = try await git.checked(["commit", "-m", "payload"], in: worktree.path)
+        _ = try await git.checked(["commit", "--allow-empty", "-m", "payload"], in: worktree.path)
         let tip = try await git.checked(["rev-parse", "HEAD"], in: worktree.path)
         _ = try await git.checked(["clone", source.path, destination.path], in: root.path)
         return Fixture(

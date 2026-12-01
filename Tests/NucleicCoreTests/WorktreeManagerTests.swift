@@ -4,7 +4,7 @@ import enum HydrangeaCore.HydrangeaGitWorktreeStateProbe
 
 @testable import NucleicCore
 
-@Suite("WorktreeManager — real git on temp repos")
+@Suite("WorktreeManager — real git on temp repos", .localGitTransport)
 struct WorktreeManagerTests {
     let fixedNow = Date(timeIntervalSince1970: 1_700_000_000)
 
@@ -614,45 +614,57 @@ struct WorktreeManagerTests {
         let manager = manager()
         let project = repo.project()
 
-        // Hermetic SSH commit signing — no GPG keyring needed.
-        let keyPath = (repo.container as NSString).appendingPathComponent("sign_ed25519")
-        let keygen = GitRunner(executable: "ssh-keygen")
-        let gen = try await keygen.run(
-            ["-t", "ed25519", "-N", "", "-C", "nucleic-test", "-f", keyPath], in: repo.container)
-        guard gen.ok else { return }  // host can't generate keys — skip
-        try await repo.run(["config", "gpg.format", "ssh"])
-        try await repo.run(["config", "user.signingkey", keyPath + ".pub"])
-        try await repo.run(["config", "commit.gpgsign", "true"])
-        // Pin the signer to OpenSSH so this runs on a host whose global `gpg.ssh.program` is a
-        // third-party signer (e.g. 1Password's `op-ssh-sign`, which can't sign with this ad-hoc
-        // key) — otherwise the probe below would fail to sign and the test would skip there.
-        try await repo.run(["config", "gpg.ssh.program", "ssh-keygen"])
+        // Seam T5 (host-git plan, section 5.3 D): the repository is recorded as a never-sandboxed project, so the e7
+        // exemption (section 3.6.6) keeps its own signing settings; without it the runner pins signing to the user's.
+        let trust = HostGitTrustSnapshot.make(
+            projects: [project], controlBase: ProjectCloner.controlBase,
+            sessionsRoot: NucleicPaths.storageLocations.sessions.path)
+        try await HostGitTrust.$override.withValue(trust) {
+            // Hermetic SSH commit signing — no GPG keyring needed.
+            let keyPath = (repo.container as NSString).appendingPathComponent("sign_ed25519")
+            let keygen = GitRunner(executable: "ssh-keygen")
+            let gen = try await keygen.run(
+                ["-t", "ed25519", "-N", "", "-C", "nucleic-test", "-f", keyPath], in: repo.container)
+            guard gen.ok else { return }  // host can't generate keys — skip
+            // Written straight into the repository's own config: a `git config <key> <value>` through the runner
+            // writes the app-owned copy, and signing keys are not replayed into the repository (section 3.12.4).
+            let config = (repo.root as NSString).appendingPathComponent(".git/config")
+            try await repo.run(["config", "--file", config, "gpg.format", "ssh"])
+            try await repo.run(["config", "--file", config, "user.signingkey", keyPath + ".pub"])
+            try await repo.run(["config", "--file", config, "commit.gpgsign", "true"])
+            // Pin the signer to OpenSSH so this runs on a host whose global `gpg.ssh.program` is a
+            // third-party signer (e.g. 1Password's `op-ssh-sign`, which can't sign with this ad-hoc
+            // key) — otherwise the probe below would fail to sign.
+            try await repo.run(["config", "--file", config, "gpg.ssh.program", "ssh-keygen"])
 
-        // Probe: confirm this host actually produces a signed commit before asserting. Detect the
-        // stored `gpgsig` header rather than `%G?` — verification needs an allowed-signers file the
-        // host needn't have, and would report a genuinely signed commit as "N".
-        try repo.write("probe.txt", "p\n")
-        try await repo.run(["add", "-A"])
-        try await repo.run(["commit", "-m", "probe"])
-        guard await Self.hasSignatureHeader(repo, "HEAD") else { return }  // signing unsupported — skip
+            // Probe: confirm this repository's commits are signed before asserting the integration. Detect the
+            // stored `gpgsig` header rather than `%G?` — verification needs an allowed-signers file the
+            // host needn't have, and would report a genuinely signed commit as "N".
+            try repo.write("probe.txt", "p\n")
+            try await repo.run(["add", "-A"])
+            try await repo.run(["commit", "-m", "probe"])
+            let probeSigned = await Self.hasSignatureHeader(repo, "HEAD")
+            #expect(probeSigned, "an exempt repository keeps its own signing settings")
+            guard probeSigned else { return }
 
-        let wt = try await manager.create(for: .generate(), in: project, base: "main", slug: "signed")
-        try repo.write("work.txt", "w\n", in: wt.path)
-        try await manager.finalize(wt, commit: .auto(message: "work"))
+            let wt = try await manager.create(for: .generate(), in: project, base: "main", slug: "signed")
+            try repo.write("work.txt", "w\n", in: wt.path)
+            try await manager.finalize(wt, commit: .auto(message: "work"))
 
-        let signed = SignedCapture()
-        guard case .clean(_, let commit) = try await manager.integrate(
-            wt, in: project, into: "main", strategy: .merge,
-            onSigned: { sha in await signed.capture(sha) })
-        else {
-            Issue.record("expected clean merge")
-            return
+            let signed = SignedCapture()
+            guard case .clean(_, let commit) = try await manager.integrate(
+                wt, in: project, into: "main", strategy: .merge,
+                onSigned: { sha in await signed.capture(sha) })
+            else {
+                Issue.record("expected clean merge")
+                return
+            }
+            // Fired exactly once, carrying the SHA of the commit this integration created…
+            #expect(await signed.count == 1)
+            #expect(await signed.sha == commit)
+            // …and git really recorded a signature on it.
+            #expect(await Self.hasSignatureHeader(repo, commit))
         }
-        // Fired exactly once, carrying the SHA of the commit this integration created…
-        #expect(await signed.count == 1)
-        #expect(await signed.sha == commit)
-        // …and git really recorded a signature on it.
-        #expect(await Self.hasSignatureHeader(repo, commit))
     }
 
     /// Whether the commit `ref` carries a `gpgsig` header — the verification-independent signal
@@ -1001,7 +1013,7 @@ struct WorktreeManagerTests {
     }
 }
 
-@Suite("WorktreeManager — pure parsing & slugs")
+@Suite("WorktreeManager — pure parsing & slugs", .localGitTransport)
 struct WorktreeParsingTests {
     @Test func parseNumstatHandlesBinaryAndText() {
         let out = "3\t1\tsrc/a.swift\n-\t-\timg.png\n"
@@ -1059,7 +1071,17 @@ struct WorktreeParsingTests {
     @Test func slugSanitizesAndFallsBack() {
         #expect(Slug.sanitize("Add Feature X!") == "add-feature-x")
         #expect(Slug.sanitize("  Fix__the///bug  ") == "fix-the-bug")
-        #expect(Slug.sanitize("résumé café") == "résumé-café")
+        // Changed on purpose in round 6d (review 10 S1-2): slugs are ASCII only; a letter with a diacritic keeps its base
+        // letter. Before: "résumé-café".
+        #expect(Slug.sanitize("résumé café") == "resume-cafe")
+        #expect(Slug.sanitize("r\u{E9}sum\u{E9}") == Slug.sanitize("re\u{301}sume\u{301}"))
+        #expect(Slug.sanitize("\u{36F}evil") == "evil")
+        #expect(Slug.sanitize("x\u{D4E}") == "x")
+        #expect(Slug.sanitize("日本語") == "session")
+        #expect(Slug.sanitize("日本語", fallback: "") == "session")
+        for raw in ["\u{36F}evil", "a\u{600}/b", "\u{345}x", "e\u{301}", "\u{FE0F}\u{200D}", "Ǆ", "ﬀ"] {
+            #expect(Slug.sanitize(raw).utf8.allSatisfy { ($0 >= 0x61 && $0 <= 0x7A) || ($0 >= 0x30 && $0 <= 0x39) || $0 == 0x2D })
+        }
         #expect(Slug.sanitize("!!!", fallback: "session") == "session")
     }
 
@@ -1178,7 +1200,7 @@ private actor SignedCapture {
 /// destination's divergent local branch rather than moving it, so at start time `refs/heads/main`
 /// names the user's work and the pin names the origin's. Resolving the name would silently run
 /// the dispatched chat against unrelated code.
-@Suite("WorktreeManager — pinned base SHA")
+@Suite("WorktreeManager — pinned base SHA", .localGitTransport)
 struct WorktreeManagerPinnedBaseTests {
     private func manager() -> GitWorktreeManager {
         GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
@@ -1292,7 +1314,7 @@ struct WorktreeManagerPinnedBaseTests {
     }
 }
 
-@Suite("WorktreeManager — standby lanes")
+@Suite("WorktreeManager — standby lanes", .localGitTransport)
 struct WorktreeManagerLaneTests {
     /// A standby's lane (B5 §3.4) is a linked worktree under `<worktree base>/.lanes/` that no
     /// session row names: reconcile must never report it as an orphan, while a real orphan beside

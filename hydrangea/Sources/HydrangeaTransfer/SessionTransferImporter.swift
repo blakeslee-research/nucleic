@@ -1,5 +1,6 @@
 import Foundation
 import HydrangeaProtocol
+import HydrangeaCore
 
 /// A transcript file's header (line 0), as an arrival rewrites it for its new worktree. Package
 /// access so session resuscitation places a mirrored transcript exactly as a transfer does.
@@ -16,12 +17,14 @@ package struct TransferTranscriptHeader: Codable, Sendable, Equatable {
     let createdAt: Date
     package var revertEpoch: UInt64?
 
+    /// Line 0 only, read from a descriptor that refuses a link, a FIFO or any non-regular file at
+    /// the transcript's own name (``TransferTranscriptFile``): such an entry throws, as an
+    /// unreadable file always did here.
     package static func read(from url: URL) throws -> Self {
-        let data = try Data(contentsOf: url)
-        let line = data.firstIndex(of: 0x0A).map { data[..<$0] } ?? data[...]
+        let line = try TransferTranscriptFile.firstLine(of: url)
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        return try decoder.decode(Self.self, from: Data(line))
+        return try decoder.decode(Self.self, from: line)
     }
 
     package func replacingDestination(
@@ -34,8 +37,15 @@ package struct TransferTranscriptHeader: Codable, Sendable, Equatable {
             revertEpoch: revertEpoch)
     }
 
+    /// Replaces line 0 of the transcript at `url`. The old bytes are read without following a link
+    /// or blocking on a FIFO at the name (a refused entry throws, like an unreadable file); the new
+    /// bytes go to an exclusively created sibling stage that is renamed over the name
+    /// (`DurableFileReplace`, no backup kept), so a link planted there is replaced by a regular
+    /// file and its target is never written. The file keeps the mode of the regular file it
+    /// replaces.
     package func rewriteFile(at url: URL) throws {
-        let existing = try Data(contentsOf: url)
+        let existing = try TranscriptFileOpen.readContents(
+            of: url, limit: TransferTranscriptFile.byteLimit)
         let body = existing.firstIndex(of: 0x0A)
             .map { existing.subdata(in: existing.index(after: $0)..<existing.endIndex) } ?? Data()
         let encoder = JSONEncoder()
@@ -44,7 +54,82 @@ package struct TransferTranscriptHeader: Codable, Sendable, Equatable {
         var output = try encoder.encode(self)
         output.append(0x0A)
         output.append(body)
-        try output.write(to: url, options: .atomic)
+        do {
+            try DurableFileReplace.replace(at: url) { try $0.write(contentsOf: output) }
+        } catch is DurableFileReplace.PublishedWithError {
+            // The new bytes are the file; only the directory entry's durability is unproven,
+            // which the old `.atomic` write never checked either.
+        }
+    }
+}
+
+/// Reads and copies of transcript-class files whose name an agent in a container can replace (the
+/// canonical `transcript.jsonl`, a backend's native transcript in the session's home). Every open
+/// goes through `TranscriptFileOpen`: no link is followed at the file's own name, a FIFO never
+/// blocks, and anything but a regular file is refused with the error an unopenable file gives.
+/// Every write lands by renaming a fresh sibling stage over the destination.
+package enum TransferTranscriptFile {
+    /// The largest transcript-class file read or copied here: 8 GiB, which no honest transcript
+    /// reaches. A larger file fails with `CocoaError(.fileReadTooLarge)`, which every caller
+    /// already handles as it handles an unreadable file (the transfer or resuscitation fails, or
+    /// the payload is skipped). The header's first line has its own, much smaller cap:
+    /// ``maxHeaderLineBytes``.
+    package static let byteLimit = 8 << 30
+    static let chunkBytes = 1 << 20
+
+    /// An open for reading under the rules above.
+    package static func openForReading(_ url: URL) throws -> FileHandle {
+        try TranscriptFileOpen.openExisting(url, .read)
+    }
+
+    /// The longest first line (header) read: 1 MiB, far beyond any honest header. A longer first
+    /// line fails with `CocoaError(.fileReadTooLarge)`, an unreadable header like a corrupt one.
+    static let maxHeaderLineBytes = 1 << 20
+
+    /// Line 0 of the file without its LF (the whole file when it has none), read a chunk at a
+    /// time and never past ``maxHeaderLineBytes``: the rest of the file is never read.
+    static func firstLine(of url: URL) throws -> Data {
+        let handle = try openForReading(url)
+        defer { try? handle.close() }
+        var line = Data()
+        while let chunk = try handle.read(upToCount: 64 * 1024), !chunk.isEmpty {
+            if let newline = chunk.firstIndex(of: 0x0A) {
+                line.append(chunk[chunk.startIndex..<newline])
+                guard line.count <= maxHeaderLineBytes else { throw tooLarge(url) }
+                return line
+            }
+            line.append(chunk)
+            guard line.count <= maxHeaderLineBytes else { throw tooLarge(url) }
+        }
+        return line
+    }
+
+    /// Copies `source` to `destination`: streamed in chunks from a descriptor opened by the rules
+    /// above into an exclusively created sibling stage, which is synced and renamed over
+    /// `destination` (`DurableFileReplace.replace`, no backup kept). An entry already at
+    /// `destination` is replaced, never written through; the copy takes the mode of a regular file
+    /// it replaces, else the default mode. On failure the stage is removed and `destination` is
+    /// as it was.
+    package static func copy(from source: URL, to destination: URL) throws {
+        let input = try openForReading(source)
+        defer { try? input.close() }
+        do {
+            try DurableFileReplace.replace(at: destination) { output in
+                var copied = 0
+                while let chunk = try input.read(upToCount: chunkBytes), !chunk.isEmpty {
+                    copied += chunk.count
+                    guard copied <= byteLimit else { throw tooLarge(source) }
+                    try output.write(contentsOf: chunk)
+                }
+            }
+        } catch is DurableFileReplace.PublishedWithError {
+            // The copy is at `destination`; only the directory entry's durability is unproven,
+            // which the `copyItem` this replaces never checked either.
+        }
+    }
+
+    static func tooLarge(_ url: URL) -> CocoaError {
+        CocoaError(.fileReadTooLarge, userInfo: [NSFilePathErrorKey: url.path])
     }
 }
 
@@ -493,9 +578,11 @@ public actor SessionTransferImporter {
                 .appendingPathComponent(record.sessionID.rawValue, isDirectory: true)
             try FileManager.default.createDirectory(at: transcriptDir, withIntermediateDirectories: true)
             let transcriptURL = transcriptDir.appendingPathComponent("transcript.jsonl")
-            try? FileManager.default.removeItem(at: transcriptURL)
-            try FileManager.default.copyItem(
-                at: entry.dir.appendingPathComponent("transcript.jsonl"), to: transcriptURL)
+            // Streamed into a stage renamed over the name: an entry there (a leftover file or a
+            // planted link) is replaced, never written through; a directory makes the rename, and
+            // so the arrival, fail (the cleanup below then runs).
+            try TransferTranscriptFile.copy(
+                from: entry.dir.appendingPathComponent("transcript.jsonl"), to: transcriptURL)
 
             var stagedPayloads: [TransferStagedPayload] = []
             var restoresBackendSession = false
@@ -507,9 +594,10 @@ public actor SessionTransferImporter {
                     do {
                         try FileManager.default.createDirectory(
                             at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-                        try? FileManager.default.removeItem(at: destination)
-                        try FileManager.default.copyItem(
-                            at: entry.dir.appendingPathComponent(fileName(for: plan.wireIdentity)),
+                        // The destination is in the agent's home: never copied through a link
+                        // (the copy renames over the name; a directory there fails it).
+                        try TransferTranscriptFile.copy(
+                            from: entry.dir.appendingPathComponent(fileName(for: plan.wireIdentity)),
                             to: destination)
                         placed = true
                         if plan.descriptor.itemID == TransferBackendPayloadSource.claudeNativeTranscriptItemID
@@ -551,6 +639,7 @@ public actor SessionTransferImporter {
             try? await repository.discardWorktree(TransferDiscardWorktreeRequest(
                 transferID: entry.offer.transferID, sessionID: record.sessionID,
                 projectRoot: entry.project.root, worktree: worktree))
+            // Recursive removals by path: open (a later slice replaces them with entry-only unlinks).
             try? FileManager.default.removeItem(
                 at: entry.project.transcriptsRoot
                     .appendingPathComponent(record.sessionID.rawValue, isDirectory: true))
@@ -701,15 +790,21 @@ public actor SessionTransferImporter {
         return isSafePathComponent(value)
     }
 
+    /// h3-sdk-fix-4-p1 (review 10, the byte class): decided on the UTF-8 BYTES only. Before, the length was counted in
+    /// `Character`s and `/`, `\`, NUL and `..` were looked for with `Character`-based `contains` (which misses a `/`
+    /// merged with a combining mark); the ASCII allow-list made that safe already, and is now the first test, on bytes:
+    /// `[A-Za-z0-9._-]` only, 1 to 255 bytes, not starting with `.` or `-`, no `..` anywhere. The answer for every
+    /// ASCII name is what it was.
     public static func isSafePathComponent(_ value: String) -> Bool {
-        guard !value.isEmpty, value.count <= 255, value != ".", value != ".." else { return false }
-        if value.hasPrefix(".") || value.hasPrefix("-") { return false }
-        if value.contains("/") || value.contains("\\") || value.contains("\0") || value.contains("..") {
-            return false
-        }
-        let allowed = CharacterSet(charactersIn:
-            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.")
-        return value.unicodeScalars.allSatisfy { allowed.contains($0) }
+        let bytes = Array(value.utf8)
+        guard !bytes.isEmpty, bytes.count <= 255 else { return false }
+        guard bytes.allSatisfy({ byte in
+            (byte >= 0x61 && byte <= 0x7A) || (byte >= 0x41 && byte <= 0x5A) || (byte >= 0x30 && byte <= 0x39)
+                || byte == 0x2D || byte == 0x5F || byte == 0x2E
+        }) else { return false }
+        if bytes[0] == 0x2E || bytes[0] == 0x2D { return false }
+        for index in bytes.indices.dropLast() where bytes[index] == 0x2E && bytes[index + 1] == 0x2E { return false }
+        return true
     }
 
     static func isSafeBranch(_ branch: String) -> Bool {

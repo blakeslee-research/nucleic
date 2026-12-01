@@ -330,6 +330,13 @@ actor HydrangeaNodeLanes {
 
     private let environment: HydrangeaNodeLanesEnvironment
     private let worktrees = LaneWorktree()
+    /// h3-sdk-fix-4-p1 (lane review 2, S1-A): lane folders an operation of this node left alone because they are not
+    /// reached from their anchor without passing a link (`LaneFolder.refusal`), by folder path; shown with the blocked
+    /// applies (`laneApplyBlocks`) until an operation on the same folder goes through.
+    /// h3-sdk-fix-5-q1 (review sdk-2, B-4): one record per folder (by its bytes) AND operation, cleared when that same
+    /// operation on that folder later goes through (`clearFolderLeftAlone(_:doing:)`); a removal that goes through
+    /// clears every record of the folder.
+    private var laneFoldersLeftAlone: [FolderLeftAloneKey: HydrangeaLaneApplyBlock] = [:]
     /// Lanes whose worktree attach is in flight: it awaits git, so a second caller must not start another.
     private var attachingWorktrees = Set<LaneSubject>()
     private var loopTask: Task<Void, Never>?
@@ -1063,14 +1070,23 @@ actor HydrangeaNodeLanes {
         else { return }
         // The tree holds whatever the guest wrote since the lane last applied: the reset must
         // remove what the new owner's lane lacks, so the replica's baseline is the tree as it is.
-        var capturer = LaneCapturer(root: seen.replica.treeRoot.path, key: key)
-        let seeded = capturer.seed(await LaneCapturer.list(root: seen.replica.treeRoot.path))
+        // h3-sdk-fix-4-p1 (lane review 2, S1-A): a folder reached through a link is never listed (git would run in it,
+        // its files read by path): no baseline is taken; the lane's own gate blocks it meanwhile.
+        let listedFolder = seen.replica.folder
+        if let refusal = listedFolder.refusal {
+            await noteFolderLeftAlone(listedFolder, refusal, doing: "the listing", project: seen.projectUUID)
+            return
+        }
+        clearFolderLeftAlone(listedFolder, doing: "the listing")
+        // h3-sdk-fix-5-q1 (review sdk-2, B-2): read through the folder's walk; discarded (no baseline, as for a degraded
+        // listing) when the folder changed while it was listed.
+        let seeded = await seedFolder(listedFolder, key: key, doing: "the listing")
         guard let follow = followed[subject], follow.role == .lease, !follow.frozen,
             !follow.promoted, follow.owner != owner || follow.ownerGeneration != generation
         else { return }
         // A degraded listing is no baseline: the replica keeps the one it has.
-        if case .seeded = seeded {
-            follow.replica.adoptBaseline(capturer.entries.mapValues { $0 as LaneEntry? }, replacing: true)
+        if let seeded, case .seeded = seeded.outcome {
+            follow.replica.adoptBaseline(seeded.capturer.entries.mapValues { $0 as LaneEntry? }, replacing: true)
         }
         followed[subject]?.owner = owner
         followed[subject]?.ownerGeneration = generation
@@ -1756,8 +1772,11 @@ actor HydrangeaNodeLanes {
     static func nativeCut(
         for step: StepCompleted, location: HydrangeaNativeTranscriptLocation?
     ) -> NativeCut? {
+        // No link followed at the native file's name, no blocking on a FIFO, a bounded prefix:
+        // anything else names no cut, as an unreadable file does.
         guard let location, let length = step.durability.byteOffset,
-            let handle = try? FileHandle(forReadingFrom: location.url)
+            length <= UInt64(LaneNativeTail.nativeByteLimit),
+            let handle = try? TranscriptFileOpen.openExisting(location.url, .read)
         else { return nil }
         defer { try? handle.close() }
         guard let prefix = try? handle.read(upToCount: Int(length)), UInt64(prefix.count) == length
@@ -2133,6 +2152,15 @@ actor HydrangeaNodeLanes {
     /// the parked set and removes its aside copies. The aside copy survives until the re-seat has
     /// succeeded, and the re-seat writes the version the capture's shadow already holds, so the
     /// watcher's next look finds no difference to stream or park.
+    ///
+    /// h3-sdk-fix-10 (P10-4, H3-D235): the checkout is reached only through the replica's descriptor gate
+    /// (`LaneFolder`: every component opened from a held folder descriptor without following a link, the
+    /// file made as a temp beside the path and renamed over it, a link made with `symlinkat`, a removal by
+    /// descriptors), never by path. A link standing on any folder of the path (an agent or the user
+    /// replaced `d` by a link while `d/f` was parked) is never followed: the file and link branches
+    /// answer `.laneVersionUnavailable` with nothing changed (the edit stays parked, its aside copy kept),
+    /// and the branch for a path the lane does not have skips its removal and goes on as a failed
+    /// removal always did.
     func discardParkedEdit(_ namespace: UUID, path: String) async -> DiscardOutcome {
         guard let locks = implicitLockSets[namespace], await locks.isParked(path),
             let subject = rootSubject(namespace), let stream = served[subject]
@@ -2140,22 +2168,27 @@ actor HydrangeaNodeLanes {
         let root = stream.path
         let capturer = stream.publisher.capturer
         let log = stream.publisher.log
-        let full = (root as NSString).appendingPathComponent(path)
-        let fm = FileManager.default
+        // h3-sdk-fix-10 (P10-4): a root lane's root, opened by its own path (its own anchor, as the replica's:
+        // `anchor: tree`); everything below it is reached from that descriptor, no link followed.
+        let folder = LaneFolder(root: URL(fileURLWithPath: root), anchor: nil)
         guard let entry = capturer.entries[path] else {
-            // Not in the lane: a file only this edit made. Gone with the edit.
-            try? fm.removeItem(atPath: full)
+            // Not in the lane: a file only this edit made. Gone with the edit (a link on the path's folders
+            // leaves it where it is: nothing is followed to remove it).
+            try? folder.removeItem(path)
             return await locks.discard(path) ? .discarded : .notParked
         }
         switch entry.kind {
         case .symlink:
             guard let target = entry.target else { return .laneVersionUnavailable }
-            try? fm.removeItem(atPath: full)
-            try? fm.createDirectory(
-                atPath: (full as NSString).deletingLastPathComponent,
-                withIntermediateDirectories: true)
-            guard (try? fm.createSymbolicLink(atPath: full, withDestinationPath: target)) != nil
-            else { return .laneVersionUnavailable }
+            // A folder at the path goes first (a link cannot be renamed over it); a file or a link there is
+            // replaced by the gate's rename. A link on the path's folders reads as "no folder" here and the
+            // creation below refuses.
+            if (try? folder.kind(at: path)) == .directory { try? folder.removeItem(path) }
+            do {
+                try folder.createSymbolicLink(path, target: target)
+            } catch {
+                return .laneVersionUnavailable
+            }
         case .file:
             var bytes: Data?
             if let ids = entry.chunks {
@@ -2172,21 +2205,12 @@ actor HydrangeaNodeLanes {
             }
             if bytes == nil { bytes = await Self.committedBlob(root: root, path: path, entry: entry) }
             guard let bytes else { return .laneVersionUnavailable }
-            let temp = full + ".hydrangea-reseat"
+            // The gate makes the temp beside the path (`LaneReplica.temporaryPrefix`, which the capture
+            // ignores), sets the mode, syncs, and renames it over the path in one step; on any failure
+            // (a link on the way, a folder at the path) the edited file is left alone.
             do {
-                try fm.createDirectory(
-                    atPath: (full as NSString).deletingLastPathComponent,
-                    withIntermediateDirectories: true)
-                try bytes.write(to: URL(fileURLWithPath: temp))
-                try fm.setAttributes(
-                    [.posixPermissions: entry.executable ? 0o755 : 0o644], ofItemAtPath: temp)
-                // rename(2) replaces the edited file in one step, and leaves it alone on failure.
-                guard rename(temp, full) == 0 else {
-                    try? fm.removeItem(atPath: temp)
-                    return .laneVersionUnavailable
-                }
+                try folder.writeFile(path, contents: bytes, permissions: entry.executable ? 0o755 : 0o644)
             } catch {
-                try? fm.removeItem(atPath: temp)
                 return .laneVersionUnavailable
             }
         }
@@ -2198,8 +2222,11 @@ actor HydrangeaNodeLanes {
         let scratch = FileManager.default.temporaryDirectory
             .appendingPathComponent("hydrangea-reseat-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: scratch) }
+        // h3-sdk-fix-9 (S8-1): at most the lane entry's own size is written and read back (only bytes of that digest,
+        // so of that size, are of use); a larger planted blob is refused by the runner and reads as "not the lane's".
         guard let result = try? await GitRunner().runRedirected(
-            ["cat-file", "blob", "HEAD:\(path)"], in: root, stdoutFile: scratch, timeout: 30),
+            ["cat-file", "blob", "HEAD:\(path)"], in: root, stdoutFile: scratch, timeout: 30,
+            outputLimit: Int(clamping: entry.size)),
             result.ok, let data = FileManager.default.contents(atPath: scratch.path),
             HydrangeaLaneKey.digest(data) == entry.digest
         else { return nil }
@@ -4065,8 +4092,12 @@ actor HydrangeaNodeLanes {
             }
             let (treeRoot, stateRoot) = await laneDirectories(
                 project: wanted.projectUUID, session: sessionID, repo: wanted.repo)
+            // H3 (h3-lane-fix-1, S1-2): reached from the checkout (or the base, or the node's directory) with no link
+            // followed below it.
             replica = LaneReplica(
-                subject: subject, treeRoot: treeRoot, stateRoot: stateRoot, cache: chunkCache(),
+                subject: subject, treeRoot: treeRoot,
+                anchor: LaneReplica.anchor(for: treeRoot, checkout: wanted.repo, nodeRoot: environment.root),
+                stateRoot: stateRoot, cache: chunkCache(),
                 options: LaneReplicaOptions(journal: true))
         case .projectRoot(let uuid, let writer):
             guard let tree = wanted.tree else {
@@ -4075,8 +4106,44 @@ actor HydrangeaNodeLanes {
             }
             let stateRoot = environment.root.appendingPathComponent("roots")
                 .appendingPathComponent(Self.directoryName("\(uuid.uuidString)-\(writer)"))
+            // H3 (h3-lane-fix-1, S1-2): a root lane writes the checkout itself (its own anchor) and never `.nucleic`
+            // (the replica reserves it), nor the configured base of this project's other lanes when that lies inside
+            // the checkout: the host's placement of a lane (`laneCheckoutPath`, which only computes a path) asked
+            // for a placeholder session, less its `.lanes/<id>`, is that base.
+            //
+            // h3-sdk-fix-4-p1 (lane review 2, S1-B, S5-1; review 10 S2-4): the probe is cut at BYTES, and "the base is
+            // inside the checkout" is decided by `LaneFolder.components(of:below:)` (lexical bytes, else the identity of
+            // the folders: a base spelled through `/private`, in another case or normal form, or through a symlinked
+            // project folder is still found), never by `String.hasPrefix`. The replica compares the reserved prefix
+            // under the follower's folding and also refuses to make any proper ancestor of it a file or a link. When
+            // the base IS the checkout, its `.lanes` (every standby, mirror fallback and the set-aside folder) is
+            // reserved; the staged lanes and mirrors at `<checkout>/<slug>` cannot be (any top-level folder could be
+            // one), which is said once in the log. When the base cannot be placed (no probe, or it lies outside the
+            // checkout), only `.nucleic` is reserved, at any depth.
+            var reservedPrefixes: [[String]] = []
+            if let probe = await environment.delegate.laneCheckoutPath(
+                project: wanted.projectUUID, session: SessionID(rawValue: "lane-base-probe")),
+                let probePath = HydrangeaPathBytes.lexical(probe),
+                let lanes = HydrangeaPathBytes.parent(probePath),
+                HydrangeaPathBytes.same(HydrangeaPathBytes.lastComponent(lanes), HydrangeaLanePlacement.directory),
+                let base = HydrangeaPathBytes.parent(lanes)
+            {
+                switch LaneFolder.components(of: base, below: tree.path) {
+                case .some(let parts) where parts.isEmpty:
+                    reservedPrefixes.append([HydrangeaLanePlacement.directory])
+                    await environment.log(
+                        "lanes: \(Self.describe(subject)): this project's lanes live in its checkout itself; the root "
+                            + "lane never writes \(HydrangeaLanePlacement.directory), but staged lanes and mirrors at "
+                            + "the checkout's top level are not reserved")
+                case .some(let parts):
+                    reservedPrefixes.append(parts)
+                case .none:
+                    break
+                }
+            }
             replica = LaneReplica(
-                subject: subject, treeRoot: tree, stateRoot: stateRoot, cache: chunkCache(),
+                subject: subject, treeRoot: tree, anchor: tree, reservedPrefixes: reservedPrefixes,
+                stateRoot: stateRoot, cache: chunkCache(),
                 options: LaneReplicaOptions(
                     backupRoot: stateRoot.appendingPathComponent("backup"),
                     followerPolicy: environment.followerPolicy(subject)))
@@ -4093,21 +4160,33 @@ actor HydrangeaNodeLanes {
             let stateRoot = environment.root.appendingPathComponent("leases")
                 .appendingPathComponent(leaseID.uuidString)
             replica = LaneReplica(
-                subject: subject, treeRoot: tree, stateRoot: stateRoot, cache: chunkCache(),
+                subject: subject, treeRoot: tree,
+                anchor: LaneReplica.anchor(for: tree, checkout: wanted.repo, nodeRoot: environment.root),
+                stateRoot: stateRoot, cache: chunkCache(),
                 options: LaneReplicaOptions(parkRoot: leaseParked.parkRoot(leaseID)))
         }
         // B9 W3: the lock a move holds across its rename, left by a crash, goes; the move is
         // finished first (`LaneWorktree.clearMovingLock`).
-        if case .session = subject { LaneWorktree.clearMovingLock(replica.treeRoot) }
+        // h3-sdk-fix-4-p1 (lane review 2, S1-A): through the replica's own walk; a folder reached through a link is
+        // left alone here, and neither listed nor read for the seed (git would run in it, the files read by path).
+        let folder = replica.folder
+        let folderRefusal = folder.refusal
+        if let folderRefusal {
+            await noteFolderLeftAlone(folder, folderRefusal, doing: "opening", project: wanted.projectUUID)
+        } else {
+            clearFolderLeftAlone(folder, doing: "opening")
+            if case .session = subject { LaneWorktree.clearMovingLock(folder) }
+        }
         // A write-back lane's baseline is the owner's published state, taken before its attach.
-        if replica.needsSeed, replica.options.parkRoot == nil {
+        if folderRefusal == nil, replica.needsSeed, replica.options.parkRoot == nil {
             // Files already there (a root checkout, or a lane from an earlier run): the first
             // reset rewrites only what differs.
-            var capturer = LaneCapturer(root: replica.treeRoot.path, key: key)
             // A degraded listing seeds nothing: the replica stays unseeded rather than take a
             // baseline missing what the listing missed.
-            if case .seeded = capturer.seed(await LaneCapturer.list(root: replica.treeRoot.path)) {
-                replica.seed(capturer.entries)
+            // h3-sdk-fix-5-q1 (review sdk-2, B-2): read through the folder's own walk, and discarded when the folder
+            // changed while git listed it (`seedThroughFolder`); it used to be listed and read BY PATH after the check.
+            if let seeded = await seedFolder(folder, key: key, doing: "opening"), case .seeded = seeded.outcome {
+                replica.seed(seeded.capturer.entries)
             }
         }
         if dropsCursor, replica.cursor != nil { replica.dropCursor() }
@@ -4579,24 +4658,29 @@ actor HydrangeaNodeLanes {
             if receipt.completedReset { await noteMirrorReset(frame.subject) }
         }
         if receipt.accepted != nil { stats.checkpointsAccepted += 1 }
+        // h3-sdk-fix-5-q1 (review sdk-2, S5): the paths below are a peer's (its ops' names): each escaped and bounded
+        // (`HydrangeaPathBytes.printable`), so a name holding a newline or a terminal sequence cannot forge a line.
         if !receipt.backedUp.isEmpty {
             stats.localBackups += receipt.backedUp.count
             await environment.log(
                 "lanes: \(Self.describe(frame.subject)) backed up local "
-                    + receipt.backedUp.joined(separator: ", "))
+                    + receipt.backedUp.map { HydrangeaPathBytes.printable($0) }.joined(separator: ", "))
         }
         // A deferred apply (D6) is retried with every frame; it is logged when it begins or moves.
+        // (`LaneApplyBlock.logLine` escapes its path and reason itself.)
         if let blocked = receipt.blocked, receipt.blockChanged {
             await environment.log("lanes: \(Self.describe(frame.subject)) \(blocked.logLine)")
         }
         if let unblocked = receipt.unblocked {
             await environment.log(
-                "lanes: \(Self.describe(frame.subject)) apply unblocked on \(unblocked.path)")
+                "lanes: \(Self.describe(frame.subject)) apply unblocked on "
+                    + HydrangeaPathBytes.printable(unblocked.path))
         }
         if !receipt.partial.isEmpty {
             await environment.log(
                 "lanes: \(Self.describe(frame.subject)) kept local bytes of digest-only "
-                    + receipt.partial.keys.sorted().map { "\($0) (\(receipt.partial[$0]!))" }
+                    + receipt.partial.sorted { $0.key < $1.key }
+                    .map { "\(HydrangeaPathBytes.printable($0.key)) (\(HydrangeaPathBytes.printable("\($0.value)")))" }
                     .joined(separator: ", "))
         }
         await noteReconciles(frame.subject, receipt.reconciles)
@@ -4660,7 +4744,7 @@ actor HydrangeaNodeLanes {
     /// Every followed lane stopped at an apply it would not make (D6), for a viewer: the lane holds
     /// its cursor there until the apply goes through or an operator discards it.
     func laneApplyBlocks() -> [HydrangeaLaneApplyBlock] {
-        followed.compactMap { subject, follow -> HydrangeaLaneApplyBlock? in
+        let applies = followed.compactMap { subject, follow -> HydrangeaLaneApplyBlock? in
             guard let block = follow.replica.state.blocked else { return nil }
             var writer: String?
             if case .projectRoot(_, let device) = subject { writer = device }
@@ -4668,7 +4752,9 @@ actor HydrangeaNodeLanes {
                 lane: Self.describe(subject), projectUUID: follow.projectUUID, writerDeviceID: writer,
                 path: block.path, opSeq: block.opSeq, reason: block.reason, errno: block.errno,
                 since: block.since, duringReset: block.reset)
-        }.sorted { $0.lane < $1.lane }
+        }
+        // h3-sdk-fix-4-p1 (S1-A): and every lane folder an operation left alone (reached through a link).
+        return (applies + Array(laneFoldersLeftAlone.values)).sorted { $0.lane < $1.lane }
     }
 
     /// A lease lane applied frames: the grantor's checkout of the owner's lane moved (a command
@@ -4738,7 +4824,9 @@ actor HydrangeaNodeLanes {
         for item in held {
             if window.logged < Self.reconcileLogBurst {
                 window.logged += 1
-                lines.append(item.logLine)
+                // h3-sdk-fix-5-q1 (review sdk-2, S5): a held op's line names a peer's path (redacted, not escaped, by
+                // `PendingReconcile.logLine`): the whole line escaped and bounded here.
+                lines.append(HydrangeaPathBytes.printable(item.logLine, limit: 300))
             } else {
                 window.suppressed += 1
             }
@@ -4855,7 +4943,16 @@ actor HydrangeaNodeLanes {
             follow.replica.cursor != nil
         else { return }
         let lane = follow.replica.treeRoot
-        let attached = LaneWorktree.isAttached(lane)
+        // h3-sdk-fix-4-p1 (lane review 2, S1-A): a lane folder reached through a link gets no git and no attach: the
+        // attach removed `<lane>/.git` and moved a gitfile in by path, then registered the folder, which a later
+        // removal deleted through the link. Left alone and shown with the blocked applies; asked again next pass.
+        let folder = follow.replica.folder
+        if let refusal = folder.refusal {
+            await noteFolderLeftAlone(folder, refusal, doing: "the worktree attach", project: follow.projectUUID)
+            return
+        }
+        clearFolderLeftAlone(folder, doing: "the worktree attach")
+        let attached = LaneWorktree.isAttached(folder)
         if attached, let head = laneHeads[subject], head.replica === follow.replica, head.base == base {
             // B9 W3: a mirror's worktree stays locked while it is followed (a lock taken off by
             // hand is put back); with the lock in place no git runs.
@@ -4897,7 +4994,7 @@ actor HydrangeaNodeLanes {
         // directory went, a move a crash cut short) is cleared before the mirror registers there.
         if follow.role == .mirror { await worktrees.dropStaleEntries(at: lane, repo: repo) }
         let made = await worktrees.attach(
-            lane, repo: repo, base: base, name: Self.directoryName(id.rawValue))
+            folder, repo: repo, base: base, name: Self.directoryName(id.rawValue))
         noteWorktreeTry(subject, follow.replica, base: base, succeeded: made, at: started)
         if made {
             laneHeads[subject] = LaneHead(replica: follow.replica, base: base)
@@ -5234,7 +5331,14 @@ actor HydrangeaNodeLanes {
                     repo: follow.repo, baseline: follow.replica.state)
                 if removal == .kept { return }
             } else {
-                await worktrees.remove(follow.replica.treeRoot, repo: follow.repo)
+                // h3-sdk-fix-4-p1 (S1-A): the folder by the replica's own walk; one reached through a link is left
+                // alone and shown with the blocked applies (its state goes all the same: nothing follows it now).
+                let folder = follow.replica.folder
+                if let refusal = await worktrees.remove(folder, repo: follow.repo) {
+                    await noteFolderLeftAlone(folder, refusal, doing: "the removal", project: follow.projectUUID)
+                } else {
+                    clearFolderLeftAlone(folder)
+                }
             }
         }
         // A root lane's tree is the project's own checkout: only the lane's state goes.
@@ -5857,7 +5961,7 @@ actor HydrangeaNodeLanes {
         let treeMoves = tree.standardizedFileURL.path != oldTree.standardizedFileURL.path
         if treeMoves, fm.fileExists(atPath: tree.path) {
             // Something an earlier run left under `to`'s name: it describes nothing now.
-            await worktrees.remove(tree, repo: before.repo)
+            await removeLaneTree(tree, repo: before.repo, project: before.projectUUID)
         }
         guard let follow = followed[source], !follow.frozen, !follow.promoted,
             followed[target] == nil
@@ -5874,7 +5978,7 @@ actor HydrangeaNodeLanes {
         do {
             try? fm.removeItem(at: state)
             if treeMoves {
-                try worktrees.move(oldTree, to: tree)
+                try await moveLaneTree(oldTree, to: tree, repo: follow.repo, project: follow.projectUUID)
             }
             try fm.createDirectory(at: state, withIntermediateDirectories: true)
             for item in try fm.contentsOfDirectory(at: oldState, includingPropertiesForKeys: nil) {
@@ -5894,8 +5998,8 @@ actor HydrangeaNodeLanes {
                         baseline: follow.replica.state, keepingRecord: true)
                 }
             } else {
-                await worktrees.remove(oldTree, repo: follow.repo)
-                await worktrees.remove(tree, repo: follow.repo)
+                await removeLaneTree(oldTree, repo: follow.repo, project: follow.projectUUID)
+                await removeLaneTree(tree, repo: follow.repo, project: follow.projectUUID)
             }
             try? fm.removeItem(at: oldState)
             try? fm.removeItem(at: state)
@@ -5921,7 +6025,9 @@ actor HydrangeaNodeLanes {
             ).write(state)
         }
         moved.replica = LaneReplica(
-            subject: target, treeRoot: tree, stateRoot: state, cache: chunkCache(),
+            subject: target, treeRoot: tree,
+            anchor: LaneReplica.anchor(for: tree, checkout: follow.repo, nodeRoot: environment.root),
+            stateRoot: state, cache: chunkCache(),
             options: follow.role == .mirror
                 ? mirrorOptions(to)
                 : follow.staging == nil
@@ -6199,7 +6305,7 @@ actor HydrangeaNodeLanes {
         let tree = placed.map { URL(fileURLWithPath: $0) } ?? unstaged.appendingPathComponent("tree")
         // A mirror's tree (B9) shares the host's lane path: it is the mirror's to keep or remove.
         if !isFollowedTree(tree), !isMirrorTree(tree, of: id), await isLaneTree(tree) == .lane {
-            await worktrees.remove(tree, repo: repo)
+            await removeLaneTree(tree, repo: repo, project: project)
         }
         try? fm.removeItem(at: unstaged)
         return true
@@ -6942,7 +7048,7 @@ actor HydrangeaNodeLanes {
             let heldTree = URL(fileURLWithPath: record.treePath)
             if !fm.fileExists(atPath: heldTree.path) {
                 // Whatever git still registers at the path (a locked entry) goes with the state.
-                await worktrees.remove(heldTree, repo: record.repo)
+                await removeLaneTree(heldTree, repo: record.repo, project: record.projectUUID)
                 try? fm.removeItem(at: state)
                 held = nil
                 await environment.log(
@@ -6966,7 +7072,7 @@ actor HydrangeaNodeLanes {
             if claimable, !isFollowedTree(old), fm.fileExists(atPath: old.path),
                 !fm.fileExists(atPath: tree.path), await isLaneTree(old, mirrorOf: session) == .lane
             {
-                moved = (try? worktrees.move(old, to: tree)) != nil
+                moved = (try? await moveLaneTree(old, to: tree, repo: wanted.repo, project: wanted.projectUUID)) != nil
             }
             if moved {
                 await environment.log(
@@ -7002,8 +7108,9 @@ actor HydrangeaNodeLanes {
             await environment.log(line)
         }
         return LaneReplica(
-            subject: .session(sessionID: session), treeRoot: tree, stateRoot: state,
-            cache: chunkCache(), options: mirrorOptions(session))
+            subject: .session(sessionID: session), treeRoot: tree,
+            anchor: LaneReplica.anchor(for: tree, checkout: wanted.repo, nodeRoot: environment.root),
+            stateRoot: state, cache: chunkCache(), options: mirrorOptions(session))
     }
 
     /// A mirror's tree and state when its final path is not used: the tree where the host places
@@ -7508,8 +7615,9 @@ actor HydrangeaNodeLanes {
             options = LaneReplicaOptions(journal: true)
         }
         let next = LaneReplica(
-            subject: subject, treeRoot: tree, stateRoot: stateRoot, cache: chunkCache(),
-            options: options)
+            subject: subject, treeRoot: tree,
+            anchor: LaneReplica.anchor(for: tree, checkout: wanted.repo, nodeRoot: environment.root),
+            stateRoot: stateRoot, cache: chunkCache(), options: options)
         next.setOwnerGeneration(wanted.ownerGeneration)
         next.now = environment.clock.now
         let report = next.reseed(next.state.entries, paths: Set(drifted), keepingCursor: true)
@@ -7738,7 +7846,7 @@ actor HydrangeaNodeLanes {
                             baseline: baseline, clearing: true, keepingRecord: true) == .removed
                     }
                 } else if target.path != tree.path, !fm.fileExists(atPath: target.path),
-                    (try? worktrees.move(tree, to: target)) != nil
+                    (try? await moveLaneTree(tree, to: target, repo: follow.repo, project: follow.projectUUID)) != nil
                 {
                     await environment.log(
                         "lanes: the mirror of session \(id.rawValue) at \(tree.path) moves to "
@@ -7762,7 +7870,7 @@ actor HydrangeaNodeLanes {
                     tree, session: id, project: follow.projectUUID, repo: follow.repo,
                     baseline: follow.replica.state, keepingRecord: true)
             } else {
-                await worktrees.remove(tree, repo: follow.repo)
+                await removeLaneTree(tree, repo: follow.repo, project: follow.projectUUID)
             }
         }
         await environment.log(
@@ -7957,17 +8065,25 @@ actor HydrangeaNodeLanes {
             }
             return .kept
         }
-        guard fm.fileExists(atPath: tree.path) else {
-            await worktrees.remove(tree, repo: repo)
-            forgetMirrorRemoval(key)
-            return .removed
-        }
-        mirrorRemovalChecks += 1
         let putOff: (String) async -> MirrorTreeRemoval = { why in
             await self.putOffMirrorRemoval(
                 tree, session: session, project: project, repo: repo, baseline: baseline,
                 keepingRecord: keepingRecord, why: why)
         }
+        // h3-sdk-fix-4-p1 (lane review 2, S1-A): a mirror's folder reached through a link is neither looked into
+        // (git, the drift listing) nor moved aside nor removed: left alone, reported, and asked again later.
+        let folder = laneFolder(tree, repo: repo)
+        if let refusal = folder.refusal {
+            await noteFolderLeftAlone(folder, refusal, doing: "the removal", project: project)
+            return await putOff("is reached through a link (\(refusal))")
+        }
+        clearFolderLeftAlone(folder, doing: "the removal")
+        guard fm.fileExists(atPath: tree.path) else {
+            await removeLaneTree(tree, repo: repo, project: project)
+            forgetMirrorRemoval(key)
+            return .removed
+        }
+        mirrorRemovalChecks += 1
         switch await isLaneTree(tree, mirrorOf: session) {
         case .notLane:
             forgetMirrorRemoval(key)
@@ -7997,7 +8113,9 @@ actor HydrangeaNodeLanes {
                     + "aside to \(aside.path)")
             return .removed
         }
-        await worktrees.remove(tree, repo: repo)
+        guard await removeLaneTree(tree, repo: repo, project: project) else {
+            return await putOff("is reached through a link")
+        }
         guard !fm.fileExists(atPath: tree.path) else { return await putOff("could not be removed") }
         forgetMirrorRemoval(key)
         return .removed
@@ -8138,7 +8256,6 @@ actor HydrangeaNodeLanes {
     private func setMirrorTreeAside(
         _ tree: URL, session: SessionID, project: UUID, repo: String?
     ) async -> URL? {
-        let fm = FileManager.default
         let name = "\(Self.directoryName(session.rawValue))-"
             + "\(Int(environment.clock.now().timeIntervalSince1970 * 1000))"
         var roots = [await mirrorAsideRoot(project: project, session: session)]
@@ -8146,18 +8263,44 @@ actor HydrangeaNodeLanes {
         if !roots.contains(where: { $0.standardizedFileURL.path == fallback.standardizedFileURL.path }) {
             roots.append(fallback)
         }
+        // H3 (review MF5): the tree's own entry of `repo`'s registry, taken before the rename (its `gitdir` names the tree
+        // where it is now); after the rename that same entry, and only it, is pointed at the new place, so `unlink`
+        // recognises it as the lane's own. No entry (an agent-written `.git` naming another worktree's), or a failed
+        // write: the entry stays registered and locked, `unlink` leaves it, and the next `add` at the old path reports a
+        // missing but locked worktree until the lane's removal by its path (`dropStaleEntries`) clears it.
+        // h3-sdk-fix-4-p1 (lane review 2, S1-A): the tree and each aside root are folders reached from their anchors
+        // with no link followed (the replica's walk); the move is one `renameat` between their descriptors, never a
+        // by-path `rename(2)`. A tree reached through a link is not moved (nil: the caller puts its removal off).
+        let source = laneFolder(tree, repo: repo)
+        guard source.refusal == nil else { return nil }
+        let entry = HostGitSDKWorktreeAdmin.laneEntry(lane: tree.path, repository: repo)
         for root in roots {
-            try? fm.createDirectory(at: root, withIntermediateDirectories: true)
-            var aside = root.appendingPathComponent(name, isDirectory: true)
+            let rootFolder = laneFolder(root, repo: repo)
+            guard rootFolder.refusal == nil, (try? rootFolder.create()) != nil else { continue }
+            var asideName = name
             var suffix = 1
-            while fm.fileExists(atPath: aside.path) {
-                aside = root.appendingPathComponent("\(name)-\(suffix)", isDirectory: true)
+            while let candidate = rootFolder.child(asideName), (try? candidate.kind()) != nil {
+                asideName = "\(name)-\(suffix)"
                 suffix += 1
             }
-            guard rename(tree.path, aside.path) == 0 else { continue }
-            await worktrees.unlink(aside, repo: repo)
+            guard let asideFolder = rootFolder.child(asideName), (try? source.move(to: asideFolder)) != nil else {
+                continue
+            }
+            let aside = asideFolder.root
+            var repointed = false
+            if let entry {
+                repointed = HostGitSDKWorktreeAdmin.writeGitdir(
+                    commonDirectory: entry.commonDirectory, named: entry.name,
+                    pointingAt: aside.appendingPathComponent(".git").standardizedFileURL.path)
+            }
+            if !repointed, LaneWorktree.isAttached(asideFolder) {
+                await environment.log(
+                    "lanes: the mirror of session \(session.rawValue) moved aside keeps its git registration "
+                        + "(no entry of its own to repoint)")
+            }
+            await worktrees.unlink(asideFolder, repo: repo)
             stats.mirrorTreesSetAside += 1
-            pruneMirrorAsides(root, keeping: aside.lastPathComponent)
+            pruneMirrorAsides(root, keeping: asideName, repo: repo)
             return aside
         }
         return nil
@@ -8200,17 +8343,36 @@ actor HydrangeaNodeLanes {
     /// Prunes the trees moved aside under `root`: each older than `mirrorAsideMaxAge` goes, then
     /// the oldest while they hold more than `mirrorAsideMaxBytes` in all; the newest (`keeping`,
     /// when named) always stays.
-    private func pruneMirrorAsides(_ root: URL, keeping newest: String? = nil) {
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
-        prune(names.map { root.appendingPathComponent($0, isDirectory: true) }, keeping: newest)
+    ///
+    /// h3-sdk-fix-4-p1 (lane review 2, S1-A): `root` sits beside the lanes (`.lanes/.set-aside`): it is listed and its
+    /// items removed through the descriptors of the replica's walk (`LaneFolder`); a root reached through a link is
+    /// left alone (an item of a folder a link points at was never this node's). A name that is not UTF-8 is not one
+    /// this node made, and is left.
+    private func pruneMirrorAsides(_ root: URL, keeping newest: String? = nil, repo: String? = nil) {
+        let folder = laneFolder(root, repo: repo)
+        guard folder.refusal == nil, let names = try? folder.entryNames() else { return }
+        var byURL: [String: [UInt8]] = [:]
+        var items: [URL] = []
+        for bytes in names {
+            guard let name = HydrangeaPathBytes.string(bytes) else { continue }
+            let item = root.appendingPathComponent(name, isDirectory: true)
+            byURL[item.path] = bytes
+            items.append(item)
+        }
+        prune(items, keeping: newest) { item in
+            guard let bytes = byURL[item.path] else { return }
+            try? folder.removeEntry(bytes: bytes)
+        }
     }
 
     /// `pruneMirrorAsides` over `items`, each dated by the milliseconds in its name (`<id>-<ms>`
     /// for a tree moved aside, `<ms>-<op>-<uuid>` for a backup: the last part that is a run of
     /// at least 12 digits), else by its modification date.
-    private func prune(_ items: [URL], keeping newest: String? = nil) {
+    private func prune(
+        _ items: [URL], keeping newest: String? = nil,
+        removing remove: (URL) -> Void = { try? FileManager.default.removeItem(at: $0) }
+    ) {
         guard !items.isEmpty else { return }
-        let fm = FileManager.default
         let now = environment.clock.now()
         func stamp(_ item: URL) -> Date {
             let parts = item.lastPathComponent.split(separator: "-")
@@ -8225,11 +8387,11 @@ actor HydrangeaNodeLanes {
         for (index, (item, at)) in dated.enumerated() {
             let isNewest = newest.map { item.lastPathComponent == $0 } ?? (index == 0)
             if !isNewest, now.timeIntervalSince(at) > Self.mirrorAsideMaxAge {
-                try? fm.removeItem(at: item)
+                remove(item)
                 continue
             }
             total += Self.directoryBytes(item)
-            if !isNewest, total > Self.mirrorAsideMaxBytes { try? fm.removeItem(at: item) }
+            if !isNewest, total > Self.mirrorAsideMaxBytes { remove(item) }
         }
     }
 
@@ -8267,7 +8429,7 @@ actor HydrangeaNodeLanes {
         mirrorLockRetryAt[subject] = locked ? nil : now.addingTimeInterval(Self.mirrorLockRetry)
         if let current = followed[subject], current.replica === replica { return }
         if !FileManager.default.fileExists(atPath: lane.path) {
-            await worktrees.remove(lane, repo: repo)
+            await removeLaneTree(lane, repo: repo, project: follow.projectUUID)
         } else if !mirrorKeepsTree(lane) {
             await worktrees.unlock(lane, repo: repo)
         }
@@ -8992,8 +9154,9 @@ actor HydrangeaNodeLanes {
                 "lanes: removed session \(session.rawValue)'s lane from an earlier run")
         }
         let replica = LaneReplica(
-            subject: .session(sessionID: session), treeRoot: tree, stateRoot: stateRoot,
-            cache: chunkCache(),
+            subject: .session(sessionID: session), treeRoot: tree,
+            anchor: LaneReplica.anchor(for: tree, checkout: wanted.repo, nodeRoot: environment.root),
+            stateRoot: stateRoot, cache: chunkCache(),
             options: LaneReplicaOptions(journal: true, parkRoot: stagedParkRoot(session)))
         await environment.log(
             "lanes: session \(session.rawValue)'s lane is staged at its final path \(tree.path)")
@@ -9056,20 +9219,32 @@ actor HydrangeaNodeLanes {
         {
             return
         }
-        guard let bytes = fm.contents(atPath: source.path) else { return }
-        let existing = fm.contents(atPath: placement.url.path)
+        // The placement is in the agent's home: read and appended to without following a link
+        // or blocking on a FIFO. A refused (or oversized) placement reads as absent, so the copy
+        // below replaces the entry whole; a refused source stages nothing, as before.
+        let limit = LaneNativeTail.nativeByteLimit
+        guard let bytes = try? TranscriptFileOpen.readContents(of: source, limit: limit) else { return }
+        let existing = try? TranscriptFileOpen.readContents(of: placement.url, limit: limit)
         if existing != bytes {
             try? fm.createDirectory(
                 at: placement.url.deletingLastPathComponent(), withIntermediateDirectories: true)
             if let existing, !existing.isEmpty, existing.count < bytes.count,
                 bytes.starts(with: existing),
-                let handle = try? FileHandle(forWritingTo: placement.url)
+                let handle = try? TranscriptFileOpen.openExisting(placement.url, .write)
             {
                 _ = try? handle.seekToEnd()
                 try? handle.write(contentsOf: bytes.subdata(in: existing.count..<bytes.count))
                 try? handle.close()
             } else {
-                guard (try? bytes.write(to: placement.url, options: .atomic)) != nil else { return }
+                // Staged beside the placement (exclusive, no-follow) and renamed over its name: a
+                // link or FIFO planted there is replaced, never written through.
+                do {
+                    try DurableFileReplace.replace(at: placement.url) { try $0.write(contentsOf: bytes) }
+                } catch is DurableFileReplace.PublishedWithError {
+                    // The bytes are the file; only the directory entry's durability is unproven.
+                } catch {
+                    return
+                }
             }
             guard Self.fileSize(placement.url) == UInt64(bytes.count) else { return }
             stats.stagedNativeWrites += 1
@@ -9163,27 +9338,33 @@ actor HydrangeaNodeLanes {
                 .appendingPathComponent(
                     "\(Self.directoryName(session.rawValue))-"
                         + "\(Int(environment.clock.now().timeIntervalSince1970 * 1000))")
-            if (try? worktrees.move(lane.tree, to: aside)) != nil {
+            // h3-sdk-fix-4-p1 (S1-A): both folders by the replica's walk (the aside under this node's own directory).
+            if (try? await moveLaneTree(lane.tree, to: aside, repo: lane.repo)) != nil {
                 // A plain directory now: its `gitdir:` administrative entry goes with the link.
-                let link = aside.appendingPathComponent(".git")
-                if let text = try? String(contentsOf: link, encoding: .utf8),
-                    let line = text.split(separator: "\n").first, line.hasPrefix("gitdir:")
-                {
-                    let admin = line.dropFirst("gitdir:".count).trimmingCharacters(in: .whitespaces)
-                    if !admin.isEmpty { try? fm.removeItem(atPath: admin) }
+                let asideFolder = laneFolder(aside, repo: lane.repo)
+                // Review MF5: the admin directory only when it is the moved tree's own entry of the lane's recorded
+                // repository (`commondir` names it, `gitdir` names `<aside>/.git`; the common directory's parent
+                // resolved, review S11); an entry of another repository or worktree that the `.git` names stays.
+                let adminEntry = HostGitSDKWorktreeAdmin.laneEntry(lane: aside.path, repository: lane.repo)
+                    .map { (common: $0.commonDirectory, name: $0.name) }
+                if let adminEntry {
+                    try? HostGitSDKWorktreeAdmin.removeAdminDirectory(
+                        commonDirectory: adminEntry.common, named: adminEntry.name, profileRoot: nil)
                 }
-                try? fm.removeItem(at: link)
-                if let repo = lane.repo {
-                    _ = try? await GitRunner().run(["worktree", "prune"], in: repo, timeout: 60)
+                // Through the folder's descriptors, as itself (never `removeItem` by path).
+                try? asideFolder.removeEntry(".git")
+                if lane.repo != nil, let adminEntry {
+                    _ = try? HostGitSDKWorktreeAdmin.prune(
+                        commonDirectory: adminEntry.common, path: lane.tree.path, profileRoot: nil)
                 }
                 await environment.log(
                     "lanes: session \(session.rawValue)'s staged tree kept a local version; "
                         + "moved aside to \(aside.path)")
             } else {
-                await worktrees.remove(lane.tree, repo: lane.repo)
+                await removeLaneTree(lane.tree, repo: lane.repo)
             }
         } else {
-            await worktrees.remove(lane.tree, repo: lane.repo)
+            await removeLaneTree(lane.tree, repo: lane.repo)
         }
         try? fm.removeItem(at: lane.stateRoot)
     }
@@ -9314,9 +9495,11 @@ actor HydrangeaNodeLanes {
             state.standardizedFileURL.path == sessionDirectories.state(session).standardizedFileURL.path,
             FileManager.default.fileExists(atPath: state.appendingPathComponent("lane.json").path)
         else { return false }
+        let recordedTree = URL(fileURLWithPath: record.treePath)
         let replica = LaneReplica(
-            subject: subject, treeRoot: URL(fileURLWithPath: record.treePath), stateRoot: state,
-            cache: chunkCache(), options: mirrorOptions(session))
+            subject: subject, treeRoot: recordedTree,
+            anchor: LaneReplica.anchor(for: recordedTree, checkout: record.repo, nodeRoot: environment.root),
+            stateRoot: state, cache: chunkCache(), options: mirrorOptions(session))
         return await adoptTombstonedTree(session, replica: replica, project: record.projectUUID)
     }
 
@@ -9354,15 +9537,21 @@ actor HydrangeaNodeLanes {
         guard HydrangeaLaneSessionDirectories.role(atState: state) == .mirror,
             state.standardizedFileURL.path == sessionDirectories.state(session).standardizedFileURL.path,
             replica.cursor != nil, !replica.isResetting,
+            // h3-sdk-fix-4-p1 (S1-A): never listed through a link (the caller then removes, which is refused too).
+            replica.folder.refusal == nil,
             FileManager.default.fileExists(atPath: tree.path),
             let key = await environment.laneKey(project, nil)
         else { return false }
-        var capturer = LaneCapturer(root: tree.path, key: key)
-        let seeded = capturer.seed(await LaneCapturer.list(root: tree.path))
-        if case .refused(let why) = seeded {
+        // h3-sdk-fix-5-q1 (review sdk-2, B-2): read through the folder's walk; a folder that changed while it was listed
+        // is not adopted (the caller then removes as before, through the walk too).
+        guard let seeded = await seedFolder(replica.folder, key: key, doing: "the tombstone adoption") else {
+            return false
+        }
+        let capturer = seeded.capturer
+        if case .refused(let why) = seeded.outcome {
             await environment.log(
-                "lane tombstone: session=\(session.rawValue) tree could not be listed (\(why)), "
-                    + "removing the mirror as before")
+                "lane tombstone: session=\(session.rawValue) tree could not be listed "
+                    + "(\(HydrangeaPathBytes.printable(why, limit: 240))), removing the mirror as before")
             return false
         }
         let report = replica.reseed(capturer.entries, origin: .disk, keepingCursor: true)
@@ -9469,9 +9658,14 @@ actor HydrangeaNodeLanes {
             guard FileManager.default.fileExists(
                 atPath: state.appendingPathComponent("lane.json").path)
             else { return .none }
+            // H3 (h3-lane-fix-1): a mirror's record names its checkout; a staged lane's does not, and is reached
+            // from its base (`LaneReplica.anchor`).
+            let recordedTree = URL(fileURLWithPath: treePath)
             replica = LaneReplica(
-                subject: subject, treeRoot: URL(fileURLWithPath: treePath), stateRoot: state,
-                cache: chunkCache(),
+                subject: subject, treeRoot: recordedTree,
+                anchor: LaneReplica.anchor(
+                    for: recordedTree, checkout: MirrorRecord.read(state)?.repo, nodeRoot: environment.root),
+                stateRoot: state, cache: chunkCache(),
                 options: occupant == .mirror
                     ? mirrorOptions(session)
                     : LaneReplicaOptions(journal: true, parkRoot: stagedParkRoot(session)))
@@ -9610,6 +9804,18 @@ actor HydrangeaNodeLanes {
 
         // 3.-6. The tree becomes the transferred worktree.
         let tree = destination
+        // h3-sdk-fix-4-p1 (lane review 2, S1-A): only a folder reached from its anchor with no link followed becomes a
+        // worktree (the attach removes and places `.git` in it); one reached through a link is left alone.
+        let folder = laneFolder(tree, repo: repo)
+        if let refusal = folder.refusal {
+            if live != nil { followed[subject]?.frozen = false }
+            // h3-sdk-fix-5-q1 (review sdk-2, B-4): the project at hand (the live follow's, else the mirror's record),
+            // not the all-zero identifier; nil only for a staged standby with no live follow (no record names it).
+            let project = live?.projectUUID ?? MirrorRecord.read(state)?.projectUUID
+            await noteFolderLeftAlone(folder, refusal, doing: "the transfer's attach", project: project)
+            return await fail("attach", refusal)
+        }
+        clearFolderLeftAlone(folder, doing: "the transfer's attach")
         let headBefore = await worktrees.head(tree)
         let lockBefore = LaneWorktree.lockReason(tree)
         func backOut() async {
@@ -9617,14 +9823,14 @@ actor HydrangeaNodeLanes {
                 _ = await transferGit(["update-ref", "--no-deref", "HEAD", headBefore], in: tree.path)
                 await worktrees.moveHead(tree, to: headBefore)
             } else {
-                await worktrees.unlink(tree, repo: repo)
+                await worktrees.unlink(folder, repo: repo)
             }
             if let lockBefore { await worktrees.lock(tree, repo: repo, reason: lockBefore) }
             if live != nil { followed[subject]?.frozen = false }
         }
         _ = await worktrees.unlock(tree, repo: repo)
         guard await worktrees.attach(
-            tree, repo: repo, base: tip, name: Self.directoryName(session.rawValue))
+            folder, repo: repo, base: tip, name: Self.directoryName(session.rawValue))
         else {
             await backOut()
             return await fail("attach", "git could not point the tree at \(tip)")
@@ -9634,7 +9840,8 @@ actor HydrangeaNodeLanes {
             await backOut()
             return await fail("symbolic-ref", symbolic.error)
         }
-        let status = await transferGit(["status", "--porcelain"], in: tree.path)
+        // h3-sdk-fix-10 (R9-5, H3-D237): one line per changed path, so a long honest answer is read in full (256 MiB).
+        let status = await transferGit(["status", "--porcelain"], in: tree.path, outputLimit: 256 << 20)
         let changes = status.output.split(separator: "\n").count
         guard status.ok, changes == 0 else {
             await backOut()
@@ -9665,10 +9872,17 @@ actor HydrangeaNodeLanes {
     /// One git command of a transfer adoption: whether it succeeded, its stdout, and the first of
     /// its stderr on one line.
     private func transferGit(
-        _ arguments: [String], in directory: String
+        _ arguments: [String], in directory: String, outputLimit: Int? = nil
     ) async -> (ok: Bool, output: String, error: String) {
-        guard let result = try? await worktrees.git.run(arguments, in: directory, timeout: 120)
-        else { return (false, "", "git did not run") }
+        // h3-sdk-fix-10 (R9-5, H3-D237): a call whose honest output can be long passes its own limit; every other
+        // call keeps the runner's default.
+        let ran: GitCommandResult?
+        if let outputLimit {
+            ran = try? await worktrees.git.run(arguments, in: directory, timeout: 120, outputLimit: outputLimit)
+        } else {
+            ran = try? await worktrees.git.run(arguments, in: directory, timeout: 120)
+        }
+        guard let result = ran else { return (false, "", "git did not run") }
         let message = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "\n", with: " ")
         return (result.ok, result.stdout,
@@ -9770,6 +9984,32 @@ actor HydrangeaNodeLanes {
                 "lanes: \(Self.describe(subject)) parked a local version since its checkpoint; "
                     + "promoting at its tip")
         }
+        // H3 (h3-lane-fix-1, review S2-2): promotion proceeds (this copy may be the only one left), but a lane holding
+        // operations its tree gate refused (`not applied: …`, each already in its pending-reconcile list, the node's
+        // `lanes:` log and a `LANEAPPLY … not applied:` warning) differs from the owner's tree at those paths: said so.
+        // h3-sdk-fix-4-p1 (lane review 2, S1-A): a lane whose folder is reached through a link is never adopted (the
+        // adoption attaches, moves and detaches the folder by path); left alone and reported.
+        let promotedFolder = follow.replica.folder
+        if let refusal = promotedFolder.refusal {
+            await noteFolderLeftAlone(promotedFolder, refusal, doing: "the promotion", project: follow.projectUUID)
+            return .failure(.adoption(.git("the lane's folder is not reachable without passing a link: \(refusal)")))
+        }
+        clearFolderLeftAlone(promotedFolder, doing: "the promotion")
+        let refusedHolds = follow.replica.pendingReconciles.filter { $0.reason.hasPrefix("not applied:") }
+        if !refusedHolds.isEmpty {
+            // h3-sdk-fix-4-p1 (review 2, S3-F): the paths are an agent's or a peer's text: redacted as every hold line
+            // is, escaped and bounded; the count is the status's, which includes holds past the detailed records.
+            let shown = refusedHolds.prefix(3)
+                .map { HydrangeaPathBytes.printable(PendingReconcile.redacted($0.path)) }
+                .joined(separator: ", ")
+            let status = follow.replica.pendingReconcileStatus
+            let more = refusedHolds.count > 3 || status.overflow > 0 ? ", …" : ""
+            let overflow = status.overflow > 0
+                ? " (and \(status.overflow) held operation(s) past the detailed records, of any kind)" : ""
+            await environment.log(
+                "lanes: \(Self.describe(subject)) is promoted holding \(refusedHolds.count) operation(s) its tree "
+                    + "gate refused\(overflow); the promoted tree differs from the owner's at: \(shown)\(more)")
+        }
         // Freeze: no frame applies and nothing re-attaches from here on.
         followed[subject]?.frozen = true
         followed[subject]?.attached = false
@@ -9865,13 +10105,155 @@ actor HydrangeaNodeLanes {
         if placed.standardizedFileURL != defaultTree.standardizedFileURL,
             FileManager.default.fileExists(atPath: defaultTree.path)
         {
-            await worktrees.remove(defaultTree, repo: repo)
+            await removeLaneTree(defaultTree, repo: repo, project: project)
             try? FileManager.default.removeItem(at: state)
             stats.relocatedLanes += 1
             await environment.log(
                 "lanes: session \(session.rawValue)'s lane moved to \(placed.path); rebuilding it")
         }
         return (placed, state)
+    }
+
+    // MARK: - h3-sdk-fix-4-p1: lane folders reached without passing a link (lane review 2, S1-A)
+
+    /// A lane folder as this node's replica of a lane there reaches it: from the checkout, this node's directory or the
+    /// lanes' base (`LaneReplica.anchor`), no link followed below the anchor; the SAME walk as the replica's gate.
+    private func laneFolder(_ tree: URL, repo: String?) -> LaneFolder {
+        LaneFolder(root: tree, checkout: repo, nodeRoot: environment.root)
+    }
+
+    /// The project a left-alone folder is shown under when the caller has none at hand.
+    private static let unknownProject = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+
+    /// h3-sdk-fix-5-q1 (review sdk-2, B-4): a left-alone record's key: the folder's path as BYTES (two folders whose
+    /// names differ only in normal form are two records) and the operation that left it alone.
+    private struct FolderLeftAloneKey: Hashable {
+        let folder: HydrangeaPathBytes.PathKey
+        let doing: String
+    }
+
+    /// Records a lane folder `doing` left alone (it is not reached from its anchor without passing a link, or, for a
+    /// removal, it could not be removed), shown with the blocked applies (`laneApplyBlocks`), and logs it once per
+    /// folder and operation.
+    private func noteFolderLeftAlone(_ folder: LaneFolder, _ refusal: String, doing: String, project: UUID?) async {
+        let path = folder.root.path
+        let key = FolderLeftAloneKey(folder: HydrangeaPathBytes.PathKey(path), doing: doing)
+        let earlier = laneFoldersLeftAlone[key]
+        // h3-sdk-fix-5-q1 (review sdk-2, S5): the reason may carry a path (an error's text); escaped and bounded here,
+        // whatever the caller passed (a reason escaped already only has its backslashes doubled).
+        let reason = HydrangeaPathBytes.printable(refusal, limit: 300)
+        laneFoldersLeftAlone[key] = HydrangeaLaneApplyBlock(
+            lane: "folder " + HydrangeaPathBytes.printable(path), projectUUID: project ?? Self.unknownProject,
+            writerDeviceID: nil, path: path, opSeq: 0, reason: "\(doing) left alone: \(reason)", errno: nil,
+            since: earlier?.since ?? environment.clock.now(), duringReset: false)
+        if earlier == nil {
+            await environment.log(
+                "lanes: \(doing) of the lane folder \(HydrangeaPathBytes.printable(path)) left alone: \(reason)")
+        }
+    }
+
+    /// h3-sdk-fix-5-q1 (review sdk-2, B-2): a seed of `folder`'s tree as it stands (the open's baseline, a lease's
+    /// re-pointed baseline, a tombstoned mirror's adoption), reached ONLY through the folder's own walk:
+    /// - every `lstat`, `readlink` and read goes through descriptors reached from the anchor with no link followed
+    ///   (h3-sdk-fix-6-r1: from the held root, below), so no content outside the lane's own folder can enter the
+    ///   baseline, whatever is swapped in after the check;
+    /// - the listing is git's, which needs the folder's PATH (`LaneCapturer.list`, run in HydrangeaCore's `GitRunner`):
+    ///   the folder's identity through the walk is taken before it and after the seed, and the seed is discarded (nil)
+    ///   when the two differ or the folder is no longer reached (so names git listed in another folder cannot stand in
+    ///   the baseline either; a name that is not in the lane's own folder reads as absent anyway).
+    /// `list` is the listing (a test seam; git's by default). Nil: discarded, nothing seeded.
+    ///
+    /// h3-sdk-fix-6-r1 (review sdk-3, F-6 and its cost): the folder's root is opened ONCE, by the walk, and HELD for the
+    /// whole seed (`LaneFolder.heldTree()`): every read resolves from that descriptor, each directory opened once in its
+    /// parent's (`LaneHeldTree`), so a seed costs about one `openat` per directory and, per file, an `fstatat` per
+    /// folder level plus one `openat` and one `fstat` (it took a fresh walk from the anchor per call: ~30 opens per
+    /// file). The before-and-after comparison is against the HELD root's identity: after git's listing (git needs the
+    /// path) and again after the reads, the path must still name the held folder, else the seed is discarded. A swap of
+    /// the path no longer matters for what is read (always the held folder); a swap put back while git listed can only
+    /// change which NAMES are looked up in the held folder (a name that is not there reads as absent): a smaller
+    /// baseline, never content of another folder. The capturer comes back with its file system closed: only its
+    /// `entries` and the outcome are for use (every caller takes only those); a read through it fails `EBADF`.
+    static func seedThroughFolder(
+        _ folder: LaneFolder, key: HydrangeaLaneKey,
+        list: @Sendable (String) async -> LaneListing = { await LaneCapturer.list(root: $0) }
+    ) async -> (capturer: LaneCapturer, outcome: LaneSeedOutcome)? {
+        let root = folder.root.path
+        guard let held = folder.heldTree() else { return nil }
+        defer { held.close() }
+        let listing = await list(root)
+        guard folder.identity() == held.identity else { return nil }
+        var capturer = LaneCapturer(root: root, key: key, fileSystem: held)
+        let outcome = capturer.seed(listing)
+        guard folder.identity() == held.identity else { return nil }
+        return (capturer, outcome)
+    }
+
+    /// `seedThroughFolder`, with one line when the seed is discarded (the folder changed while it was listed).
+    private func seedFolder(
+        _ folder: LaneFolder, key: HydrangeaLaneKey, doing: String
+    ) async -> (capturer: LaneCapturer, outcome: LaneSeedOutcome)? {
+        if let seeded = await Self.seedThroughFolder(folder, key: key) { return seeded }
+        await environment.log(
+            "lanes: \(doing) of the lane folder \(HydrangeaPathBytes.printable(folder.root.path)): its tree was not "
+                + "taken as a baseline (the folder is not reached, or changed while it was listed)")
+        return nil
+    }
+
+    /// Every left-alone record of the folder, once it is removed (a removal went through).
+    private func clearFolderLeftAlone(_ folder: LaneFolder) {
+        let bytes = HydrangeaPathBytes.PathKey(folder.root.path)
+        laneFoldersLeftAlone = laneFoldersLeftAlone.filter { $0.key.folder != bytes }
+    }
+
+    /// h3-sdk-fix-5-q1 (review sdk-2, B-4): the folder's record for `doing`, once that operation on it goes through
+    /// (its folder check passes and it proceeds): the record said "left alone", which is no longer so. Cheap when
+    /// there is none (one dictionary lookup), so every passing check calls it.
+    private func clearFolderLeftAlone(_ folder: LaneFolder, doing: String) {
+        guard !laneFoldersLeftAlone.isEmpty else { return }
+        let bytes = HydrangeaPathBytes.PathKey(folder.root.path)
+        laneFoldersLeftAlone[FolderLeftAloneKey(folder: bytes, doing: doing)] = nil
+        // h3-sdk-fix-6-r1 (review sdk-3, S5-3): a passing folder check proves the folder is reached without a link NOW,
+        // so the folder's records that said only that (`reachabilityChecks`) are false too, whichever operation made
+        // them: a one-shot operation's record ("the transfer's attach", "the promotion") used to stay listed until the
+        // same operation passed on the same folder again, or until restart. A removal's and a move's records may hold
+        // another failure (or name the move's other folder) and stay until their own operation passes.
+        guard Self.reachabilityChecks.contains(doing) else { return }
+        laneFoldersLeftAlone = laneFoldersLeftAlone.filter {
+            !($0.key.folder == bytes && Self.reachabilityChecks.contains($0.key.doing))
+        }
+    }
+
+    /// The operations whose left-alone record only ever says "not reached without passing a link" (`folder.refusal`).
+    private static let reachabilityChecks: Set<String> = [
+        "opening", "the listing", "the worktree attach", "the transfer's attach", "the promotion",
+    ]
+
+    /// Removes a lane's tree (`LaneWorktree.remove` on the folder this node reaches without passing a link): false,
+    /// with the folder left alone and reported, when it is reached through a link.
+    @discardableResult
+    private func removeLaneTree(_ tree: URL, repo: String?, project: UUID? = nil) async -> Bool {
+        let folder = laneFolder(tree, repo: repo)
+        if let refusal = await worktrees.remove(folder, repo: repo) {
+            await noteFolderLeftAlone(folder, refusal, doing: "the removal", project: project)
+            return false
+        }
+        clearFolderLeftAlone(folder)
+        return true
+    }
+
+    /// Moves a lane's tree (`LaneWorktree.move` between two folders reached without passing a link); a refusal is
+    /// reported and thrown, nothing moved.
+    private func moveLaneTree(_ tree: URL, to destination: URL, repo: String?, project: UUID? = nil) async throws {
+        let source = laneFolder(tree, repo: repo)
+        let target = laneFolder(destination, repo: repo)
+        do {
+            try worktrees.move(source, to: target)
+        } catch let refused as LaneFolderRefusal {
+            await noteFolderLeftAlone(source, refused.description, doing: "the move", project: project)
+            throw refused
+        }
+        // h3-sdk-fix-5-q1 (review sdk-2, B-4): the move went through: its record of the source goes.
+        clearFolderLeftAlone(source, doing: "the move")
     }
 
     /// The one element, or nil when there are none or several (no guessing between them).

@@ -85,6 +85,11 @@ struct SessionDetailView: View {
     @State private var shipBranches: [String] = []
     /// The user message awaiting a "revert to here" confirmation (its canonical `seq`).
     @State private var revertSeq: UInt64?
+    /// Round 6h (H3-D171): "Open in Terminal" is waiting for the user's answer to the warning that the chat's agent can
+    /// change the folder's git settings (shown only for a chat whose worktree lies inside an agent-writable root).
+    /// Round 6i (T6h-17): the folder the menu was used on, captured when it was chosen: the dialog opens exactly that
+    /// folder, whichever chat is selected by the time it is answered. Nil: no question is pending.
+    @State private var terminalPath: String?
     /// Live scroll-position tracking for the transcript, updated by
     /// `onScrollGeometryChange`. True while the user is parked at (within a hair of) the
     /// bottom, so live output keeps following; once they scroll up it flips false,
@@ -701,7 +706,21 @@ struct SessionDetailView: View {
                             : "Open a pull request on GitHub for this chat's branch instead of merging directly.")
                     }
                     Section {
-                        Button("Open in Terminal", systemImage: "terminal") { openInTerminal() }
+                        // Round 6h (H3-D171): a chat whose worktree lies inside an agent-writable root asks first (a terminal
+                        // whose prompt shows git information runs git there with settings the agent can write); an exempt
+                        // repository opens at once, as before. No answer (no worktree folder): asks.
+                        // Round 6i (T6h-17): no worktree folder, no dialog and no Terminal; the folder is read once, here, and
+                        // that path is what the dialog and `openInTerminal(_:)` use.
+                        Button("Open in Terminal", systemImage: "terminal") {
+                            guard let path = session?.worktreePath else { return }
+                            if OpenInTerminalCaution.needsConfirmation(
+                                insideAgentWritableRoot: store.hostGitIgnoresRepositoryRoutes(root: path)
+                            ) {
+                                terminalPath = path
+                            } else {
+                                openInTerminal(path)
+                            }
+                        }
                         Button("Reveal in Finder", systemImage: "folder") { revealInFinder() }
                     }
                     Section {
@@ -734,7 +753,7 @@ struct SessionDetailView: View {
                     Label("Git", systemImage: "arrow.triangle.branch")
                 }
                 .disabled(integrating)
-                .help("Merge, or open this chat's worktree for any git command")
+                .help(AppStore.gitMenuHelp)
                 .channelBannerHeader()
                 Button { Task { await prepareSessionReport() } } label: {
                     Label("Report a Problem", systemImage: "exclamationmark.bubble")
@@ -779,6 +798,22 @@ struct SessionDetailView: View {
             Text("This deletes this message and everything after it and rewinds the agent's "
                 + "memory to before it. Your files are left unchanged. The message goes back "
                 + "into the composer so you can edit and resend it.")
+        }
+        // Round 6h (H3-D171): the warning before "Open in Terminal" for a chat whose worktree lies inside an agent-writable
+        // root. The texts are the store's (W0's); proceeding is exactly what the button did before.
+        // Round 6i (T6h-17): Cancel is the Return default, not the button that opens the terminal; the dialog presents the
+        // folder captured when the menu was used.
+        .confirmationDialog(
+            AppStore.hostGitOpenTerminalWarningTitle,
+            isPresented: Binding(get: { terminalPath != nil }, set: { if !$0 { terminalPath = nil } }),
+            titleVisibility: .visible,
+            presenting: terminalPath
+        ) { path in
+            Button("Open Terminal") { openInTerminal(path) }
+            Button("Cancel", role: .cancel) {}
+                .keyboardShortcut(.defaultAction)
+        } message: { _ in
+            Text(AppStore.hostGitOpenTerminalWarningText)
         }
     }
 
@@ -4484,6 +4519,24 @@ struct SessionDetailView: View {
                 effort: selection.effort,
                 purpose: routedPurpose)
         }
+        // Kept so a message to a chat on another Mac that was not sent comes back whole.
+        let unsentDraft = draft
+        // The chat this message belongs to. `draft` is not keyed by chat and the store sends to
+        // whichever chat is open when it is called, so everything after the clear below checks
+        // that this chat is still the open one before it touches the composer or the store.
+        let originSessionID = store.openSessionID
+        let originHostID = store.openHostID
+        let originTitle = session?.title
+        let originStillOpen = {
+            store.openSessionID == originSessionID && store.openHostID == originHostID
+        }
+        // A message that was not sent and whose chat is no longer open cannot go back into the
+        // composer (it is another chat's now, and the mesh would share it as that chat's draft):
+        // set it aside in the prompt stash, tagged with its chat, where any composer can pull it.
+        let setAside = { (why: String) in
+            PromptStash.shared.stash(unsentDraft, attachments: staged, origin: originTitle)
+            store.lastError = why + " Your message is saved in the prompt stash."
+        }
         draft = ""
         attachments = []
         // While the agent is busy this queues the message (the controller holds it and sends
@@ -4495,14 +4548,36 @@ struct SessionDetailView: View {
         Task {
             // Read each attachment's bytes off the main thread — media can be large.
             let pending = await Task.detached { staged.compactMap { try? $0.pending() } }.value
+            // The user switched chats during the read: the store would send this to the chat
+            // now open, and the setters below would change that chat's model. Send nothing.
+            guard originStillOpen() else {
+                setAside("Message not sent: you switched to another chat.")
+                return
+            }
             if let selection = typedOverride?.selection {
                 await store.setOpenSessionRoutingNote(nil)
                 await store.setOpenSessionModel(selection.model)
                 await store.setOpenSessionEffort(selection.effort)
+                // Same check again: the awaits above are further chances to switch, and the
+                // store reads the open chat as it is entered, with no suspension in between.
+                guard originStillOpen() else {
+                    setAside("Message not sent: you switched to another chat.")
+                    return
+                }
             }
             // The slider resolves on release, not on send. The quota hold at the top of
             // `send()` already refused a limited lane before the draft was cleared.
-            await store.sendToOpenSession(text, attachments: pending)
+            if !(await store.sendToOpenSession(text, attachments: pending)) {
+                // Not sent (the reason is in `store.lastError`). Same chat still open: put the
+                // text back, below anything typed since, and the attachments in front of any
+                // added since. Another chat is open now (or none): stash it instead.
+                if originStillOpen() {
+                    appendPulledPrompt(unsentDraft, to: &draft)
+                    attachments.insert(contentsOf: staged, at: 0)
+                } else {
+                    setAside(store.lastError ?? "Message not sent.")
+                }
+            }
         }
     }
 
@@ -4608,8 +4683,8 @@ struct SessionDetailView: View {
         }
     }
 
-    private func openInTerminal() {
-        guard let path = session?.worktreePath else { return }
+    /// Opens exactly `path` (round 6i, T6h-17): the folder the menu captured, never a path read again here.
+    private func openInTerminal(_ path: String) {
         let terminal = URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app")
         NSWorkspace.shared.open(
             [URL(fileURLWithPath: path)], withApplicationAt: terminal,

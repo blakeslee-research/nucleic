@@ -381,7 +381,13 @@ public extension HydrangeaNode {
     func drainParkedDispatches(
         contexts: [HydrangeaQueuedDispatchContext]
     ) async -> [HydrangeaQueuedDispatchResolution] {
-        guard beginDispatchOperationIfIdle() else { return [] }
+        guard beginDispatchOperationIfIdle() else {
+            // A requested drain (`requestDispatchDrain`) that finds a dispatch in progress is not
+            // lost: `releaseDispatchOperation` asks for it again once the operation goes idle. A
+            // direct call with no requested drain running stays a plain no-op.
+            if dispatchDrainTask != nil { dispatchDrainAwaitsOperation = true }
+            return []
+        }
         defer { releaseDispatchOperation() }
 
         let supplied = Dictionary(
@@ -1071,6 +1077,12 @@ extension HydrangeaNode {
     private func releaseDispatchOperation() {
         guard !dispatchOperationWaiters.isEmpty else {
             dispatchOperationHeld = false
+            // A requested drain returned early behind this operation: run it now. Cleared first,
+            // so it fires once; the re-run drains only when something is parked.
+            if dispatchDrainAwaitsOperation {
+                dispatchDrainAwaitsOperation = false
+                requestDispatchDrainAgain()
+            }
             return
         }
         dispatchOperationWaiters.removeFirst().resume()

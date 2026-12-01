@@ -18,7 +18,9 @@ import HydrangeadControl
 ///   anything else is answered (`helloRequired`, `unsupportedVersion`) and the connection closed.
 ///   `welcome` carries the version, the host, the verbs served and the peer as authenticated.
 /// - **Requests** after the handshake run concurrently, each answered with its own `id`, so a
-///   `pairingJoin` waiting on another host's approval blocks nothing else on the connection.
+///   `pairingJoin` waiting on another host's approval blocks nothing else on the connection. A
+///   `mesh*` read still running when its connection closes is cancelled; any other request runs
+///   to completion and its reply is dropped (nobody is left to answer).
 /// - **Clients** (node tenancy §3.2, T1). `hello` resolves the connection to a client of the
 ///   ``HydrangeadClientRegistry`` (kernel peer plus declared name); `welcome.client` says which,
 ///   in what state, with what rights. Every request is answered under that client's rights, read
@@ -34,7 +36,13 @@ import HydrangeadControl
 ///   - parked `sessionEvents` reads are capped per connection and on the socket (`busy`).
 public final class HydrangeadControlEndpoint: @unchecked Sendable {
     private weak var daemon: HydrangeadDaemon?
+    /// Which `mesh*` verbs each connection has already logged (V10, node tenancy T4).
+    private let meshViewUsage = HydrangeadMeshViewUsage()
+    /// The requests each connection has running, cancelled when it closes.
+    private let requests = HydrangeadConnectionRequests()
     private let lock = NSLock()
+    private var holderReleasedHook: (@Sendable (HydrangeaNodeViewHolder) -> Void)?
+    private var requestGateHook: (@Sendable (ControlRequest) async -> Void)?
     private var listener: HydrangeadControlListener?
     private var registry: HydrangeadClientRegistry?
 
@@ -65,7 +73,13 @@ public final class HydrangeadControlEndpoint: @unchecked Sendable {
                     ?? "an unidentified peer"
                 FileHandle.standardError.write(Data("hydrangead: control: refused \(who)\n".utf8))
             },
-            closed: { connection in clients.disconnected(connection) },
+            closed: { [weak self] connection in
+                if let self {
+                    self.connectionClosed(connection, clients: clients)
+                } else {
+                    clients.disconnected(connection)
+                }
+            },
             handler: { [weak self] connection, payload in
                 self?.receive(payload, on: connection)
             })
@@ -103,11 +117,83 @@ public final class HydrangeadControlEndpoint: @unchecked Sendable {
                     reply: .error(ControlError(code: .invalidRequest, message: "already said hello"))))
             return
         }
-        Task { [weak self] in
+        // The task is the connection's: a `mesh*` read ends with it, any other request runs to
+        // completion (see ``connectionClosed(_:clients:)``).
+        requests.run(on: connection, cancelsOnClose: Self.cancelsOnClose(frame.request)) {
+            [weak self] in
             guard let self else { return }
+            if let gate = self.requestGate { await gate(frame.request) }
             let reply = await self.answer(frame.request, on: connection)
+            // A connection that closed meanwhile has nobody to answer.
+            guard !Task.isCancelled, !self.requests.isClosed(connection) else { return }
             connection.send(ControlReplyFrame(id: frame.id, reply: reply))
         }
+    }
+
+    /// Whether a request is cancelled when its connection closes: only the `mesh*` view reads,
+    /// which hold nothing but a long-poll slot and a view holder's share, and whose waits honour
+    /// cancellation. `sessionEvents` parks too, but its wait does not honour cancellation, so it
+    /// runs out its wait as before; every request that changes something runs to completion.
+    static func cancelsOnClose(_ request: ControlRequest) -> Bool {
+        switch request {
+        case .meshPeers, .meshPeersQuery, .meshSessions, .meshSessionsQuery, .meshTranscript,
+            .meshPresence, .meshPresenceQuery, .meshDiff:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// A connection's reader ended (the peer left, it was closed, or the daemon stops). Its
+    /// `mesh*` reads still running are cancelled, so a read parked for it ends instead of outliving
+    /// it (the view's waits honour cancellation); any other request runs to completion with its
+    /// reply dropped; the registry uncounts it; and when it was the last
+    /// connection of its client (of every legacy client, for the one holder they share), the
+    /// client's holder in the mesh view is released, which drops its follows at once.
+    private func connectionClosed(
+        _ connection: HydrangeadControlConnection, clients: HydrangeadClientRegistry
+    ) {
+        requests.connectionClosed(connection)
+        let holder = connection.clientID.flatMap { clients.context(of: $0) }.map { Self.meshHolder($0) }
+        clients.disconnected(connection)
+        guard let holder else { return }
+        let stillOpen = clients.list().reduce(0) { total, info in
+            Self.meshHolder(legacy: info.name.hasPrefix(ControlClientName.legacyPrefix), id: info.clientID)
+                == holder ? total + (info.connections ?? 0) : total
+        }
+        guard stillOpen == 0 else { return }
+        holderReleased?(holder)
+        guard let view = daemon?.meshView else { return }
+        Task { await view.releaseHolder(holder) }
+    }
+
+    /// Called with each view holder the endpoint releases because its client's last connection
+    /// closed (a seam for tests; nil in the daemon).
+    var holderReleased: (@Sendable (HydrangeaNodeViewHolder) -> Void)? {
+        get { lock.withLock { holderReleasedHook } }
+        set { lock.withLock { holderReleasedHook = newValue } }
+    }
+
+    /// Requests running on every connection now (for tests).
+    var runningRequests: Int { requests.running }
+
+    /// Awaited with each request after the handshake, before it is routed (a seam for tests, so
+    /// a request can be held in flight; nil in the daemon).
+    var requestGate: (@Sendable (ControlRequest) async -> Void)? {
+        get { lock.withLock { requestGateHook } }
+        set { lock.withLock { requestGateHook = newValue } }
+    }
+
+    /// The view holder a client's reads and follows are charged to: `control/<client id>`, and
+    /// for every legacy client (any process of the daemon's own user that names itself oddly or
+    /// not at all) the one `control/legacy`, so such processes share one cap instead of each
+    /// minting its own.
+    static func meshHolder(_ client: HydrangeadClientContext) -> HydrangeaNodeViewHolder {
+        meshHolder(legacy: client.legacy, id: client.id)
+    }
+
+    static func meshHolder(legacy: Bool, id: String) -> HydrangeaNodeViewHolder {
+        HydrangeaNodeViewHolder(legacy ? "control/legacy" : "control/\(id)")
     }
 
     /// Answer `hello`; the negotiated version, or nil after closing the connection.
@@ -393,6 +479,11 @@ public final class HydrangeadControlEndpoint: @unchecked Sendable {
                 ControlClientRevoked(
                     revoked: revocation.changed, closedConnections: revocation.connections.count,
                     releasedLeases: released))
+        case .meshPeers, .meshPeersQuery, .meshSessions, .meshSessionsQuery, .meshTranscript,
+            .meshPresence, .meshPresenceQuery, .meshDiff:
+            // The mesh view (node tenancy T4): `mesh.view`, then the node's view layer.
+            return try await meshViewAnswer(
+                request, daemon: daemon, clients: clients, client: client, connection: connection)
         case .unknown(let tag):
             throw ControlError(code: .unknownVerb, message: "this daemon does not serve \(tag)")
         }
@@ -612,5 +703,332 @@ extension ControlPairedDevice {
             pairedAt: device.pairedAt, lastSeenAt: device.lastSeenAt,
             trust: device.isGuest ? (device.trust ?? .guest) : nil,
             grants: device.isGuest ? device.grant?.grants : nil)
+    }
+}
+
+// MARK: - Mesh view (node tenancy T4)
+
+extension HydrangeadControlEndpoint {
+    /// The bytes of entries an answer carries when the request names none (256 KiB).
+    static let meshDefaultBytes = 256 * 1024
+    /// The longest a `mesh*` read parks, in seconds (as `sessionEvents`).
+    static let meshMaxWaitSeconds: Double = 60
+
+    /// `meshPeers`, `meshSessions`, `meshTranscript`, `meshPresence` and `meshDiff`: the client
+    /// right `mesh.view`, then the node's view layer. A local program sees everything this daemon's
+    /// node sees (rights only, T1 decision 2): the view is read with no narrowing beyond the
+    /// request's own `hosts`. Every size is clamped to the view's limits, so a reply stays far
+    /// below the control frame.
+    func meshViewAnswer(
+        _ request: ControlRequest, daemon: HydrangeadDaemon, clients: HydrangeadClientRegistry,
+        client: HydrangeadClientContext, connection: HydrangeadControlConnection
+    ) async throws -> ControlReply {
+        let verb = request.tag
+        /// The `mesh.view` right of `caller`, refused (and logged once per connection and verb)
+        /// without it. Asked again, on the client's context read fresh, before an answer that was
+        /// parked is returned: a right taken back by a re-approval closes no connection.
+        func requireRight(_ caller: HydrangeadClientContext) throws {
+            do {
+                try Self.require(.meshView, caller, for: verb)
+            } catch {
+                if meshViewUsage.first("refused \(verb)", on: connection) {
+                    FileHandle.standardError.write(
+                        Data(
+                            ("hydrangead: control: client \(caller.name) (\(caller.id)) refused \(verb): "
+                                + "needs mesh.view\n").utf8))
+                }
+                throw error
+            }
+        }
+        func requireRightAgain() throws {
+            guard let fresh = clients.context(of: client.id) else {
+                throw ControlError(code: .clientNotApproved, message: "the client is gone")
+            }
+            try requireRight(fresh)
+        }
+        try requireRight(client)
+        let view = try daemon.requireMeshView()
+        if meshViewUsage.first("uses \(verb)", on: connection) {
+            FileHandle.standardError.write(
+                Data("hydrangead: control: client \(client.name) (\(client.id)) uses \(verb)\n".utf8))
+        }
+        let limits = HydrangeaNodeViewLimits.standard
+        switch request {
+        case .meshPeers, .meshPeersQuery:
+            var query = ControlMeshQuery()
+            if case .meshPeersQuery(let given) = request { query = given }
+            let maxBytes = try Self.meshCap(
+                query.maxBytes, limit: limits.maxPageBytes, field: "maxBytes")
+            let answer = await view.hosts(scope: Self.meshScope(query.hosts), maxBytes: maxBytes)
+            return .meshPeers(
+                ControlMeshPeers(
+                    cursor: ControlMeshCursor(answer.cursor),
+                    hosts: answer.hosts.map(ControlMeshHost.init),
+                    truncated: answer.truncated ? true : nil))
+        case .meshSessions, .meshSessionsQuery:
+            var query = ControlMeshQuery()
+            if case .meshSessionsQuery(let given) = request { query = given }
+            let pageLimit = try Self.meshCap(
+                query.limit, limit: limits.maxPageSessions, field: "limit")
+            let pageBytes = try Self.meshCap(
+                query.maxBytes, limit: limits.maxPageBytes, field: "maxBytes")
+            let page = HydrangeaNodeViewPage(limit: pageLimit, maxBytes: pageBytes, token: query.page)
+            let wait = try Self.meshWait(query.waitSeconds)
+            // A read that may park holds a long-poll slot, as `sessionEvents` does. The view parks
+            // only with a cursor to wait past, so a wait without one holds none.
+            let parks = wait != nil && query.after != nil
+            if parks { try clients.beginLongPoll(on: connection) }
+            defer { if parks { clients.endLongPoll(on: connection) } }
+            let answer = await view.sessions(
+                scope: Self.meshScope(query.hosts), project: query.project,
+                after: query.after.map(Self.meshViewCursor), wait: wait, page: page)
+            if parks { try requireRightAgain() }
+            return .meshSessions(
+                ControlMeshSessions(
+                    cursor: ControlMeshCursor(answer.cursor),
+                    hosts: answer.hosts.map {
+                        ControlMeshHostSessions(
+                            deviceID: $0.host.deviceID, projects: $0.projects, sessions: $0.sessions)
+                    },
+                    nextPage: answer.nextPage, truncated: answer.truncated ? true : nil))
+        case .meshTranscript(let read):
+            let limit =
+                try Self.meshCap(read.limit, limit: limits.maxPageEvents, field: "limit")
+                ?? limits.maxPageEvents
+            let maxBytes =
+                try Self.meshCap(read.maxBytes, limit: limits.maxPageBytes, field: "maxBytes")
+                ?? Self.meshDefaultBytes
+            let wait = try Self.meshWait(read.waitSeconds)
+            // A transcript read may park whether or not it waits (a new follow waits for its host's
+            // first snapshot), so it always holds a long-poll slot.
+            try clients.beginLongPoll(on: connection)
+            defer { clients.endLongPoll(on: connection) }
+            let page: HydrangeaNodeViewTranscriptPage
+            do {
+                page = try await view.transcript(
+                    read.sessionID, on: read.host, after: read.after, limit: limit,
+                    maxBytes: maxBytes, wait: wait,
+                    holder: Self.meshHolder(client), scope: .everything)
+            } catch {
+                throw Self.controlError(for: error, session: read.sessionID)
+            }
+            try requireRightAgain()
+            return .meshTranscript(
+                ControlMeshTranscript(
+                    host: page.hostID, sessionID: page.sessionID, events: page.events,
+                    next: page.next, missed: page.missed ? true : nil, ended: page.ended?.rawValue))
+        case .meshPresence, .meshPresenceQuery:
+            var query = ControlMeshQuery()
+            if case .meshPresenceQuery(let given) = request { query = given }
+            let maxBytes = try Self.meshCap(
+                query.maxBytes, limit: limits.maxPageBytes, field: "maxBytes")
+            let answer = await view.presence(scope: Self.meshScope(query.hosts), maxBytes: maxBytes)
+            return .meshPresence(
+                ControlMeshPresence(
+                    cards: answer.cards.sorted { $0.key < $1.key }.map {
+                        ControlMeshPresenceCard(hostID: $0.key, presence: $0.value)
+                    },
+                    truncated: answer.truncated ? true : nil))
+        case .meshDiff(let read):
+            let maxBytes = try Self.meshCap(
+                read.maxBytes, limit: limits.maxPageBytes, field: "maxBytes")
+            // The host may take up to the view's diff timeout (15 s) to answer, and it makes a Mac
+            // run a diff: a slot, as a parked read holds.
+            try clients.beginLongPoll(on: connection)
+            defer { clients.endLongPoll(on: connection) }
+            let diff: WireSessionDiff
+            do {
+                diff = try await view.diff(
+                    read.sessionID, on: read.host, maxBytes: maxBytes, scope: .everything)
+            } catch {
+                throw Self.controlError(for: error, session: read.sessionID)
+            }
+            try requireRightAgain()
+            return .meshDiff(ControlMeshDiff(host: read.host, diff: diff))
+        default:
+            throw ControlError(code: .unknownVerb, message: "this daemon does not serve \(verb)")
+        }
+    }
+
+    /// What the view layer's refusals answer on the control socket (no code is added to the set):
+    /// `hostNotConnected` is `nodeUnavailable` (over the socket that code means the remote host is
+    /// not connected; a daemon with no view at all, which exists only while it stops, answers it
+    /// too); `outOfScope` (unknown, not listed by its host, or refused by it: one answer, so
+    /// existence is not disclosed) is `unknownSession`; `unsupported` (a host build that does not
+    /// serve it) and `timedOut` (a host that did not answer) are both `failed`, told apart by the
+    /// message; `busy` (a follow cap) is `busy`.
+    static func controlError(for error: any Error, session: SessionID? = nil) -> ControlError {
+        if let control = error as? ControlError { return control }
+        guard let error = error as? HydrangeaNodeViewError else {
+            return ControlError(code: .failed, message: String(describing: error))
+        }
+        switch error {
+        case .hostNotConnected(let host):
+            return ControlError(
+                code: .nodeUnavailable, message: "host \(host) is not connected", sessionID: session)
+        case .outOfScope:
+            return ControlError(
+                code: .unknownSession, message: "no such session on that host", sessionID: session)
+        case .unsupported(let reason):
+            return ControlError(
+                code: .failed, message: "the host does not serve it: \(reason)", sessionID: session)
+        case .busy:
+            return ControlError(
+                code: .busy, message: "the node's open follows are at their cap; retry later",
+                sessionID: session)
+        case .timedOut:
+            return ControlError(
+                code: .failed, message: "the host did not answer in time", sessionID: session)
+        }
+    }
+
+    /// A request's `hosts` as the view's scope. A local program is not narrowed otherwise.
+    private static func meshScope(_ hosts: [String]?) -> HydrangeaNodeViewScope {
+        HydrangeaNodeViewScope(hosts: hosts.map { Set($0) })
+    }
+
+    /// A requested count or byte size, clamped to `limit`; a non-positive one is refused.
+    static func meshCap(_ value: Int?, limit: Int, field: String) throws -> Int? {
+        guard let value else { return nil }
+        guard value > 0 else {
+            throw ControlError(code: .invalidRequest, message: "\(field) must be positive")
+        }
+        return min(value, limit)
+    }
+
+    /// A requested wait in seconds as a duration capped at 60 s; nil when the request does not
+    /// wait. A negative or non-finite wait is refused.
+    static func meshWait(_ seconds: Double?) throws -> Duration? {
+        guard let seconds else { return nil }
+        guard seconds.isFinite, seconds >= 0 else {
+            throw ControlError(
+                code: .invalidRequest, message: "waitSeconds must be a number of seconds, not \(seconds)")
+        }
+        guard seconds > 0 else { return nil }
+        return .seconds(min(seconds, meshMaxWaitSeconds))
+    }
+
+    private static func meshViewCursor(_ cursor: ControlMeshCursor) -> HydrangeaNodeViewCursor {
+        HydrangeaNodeViewCursor(
+            epoch: cursor.epoch, generation: cursor.generation, sequence: cursor.sequence)
+    }
+}
+
+/// Which `mesh*` verbs each control connection has already logged (V10, node tenancy T4): the
+/// first use and the first refusal of each verb, once per connection. Entries hold their
+/// connection weakly and are dropped once it is gone.
+final class HydrangeadMeshViewUsage: @unchecked Sendable {
+    private struct Entry {
+        weak var connection: HydrangeadControlConnection?
+        var seen: Set<String>
+    }
+
+    private let lock = NSLock()
+    private var entries: [ObjectIdentifier: Entry] = [:]
+
+    /// True the first time `key` is seen on `connection`.
+    func first(_ key: String, on connection: HydrangeadControlConnection) -> Bool {
+        lock.withLock {
+            entries = entries.filter { $0.value.connection != nil }
+            let id = ObjectIdentifier(connection)
+            var entry = entries[id] ?? Entry(connection: connection, seen: [])
+            if entry.connection !== connection { entry = Entry(connection: connection, seen: []) }
+            let inserted = entry.seen.insert(key).inserted
+            entries[id] = entry
+            return inserted
+        }
+    }
+}
+
+/// The request tasks of each control connection, so they end with it. A request runs as its own
+/// task (a `pairingJoin` waiting on another host's approval blocks nothing else on the
+/// connection); without a handle it kept running, and holding whatever it held, after its client
+/// left.
+///
+/// Only reads that park and honour cancellation (the `mesh*` view verbs) are cancelled when their
+/// connection closes. Every other request (`pairingJoin`, `sessionStart`, `clientApprove` and the
+/// rest) runs to completion as it did before node tenancy T4, and its reply is dropped
+/// (``isClosed(_:)``): those paths were never made safe to stop half way.
+final class HydrangeadConnectionRequests: @unchecked Sendable {
+    private struct Entry {
+        let task: Task<Void, Never>
+        let cancelsOnClose: Bool
+        /// Held so the connection's identifier is not reused while one of its requests runs.
+        let connection: HydrangeadControlConnection
+    }
+
+    private let lock = NSLock()
+    private var tasks: [ObjectIdentifier: [UInt64: Entry]] = [:]
+    /// Connections that closed with requests still running; forgotten with their last request.
+    private var closed: Set<ObjectIdentifier> = []
+    private var next: UInt64 = 0
+
+    /// Run `body` as a task of `connection`, forgotten when it finishes. The task is created and
+    /// recorded under the lock, and its removal takes the same lock, so a request that finishes at
+    /// once is never left in the table. `cancelsOnClose`: the task is cancelled when the
+    /// connection closes (a read that parks); otherwise it runs to completion.
+    func run(
+        on connection: HydrangeadControlConnection, cancelsOnClose: Bool,
+        _ body: @escaping @Sendable () async -> Void
+    ) {
+        let key = ObjectIdentifier(connection)
+        lock.withLock {
+            next &+= 1
+            let id = next
+            let task = Task { [weak self] in
+                await body()
+                self?.finished(key, id)
+            }
+            tasks[key, default: [:]][id] = Entry(
+                task: task, cancelsOnClose: cancelsOnClose, connection: connection)
+        }
+    }
+
+    /// `connection` closed: cancel its requests that cancel on close; the others keep running,
+    /// and ``isClosed(_:)`` tells them nobody is left to answer.
+    func connectionClosed(_ connection: HydrangeadControlConnection) {
+        let key = ObjectIdentifier(connection)
+        let cancelling: [Task<Void, Never>] = lock.withLock {
+            guard let entries = tasks[key] else { return [] }
+            closed.insert(key)
+            return entries.values.filter(\.cancelsOnClose).map(\.task)
+        }
+        for task in cancelling { task.cancel() }
+    }
+
+    /// Whether `connection` closed while one of its requests was running.
+    func isClosed(_ connection: HydrangeadControlConnection) -> Bool {
+        lock.withLock { closed.contains(ObjectIdentifier(connection)) }
+    }
+
+    /// Requests running now, on every connection.
+    var running: Int {
+        lock.withLock { tasks.values.reduce(0) { $0 + $1.count } }
+    }
+
+    private func finished(_ key: ObjectIdentifier, _ id: UInt64) {
+        lock.withLock {
+            tasks[key]?.removeValue(forKey: id)
+            if tasks[key]?.isEmpty == true {
+                tasks.removeValue(forKey: key)
+                closed.remove(key)
+            }
+        }
+    }
+}
+
+extension ControlMeshCursor {
+    init(_ cursor: HydrangeaNodeViewCursor) {
+        self.init(epoch: cursor.epoch, generation: cursor.generation, sequence: cursor.sequence)
+    }
+}
+
+extension ControlMeshHost {
+    init(_ host: HydrangeaNodeViewHost) {
+        self.init(
+            deviceID: host.deviceID, label: host.label, kind: host.kind, connected: host.connected,
+            transport: host.transport?.rawValue, grantedScope: host.grantedScope,
+            dialFailure: host.dialFailure?.reason.phrase,
+            sessionListReceived: host.sessionListReceived, servesTranscripts: host.servesTranscripts)
     }
 }

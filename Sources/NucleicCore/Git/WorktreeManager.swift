@@ -1,6 +1,14 @@
 import Foundation
 import HydrangeaCore
 
+// os.Logger on Darwin; HydrangeaCore's PortableLogging.swift shim elsewhere.
+#if canImport(os)
+import os
+#endif
+
+/// Round 6d: the worktree manager's own log lines (refused aborts).
+private let gitWorktreeLog = Logger(subsystem: "com.nucleic", category: "worktree")
+
 // MARK: - Worktree value types (WORKTREE_MANAGER §7)
 
 public struct Worktree: Sendable, Codable, Equatable {
@@ -344,19 +352,35 @@ public actor GitWorktreeManager: WorktreeManaging {
         let baseSHA = try await resolveBase(base, pinnedSHA: pinnedSHA, in: root)
 
         let worktreeBase = project.resolvedWorktreeBase
-        try FileManager.default.createDirectory(atPath: worktreeBase, withIntermediateDirectories: true)
+        // Delta review 9 F1 (round 6d): the base must be reached from the project root without passing a link below an
+        // agent-writable root, or `worktree add` would create the chat's worktree wherever the link points (another
+        // project, the home folder) and the chat's container would get that folder. Its missing folders are made one by
+        // one without following a link; a link refuses with M29 (`linkedFolder(.worktree)`). A base configured outside
+        // the project is the user's own path: links above it are followed as before.
+        try WorktreeFolders.prepare(worktreeBase)
         // The default base lives inside the repo under `.nucleic/`; exclude it locally so
         // the user's primary checkout never reports the worktrees as untracked.
         try? await excludeNucleicDir(inRepoRoot: root, worktreeBase: worktreeBase)
 
         let (path, branch) = try await allocate(slug: Slug.sanitize(rawSlug), base: worktreeBase, root: root)
 
-        let add = try await git.run(["worktree", "add", path, "-b", branch, baseSHA], in: root)
+        // Round 6e (reviews B7, C-5): the folder is made by the app inside the HELD base and git runs in it by
+        // descriptor (`WorktreeFolders.addWorktree`), so a link swapped in at the base after the check changes nothing.
+        // A failed add undoes its folder and registration itself, through descriptors.
+        let branchOperand = try Self.operand(branch)
+        let baseOperand = try Self.operand(baseSHA)
+        let add: GitCommandResult
+        do {
+            add = try await WorktreeFolders.addWorktree(
+                git: git, root: root, path: path, options: ["-b", branchOperand], commitish: [baseOperand])
+        } catch {
+            _ = try? await git.run(["branch", "-D", "--end-of-options", branch], in: root)
+            throw error
+        }
         if !add.ok {
             // Roll back any half-made artifacts so a failed create lands in `failed`
             // cleanly rather than leaking a worktree/branch (WORKTREE_MANAGER §3).
-            _ = try? await git.run(["worktree", "remove", "--force", path], in: root)
-            _ = try? await git.run(["branch", "-D", branch], in: root)
+            _ = try? await git.run(["branch", "-D", "--end-of-options", branch], in: root)
             throw GitError.commandFailed(
                 command: "git worktree add \(path)", status: add.status, stderr: add.stderr)
         }
@@ -381,7 +405,7 @@ public actor GitWorktreeManager: WorktreeManaging {
                 throw GitError.baseResolutionFailed(ref: pinnedSHA, stderr: "not a full object ID")
             }
             let verify = try await git.run(
-                ["rev-parse", "--verify", "--quiet", "\(pinnedSHA)^{commit}"], in: root)
+                ["rev-parse", "--verify", "--quiet", "--end-of-options", "\(pinnedSHA)^{commit}"], in: root)
             let resolved = verify.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
             guard verify.ok, resolved == pinnedSHA else {
                 throw GitError.baseResolutionFailed(ref: pinnedSHA, stderr: verify.stderr)
@@ -389,7 +413,9 @@ public actor GitWorktreeManager: WorktreeManaging {
             return pinnedSHA
         }
 
-        var baseResult = try await git.run(["rev-parse", "--verify", "\(base.value)^{commit}"], in: root)
+        let baseName = try Self.operand(base.value)
+        var baseResult = try await git.run(
+            ["rev-parse", "--verify", "--end-of-options", "\(baseName)^{commit}"], in: root)
         if !baseResult.ok, !base.value.contains("/"),
            let remoteRef = await remoteTrackingRef(for: base.value, in: root) {
             // The base exists only as a remote-tracking branch — a fresh clone (e.g. a Nucleic
@@ -398,8 +424,9 @@ public actor GitWorktreeManager: WorktreeManaging {
             // this worktree's base resolves AND a later merge/autoship into the same branch
             // (also a local-ref op) works. Best-effort: re-resolve regardless of the result, so
             // a concurrent create that already made the branch still proceeds.
-            _ = try? await git.run(["branch", "--track", base.value, remoteRef], in: root)
-            baseResult = try await git.run(["rev-parse", "--verify", "\(base.value)^{commit}"], in: root)
+            _ = try? await git.run(["branch", "--track", "--end-of-options", baseName, remoteRef], in: root)
+            baseResult = try await git.run(
+                ["rev-parse", "--verify", "--end-of-options", "\(baseName)^{commit}"], in: root)
         }
         guard baseResult.ok else {
             throw GitError.baseResolutionFailed(ref: base.value, stderr: baseResult.stderr)
@@ -414,13 +441,14 @@ public actor GitWorktreeManager: WorktreeManaging {
         var remotes = ["origin"]
         if let listed = try? await git.run(["remote"], in: root), listed.ok {
             for r in listed.stdout.split(whereSeparator: \.isNewline).map(String.init)
-            where !r.isEmpty && !remotes.contains(r) {
+            where !r.isEmpty && !remotes.contains(r) && GitRemoteManager.validateName(r) == nil {
                 remotes.append(r)
             }
         }
         for remote in remotes {
             let ref = "\(remote)/\(name)"
-            if (try? await git.run(["rev-parse", "--verify", "--quiet", "\(ref)^{commit}"], in: root))?.ok == true {
+            if (try? await git.run(
+                ["rev-parse", "--verify", "--quiet", "--end-of-options", "\(ref)^{commit}"], in: root))?.ok == true {
                 return ref
             }
         }
@@ -443,29 +471,41 @@ public actor GitWorktreeManager: WorktreeManaging {
     /// files are never touched. A no-op when the base is outside the repo (custom override).
     private func excludeNucleicDir(inRepoRoot root: String, worktreeBase: String) async throws {
         let nucleicDir = (root as NSString).appendingPathComponent(".nucleic")
-        guard worktreeBase == nucleicDir || worktreeBase.hasPrefix(nucleicDir + "/") else { return }
+        // By bytes (review 10): a base whose next component starts with a combining mark is still below `.nucleic`.
+        guard HostPathBytes.isInside(worktreeBase, root: nucleicDir) else { return }
 
-        let gitDir = try await git.run(["rev-parse", "--git-common-dir"], in: root)
-        guard gitDir.ok else { return }
-        var common = gitDir.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !common.hasPrefix("/") {
-            common = (root as NSString).appendingPathComponent(common)
-        }
-        let infoDir = (common as NSString).appendingPathComponent("info")
-        let excludePath = (infoDir as NSString).appendingPathComponent("exclude")
+        // Host-git plan 3.12.4 and H3-D109: an agent can write inside the common directory, so `info/exclude` is never
+        // read or written by path (a path follows a link to `info` or `exclude`, and a read blocks on a FIFO). The
+        // common directory is the location rule's, opened with the identity the rule took; `info` and `exclude` are
+        // reached relative to its descriptor, without following a link. Any refusal or failure leaves the exclude file
+        // as it was, silently as before (`create` calls this with `try?`; the cost is `.nucleic/` listed as untracked).
+        guard case .success(.some(let location)) = HostGitLocationResolver.resolve(
+                  cwd: root, args: ["rev-parse", "--git-common-dir"], callerEnvironment: [:],
+                  trust: HostGitTrust.current),
+              let identity = HostGitLocationResolver.identity(of: location)
+        else { return }
+        let common = try HostGitDescriptorFiles.openDirectory(location.commonDirectory, expected: identity.common)
+        defer { HostGitDescriptorFiles.close(common) }
+        let info = try HostGitDescriptorFiles.openOrCreateDirectory(named: "info", in: common, mode: 0o755)
+        defer { HostGitDescriptorFiles.close(info) }
 
         let entry = ".nucleic/"
-        let existing = (try? String(contentsOfFile: excludePath, encoding: .utf8)) ?? ""
-        let alreadyExcluded = existing
+        let existing: Data
+        do {
+            existing = try HostGitDescriptorFiles.readRegularFile(named: "exclude", in: info, limit: 65536)
+        } catch let failure as SessionFileOpen.Failure where failure.isMissing {
+            existing = Data()
+        }
+        let alreadyExcluded = String(decoding: existing, as: UTF8.self)
             .split(whereSeparator: \.isNewline)
             .contains { $0.trimmingCharacters(in: .whitespaces) == entry }
         if alreadyExcluded { return }
 
-        try FileManager.default.createDirectory(atPath: infoDir, withIntermediateDirectories: true)
+        // The file's own bytes are kept as they are; only the entry is appended.
         var updated = existing
-        if !updated.isEmpty && !updated.hasSuffix("\n") { updated += "\n" }
-        updated += entry + "\n"
-        try updated.write(toFile: excludePath, atomically: true, encoding: .utf8)
+        if let last = updated.last, last != UInt8(ascii: "\n") { updated.append(UInt8(ascii: "\n")) }
+        updated.append(contentsOf: Array((entry + "\n").utf8))
+        try HostGitDescriptorFiles.replaceFile(named: "exclude", in: info, contents: updated)
     }
 
     /// Finds a free `(dir, branch)` pair, deduping with a numeric suffix on collision.
@@ -477,7 +517,7 @@ public actor GitWorktreeManager: WorktreeManaging {
             let branch = "nucleic/\(candidate)"
             let path = (base as NSString).appendingPathComponent(candidate)
             let branchExists = try await git.run(
-                ["rev-parse", "--verify", "--quiet", "refs/heads/\(branch)"], in: root).ok
+                ["rev-parse", "--verify", "--quiet", "--end-of-options", "refs/heads/\(branch)"], in: root).ok
             if !branchExists && !FileManager.default.fileExists(atPath: path) {
                 return (path, branch)
             }
@@ -505,15 +545,22 @@ public actor GitWorktreeManager: WorktreeManaging {
     public func diff(of worktree: Worktree, _ options: DiffOptions = DiffOptions()) async throws -> Diff {
         var files: [FileDiff] = []
 
-        let numstat = try await git.checked(["diff", "--numstat", worktree.baseSHA, "--"], in: worktree.path)
-        let addRem = Self.parseNumstat(numstat)
-        let nameStatus = try await git.checked(
-            ["-c", "core.quotePath=false", "diff", "--name-status", "--find-renames", worktree.baseSHA, "--"],
+        let base = try Self.operand(worktree.baseSHA)
+        // Round 6d (delta review 8 F8, review 10 S3-2): both lists with `-z`, cut at NUL bytes, matched by bytes.
+        let numstat = try await GitNameList.output(
+            git: git, ["diff", "--numstat", "-z", "--end-of-options", base, "--"], in: worktree.path)
+        let addRem = try Self.parseNumstatZ(bytes: numstat)
+        let nameStatus = try await GitNameList.output(
+            git: git, ["diff", "--name-status", "-z", "--find-renames", "--end-of-options", base, "--"],
             in: worktree.path)
-        var patch = try await git.checked(["diff", worktree.baseSHA, "--"], in: worktree.path)
+        // Round 6i (X6h-3; H3-D178): the chat's diff view shows an honest large diff, so this read keeps up to 256 MiB (the
+        // runner's default is now 64 MiB); past it the call is refused (`outputTooLarge`), never cut.
+        var patch = try await git.checked(
+            ["diff", "--end-of-options", base, "--"], in: worktree.path, outputLimit: 256 << 20)
 
-        for entry in Self.parseNameStatus(nameStatus) {
-            let ar = addRem[entry.path] ?? (0, 0)
+        // Round 6e (review B4): read as bytes; an entry whose name is not UTF-8 is left out, the rest is shown.
+        for entry in try Self.parseNameStatusZ(bytes: nameStatus) {
+            let ar = addRem[HostPathBytes.PathKey(entry.path)] ?? (0, 0)
             files.append(
                 FileDiff(path: entry.path, oldPath: entry.oldPath, status: entry.status,
                          added: ar.added, removed: ar.removed))
@@ -522,7 +569,10 @@ public actor GitWorktreeManager: WorktreeManaging {
         if options.includeUntracked {
             for path in try await untrackedPaths(in: worktree.path) {
                 let added = try await untrackedAddedLines(path: path, in: worktree.path)
-                let r = try await git.run(["diff", "--no-index", "--", "/dev/null", path], in: worktree.path)
+                // Round 6j (X6i-1): the untracked half of the diff view is as honest a large read as the tracked half above
+                // (one big text file is shown whole), so it keeps up to 256 MiB too; past it the call is refused, never cut.
+                let r = try await git.run(
+                    ["diff", "--no-index", "--", "/dev/null", path], in: worktree.path, outputLimit: 256 << 20)
                 patch += r.stdout
                 files.append(FileDiff(path: path, oldPath: nil, status: .untracked, added: added, removed: 0))
             }
@@ -565,30 +615,35 @@ public actor GitWorktreeManager: WorktreeManaging {
     /// it: locks are held rather than dropped, and the autoship footprint is a non-empty check.
     /// (`diff(of:)` keeps `--find-renames` — there a rename is a thing to *display*, not to hold.)
     public func unmergedFiles(of worktree: Worktree, into target: GitRef) async throws -> [String] {
-        let sinceMergeBase = try await git.checked(
-            ["-c", "core.quotePath=false", "diff", "--name-only", "--no-renames",
-             "\(target.value)...HEAD", "--"], in: worktree.path)
-        let uncommitted = try await git.checked(
-            ["-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", "HEAD", "--"],
+        let targetName = try Self.operand(target.value)
+        // Round 6d (delta review 8 F8, review 10 S3-2): `-z` lists cut at NUL bytes; the sets are keyed by bytes, so two
+        // Unicode spellings of a name stay two names, as git keeps them.
+        let sinceMergeBase = try await GitNameList.names(
+            git: git, ["diff", "--name-only", "-z", "--no-renames", "--end-of-options", "\(targetName)...HEAD", "--"],
             in: worktree.path)
-        let untracked = Set(try await untrackedPaths(in: worktree.path))
-        var changed = Set(sinceMergeBase.split(separator: "\n").map(String.init))
-        changed.formUnion(uncommitted.split(separator: "\n").map(String.init))
-        changed.formUnion(untracked)
+        let uncommitted = try await GitNameList.names(
+            git: git, ["diff", "--name-only", "-z", "--no-renames", "HEAD", "--"], in: worktree.path)
+        let untracked = try await untrackedPaths(in: worktree.path)
+        var names: [HostPathBytes.PathKey: String] = [:]
+        for name in sinceMergeBase + uncommitted + untracked { names[HostPathBytes.PathKey(name)] = name }
+        let changed = Set(names.keys)
         guard !changed.isEmpty else { return [] }
 
-        let vsTarget = try await git.checked(
-            ["-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", target.value, "--"],
+        let vsTarget = try await GitNameList.names(
+            git: git, ["diff", "--name-only", "-z", "--no-renames", "--end-of-options", targetName, "--"],
             in: worktree.path)
-        var differing = Set(vsTarget.split(separator: "\n").map(String.init))
-        differing.formUnion(untracked)  // untracked files have no counterpart in target
+        var differing = Set(vsTarget.map { HostPathBytes.PathKey($0) })
+        differing.formUnion(untracked.map { HostPathBytes.PathKey($0) })  // untracked files have no counterpart in target
 
-        return changed.intersection(differing).sorted()
+        return changed.intersection(differing).compactMap { names[$0] }.sorted()
     }
 
     public func shippableFiles(of worktree: Worktree, into target: GitRef) async throws -> [String] {
         let unmerged = try await unmergedFiles(of: worktree, into: target)
-        let unshippable = await ShipExclusion.unshippable(unmerged, in: worktree.path, git: git)
+        // The landing's own decision (`finalizeForShip` asks the same function), so "anything to ship?" agrees with it:
+        // a file a `.gitignore` re-includes, or the target once tracked, counts as work like any other edit.
+        let unshippable = await ShipExclusion.landingKeptOut(
+            unmerged, in: worktree.path, target: try Self.operand(target.value), git: git, env: [:])
         guard !unshippable.isEmpty else { return unmerged }
         // Only a file the target lacks is kept out; one it already tracks ships like any edit.
         let inTarget = try await blobSHAs(of: worktree, ref: target, paths: unshippable)
@@ -609,17 +664,23 @@ public actor GitWorktreeManager: WorktreeManaging {
     ) async throws -> [String: String] {
         guard !paths.isEmpty else { return [:] }
         // `-z` so paths with spaces/newlines survive intact (and no C-quoting to unescape).
+        // `ls-tree` parses options with git's option parser: after `--end-of-options` a `--` is no longer consumed and
+        // would be read as a path, so the paths follow the tree directly (each taken literally after the marker).
         let out = try await git.checkedSpliced(
-            ["-c", "core.quotePath=false", "ls-tree", "-z", ref.value, "--"], paths,
+            ["-c", "core.quotePath=false", "ls-tree", "-z", "--end-of-options", try Self.operand(ref.value)], paths,
             in: worktree.path)
         var shas: [String: String] = [:]
-        for entry in out.split(separator: "\0") {
+        // Cut at NUL bytes, not `Character`s (review 10 S2-10: a name starting with a combining mark would merge with the
+        // NUL before it); the tab is the first 0x09 byte, and git quotes nothing under `-z`.
+        for entry in HostPathBytes.splitAtNUL(out.utf8) {
             // "<mode> <type> <sha>\t<path>"
-            let halves = entry.split(separator: "\t", maxSplits: 1)
-            guard halves.count == 2 else { continue }
-            let meta = halves[0].split(separator: " ")
-            guard meta.count >= 3 else { continue }
-            shas[String(halves[1])] = String(meta[2])
+            guard let tab = entry.firstIndex(of: 0x09),
+                  let meta = HostPathBytes.validUTF8(entry[entry.startIndex..<tab]),
+                  let path = HostPathBytes.validUTF8(entry[(tab + 1)...])
+            else { continue }
+            let fields = meta.split(separator: " ")
+            guard fields.count >= 3 else { continue }
+            shas[path] = String(fields[2])
         }
         return shas
     }
@@ -636,8 +697,15 @@ public actor GitWorktreeManager: WorktreeManaging {
     /// hot path (the rest of the pass is lazy and usually spawns nothing). The resolution itself
     /// lives in `HydrangeaGitWorktreeStateProbe` so that the Hydrangea capture barrier asks
     /// exactly the same question of exactly the same per-worktree Git directory.
+    /// The `.git` pointer is read by descriptor (H3, fifth delta review, section 3): an agent can
+    /// replace it by a FIFO, which the probe's own read would block on for ever, stalling the
+    /// reconcile loop. Unreadable is nil, as the probe answers for any `.git` it cannot read; the
+    /// markers themselves are looked for with `stat` only, by the probe.
     public func operationInProgress(of worktree: Worktree) async throws -> String? {
-        HydrangeaGitWorktreeStateProbe.operationInProgress(ofWorktree: worktree.path)?.rawValue
+        guard case .found(let gitDirectory) = GitOperationSafety.worktreeGitDirectory(worktree.path) else {
+            return nil
+        }
+        return HydrangeaGitWorktreeStateProbe.operationInProgress(atGitDirectory: gitDirectory)?.rawValue
     }
 
     /// Stat-level fingerprint of everything the §4.4 landed check reads from git's on-disk state
@@ -661,28 +729,31 @@ public actor GitWorktreeManager: WorktreeManaging {
         worktreePath: String, parentRef: String, heldPaths: [String]
     ) -> String? {
         let fm = FileManager.default
-        let dotGit = (worktreePath as NSString).appendingPathComponent(".git")
-        var isDirectory: ObjCBool = false
-        guard fm.fileExists(atPath: dotGit, isDirectory: &isDirectory) else { return nil }
-        var gitDir = dotGit
-        if !isDirectory.boolValue {
-            guard let contents = try? String(contentsOfFile: dotGit, encoding: .utf8),
-                let line = contents.split(separator: "\n").first(where: { $0.hasPrefix("gitdir:") })
-            else { return nil }
-            let pointer = line.dropFirst("gitdir:".count).trimmingCharacters(in: .whitespaces)
-            gitDir = pointer.hasPrefix("/")
-                ? pointer
-                : (worktreePath as NSString).appendingPathComponent(pointer)
-        }
+        // Every file read below (`.git`, `commondir`, `HEAD`, loose refs) is read by descriptor
+        // (H3, fifth delta review, section 3): an agent can replace each by a FIFO (which blocked
+        // this loop for ever), a link (followed out of the repository) or a huge file. Each is read
+        // with `GitOperationSafety.readStateFile`'s rules at `stateLineLimit` bytes, relative to a
+        // folder opened `O_NOFOLLOW`; one that exists but is not a small regular file gives nil, the
+        // "always recompute" answer an unreadable file always gave.
+        guard case .found(let gitDir) = GitOperationSafety.worktreeGitDirectory(worktreePath) else { return nil }
+        let lineLimit = GitOperationSafety.stateLineLimit
         // Shared refs (refs/heads, packed-refs) live in the COMMON dir; a linked worktree's
         // `commondir` file points there, the main worktree's git dir is its own common dir.
         var commonDir = gitDir
-        let commonPointerPath = (gitDir as NSString).appendingPathComponent("commondir")
-        if let pointer = (try? String(contentsOfFile: commonPointerPath, encoding: .utf8))?
-            .trimmingCharacters(in: .whitespacesAndNewlines), !pointer.isEmpty {
-            commonDir = pointer.hasPrefix("/")
-                ? pointer
-                : (gitDir as NSString).appendingPathComponent(pointer)
+        let commonPointer = GitOperationSafety.readStateFile("commondir", below: gitDir, limit: lineLimit)
+        switch commonPointer {
+        case .absent:
+            break
+        case .unreadable:
+            return nil
+        case .content:
+            guard let pointer = commonPointer.trimmedText else { return nil }
+            if !pointer.isEmpty {
+                // The first byte (round 6d, review 10): `/\u{301}x` is absolute for the kernel.
+                commonDir = pointer.utf8.first == HostPathBytes.slash
+                    ? pointer
+                    : (gitDir as NSString).appendingPathComponent(pointer)
+            }
         }
 
         func stamp(_ path: String) -> String {
@@ -694,28 +765,38 @@ public actor GitWorktreeManager: WorktreeManaging {
         }
         // A loose ref's content IS its tip; a ref that's packed (or a raw sha, which no file
         // matches) falls back to the packed-refs stamp, which moves on any repack or packed update.
-        func refStamp(_ ref: String) -> String {
+        // A candidate that is missing, or a folder (git's own layout when deeper refs share the
+        // name), is no loose ref; one that is a link, a FIFO, over-long, not UTF-8, or a name with an
+        // empty, `.` or `..` component gives nil (recompute).
+        func refStamp(_ ref: String) -> String? {
             let candidates =
                 ref.hasPrefix("refs/") ? [ref] : ["refs/heads/\(ref)", "refs/remotes/\(ref)"]
             for candidate in candidates {
-                let path = (commonDir as NSString).appendingPathComponent(candidate)
-                if let sha = try? String(contentsOfFile: path, encoding: .utf8) {
-                    return sha.trimmingCharacters(in: .whitespacesAndNewlines)
+                let read = GitOperationSafety.readStateFile(candidate, below: commonDir, limit: lineLimit)
+                switch read {
+                case .absent, .unreadable(EISDIR):
+                    continue
+                case .unreadable:
+                    return nil
+                case .content:
+                    return read.trimmedText
                 }
             }
             return "packed:" + stamp((commonDir as NSString).appendingPathComponent("packed-refs"))
         }
 
-        let headPath = (gitDir as NSString).appendingPathComponent("HEAD")
-        guard let head = try? String(contentsOfFile: headPath, encoding: .utf8) else { return nil }
-        let headContent = head.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let headContent = GitOperationSafety.readStateFile("HEAD", below: gitDir, limit: lineLimit)
+            .trimmedText
+        else { return nil }
         var parts: [String] = [headContent]
         if headContent.hasPrefix("ref:") {
             let ref = headContent.dropFirst("ref:".count).trimmingCharacters(in: .whitespaces)
-            parts.append(refStamp(ref))
+            guard let tip = refStamp(ref) else { return nil }
+            parts.append(tip)
         }
         parts.append(stamp((gitDir as NSString).appendingPathComponent("index")))
-        parts.append(refStamp(parentRef))
+        guard let parentTip = refStamp(parentRef) else { return nil }
+        parts.append(parentTip)
         // The held working files themselves — absent stamps to "absent", so creating a
         // previously-unwritten held file (the classic pre-write edit-gate hold) changes the print.
         for held in heldPaths.sorted() {
@@ -731,17 +812,20 @@ public actor GitWorktreeManager: WorktreeManaging {
     }
 
     private func diffStat(of worktree: Worktree) async throws -> DiffStat {
-        var files = Set<String>()
+        var files = Set<HostPathBytes.PathKey>()
         var added = 0
         var removed = 0
-        let numstat = try await git.checked(["diff", "--numstat", worktree.baseSHA, "--"], in: worktree.path)
-        for (path, ar) in Self.parseNumstat(numstat) {
+        // Round 6d: `-z`, keyed by bytes (see `diff(of:)`).
+        let numstat = try await GitNameList.output(
+            git: git, ["diff", "--numstat", "-z", "--end-of-options", try Self.operand(worktree.baseSHA), "--"],
+            in: worktree.path)
+        for (path, ar) in try Self.parseNumstatZ(bytes: numstat) {
             files.insert(path)
             added += ar.added
             removed += ar.removed
         }
         for path in try await untrackedPaths(in: worktree.path) {
-            files.insert(path)
+            files.insert(HostPathBytes.PathKey(path))
             added += try await untrackedAddedLines(path: path, in: worktree.path)
         }
         return DiffStat(filesChanged: files.count, added: added, removed: removed)
@@ -749,7 +833,8 @@ public actor GitWorktreeManager: WorktreeManaging {
 
     private func aheadBehind(of worktree: Worktree) async throws -> (behind: Int, ahead: Int) {
         let out = try await git.checked(
-            ["rev-list", "--left-right", "--count", "\(worktree.baseSHA)...HEAD"], in: worktree.path)
+            ["rev-list", "--left-right", "--count", "--end-of-options", "\(try Self.operand(worktree.baseSHA))...HEAD"],
+            in: worktree.path)
         let parts = out.split { $0 == "\t" || $0 == " " }.compactMap { Int($0) }
         guard parts.count == 2 else { return (0, 0) }
         return (parts[0], parts[1])
@@ -763,13 +848,35 @@ public actor GitWorktreeManager: WorktreeManaging {
     ) async throws {
         switch commit {
         case .auto(let message):
-            // Everything but untracked build output the repo doesn't ignore, which would otherwise
-            // live on in the chat's branch and its Hydrangea history.
-            // The guard is the SDK's (shared with the snapshotter), so it takes the SDK's runner;
-            // it only lists and stages, which need none of the Managed Git credentials.
-            try await GeneratedOutputGuard.stageAll(
-                in: worktree.path, git: HydrangeaCore.GitRunner(executable: git.executable))
-            try await commitStaged(worktree, message: message, onCommit: onCommit)
+            // Staged and committed through a checked copy of the index (host-git plan, section 3.14):
+            // every call that reads or writes the index below passes the copy as `GIT_INDEX_FILE`.
+            let git = self.git
+            let occasion = Self.commitOccasion
+            // The runner's inert probe, never a full runner: the probe runs under the repository's lock (S-B).
+            let trust = HostGitTrust.current
+            try await HostGitStaging.withCheckedIndex(
+                workTree: worktree.path, trust: trust, dataRoot: NucleicPaths.dataRoot,
+                probe: await git.inertProbe(trust: trust)
+            ) { (indexPath, beforeCommit) -> Void in
+                let env = ["GIT_INDEX_FILE": indexPath]
+                // Round 6d (delta review 8 F2): a merge, cherry-pick, revert or rebase left unfinished in the worktree
+                // refuses before anything is staged (M17); the chat's changes stay uncommitted. The commit's parent is
+                // the chat's branch as it is now, at the start of the operation. Round 6e (review B1): HEAD must name
+                // the chat's branch as the app's record has it (`worktree.branch`), and only that branch moves.
+                try HostGitPlumbingCommit.refuseUnfinishedOperation(workTree: worktree.path, occasion: occasion)
+                let head = try await HostGitPlumbingCommit.resolveExpectedHead(
+                    git: git, workTree: worktree.path, expecting: .branch(worktree.branch), occasion: occasion)
+                // Everything but untracked build output the repo doesn't ignore, which would otherwise
+                // live on in the chat's branch and its Hydrangea history.
+                // The guard is the SDK's (shared with the snapshotter), so it takes the SDK's runner;
+                // it only lists and stages, which need none of the Managed Git credentials.
+                try await GeneratedOutputGuard.stageAll(
+                    in: worktree.path, git: HydrangeaCore.GitRunner(executable: git.executable), env: env)
+                // The work tree must still be the one checked before the add (M3); otherwise no commit.
+                try beforeCommit()
+                try await self.commitStaged(
+                    worktree, message: message, onCommit: onCommit, env: env, occasion: occasion, head: head)
+            }
         case .manual:
             let porcelain = try await git.checked(["status", "--porcelain"], in: worktree.path)
             if !porcelain.isEmpty { throw GitError.dirtyTree(path: worktree.path) }
@@ -783,45 +890,119 @@ public actor GitWorktreeManager: WorktreeManaging {
         _ worktree: Worktree, against target: GitRef, message: String,
         onCommit: (@Sendable () async -> Void)? = nil
     ) async throws -> [String] {
-        try await GeneratedOutputGuard.stageAll(
-            in: worktree.path, git: HydrangeaCore.GitRunner(executable: git.executable))
-        // Everything the branch would bring its target that the target never had: the index
-        // against the merge base covers both what was just staged and what the agent committed
-        // itself. With no merge base (an unrelated or missing target) only the new staging counts.
-        let mergeBase = (try? await git.checked(["merge-base", "HEAD", target.value], in: worktree.path))
-            .flatMap { $0.isEmpty ? nil : $0 } ?? "HEAD"
-        let added = try await git.checked(
-            ["-c", "core.quotePath=false", "diff", "--cached", "--name-only", "--no-renames",
-             "--diff-filter=A", mergeBase, "--"], in: worktree.path)
-        let keptOut = await ShipExclusion.unshippable(
-            added.split(separator: "\n").map(String.init), in: worktree.path, git: git)
-        if !keptOut.isEmpty {
-            // Index only: the files stay in the checkout, now untracked. One the agent committed
-            // leaves the branch in the commit below, so the target never receives it.
-            try await git.checkedSpliced(
-                ["rm", "--cached", "-q", "--ignore-unmatch", "--"],
-                keptOut.map { ":(literal)\($0)" }, in: worktree.path)
+        // Staged and committed through a checked copy of the index (host-git plan, section 3.14):
+        // every call that reads or writes the index below passes the copy as `GIT_INDEX_FILE`.
+        let git = self.git
+        // The runner's inert probe, never a full runner: the probe runs under the repository's lock (S-B).
+        let trust = HostGitTrust.current
+        return try await HostGitStaging.withCheckedIndex(
+            workTree: worktree.path, trust: trust, dataRoot: NucleicPaths.dataRoot,
+            probe: await git.inertProbe(trust: trust)
+        ) { (indexPath, beforeCommit) -> [String] in
+            let env = ["GIT_INDEX_FILE": indexPath]
+            // Round 6d (delta review 8 F2): as `finalize`, an unfinished operation refuses first (M17, "ship again").
+            try HostGitPlumbingCommit.refuseUnfinishedOperation(workTree: worktree.path, occasion: .ship)
+            // Round 6e (review B1): on the chat's branch as the app's record has it, or refused.
+            let head = try await HostGitPlumbingCommit.resolveExpectedHead(
+                git: git, workTree: worktree.path, expecting: .branch(worktree.branch), occasion: .ship)
+            try await GeneratedOutputGuard.stageAll(
+                in: worktree.path, git: HydrangeaCore.GitRunner(executable: git.executable), env: env)
+            // Everything the branch would bring its target that the target never had: the index
+            // against the merge base covers both what was just staged and what the agent committed
+            // itself. With no merge base (an unrelated or missing target) only the new staging counts.
+            let mergeBase = (try? await git.checked(
+                ["merge-base", "--end-of-options", head ?? "HEAD", try Self.operand(target.value)], in: worktree.path))
+                .flatMap { $0.isEmpty ? nil : $0 } ?? head ?? "HEAD"
+            // Round 6d (delta review 8 F8): `-z`, cut at NUL bytes. Before, a name with a newline or a tab came back
+            // quoted, and its removal below was a silent no-op; a name that is not UTF-8 now refuses the ship (round 6e:
+            // decided on the bytes, the text names the entry; a name holding U+FFFD is an ordinary name).
+            let added = try await GitNameList.checkedNames(
+                git: git,
+                ["diff", "--cached", "--name-only", "-z", "--no-renames", "--diff-filter=A", "--end-of-options",
+                 mergeBase, "--"],
+                in: worktree.path, env: env)
+            // What the landing leaves out of the branch: the names `ShipExclusion` rejects, minus what the repository
+            // says belongs (a `.gitignore` in the tree re-includes it with `!`, or the target has tracked that path
+            // before), and never a key or credential name. Reads only (two `check-ignore` queries, one `log` walk per
+            // chunk of candidates, and a `check-attr` for a file over the size limit; plus the `rev-parse` that finds the
+            // graft file's path), inside this body like their neighbours, so under the index guard's lock; any failure of
+            // any of them keeps the file out, as before. A bad target operand asks no history (the merge base above fell
+            // back the same way).
+            let keptOut = await ShipExclusion.landingKeptOut(
+                added, in: worktree.path, target: (try? Self.operand(target.value)) ?? "", git: git, env: env)
+            if !keptOut.isEmpty {
+                // Index only: the files stay in the checkout, now untracked. One the agent committed
+                // that is still kept out here leaves the branch in the commit below, so the target never
+                // receives it (`keptOutNote` tells the user so).
+                // `update-index --force-remove`, never `rm` (finding MF3 of the fifth H3 delta review):
+                // `rm` checks a submodule entry by running `git status` inside the populated submodule,
+                // with that submodule's own config, so its filters would run on this Mac; `update-index`
+                // drops the entry and starts no git of its own. Same index as before: the checked copy
+                // (`env`). The arguments after `--` are index paths, never options or patterns, and a
+                // path not in the index is no error (V: the index left byte-identical to `rm --cached -q
+                // --ignore-unmatch` for files, changed files and submodule entries). Batches of at most
+                // 256 KiB of paths (each with its NUL and argv pointer), then by count.
+                var runs: [[String]] = [[]]
+                var runBytes = 0
+                for path in keptOut {
+                    let size = path.utf8.count + 1 + MemoryLayout<UnsafeRawPointer>.size
+                    if !runs[runs.count - 1].isEmpty && runBytes + size > 256 * 1024 {
+                        runs.append([])
+                        runBytes = 0
+                    }
+                    runs[runs.count - 1].append(path)
+                    runBytes += size
+                }
+                for run in runs {
+                    try await git.checkedSpliced(
+                        ["update-index", "--force-remove", "--"], run, in: worktree.path, env: env)
+                }
+            }
+            // The work tree must still be the one checked before the add (M3); otherwise no commit.
+            try beforeCommit()
+            try await self.commitStaged(
+                worktree, message: message, onCommit: onCommit, env: env, occasion: .ship, head: head)
+            return keptOut
         }
-        try await commitStaged(worktree, message: message, onCommit: onCommit)
-        return keptOut
     }
 
-    /// Commit whatever is staged in `worktree`, if anything.
+    /// Round 6d: what `finalize(.auto)` tells the user when an unfinished merge, cherry-pick, revert or rebase in the
+    /// worktree refuses its commit (M17's closing words). `.turnEnd` unless the caller binds another occasion around the
+    /// call (a transfer or hand-off snapshot binds `.snapshot`); `finalizeForShip` always says `.ship`.
+    @TaskLocal static var commitOccasion: HostGitCommitOccasion = .turnEnd
+
+    /// Commit whatever is staged in `worktree`, if anything. `env` carries the checked copy's
+    /// `GIT_INDEX_FILE` (host-git plan, section 3.14): the commit records exactly that index's tree.
+    ///
+    /// Round 6d (delta review 8 F2 and (C)): by plumbing, never a porcelain `commit`, which read `MERGE_HEAD` (an
+    /// agent-chosen second parent, or the only one), `CHERRY_PICK_HEAD` (another commit's author and date under the
+    /// user's signature) and `MERGE_AUTOSTASH` (applied afterwards) from the worktree's git directory, which the agent
+    /// writes: ``HostGitPlumbingCommit/commit(git:workTree:expecting:indexEnvironment:tree:paragraphs:commitFlags:commitEnvironment:occasion:head:)``
+    /// with `head`, the commit HEAD named when the caller's operation began, as the parent and the swap's expected
+    /// value. A tree equal to HEAD's is "nothing to commit", as `diff --cached --quiet` answered before: no commit and
+    /// no `onCommit`. An unfinished operation throws `HostGitRefusal.operationInProgress` and posts M17; nothing is
+    /// retried.
     private func commitStaged(
-        _ worktree: Worktree, message: String, onCommit: (@Sendable () async -> Void)?
+        _ worktree: Worktree, message: String, onCommit: (@Sendable () async -> Void)?,
+        env: [String: String], occasion: HostGitCommitOccasion, head: String?
     ) async throws {
-        let staged = try await git.run(["diff", "--cached", "--quiet"], in: worktree.path)
-        guard staged.status != 0 else { return }  // 1 ⇒ there are staged changes to commit
         // Commit as the Managed Git identity, signed with the configured Managed Git key. For
         // a Nucleic-managed key that means author = Nucleic, signed with that key; for a user
         // `.ssh` key it's the human's identity signed with their key when they opted in.
         // `commitConfig` also guarantees a managed-key project never falls through to the
         // host's ambient signing key — it signs with the managed key or leaves the commit
-        // unsigned. Empty flags + env for `.none`/`.token`, so the commit runs as before.
+        // unsigned. Empty flags + env for `.none`/`.token`: the profile's pins of the user's own
+        // signing settings then decide, as they decided for the porcelain commit
+        // (`HostGitPlumbingCommit.signingArguments`).
         let (commitFlags, commitEnv, commitCleanup) = GitHubCredentialProvisioner.commitConfig()
         defer { commitCleanup() }
-        try await git.checked(
-            commitFlags + ["commit", "-m", message], in: worktree.path, env: commitEnv)
+        // Round 6e (review B1): the swap is of `refs/heads/<worktree.branch>`, the chat's branch as the app's record
+        // names it; HEAD is checked to name it, never followed. `env`'s index is the checked copy (review B2).
+        let outcome = try await HostGitPlumbingCommit.commit(
+            git: git, workTree: worktree.path, expecting: .branch(worktree.branch), indexEnvironment: env,
+            paragraphs: [message], commitFlags: commitFlags, commitEnvironment: commitEnv, occasion: occasion,
+            head: head)
+        guard case .committed = outcome else { return }
         await onCommit?()
     }
 
@@ -848,8 +1029,11 @@ public actor GitWorktreeManager: WorktreeManaging {
         // target` in a tree where target is already checked out by another worktree fails
         // ("'dev' is already checked out at ..."), so resolve target's actual checkout and
         // merge there; only fall back to checking out target in root when no worktree holds it.
-        let listing = try await git.checked(["worktree", "list", "--porcelain"], in: root)
-        let targetCheckout = Self.parseWorktreeBranches(listing)[target.value]
+        // Round 6e (review B10): `-z` and cut at NUL bytes (`GitPromotionSafety.worktrees`): a registered worktree whose
+        // path holds a line feed can no longer forge a `branch` line and choose the folder this merge runs in. A record
+        // that does not have exactly the expected fields refuses the listing (and so the integration).
+        let targetCheckout = try await GitPromotionSafety.worktrees(in: root, git: git)
+            .first { HostPathBytes.same($0.branch, "refs/heads/" + target.value) }?.path
         let mergeDir = targetCheckout ?? root
 
         // Journaled (incident D8): a kill anywhere below must leave enough on disk to finish or
@@ -861,10 +1045,13 @@ public actor GitWorktreeManager: WorktreeManaging {
         let targetPath = GitOperationSafety.canonicalPath(mergeDir)
         let sourcePath = GitOperationSafety.canonicalPath(worktree.path)
         var pending: [String] = []
+        // Round 6e (review C, C-8): records that could not be read, failed the checks or come from a newer build are
+        // counted, never named (their file names are an agent's choice).
+        var unreadable = 0
         for settlement in await reconciler.reconcileAll(in: journal) {
             switch settlement {
-            case .unreadable(let path, _):
-                pending.append((path as NSString).lastPathComponent)
+            case .unreadable, .newerBuild:
+                unreadable += 1
             case .ownedElsewhere(let record), .deferred(let record, _):
                 if record.blocks(checkoutPath: targetPath) || record.blocks(checkoutPath: sourcePath) {
                     pending.append(record.operationID)
@@ -877,20 +1064,26 @@ public actor GitWorktreeManager: WorktreeManaging {
                 break
             }
         }
-        guard pending.isEmpty else {
-            throw GitOperationJournalError.pendingRecovery(operationIDs: pending, checkout: mergeDir)
+        guard pending.isEmpty, unreadable == 0 else {
+            throw GitOperationJournalError.pendingRecovery(
+                operationIDs: pending, checkout: mergeDir, unreadable: unreadable)
         }
         let targetProbe = try await GitOperationSafety.requireSettled(mergeDir, git: git)
         let sourceProbe = try await GitOperationSafety.requireSettled(worktree.path, git: git)
         guard let targetIdentity = targetProbe.identity, let sourceIdentity = sourceProbe.identity,
               targetIdentity.commonDir == journal.commonDir
         else { throw GitOperationJournalError.repositoryUnreadable(mergeDir) }
+        // Round 6i (Z6h-5; H3-D182): `refs/heads/<name>^{commit}`, never the bare name (git resolves a tag of that name
+        // first). A commit id is at most 64 hex digits, so the read is limited to 4 KiB (X6h-3).
         let sourceOID = try await git.checked(
-            ["rev-parse", "--verify", "\(worktree.branch)^{commit}"], in: root)
+            ["rev-parse", "--verify", "--end-of-options", "refs/heads/\(try Self.operand(worktree.branch))^{commit}"],
+            in: root, outputLimit: 4096)
         // A target with no local branch yet is created by `checkout`'s remote DWIM below; its
         // pre-integration commit is journaled once it exists.
+        // Round 6i (Z6h-5): read as `refs/heads/<target>^{commit}` (the target is a local branch name everywhere below).
         let targetOID = (try? await git.checked(
-            ["rev-parse", "--verify", "\(target.value)^{commit}"], in: root)) ?? ""
+            ["rev-parse", "--verify", "--end-of-options", "refs/heads/\(try Self.operand(target.value))^{commit}"],
+            in: root, outputLimit: 4096)) ?? ""
         let strategyName: String
         switch strategy {
         case .merge: strategyName = "merge"
@@ -943,58 +1136,169 @@ public actor GitWorktreeManager: WorktreeManaging {
                     && currentBranch.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == target.value
                 if !onTarget {
                     try lease.advance(to: .checkoutIntent)
-                    try await git.checked(["checkout", target.value], in: mergeDir)
+                    // No `--end-of-options`: `checkout` takes it only from git 2.44.0; `operand` refuses a leading `-`.
+                    try await git.checked(["checkout", try Self.operand(target.value)], in: mergeDir)
                     try lease.advance(to: .checkedOut)
                     try lease.checkpoint(.checkedOut)
                 }
             }
             // The commit the integration starts from, as the checkout now has it: what recovery
             // compares against to tell "nothing landed" from "landed" from "someone else moved it".
-            let base = try await git.checked(["rev-parse", "--verify", "HEAD^{commit}"], in: mergeDir)
+            // Round 6e (review B1): read from `refs/heads/<target>` itself, after checking that the checkout's HEAD
+            // names exactly that branch (the app's own `target`, never HEAD's word): a HEAD an agent re-pointed at
+            // another branch refuses here (M17b), before anything is merged.
+            guard let base = try await HostGitPlumbingCommit.resolveExpectedHead(
+                git: git, workTree: mergeDir, expecting: .branch(target.value), occasion: .ship)
+            else {
+                throw GitError.commandFailed(
+                    command: "git rev-parse --verify HEAD^{commit}", status: 128, stderr: "the target branch names no commit")
+            }
             try lease.update {
                 $0.target.oidBefore = base
                 $0.phase = .integrating
             }
 
+            // How a stopped integration is undone.
+            enum Undo { case appMerge, squash, rebase }
             // Undo the stopped integration, then let the reconciler prove the rollback and
             // restore the stash — the same code that finishes it after a kill.
-            func conflicted(in cwd: String, abort: [String]) async throws -> IntegrationResult {
+            func conflicted(in cwd: String, undo: Undo) async throws -> IntegrationResult {
                 let conflicts = try await conflictedPaths(in: cwd)
                 try lease.update {
                     $0.phase = .rollingBack
                     $0.outcome = .conflicted
                 }
-                _ = try? await git.run(abort, in: cwd)
-                if strategy == .squash { removeSquashMessage(in: targetIdentity.gitDir) }
+                switch undo {
+                case .appMerge:
+                    // Round 6e (review B5): this merge is the app's own, so it is ended with `reset --merge`, which
+                    // stores an autostash (planted or not) in the stash list and never applies it; the target is never
+                    // left mid-merge for that reason. Not retried; the reconciler below proves the result.
+                    _ = try? await HostGitPlumbingCommit.endAppMerge(git: git, in: cwd)
+                case .squash:
+                    _ = try? await git.run(["reset", "--merge", "HEAD"], in: cwd)
+                case .rebase:
+                    // Round 6d (delta review 8 F1): a rebase has no abort that only stores its autostash: one the runner
+                    // refuses is not retried here; the reconciler's own abort below meets the same refusal and leaves the
+                    // record for the user (M16b, `HostGitAutostashKept`).
+                    _ = try? await HostGitPlumbingCommit.abort(git: git, ["rebase", "--abort"], in: cwd)
+                }
+                if strategy == .squash { Self.removeSquashMessage(in: targetIdentity.gitDir) }
                 _ = try await reconciler.settle(lease)
                 return .conflicted(conflicts.map(ConflictedPath.init))
             }
 
+            // Round 6g (review RD, RD6f-4; H3-D143): the commit the integration reports, from the check after the porcelain
+            // call (or the squash's own plumbing commit), never `rev-parse HEAD`: HEAD is what an agent re-points.
+            var landed: String?
+            // Round 6i (Z6h-6; H3-D182): true only for a commit THIS call created (the squash's own commit, or a merge
+            // commit whose parents are exactly `[base, sourceOID]`); the rebase and fast-forward arms never set it. The
+            // "signed commit" note is posted only then: a commit an agent made (it can carry a `gpgsig` header too) is
+            // not vouched for.
+            var createdByThisCall = false
+            /// Round 6g: the check after a porcelain call that git reported done. When it refuses, the journal says so
+            /// (`attention`, `.needsAttention`: terminal, so the catch's `settle` keeps it and the recovery list offers
+            /// Acknowledge) and the refusal is thrown; nothing is undone (a merge that landed on another branch cannot be
+            /// undone safely). Round 6h (Z6g-19): `journaled: true`, so M17c says the ship stays in the recovery list.
+            func checkedOutcome(
+                in workTree: String, expecting: HostGitPlumbingCommit.ExpectedHead,
+                rule: HostGitPlumbingCommit.PorcelainOutcome
+            ) async throws -> String {
+                do {
+                    return try await HostGitPlumbingCommit.requireExpectedOutcome(
+                        git: git, workTree: workTree, expecting: expecting, occasion: .ship, rule: rule,
+                        journaled: true)
+                } catch let refusal as HostGitUnexpectedHead {
+                    try? lease.update {
+                        $0.attention = .init(reason: HostGitUnexpectedHead.attentionReason, phase: $0.phase)
+                        $0.phase = .needsAttention
+                    }
+                    throw refusal
+                }
+            }
             switch strategy {
             case .merge:
-                let merge = try await git.run(
-                    commitFlags + ["merge", "--no-ff", "-m", commitMessage, worktree.branch],
-                    in: mergeDir, env: commitEnv)
+                // Round 6f (review RB, RB-2; H3-D131): HEAD is read again right before the porcelain merge, which follows
+                // it: the target's checkout must still be on the target branch. Round 6g (RD6f-4): that check runs INSIDE
+                // the checked-index wrapper, after its lock (`check:`). A refusal (`HostGitUnexpectedHead`, M17) is handled
+                // like the one at `resolveExpectedHead` above: the lease is `.integrating`, the catch below settles it,
+                // nothing was merged.
+                // A source the target already holds makes git's merge "Already up to date" (no commit): then the target
+                // may stay at `base`; otherwise it must have moved past it.
+                // Round 6h (review Z, Z6g-10; H3-D161): the operand is the journaled `sourceOID`, the commit the app read,
+                // never the chat's branch name, which git would resolve again while it runs (an agent commit or a moved
+                // branch in between would land something the journal does not name). The message stays the app's own
+                // (`-m`), so history reads as before. With merge by id, "already up to date" is the honest outcome when
+                // the target holds `sourceOID`, and the report (`landed` = the target's tip, which contains it) is true.
+                let alreadyMerged = try await git.run(
+                    ["merge-base", "--is-ancestor", "--end-of-options", sourceOID, base], in: mergeDir).status == 0
+                let merge = try await mergeOnCheckedIndex(
+                    commitFlags + [
+                        "merge", "--no-ff", "-m", commitMessage, "--end-of-options", try Self.operand(sourceOID),
+                    ],
+                    in: mergeDir, env: commitEnv,
+                    check: (site: "integrate.merge",
+                            expecting: HostGitPlumbingCommit.ExpectedHead.branch(target.value),
+                            occasion: HostGitCommitOccasion.ship))
                 try lease.checkpoint(.integrationApplied)
-                if !merge.ok { return try await conflicted(in: mergeDir, abort: ["merge", "--abort"]) }
+                if !merge.ok { return try await conflicted(in: mergeDir, undo: .appMerge) }
+                // Round 6g (RD6f-4): the target branch holds the chat's journaled tip, and HEAD still names it.
+                landed = try await checkedOutcome(
+                    in: mergeDir, expecting: .branch(target.value),
+                    rule: .contains(sourceOID, notEqual: alreadyMerged ? nil : base))
+                // Round 6i (Z6h-6): this call made the commit only when its parents are exactly `[base, sourceOID]`, in
+                // that order (a commit `merge --no-ff` made); asked only when a note could be posted. A failed read
+                // leaves it false (no note).
+                if onSigned != nil, let tip = landed,
+                   let parents = try? await git.checked(
+                       ["rev-list", "--parents", "-n", "1", "--end-of-options", tip], in: mergeDir, outputLimit: 4096)
+                {
+                    let words = parents.split(whereSeparator: { $0 == " " || $0 == "\n" }).map(String.init)
+                    createdByThisCall = words.count == 3 && HostPathBytes.same(words[0], tip)
+                        && HostPathBytes.same(words[1], base) && HostPathBytes.same(words[2], sourceOID)
+                }
 
             case .squash:
-                let merge = try await git.run(["merge", "--squash", worktree.branch], in: mergeDir)
+                // Round 6e (review B2): the squash's tree is written INSIDE the checked-index wrapper, from the copy
+                // that holds exactly what the squash staged (only the app writes it; its cache-tree was dropped when it
+                // was checked), so an agent that rewrites the real index, or forges a cache-tree in it, after the
+                // write-back changes nothing in the commit.
+                // Round 6h (Z6g-10; H3-D161): the operand is the journaled `sourceOID`, not the branch name. `SQUASH_MSG`
+                // still lists every squashed commit by id (the reconciler's proof looks for `sourceOID` there).
+                let squashed = try await mergeOnCheckedIndex(
+                    ["merge", "--squash", "--end-of-options", try Self.operand(sourceOID)], in: mergeDir,
+                    writingTree: true)
+                let merge = squashed.result
                 try lease.checkpoint(.squashStaged)
                 // `--squash` sets no MERGE_HEAD, so `git merge --abort` can't undo a conflicted
                 // squash. `reset --merge` is its inverse here (it is what `merge --abort` runs):
                 // the tree was clean before the squash, so it undoes exactly what the squash
                 // staged — and refuses, rather than discarding, anything it can't account for.
-                if !merge.ok { return try await conflicted(in: mergeDir, abort: ["reset", "--merge", "HEAD"]) }
-                // --squash stages without committing; commit unless the branch was a no-op.
-                let staged = try await git.run(["diff", "--cached", "--quiet"], in: mergeDir)
-                if staged.status != 0 {
-                    try await git.checked(
-                        commitFlags + ["commit", "-m", commitMessage], in: mergeDir, env: commitEnv)
-                } else {
-                    // A no-op squash may still leave SQUASH_MSG, which reads as a pending squash.
-                    removeSquashMessage(in: targetIdentity.gitDir)
+                if !merge.ok { return try await conflicted(in: mergeDir, undo: .squash) }
+                guard let tree = squashed.tree else {
+                    throw GitError.commandFailed(command: "git write-tree", status: 128, stderr: "the squash wrote no tree")
                 }
+                // --squash stages without committing; commit unless the branch was a no-op.
+                // Round 6d (delta review 8 F3): by plumbing, with `base` (the target branch when the integration began)
+                // as the parent and the swap's expected value: a `MERGE_HEAD` or `CHERRY_PICK_HEAD` planted between the
+                // squash and the commit no longer adds a parent or changes the author; it refuses (M17), and the
+                // integration rolls back as for any failure. Round 6e: the tree is the copy's (above), and the swap is of
+                // `refs/heads/<target>` (review B1). The real index already holds the copy's entries (the wrapper wrote
+                // it back), so after the commit it matches the new HEAD, as after porcelain's commit.
+                // Round 6g (RD6f-4): the integration reports the commit the plumbing made (or `base`, unchanged, for a
+                // squash that staged nothing); the swap was of `refs/heads/<target>` itself.
+                let squashCommit = try await HostGitPlumbingCommit.commit(
+                    git: git, workTree: mergeDir, expecting: .branch(target.value), indexEnvironment: [:], tree: tree,
+                    paragraphs: [commitMessage], commitFlags: commitFlags, commitEnvironment: commitEnv,
+                    occasion: .ship, head: base)
+                switch squashCommit {
+                case .committed(let id):
+                    landed = id
+                    createdByThisCall = true  // Round 6i (Z6h-6): the squash's own plumbing commit
+                case .unchanged: landed = base
+                }
+                // SQUASH_MSG reads as a pending squash. Porcelain `commit` removed it; plumbing writes none and removes
+                // none, so it goes here after a commit as after a no-op squash.
+                Self.removeSquashMessage(in: targetIdentity.gitDir)
                 try lease.checkpoint(.integrationApplied)
 
             case .rebase:
@@ -1003,18 +1307,62 @@ public actor GitWorktreeManager: WorktreeManaging {
                 // re-created here, so the commit config makes them carry the Managed Git signature
                 // (and, for a managed key, its committer identity — git's default merge-backend
                 // rebase honors both commit.gpgsign and the `-c user.*` overrides).
+                // Round 6f (review RB, RB-2; H3-D131): HEAD is read again right before each porcelain call that follows
+                // it: the chat's worktree must still be on the chat's branch before the rebase, and the target's
+                // checkout on the target branch before the fast-forward. A refusal is handled as at the merge above.
+                // Round 6g (RD6f-4): these two calls run outside any wrapper, so their pre-checks stay here; after each
+                // call that git reported done, `checkedOutcome` checks which branch moved.
+                HostGitPlumbingCommit.porcelainSiteReached("integrate.rebase", workTree: worktree.path)  // tests only (seam)
+                try await HostGitPlumbingCommit.requireExpectedHead(
+                    git: git, workTree: worktree.path, expecting: .branch(worktree.branch), occasion: .ship)
+                HostGitPlumbingCommit.porcelainCheckPassed("integrate.rebase", workTree: worktree.path)  // tests only
+                // Round 6i (Z6h-2; H3-D182): the chat's branch must still name the commit the journal recorded as the
+                // source (`sourceOID`) right before the rebase: a chat branch an agent moved since the journal began
+                // would otherwise be rebased and landed as if it were the chat's work.
+                // Round 6j (Z6i-3, T6i-4; H3-D196): nothing was run, so the record is left `.integrating`: the outer `catch`
+                // settles it (the target is still at `oidBefore`: rolled back, the target's set-aside changes restored,
+                // nothing blocked) and the ship is refused with `HostGitChatBranchMoved`.
+                let chatNow = try await git.checked(
+                    ["rev-parse", "--verify", "--end-of-options", "refs/heads/\(try Self.operand(worktree.branch))^{commit}"],
+                    in: worktree.path, outputLimit: 4096)
+                guard HostPathBytes.same(chatNow, sourceOID) else { throw HostGitChatBranchMoved() }
+                // Round 6h (Z6g-10; H3-D161): onto `base`, the target's commit `resolveExpectedHead` read above, never the
+                // target branch's name (a target moved meanwhile would change what the chat is rebased onto).
+                // Round 6i (X6h-3): git cuts a subject at 4 KiB, so honest output (a few lines of progress) stays far below
+                // 1 MiB; a write, so a flood is drained to its end and then refused (`outputTooLarge`), never killed.
                 let rebase = try await git.run(
-                    commitFlags + ["rebase", target.value], in: worktree.path, env: commitEnv)
-                if !rebase.ok { return try await conflicted(in: worktree.path, abort: ["rebase", "--abort"]) }
-                let ff = try await git.run(["merge", "--ff-only", worktree.branch], in: mergeDir)
+                    commitFlags + ["rebase", "--end-of-options", try Self.operand(base)],
+                    in: worktree.path, env: commitEnv, outputLimit: 1 << 20)
+                if !rebase.ok { return try await conflicted(in: worktree.path, undo: .rebase) }
+                // The chat's branch now holds the target's commit, and the chat's HEAD still names it. Round 6i (Z6h-2): the
+                // tip this check read from `refs/heads/<chat>` IS what the fast-forward below lands: it is never read a
+                // second time by name (an `update-ref` in between would have landed any commit).
+                let chatTip = try await checkedOutcome(
+                    in: worktree.path, expecting: .branch(worktree.branch), rule: .contains(base, notEqual: nil))
+                HostGitPlumbingCommit.porcelainSiteReached("integrate.fastForward", workTree: mergeDir)  // tests only (seam)
+                try await HostGitPlumbingCommit.requireExpectedHead(
+                    git: git, workTree: mergeDir, expecting: .branch(target.value), occasion: .ship)
+                HostGitPlumbingCommit.porcelainCheckPassed("integrate.fastForward", workTree: mergeDir)  // tests only
+                // Round 6h (Z6g-10; H3-D161): to `chatTip`, the commit the after-rebase check confirmed, never the chat's
+                // branch name: a commit an agent adds to the chat's branch after that read is not landed (and no longer
+                // refuses the ship with a false cause). The failure text names the branch for the log only.
+                let ff = try await git.run(
+                    ["merge", "--ff-only", "--end-of-options", try Self.operand(chatTip)], in: mergeDir)
                 guard ff.ok else {
                     throw GitError.commandFailed(
                         command: "git merge --ff-only \(worktree.branch)", status: ff.status, stderr: ff.stderr)
                 }
                 try lease.checkpoint(.integrationApplied)
+                // The target branch is exactly the chat's tip, and the target checkout's HEAD still names it.
+                landed = try await checkedOutcome(
+                    in: mergeDir, expecting: .branch(target.value), rule: .equals(chatTip))
             }
 
-            let head = try await git.checked(["rev-parse", "HEAD"], in: mergeDir)
+            // Round 6g (RD6f-4): every arm that reaches here set `landed`; nil would mean an arm lost its check.
+            guard let head = landed else {
+                throw GitError.commandFailed(
+                    command: "git merge", status: 128, stderr: "the integration recorded no resulting commit")
+            }
             try lease.update {
                 $0.resultOID = head
                 $0.phase = .integrated
@@ -1024,14 +1372,15 @@ public actor GitWorktreeManager: WorktreeManaging {
             // Surface commit signing as a transcript note: when the host has signing configured
             // (`commit.gpgsign` + a usable GPG/SSH key) git records a signature on the commit this
             // integration just created, so callers can report that the shipped commit was signed.
-            if let onSigned, await commitIsSigned(head, in: mergeDir) { await onSigned(head) }
+            // Round 6i (Z6h-6; H3-D182): only for a commit this call created (`createdByThisCall`), never the rebase arm's.
+            if let onSigned, createdByThisCall, await commitIsSigned(head, in: mergeDir) { await onSigned(head) }
             // The session's work now lives in `target`, but the session's own branch still
             // forks from the pre-merge base — so its next turn would start out of date with
             // (and behind) what it just shipped. Pull the freshly-updated target back into the
             // session branch in its own worktree so it stays in sync for future edits. Before the
             // restoration: it touches only the session worktree, and leaves the restoration as
             // the operation's last step.
-            await resyncBranch(worktree, with: target, onSync: onSync, lease: lease)
+            await resyncBranch(worktree, with: target, landed: head, onSync: onSync, lease: lease)
             // Restore the set-aside dirt by exact OID — or, when it would collide with what was
             // merged, keep it (stash entry and recovery ref) and say so in the journal. The
             // integration itself has landed either way.
@@ -1048,9 +1397,30 @@ public actor GitWorktreeManager: WorktreeManaging {
         }
     }
 
-    private func removeSquashMessage(in gitDir: String) {
+    /// Round 6h (audit AU-3; H3-D172): `SQUASH_MSG` is removed through a descriptor of the git folder, which is opened and
+    /// held by `WorktreeFolders.open(_, creating: false)` (no link below an agent-writable root at any component, walked
+    /// from `/` following no link), then `unlinkat(…, "SQUASH_MSG", 0)` relative to it: a `.git` (or any folder above it)
+    /// swapped for a link no longer removes another repository's `SQUASH_MSG`, and a link at the name itself is removed as
+    /// an entry, never followed. A missing file is fine; any other failure is logged (best-effort, as before). Static and
+    /// internal (round 6g: a private instance method; it reads no state of the manager) so a test can call it with a git
+    /// folder it built.
+    static func removeSquashMessage(in gitDir: String) {
+        #if os(Windows)
         try? FileManager.default.removeItem(
             atPath: (gitDir as NSString).appendingPathComponent("SQUASH_MSG"))
+        #else
+        let held: HostGitHeldDirectory
+        do {
+            held = try WorktreeFolders.open(gitDir, creating: false)
+        } catch {
+            gitWorktreeLog.notice("SQUASH_MSG kept: the git folder did not open link-free")
+            return
+        }
+        let code: Int32 = withExtendedLifetime(held) { unlinkat(held.descriptor, "SQUASH_MSG", 0) == 0 ? 0 : errno }
+        if code != 0, code != ENOENT {
+            gitWorktreeLog.notice("SQUASH_MSG not removed errno=\(Int(code), privacy: .public)")
+        }
+        #endif
     }
 
     /// Whether the commit at `ref` carries a recorded signature — detected from the presence of a
@@ -1061,8 +1431,20 @@ public actor GitWorktreeManager: WorktreeManaging {
     /// signed commit gets misreported as unsigned. Reading the stored signature header instead
     /// depends on no verifier the host may not have set up. Best-effort — a failed query reports
     /// "unsigned" rather than throwing, so a missing signing note can't fail a good integration.
-    private func commitIsSigned(_ ref: String, in cwd: String) async -> Bool {
-        guard let result = try? await git.run(["cat-file", "commit", ref], in: cwd),
+    ///
+    /// Round 6h (6h-wiring-B, item 3): the object is read with a 1 MiB limit (`outputLimit`), not the runner's
+    /// default, so a commit an agent wrote with a huge message cannot make this note cost 256 MiB. Past the limit the
+    /// runner kills git and throws (`HostGitRefusal.outputTooLarge`); it never returns a cut output, so a signature header
+    /// is never half-seen: such a commit reads as "unsigned", like any failed read. The answer only decides whether the
+    /// "signed commit" note is posted (`integrate`'s `onSigned`, the transcript note of autoship); nothing else depends on
+    /// it, so a failure keeps mapping to "unsigned".
+    ///
+    /// Round 6i (Z6h-6): internal (was private) so a test can ask it directly: `integrate` calls it only for a commit it
+    /// created (`createdByThisCall`), and the 1 MiB limit is proved on this function, not on an arm that never signs.
+    func commitIsSigned(_ ref: String, in cwd: String) async -> Bool {
+        guard let result = try? await git.run(
+                  ["cat-file", "commit", "--end-of-options", try Self.operand(ref)], in: cwd,
+                  outputLimit: 1 << 20),
               result.ok else { return false }
         // The commit object's headers precede the first blank line; a signed commit carries a
         // `gpgsig` header there (an SSH signature is stored under `gpgsig`, just like GPG).
@@ -1094,8 +1476,18 @@ public actor GitWorktreeManager: WorktreeManaging {
             $0.stash = .init(label: message, baseOID: base)
             $0.phase = .stashIntent
         }
-        let push = try await git.run(
-            ["stash", "push", "--include-untracked", "-m", message], in: cwd)
+        // On a checked copy of the index (host-git plan, section 3.14; review 5, M2): the runner's submodule gate reads
+        // the very file git then reads, which only the app writes; the wrapper writes the result back into the index.
+        let runner = self.git
+        // The runner's inert probe, never a full runner: the probe runs under the repository's lock (S-B).
+        let trust = HostGitTrust.current
+        let push = try await HostGitStaging.withCheckedIndex(
+            workTree: cwd, trust: trust, dataRoot: NucleicPaths.dataRoot,
+            probe: await runner.inertProbe(trust: trust)
+        ) { (indexPath, _) -> GitCommandResult in
+            try await runner.run(
+                ["stash", "push", "--include-untracked", "-m", message], in: cwd, env: ["GIT_INDEX_FILE": indexPath])
+        }
         try lease.checkpoint(.stashCreated)
 
         let ledger = GitStashLedger(git: git)
@@ -1105,7 +1497,8 @@ public actor GitWorktreeManager: WorktreeManaging {
                 command: "git stash push", status: push.status,
                 stderr: labelled.isEmpty ? push.stderr : "\(labelled.count) stashes carry \(operationID)")
         }
-        let parent = try await git.checked(["rev-parse", "--verify", "\(oid)^1"], in: cwd)
+        let parent = try await git.checked(
+            ["rev-parse", "--verify", "--end-of-options", "\(try Self.operand(oid))^1"], in: cwd)
         guard parent == base else {
             throw GitError.commandFailed(
                 command: "git stash push", status: 1,
@@ -1145,14 +1538,26 @@ public actor GitWorktreeManager: WorktreeManaging {
     /// Journaled like the rest of the integration: the session HEAD and the commit being merged
     /// are recorded first, so a kill mid-merge is aborted by recovery only when the stopped
     /// merge is provably this one. A journal write that fails skips the resync.
+    ///
+    /// Round 6h (review Z, Z6g-10 and Z6g-11; H3-D161, H3-D162): the merge names `merged`, the target commit read (and
+    /// journaled) before it, never the target's name, with git's usual message given by `-m` (`Merge branch '<target>'`).
+    /// When the check after the merge refuses (the chat's HEAD or branch changed while git ran), the resync records
+    /// NOTHING in the ship's journal: one log line and M17c (posted by the check, not journaled), and the record still
+    /// advances to `.resynced`, so the integration's `settle` restores the set-aside changes of the target checkout as for
+    /// any ship. The ship's own merge was checked on its own; the resync acts only on the chat's worktree.
+    ///
+    /// Round 6i (Z6h-5; H3-D182): `landed` is the commit the ship's check confirmed on the target (`integrate`'s `head`),
+    /// and it is what the chat merges (`merged`): the target's name is never read again after the ship (a tag of that
+    /// name, or a target an agent moved, would change what the chat takes in). Round 6i (Z6h-3, Z6h-10; H3-D183): a merge
+    /// already in progress in the chat's worktree is the agent's own and is never ended here; a failed merge is ended only
+    /// when the look before it found no `MERGE_HEAD` and one is there now, and a non-zero result is logged.
     private func resyncBranch(
-        _ worktree: Worktree, with target: GitRef,
+        _ worktree: Worktree, with target: GitRef, landed: String,
         onSync: (@Sendable () async -> Void)?, lease: GitOperationLease
     ) async {
         let probe = await GitOperationSafety.probe(worktree.path, git: git)
+        let merged = landed
         guard probe.isSettled, let before = probe.headOID,
-              let merged = try? await git.checked(
-                ["rev-parse", "--verify", "\(target.value)^{commit}"], in: worktree.path),
               (try? lease.update({
                   $0.resync = .init(headBefore: before, mergedOID: merged)
                   $0.phase = .resyncing
@@ -1161,14 +1566,73 @@ public actor GitWorktreeManager: WorktreeManaging {
             try? lease.advance(to: .resynced)
             return
         }
+        // Round 6h (Z6g-11; H3-D162): every way out of here advances the record to `.resynced` (the restoration follows in
+        // the integration's `settle`); the resync never leaves the record terminal.
         defer { try? lease.advance(to: .resynced) }
-        let merge = try? await git.run(["merge", "--no-edit", target.value], in: worktree.path)
+        // Round 6f (review RB, RB-2; H3-D131): HEAD is read again right before the porcelain merge, which follows it: it
+        // must still name the chat's own branch, as the app's record gives it. A refusal skips the resync, like any
+        // failure of this best-effort step (the ship has landed; the chat's branch stays where it was). Round 6g (RD6f-4):
+        // that check runs INSIDE the checked-index wrapper, after its lock (`check:`).
+        // Round 6h (Z6g-10): the operand is `merged`, the id journaled above; the message is git's default wording for
+        // the target's name, without git's " into <branch>" suffix.
+        var merge: GitCommandResult?
+        // Round 6i (Z6h-3; H3-D183): the look before the merge. `probe.isSettled` already refused a merge in progress, so
+        // this is the backstop: only a `false` here lets the failure branch end a merge.
+        let mergeHeadBefore = HostGitPlumbingCommit.operationMarkers(workTree: worktree.path)?.markers.mergeHead
+        do {
+            merge = try await mergeOnCheckedIndex(
+                ["merge", "--no-edit", "-m", "Merge branch '\(target.value)'", "--end-of-options",
+                 try Self.operand(merged)], in: worktree.path,
+                check: (site: "resyncBranch",
+                        expecting: HostGitPlumbingCommit.ExpectedHead.branch(worktree.branch),
+                        occasion: HostGitCommitOccasion.ship))
+        } catch is HostGitUnexpectedHead {
+            gitWorktreeLog.notice("resync skipped (the chat's HEAD is not its branch)")
+            return
+        } catch {
+            merge = nil
+        }
         guard merge?.ok == true else {
-            _ = try? await git.run(["merge", "--abort"], in: worktree.path)
+            // Round 6e (review B5): the merge this call started is ended with `reset --merge` (only when `MERGE_HEAD` is
+            // there): an autostash beside it is stored in the stash list, never applied, so the chat's worktree is not
+            // left mid-merge for it. The agent's unstaged changes the merge did not touch stay, as with `merge --abort`
+            // (V 2.47.3). Not retried; the resync stays best-effort.
+            // Round 6i (Z6h-3; H3-D183): only when the look before the merge found NO `MERGE_HEAD` and one is there now
+            // (this call's own merge); an agent's own merge in progress is never ended. Round 6i (Z6h-10): a non-zero
+            // result of the ending is logged (the status only).
+            if mergeHeadBefore == false,
+               HostGitPlumbingCommit.operationMarkers(workTree: worktree.path)?.markers.mergeHead == true
+            {
+                do {
+                    if let ended = try await HostGitPlumbingCommit.endAppMerge(git: git, in: worktree.path), !ended.ok {
+                        gitWorktreeLog.notice("resync merge not ended status=\(Int(ended.status), privacy: .public)")
+                    }
+                } catch {
+                    gitWorktreeLog.notice("resync merge not ended why=\(String(describing: error), privacy: .public)")
+                }
+            }
             return
         }
-        let after = try? await git.run(["rev-parse", "HEAD"], in: worktree.path)
-        if let after, after.stdout.trimmingCharacters(in: .whitespacesAndNewlines) != before {
+        // Round 6g (review RD, RD6f-4; H3-D143): after the merge git reported done, the chat's branch must hold the target's
+        // commit and the chat's HEAD must still name it. Otherwise git may have merged into another branch: M17c is posted
+        // by the check, and nothing is undone. The ship itself has landed, so the integration still reports it.
+        // Round 6h (Z6g-11; H3-D162): the refusal is NOT recorded in the ship's journal (before, `.needsAttention` here
+        // was terminal, so `settle` never restored the set-aside changes while the ship reported success); the `defer`
+        // advances to `.resynced` and the restoration runs as for any ship. Not journaled, so M17c says nothing of the
+        // recovery list (`journaled` keeps its default).
+        let after: String
+        do {
+            after = try await HostGitPlumbingCommit.requireExpectedOutcome(
+                git: git, workTree: worktree.path, expecting: .branch(worktree.branch), occasion: .ship,
+                rule: .contains(merged, notEqual: nil))
+        } catch is HostGitUnexpectedHead {
+            gitWorktreeLog.notice("resync: the chat's HEAD changed while git merged; not recorded (the ship landed)")
+            return
+        } catch {
+            gitWorktreeLog.notice("resync result not confirmed (the chat's branch could not be read)")
+            return
+        }
+        if after != before {
             await onSync?()
         }
     }
@@ -1199,11 +1663,15 @@ public actor GitWorktreeManager: WorktreeManaging {
             // do anything useful with an unsupported or unresolvable remote — fail fast and typed
             // rather than letting `gh` produce an opaque shell error. Checked *before* the push so a
             // non-GitHub remote is never pushed to by a flow that cannot finish.
-            throw GitHubAPIError.invalidRepoRemote(remoteURL)
+            // H3 round 6e (finding D, wiring step): the error's text ("Not a GitHub repository: …") is shown and may be
+            // logged, so it carries the credential-free form (`ProjectDescriptor.publishableCloneURL`: no user-info,
+            // password, query or fragment), or just "origin" when there is none, never the raw URL.
+            throw GitHubAPIError.invalidRepoRemote(ProjectDescriptor.publishableCloneURL(remoteURL) ?? "origin")
         }
         // Network push: allow honest slowness (large pack, slow link) beyond the local-op bound.
         try await git.checked(
-            ["push", "-u", "origin", worktree.branch], in: worktree.path, env: pushEnv, timeout: 600)
+            ["push", "-u", "--end-of-options", "origin", try Self.operand(worktree.branch)],
+            in: worktree.path, env: pushEnv, timeout: 600)
 
         if GitHubCredentialStore.loadToken() != nil {
             let client = githubClient ?? GitHubAPIClient()
@@ -1244,11 +1712,14 @@ public actor GitWorktreeManager: WorktreeManaging {
     /// for teams that review through the remote (PR/CI) rather than by landing work in someone's
     /// local checkout.
     ///
-    /// Pushes to the branch's configured upstream when it has one, else sets one up
-    /// (`push -u origin <branch>`), so the first ship establishes tracking and later ships follow
-    /// wherever the user pointed the branch. Uses the same Managed Git transport env as
-    /// `openPullRequest`, and the same generous network timeout — the local-op bound is far too
-    /// tight for an honest first push of a large pack.
+    /// Pushes `HEAD` to the remote of the branch's configured upstream when it has one (else `origin`), else sets one up
+    /// (`push -u origin <branch>`), so the first ship establishes tracking. Round 6f (review RC, RC-2 (a); H3-D132): the
+    /// destination is ALWAYS the remote branch with the chat's own name (`refs/heads/<worktree.branch>`): the upstream's
+    /// branch comes from the repository's config, which the agent writes, and an upstream naming another branch
+    /// (`branch.<chat>.merge=refs/heads/main`) used to make this push move that branch (the user's `main`, say). An
+    /// upstream whose branch is not the chat's own is re-pointed by `-u`, as no upstream at all is set up. Uses the same
+    /// Managed Git transport env as `openPullRequest`, and the same generous network timeout — the local-op bound is far
+    /// too tight for an honest first push of a large pack.
     ///
     /// A rejected push is returned, never worked around: a non-fast-forward means the remote branch
     /// moved (another machine, a rewritten history), and force-pushing that away is not a decision
@@ -1260,7 +1731,9 @@ public actor GitWorktreeManager: WorktreeManaging {
         let head = try await git.checked(["rev-parse", "HEAD"], in: worktree.path)
         let upstream = try await configuredUpstream(of: worktree, env: pushEnv)
         let remote = upstream?.remote ?? "origin"
-        let remoteBranch = upstream?.branch ?? worktree.branch
+        // Round 6f (RC-2 (a)): never `upstream?.branch`: the destination is the chat's own branch name, by bytes.
+        let remoteBranch = worktree.branch
+        let tracksOwnBranch = upstream.map { HostPathBytes.same($0.branch, worktree.branch) } ?? false
 
         // A remote must exist before we can talk about "the branch's upstream" at all. Checked up
         // front so a project with no remote fails typed rather than as an opaque push error.
@@ -1280,8 +1753,10 @@ public actor GitWorktreeManager: WorktreeManaging {
         }
 
         var args = ["push"]
-        if upstream == nil { args.append("-u") }
-        args += [remote, "HEAD:refs/heads/\(remoteBranch)"]
+        // `-u` when there is no upstream, or its branch is not the chat's own (RC-2 (a)): the tracking then follows the
+        // branch this push writes.
+        if !tracksOwnBranch { args.append("-u") }
+        args += ["--end-of-options", try Self.operand(remote), "HEAD:refs/heads/\(remoteBranch)"]
         let result = try await git.run(args, in: worktree.path, env: pushEnv, timeout: 600)
         guard result.ok else {
             let stderr = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1303,10 +1778,10 @@ public actor GitWorktreeManager: WorktreeManaging {
     /// Whether the session has anything the remote doesn't already have: uncommitted work
     /// (which ship would commit), or committed work not yet on the upstream.
     ///
-    /// The comparison is against the *remote-tracking* ref when the branch has an upstream, and
+    /// The comparison is against the *remote-tracking* ref when the branch has an upstream of its own name, and
     /// against `baseSHA` when it doesn't (an unpublished branch with commits on it has unpushed
-    /// work by definition). Deliberately cheap and local — no fetch — matching `unmergedFiles`,
-    /// which this stands in for on the push path.
+    /// work by definition; round 6f, RC-2 (a): an upstream naming another branch counts as none). Deliberately cheap
+    /// and local — no fetch — matching `unmergedFiles`, which this stands in for on the push path.
     public func hasUnpushedWork(_ worktree: Worktree) async throws -> Bool {
         let tracked = try await git.checked(
             ["status", "--porcelain", "--untracked-files=no"], in: worktree.path)
@@ -1314,12 +1789,20 @@ public actor GitWorktreeManager: WorktreeManaging {
         // An untracked file autoship would keep out (`ShipExclusion`) is not work to push.
         let untracked = try await untrackedPaths(in: worktree.path)
         if !untracked.isEmpty {
-            let keptOut = await ShipExclusion.unshippable(untracked, in: worktree.path, git: git)
+            // The landing's decision with the fork point as the trunk (the push gate has none): a file a `.gitignore`
+            // re-includes, or the history before the fork point tracked, is work to push, as it is work to ship.
+            let keptOut = await ShipExclusion.landingKeptOut(
+                untracked, in: worktree.path, target: (try? Self.operand(worktree.baseSHA)) ?? "", git: git, env: [:])
             if keptOut.count < untracked.count { return true }
         }
 
         let head = try await git.checked(["rev-parse", "HEAD"], in: worktree.path)
-        if let upstream = try await configuredUpstream(of: worktree, env: [:]) {
+        // Round 6f (review RC, RC-2 (a)): only an upstream whose branch IS the chat's own counts as where this work was
+        // published (`push` writes that branch and no other); an upstream naming another branch (the repository's config,
+        // which the agent writes) says nothing about it, and the comparison is with `baseSHA`, as for no upstream.
+        if let upstream = try await configuredUpstream(of: worktree, env: [:]),
+           HostPathBytes.same(upstream.branch, worktree.branch)
+        {
             guard let remoteSHA = try await remoteSHA(
                 of: upstream.branch, remote: upstream.remote, in: worktree, env: [:])
             else { return true }  // upstream configured but not fetched/present ⇒ assume unpushed
@@ -1330,6 +1813,11 @@ public actor GitWorktreeManager: WorktreeManaging {
 
     /// The branch's configured upstream, split into remote and remote branch name — `nil` when the
     /// branch has never been pushed (or tracks a non-remote ref, which `push -u` will re-point).
+    ///
+    /// Both values come from the repository's own config, which the agent writes (review 1, MF2): a remote whose name
+    /// `GitRemoteManager.validateName` refuses (one that starts with `-` would reach `ls-remote` and `push` as an option), or a
+    /// merge branch after `refs/heads/` that the same check refuses, is no upstream at all, so `push` falls back to
+    /// `origin` and `-u` re-points it.
     private func configuredUpstream(
         of worktree: Worktree, env: [String: String]
     ) async throws -> (remote: String, branch: String)? {
@@ -1338,7 +1826,79 @@ public actor GitWorktreeManager: WorktreeManaging {
         let merge = (try? await git.checked(
             ["config", "--get", "branch.\(worktree.branch).merge"], in: worktree.path, env: env)) ?? ""
         guard !remote.isEmpty, merge.hasPrefix("refs/heads/") else { return nil }
-        return (remote, String(merge.dropFirst("refs/heads/".count)))
+        let branch = String(merge.dropFirst("refs/heads/".count))
+        guard GitRemoteManager.validateName(remote) == nil, GitRemoteManager.validateName(branch) == nil else { return nil }
+        return (remote, branch)
+    }
+
+    /// Review 1, SF3 (and MF2's call-site half): a remote name, branch name, ref or commit id that came from the
+    /// repository, a session record or an agent, checked before it reaches git as an operand. One that is empty or starts
+    /// with `-` is refused here, before any spawn: git would read it as an option wherever no end-of-options marker stands
+    /// before it, and `checkout` and `reset` accept `--end-of-options` only from git 2.44.0 (before that they keep it as
+    /// their first operand). Every call that accepts the marker on git 2.24.0 and later (`rev-parse` 2.30.0) also puts
+    /// `--end-of-options` before its first such operand.
+    private static func operand(_ value: String) throws -> String {
+        // The first BYTE (review 10 S5-5): `-\u{301}x` starts with `-` for git, though not as a Swift `Character`.
+        guard !value.isEmpty, !HostPathBytes.startsWithDash(value) else {
+            throw GitError.commandFailed(
+                command: "git", status: 128,
+                stderr: "Nucleic didn't pass \u{201C}\(value)\u{201D} to git: a name that starts with \u{201C}-\u{201D} would be read as an option.")
+        }
+        return value
+    }
+
+    /// Review 1, MF6: a `merge` that is not a fast-forward runs `git stash create` first, which starts `git status`
+    /// inside every populated submodule the index has an entry for. Like `stashDirt`'s stash it runs on the app's checked
+    /// copy of the index (host-git plan, section 3.14), passed as `GIT_INDEX_FILE`: the runner's merge gate reads the
+    /// very file git then reads, which only the app writes, and refuses a copy that holds a submodule entry (and any
+    /// merge without the copy). The wrapper holds `<GIT_DIR>/index.lock` for the merge's duration and writes the copy
+    /// back afterwards, a conflicted merge's unmerged entries included; git leaves `MERGE_HEAD`, `MERGE_MSG` or
+    /// `SQUASH_MSG` and the conflict markers where it always does. git's result is returned as it came, a conflict's
+    /// non-zero status included; a refusal (the gate's, or the wrapper's) throws. `cwd` is the work tree's top, as the
+    /// wrapper's work-tree guard requires.
+    ///
+    /// Round 6g (review RD, RD6f-4; H3-D143): with `check`, HEAD is read again INSIDE the wrapper, after
+    /// `<GIT_DIR>/index.lock` is held and right before the merge (``HostGitPlumbingCommit/requireExpectedHead(git:workTree:expecting:occasion:location:)``
+    /// at `cwd`: an inert `symbolic-ref`, no profile and no repository lock, so nothing re-enters the wrapper's lock). The
+    /// lock is the one moment an agent can watch for; a check made before the wrapper left the whole set-up as a window.
+    /// A refusal throws ``HostGitUnexpectedHead`` before git runs (the copy is written back unchanged). The caller still
+    /// checks the outcome after the call (`requireExpectedOutcome`).
+    private func mergeOnCheckedIndex(
+        _ args: [String], in cwd: String, env: [String: String] = [:],
+        check: (site: String, expecting: HostGitPlumbingCommit.ExpectedHead, occasion: HostGitCommitOccasion)? = nil
+    ) async throws -> GitCommandResult {
+        try await mergeOnCheckedIndex(args, in: cwd, env: env, writingTree: false, check: check).result
+    }
+
+    /// ``mergeOnCheckedIndex(_:in:env:check:)``, and, when `writingTree` and the merge succeeded, `write-tree` of the SAME
+    /// checked copy inside the wrapper (round 6e, review B2): the tree of exactly what the merge staged, from an index
+    /// only the app writes (the cache-tree of the real index, which an agent can forge, is not in the copy). Nil when
+    /// not asked, when the merge failed, or when `write-tree` failed (unmerged entries).
+    private func mergeOnCheckedIndex(
+        _ args: [String], in cwd: String, env: [String: String] = [:], writingTree: Bool,
+        check: (site: String, expecting: HostGitPlumbingCommit.ExpectedHead, occasion: HostGitCommitOccasion)? = nil
+    ) async throws -> (result: GitCommandResult, tree: String?) {
+        let runner = self.git
+        // The runner's inert probe, never a full runner: the probe runs under the repository's lock (S-B).
+        let trust = HostGitTrust.current
+        return try await HostGitStaging.withCheckedIndex(
+            workTree: cwd, trust: trust, dataRoot: NucleicPaths.dataRoot,
+            probe: await runner.inertProbe(trust: trust)
+        ) { (indexPath, _) -> (result: GitCommandResult, tree: String?) in
+            if let check {
+                // Round 6g (RD6f-4): the pre-check under the held index lock; the two seams around it are tests only.
+                HostGitPlumbingCommit.porcelainSiteReached(check.site, workTree: cwd)
+                try await HostGitPlumbingCommit.requireExpectedHead(
+                    git: runner, workTree: cwd, expecting: check.expecting, occasion: check.occasion)
+                HostGitPlumbingCommit.porcelainCheckPassed(check.site, workTree: cwd)
+            }
+            let copy = ["GIT_INDEX_FILE": indexPath]
+            let result = try await runner.run(args, in: cwd, env: env.merging(copy) { _, own in own })
+            guard writingTree, result.ok else { return (result, nil) }
+            let written = try await runner.run(["write-tree"], in: cwd, env: copy)
+            let tree = written.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (result, written.ok && !tree.isEmpty ? tree : nil)
+        }
     }
 
     /// The remote's current tip for `branch`, read straight from the remote (`ls-remote`) so the
@@ -1348,7 +1908,7 @@ public actor GitWorktreeManager: WorktreeManaging {
         of branch: String, remote: String, in worktree: Worktree, env: [String: String]
     ) async throws -> String? {
         let result = try await git.run(
-            ["ls-remote", "--heads", remote, "refs/heads/\(branch)"],
+            ["ls-remote", "--heads", "--end-of-options", try Self.operand(remote), "refs/heads/\(branch)"],
             in: worktree.path, env: env, timeout: 600)
         guard result.ok else { return nil }
         guard let line = result.stdout.split(separator: "\n").first else { return nil }
@@ -1389,8 +1949,20 @@ public actor GitWorktreeManager: WorktreeManaging {
         // Efficiency guard: exit 0 ⇒ parent already contained in HEAD ⇒ nothing to pull. Exit 1 ⇒
         // parent advanced ⇒ proceed. Exit ≥2 (bad/missing ref, e.g. an orphaned cascade child) ⇒
         // fail open: skip rather than attempt a doomed merge.
+        let parent = try Self.operand(parentRef.value)
+        // Round 6i (Z6h-5; H3-D182): the parent is read ONCE, as an id, and every use below (the ancestry question, the
+        // detection diff, the re-ground diff, the blobs, the merge) names that id, never `parent` again: a short name
+        // would resolve a tag of that name first and could move between two reads. A short name is the local branch
+        // `refs/heads/<name>` (`parentRef` is always a local branch, see above); a value that already starts with
+        // `refs/` is used as given. A ref that does not resolve (an orphaned cascade child) fails open as before.
+        let parentSpec = parent.utf8.starts(with: "refs/".utf8) ? parent : "refs/heads/" + parent
+        let parentRead = try await git.run(
+            ["rev-parse", "--verify", "--end-of-options", "\(parentSpec)^{commit}"], in: worktree.path,
+            outputLimit: 4096)
+        let parentCommit = parentRead.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard parentRead.ok, !parentCommit.isEmpty else { return .clean }
         let ancestor = try await git.run(
-            ["merge-base", "--is-ancestor", parentRef.value, "HEAD"], in: worktree.path)
+            ["merge-base", "--is-ancestor", "--end-of-options", parentCommit, "HEAD"], in: worktree.path)
         guard ancestor.status == 1 else { return .clean }
 
         let preHEAD = (try await git.run(["rev-parse", "HEAD"], in: worktree.path))
@@ -1403,23 +1975,99 @@ public actor GitWorktreeManager: WorktreeManaging {
         if !preHEAD.isEmpty, !requested.isEmpty {
             // Spliced: `requested` is the caller's edit set, which an Orchestra fan-out or a
             // codemod can push past what one argv holds (``GitRunner/maxArguments``).
-            let names = try await git.runSpliced(
-                ["-c", "core.quotePath=false", "diff", "--name-only", preHEAD, parentRef.value, "--"],
+            // Round 6d (delta review 8 F8): `-z`, cut at NUL bytes; a listing that is not UTF-8 detects nothing (as a
+            // failed diff did), and the files are then re-read on the next grant.
+            // Round 6e (review B4): read as bytes; a name that is not UTF-8 is left out, the others are detected.
+            let names = try await GitNameList.runRawSpliced(
+                git: git,
+                ["-c", "core.quotePath=false", "diff", "--name-only", "-z", "--end-of-options", preHEAD, parentCommit, "--"],
                 requested.sorted(), in: worktree.path)
             if names.ok {
-                changedFiles = names.stdout.split(separator: "\n")
-                    .map { ConflictDetector.normalize(String($0)) }
+                let listing = GitNameList.listing(names.stdout)
+                GitNameList.noteSetAside(listing, command: "diff --name-only")
+                changedFiles = listing.names
+                    .map { ConflictDetector.normalize($0) }
                     .filter { requested.contains($0) }
                     .sorted()
             }
         }
 
         // Best-effort worktree refresh.
-        let merge = try await git.run(["merge", "--no-edit", parentRef.value], in: worktree.path)
+        // Round 6f (review RB, RB-2; H3-D131): HEAD is read again right before the porcelain merge, which follows it: it
+        // must still name the chat's own branch, as the app's record gives it. A throw is like the git failures above (both
+        // callers use `try?` and carry on without the refresh); the merge is never run on another branch.
+        // Round 6g (review RD, RD6f-4; H3-D143): that check runs INSIDE the checked-index wrapper, after its lock
+        // (`check:`); and after a merge git reported done, the chat's branch must hold the parent's commit (read here,
+        // before the merge) with the chat's HEAD still naming it, or the after-call refusal (M17c) is thrown, as the
+        // pre-check's is (both callers use `try?`). Nothing is undone.
+        // Round 6h (review Z, Z6g-10; H3-D161): the merge names `parentCommit`, the id read here, never the parent's name,
+        // which git would resolve again while it runs. The message is git's own default wording for that name, given with
+        // `-m` (without git's " into <branch>" suffix): `parent` is a short local branch name by this function's invariant
+        // (a fork base, cascade parent or ship target: `SessionController.parentTarget` / `shipTarget`), so
+        // `Merge branch '<parent>'`; a fully spelled `refs/remotes/<r>/<b>` gets git's remote-tracking form and a fully
+        // spelled `refs/heads/<b>` the short name. A short `<remote>/<branch>` is not told apart from a local branch of
+        // that name (no caller passes one).
+        // Round 6i (Z6h-5): `parentCommit` is the id read at the top of this function (before the ancestry question).
+        let mergeMessage: String
+        if parent.utf8.starts(with: "refs/remotes/".utf8) {
+            mergeMessage = "Merge remote-tracking branch '"
+                + String(decoding: Array(parent.utf8.dropFirst("refs/remotes/".utf8.count)), as: UTF8.self) + "'"
+        } else if parent.utf8.starts(with: "refs/heads/".utf8) {
+            mergeMessage = "Merge branch '"
+                + String(decoding: Array(parent.utf8.dropFirst("refs/heads/".utf8.count)), as: UTF8.self) + "'"
+        } else {
+            mergeMessage = "Merge branch '\(parent)'"
+        }
+        // Round 6h (6h-wiring-B, item 2): a merge call that THROWS after git started (a time-out, a cancellation, the
+        // runner's output limit, a refusal after the call) may leave the merge stopped on a conflict, and nothing here is
+        // journaled for recovery. Such a throw gets the clean-up of the conflict path below (`endAppMerge`: `reset
+        // --merge` only while `MERGE_HEAD` is there), then the ORIGINAL error is rethrown (a failed clean-up is logged,
+        // never thrown in its place). The runner's errors do not say whether git had started, so what decides is git's own
+        // state, looked at by descriptor (`operationMarkers`, no git call): `MERGE_HEAD` absent right before the call and
+        // present now. The pre-check's refusal (`HostGitUnexpectedHead`, thrown inside the wrapper before git runs) never
+        // cleans up, nor does a look that could not be made: an agent's own merge already in progress is left alone.
+        let mergeHeadBefore = HostGitPlumbingCommit.operationMarkers(workTree: worktree.path)?.markers.mergeHead
+        let merge: GitCommandResult
+        do {
+            merge = try await mergeOnCheckedIndex(
+                ["merge", "--no-edit", "-m", mergeMessage, "--end-of-options", try Self.operand(parentCommit)],
+                in: worktree.path,
+                check: (site: "updateFromParent",
+                        expecting: HostGitPlumbingCommit.ExpectedHead.branch(worktree.branch),
+                        occasion: HostGitCommitOccasion.turnEnd))
+        } catch let refusal as HostGitUnexpectedHead {
+            throw refusal
+        } catch {
+            if mergeHeadBefore == false,
+               HostGitPlumbingCommit.operationMarkers(workTree: worktree.path)?.markers.mergeHead == true
+            {
+                do {
+                    if let ended = try await HostGitPlumbingCommit.endAppMerge(git: git, in: worktree.path), !ended.ok {
+                        gitWorktreeLog.notice("parent update: the stopped merge was not ended status=\(Int(ended.status), privacy: .public)")
+                    }
+                } catch let cleanup {
+                    gitWorktreeLog.notice("parent update: the stopped merge was not ended why=\(String(describing: cleanup), privacy: .public)")
+                }
+            }
+            throw error
+        }
+        if merge.ok {
+            _ = try await HostGitPlumbingCommit.requireExpectedOutcome(
+                git: git, workTree: worktree.path, expecting: .branch(worktree.branch), occasion: .turnEnd,
+                rule: .contains(parentCommit, notEqual: nil))
+        }
         if !merge.ok {
             let conflicts = try await conflictedPaths(in: worktree.path)
-            if !conflicts.isEmpty {
-                _ = try? await git.run(["merge", "--abort"], in: worktree.path)
+            // Round 6i (Z6h-3; H3-D183): the merge is ended only when it is this call's own, as on the throw path above:
+            // the look before the call found no `MERGE_HEAD`. A merge the agent had in progress (the look found one, or
+            // could not look) makes git refuse ("you have not concluded your merge") and its unmerged paths show as
+            // conflicts here; `reset --merge` would lose the agent's resolution (MF-Z1), so that case falls through as the
+            // dirty-tree refusal does.
+            if mergeHeadBefore == false, !conflicts.isEmpty {
+                // Round 6e (review B5): the merge this call started is ended with `reset --merge` (an autostash is stored,
+                // never applied; the agent's unstaged changes the merge did not touch stay, as with `merge --abort`);
+                // the conflicts are reported as before (the session pauses holding its lock).
+                _ = try? await HostGitPlumbingCommit.endAppMerge(git: git, in: worktree.path)
                 return ParentUpdate(
                     conflicts: conflicts.map(ConflictedPath.init), changedFiles: [], diff: "")
             }
@@ -1429,9 +2077,10 @@ public actor GitWorktreeManager: WorktreeManaging {
         guard !changedFiles.isEmpty else { return .clean }
         var diff = ""
         if changedFiles.count <= Self.maxRegroundDiffFiles {
+            // Names read from git go back as literal pathspecs (a file named `*` is that file).
             let patch = try await git.run(
-                ["-c", "core.quotePath=false", "diff", preHEAD, parentRef.value, "--"] + changedFiles,
-                in: worktree.path)
+                ["-c", "core.quotePath=false", "diff", "--end-of-options", preHEAD, parentCommit, "--"] + changedFiles,
+                in: worktree.path, env: GitNameList.literal)
             if patch.ok, patch.stdout.utf8.count <= Self.maxRegroundDiffBytes { diff = patch.stdout }
         }
         // Identify *what content* moved, not just that it moved: the caller's re-ground memory
@@ -1440,7 +2089,8 @@ public actor GitWorktreeManager: WorktreeManaging {
         var changedBlobs: [String: String] = [:]
         for f in changedFiles {
             let blob = try? await git.run(
-                ["rev-parse", "--verify", "--quiet", "\(parentRef.value):\(f)"], in: worktree.path)
+                ["rev-parse", "--verify", "--quiet", "--end-of-options", "\(parentCommit):\(f)"], in: worktree.path,
+                outputLimit: 4096)
             changedBlobs[f] = (blob?.ok == true)
                 ? blob!.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : ""
         }
@@ -1473,14 +2123,16 @@ public actor GitWorktreeManager: WorktreeManaging {
         // The bundle carries the branch's tip; `^have` prerequisites keep it small when the
         // destination already shares history. Only pass SHAs the source actually has as objects
         // (a bad prereq fails the whole bundle), and only those the destination confirmed.
-        var args = ["bundle", "create", url.path, worktree.branch]
+        // The revisions follow the file and `--end-of-options` (git's revision parser, 2.24.0 and later).
+        let branch = try Self.operand(worktree.branch)
+        var args = ["bundle", "create", url.path, "--end-of-options", branch]
         let usablePrereqs = try await presentSHAs(haveSHAs, in: root)
         for sha in usablePrereqs { args.append("^\(sha)") }
         let result = try await git.run(args, in: root)
         if !result.ok {
             // A rejected prerequisite (e.g. the destination's have isn't an ancestor of the
             // branch) → fall back to a prerequisite-free full-history bundle.
-            let full = try await git.run(["bundle", "create", url.path, worktree.branch], in: root)
+            let full = try await git.run(["bundle", "create", url.path, "--end-of-options", branch], in: root)
             guard full.ok else {
                 throw GitError.commandFailed(
                     command: "git bundle create \(worktree.branch)", status: full.status, stderr: full.stderr)
@@ -1500,18 +2152,25 @@ public actor GitWorktreeManager: WorktreeManaging {
         }
         // 2. Fetch the branch head from the bundle into a fresh local ref. (Fetch — not
         //    worktree-add-from-bundle — because a bundle is a fetch source, not a worktree.)
+        // The branch name came with the transfer: a name git's ref rules (or the refspec's own `:`, `+`, `*`) would
+        // read as more than one name is refused before it reaches the refspec.
+        if let why = GitRemoteManager.validateName(branch) {
+            throw GitError.commandFailed(command: "git fetch <bundle>", status: 128, stderr: why)
+        }
         let fetch = try await git.run(
-            ["fetch", bundle.path, "refs/heads/\(branch):refs/heads/\(branch)"], in: root)
+            ["fetch", "--end-of-options", bundle.path, "refs/heads/\(branch):refs/heads/\(branch)"], in: root)
         guard fetch.ok else {
             throw GitError.commandFailed(
                 command: "git fetch <bundle>", status: fetch.status, stderr: fetch.stderr)
         }
-        // 3. Check the branch out into the destination worktree.
-        try FileManager.default.createDirectory(
-            atPath: (destPath as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
-        let add = try await git.run(["worktree", "add", destPath, branch], in: root)
+        // 3. Check the branch out into the destination worktree. Its folder is reached without a link below an
+        //    agent-writable root (delta review 9 F1, round 6d), and its missing folders are made without following one.
+        //    Round 6e: the folder is made inside the HELD base and git runs in it by descriptor
+        //    (`WorktreeFolders.addWorktree`, which also opens the base and makes its missing folders through descriptors).
+        let add = try await WorktreeFolders.addWorktree(
+            git: git, root: root, path: destPath, options: [], commitish: [branch])
         guard add.ok else {
-            _ = try? await git.run(["branch", "-D", branch], in: root)
+            _ = try? await git.run(["branch", "-D", "--end-of-options", branch], in: root)
             throw GitError.commandFailed(
                 command: "git worktree add \(destPath)", status: add.status, stderr: add.stderr)
         }
@@ -1534,7 +2193,7 @@ public actor GitWorktreeManager: WorktreeManaging {
     private func presentSHAs(_ shas: [String], in root: String) async throws -> [String] {
         var present: [String] = []
         for sha in shas where !sha.isEmpty {
-            let check = try await git.run(["cat-file", "-e", "\(sha)^{commit}"], in: root)
+            let check = try await git.run(["cat-file", "-e", "--end-of-options", "\(sha)^{commit}"], in: root)
             if check.ok { present.append(sha) }
         }
         return present
@@ -1542,7 +2201,7 @@ public actor GitWorktreeManager: WorktreeManaging {
 
     public func branchExists(_ name: String, in project: Project) async throws -> Bool {
         let result = try await git.run(
-            ["rev-parse", "--verify", "--quiet", "refs/heads/\(name)"], in: project.rootPath)
+            ["rev-parse", "--verify", "--quiet", "--end-of-options", "refs/heads/\(name)"], in: project.rootPath)
         return result.ok
     }
 
@@ -1636,6 +2295,14 @@ public actor GitWorktreeManager: WorktreeManaging {
         let reconciler = GitReclaimReconciler(git: git)
         let path = GitOperationSafety.canonicalPath(worktree.path)
         try await requireNoPendingRecovery(journal, reconciler: reconciler, checkoutPath: path)
+        // Delta review 9 F1 (round 6d): nothing below the worktree's folder is removed through a link below an
+        // agent-writable root (its existing part is checked; nothing is created). Round 6e (review B8): with the
+        // removal's own text (`.removal`), not the chat-worktree one.
+        do {
+            try WorktreeFolders.prepare((worktree.path as NSString).deletingLastPathComponent, creating: false)
+        } catch HostGitRefusal.linkedFolder {
+            throw HostGitRefusal.linkedFolder(.removal)
+        }
 
         let dirPresent = fm.fileExists(atPath: worktree.path)
         let deletesBranch = isReclaim ? deletingBranch : true
@@ -1759,21 +2426,26 @@ public actor GitWorktreeManager: WorktreeManaging {
             }
             try lease.checkpoint(.reclaimRemoveIntent)
             var removal = "no checkout to remove"
+            // Host-git plan 3.12.4 (H3-D90): no `worktree remove` without `--force`. Its own check starts a child
+            // `git status` that reads the calling git directory's profile, and a submodule's own config in a race,
+            // so the app checks the checkout itself (`GitOperationSafety.probe`) and then forces; a checkout the
+            // probe does not find settled and clean fails with git's own wording. The probe ignores edits inside a
+            // submodule's folder, as the owner decided (8.4 (2)).
+            let notCleanWording =
+                "fatal: '\(worktree.path)' contains modified or untracked files, use --force to delete it"
             if isReclaim {
                 if dirPresent {
-                    var rm = try await git.run(["worktree", "remove", worktree.path], in: root)
-                    if !rm.ok {
-                        // A refused removal is not evidence that only disposable files remain:
-                        // force only a checkout that is still settled, clean (so nothing but
-                        // ignored files can be left) and at the committed head.
-                        let again = await GitOperationSafety.probe(worktree.path, git: git)
-                        guard again.isSettled, again.isClean, again.headOID == headAfterWIP else {
-                            throw GitReclaimError.removalRefused(
-                                rm.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    + GitOperationReconciler.describe(again))
-                        }
-                        rm = try await git.run(["worktree", "remove", "--force", worktree.path], in: root)
+                    // Force only a checkout that is still settled, clean (so nothing but ignored files can be
+                    // left) and at the committed head: the probe and forced removal that used to follow a refused
+                    // plain removal are now the only removal.
+                    let again = await GitOperationSafety.probe(worktree.path, git: git)
+                    guard again.isSettled, again.isClean, again.headOID == headAfterWIP else {
+                        throw GitReclaimError.removalRefused(
+                            notCleanWording + GitOperationReconciler.describe(again))
                     }
+                    // Round 6e: no `git worktree remove` (it deletes by path, through a link swapped in above the
+                    // folder): the folder through descriptors of the held base, then its registration.
+                    let rm = try await WorktreeFolders.removeWorktree(git: git, root: root, path: worktree.path)
                     guard rm.ok, !fm.fileExists(atPath: worktree.path) else {
                         throw GitError.commandFailed(
                             command: "git worktree remove", status: rm.status, stderr: rm.stderr)
@@ -1787,29 +2459,69 @@ public actor GitWorktreeManager: WorktreeManaging {
                     // may still hold an operation's state (MERGE_HEAD, rebase-merge, a lock). A
                     // locked registration stays, as `prune` leaves it, and git then refuses the
                     // branch delete.
-                    let registry = (journal.commonDir as NSString).appendingPathComponent("worktrees")
-                    let isDirectChild = GitOperationSafety.canonicalPathResolvingExistingPrefix(
-                        (adminDir as NSString).deletingLastPathComponent)
-                        == GitOperationSafety.canonicalPathResolvingExistingPrefix(registry)
-                    let locked = fm.fileExists(
-                        atPath: (adminDir as NSString).appendingPathComponent("locked"))
-                    if isDirectChild, !locked {
-                        try fm.removeItem(atPath: adminDir)
+                    // Host-git plan 3.12.4 (H3-D70): never by path. Only its name is kept; the entry
+                    // of that name in `<C>/worktrees` of the location rule's common directory is
+                    // checked for `locked` and removed relative to descriptors, never through a link.
+                    guard case .success(.some(let location)) = HostGitLocationResolver.resolve(
+                        cwd: root, args: ["worktree", "remove", "--force", worktree.path],
+                        callerEnvironment: [:], trust: HostGitTrust.current)
+                    else {
+                        throw GitReclaimError.removalRefused(
+                            "the repository's git folder did not pass the location check; "
+                                + "the registration of \(path) was left in place")
+                    }
+                    let name = (adminDir as NSString).lastPathComponent
+                    var locked = false
+                    do {
+                        let common = try HostGitDescriptorFiles.openDirectory(
+                            location.commonDirectory, expected: nil)
+                        defer { HostGitDescriptorFiles.close(common) }
+                        let registry = try HostGitDescriptorFiles.openDirectory(named: "worktrees", in: common)
+                        defer { HostGitDescriptorFiles.close(registry) }
+                        let admin = try HostGitDescriptorFiles.openDirectory(named: name, in: registry)
+                        defer { HostGitDescriptorFiles.close(admin) }
+                        _ = try HostGitDescriptorFiles.readRegularFile(
+                            named: "locked", in: admin, limit: HostGitLocationResolver.pointerReadLimit)
+                        locked = true
+                    } catch let failure as SessionFileOpen.Failure where failure.isMissing {
+                        // No `locked` (or no registration left): nothing keeps it.
+                    } catch {
+                        // A `locked` that is not a readable regular file, or an entry that is not a
+                        // real directory: kept, as a lock would keep it.
+                        locked = true
+                    }
+                    if !locked {
+                        try HostGitWorktreeAdmin.removeAdminDirectory(
+                            location: location, named: name, dataRoot: NucleicPaths.dataRoot)
                         removal = "registration pruned"
                     } else {
                         removal = "registration kept"
                     }
                 }
             } else {
-                var rmArgs = ["worktree", "remove"]
-                if force { rmArgs.append("--force") }
-                rmArgs.append(worktree.path)
-                let rm = try await git.run(rmArgs, in: root)
+                // A forced discard forces as before. A plain one is the probe, then `--force` (see above):
+                // a checkout whose folder is gone has nothing to check, as git's own check skips it too.
+                if !force, fm.fileExists(atPath: worktree.path) {
+                    let checked = await GitOperationSafety.probe(worktree.path, git: git)
+                    guard checked.isSettled, checked.isClean else {
+                        throw GitError.commandFailed(
+                            command: "git worktree remove", status: 128, stderr: notCleanWording)
+                    }
+                }
+                // Round 6e: as above, through descriptors (`WorktreeFolders.removeWorktree`).
+                let rm = try await WorktreeFolders.removeWorktree(git: git, root: root, path: worktree.path)
                 if rm.ok {
                     removal = "removed"
                 } else if force {
-                    // The dir may already be gone; prune metadata and continue to branch delete.
-                    _ = try? await git.run(["worktree", "prune"], in: root)
+                    // The dir may already be gone; drop only its own stale registration, by descriptor
+                    // (host-git plan 3.12.4, H3-D70: no host `worktree prune`), and continue to branch delete.
+                    if case .success(.some(let location)) = HostGitLocationResolver.resolve(
+                        cwd: root, args: ["worktree", "remove", "--force", worktree.path],
+                        callerEnvironment: [:], trust: HostGitTrust.current)
+                    {
+                        _ = try? HostGitWorktreeAdmin.prune(
+                            location: location, path: worktree.path, dataRoot: NucleicPaths.dataRoot)
+                    }
                     removal = "registration pruned"
                 } else {
                     throw GitError.commandFailed(
@@ -1838,7 +2550,7 @@ public actor GitWorktreeManager: WorktreeManaging {
                     // its commits landed anywhere (they are pinned above); a plain discard keeps
                     // git's own merged-only check with -d.
                     let del = try await git.run(
-                        ["branch", (isReclaim || force) ? "-D" : "-d", worktree.branch], in: root)
+                        ["branch", (isReclaim || force) ? "-D" : "-d", "--end-of-options", worktree.branch], in: root)
                     try lease.checkpoint(.reclaimBranchDeleted)
                     if del.ok {
                         try lease.update { $0.reclaim?.step = .branchDeleted }
@@ -1889,10 +2601,13 @@ public actor GitWorktreeManager: WorktreeManaging {
         _ journal: GitOperationJournal, reconciler: GitReclaimReconciler, checkoutPath: String
     ) async throws {
         var pending: [String] = []
+        // Round 6e (review C, C-8): unreadable, rejected and newer-build entries are counted, never named. The
+        // settlement reports failed claims; the listing reports entries that do not decode: different entries.
+        var unreadable = 0
         for settlement in await reconciler.settleAll(in: journal) {
             switch settlement {
-            case .unreadable(let path, _):
-                pending.append((path as NSString).lastPathComponent)
+            case .unreadable, .newerBuild:
+                unreadable += 1
             case .ownedElsewhere(let record), .deferred(let record, _), .needsAttention(let record),
                  .foreign(let record):
                 if record.blocks(checkoutPath: checkoutPath) { pending.append(record.operationID) }
@@ -1906,17 +2621,17 @@ public actor GitWorktreeManager: WorktreeManaging {
         }
         for entry in entries {
             switch entry {
-            case .unreadable(let path, _):
-                pending.append((path as NSString).lastPathComponent)
+            case .unreadable, .newerBuild:
+                unreadable += 1
             case .record(let record):
                 if record.kind != GitOperationRecord.reclaimKind, record.blocks(checkoutPath: checkoutPath) {
                     pending.append(record.operationID)
                 }
             }
         }
-        guard pending.isEmpty else {
+        guard pending.isEmpty, unreadable == 0 else {
             throw GitOperationJournalError.pendingRecovery(
-                operationIDs: Array(Set(pending)).sorted(), checkout: checkoutPath)
+                operationIDs: Array(Set(pending)).sorted(), checkout: checkoutPath, unreadable: unreadable)
         }
     }
 
@@ -1933,13 +2648,28 @@ public actor GitWorktreeManager: WorktreeManaging {
         guard !FileManager.default.fileExists(atPath: worktree.path) else { return .restored }
         let root = project.rootPath
         // Clear any stale "<path> is a missing but registered worktree" record left behind so
-        // `worktree add` doesn't refuse the path.
-        _ = try? await git.run(["worktree", "prune"], in: root)
-        try FileManager.default.createDirectory(
-            atPath: (worktree.path as NSString).deletingLastPathComponent,
-            withIntermediateDirectories: true)
+        // `worktree add` doesn't refuse the path: only the registration naming this path, by
+        // descriptor (host-git plan 3.12.4, H3-D70; no host `worktree prune`, which follows a linked
+        // `<C>/worktrees`). Best-effort as before; a location that does not pass is refused by the
+        // runner at the `worktree add`.
+        if case .success(.some(let location)) = HostGitLocationResolver.resolve(
+            cwd: root, args: ["worktree", "add"], callerEnvironment: [:], trust: HostGitTrust.current)
+        {
+            _ = try? HostGitWorktreeAdmin.prune(
+                location: location, path: worktree.path, dataRoot: NucleicPaths.dataRoot)
+        }
+        // The worktree's folder is reached without a link below an agent-writable root (delta review 9 F1, round 6d).
+        // Round 6e: and made inside the HELD base, with git running in it by descriptor (`WorktreeFolders.addWorktree`).
+        // Round 6e (review B8): a linked folder refuses with the restore's own text (`.restore`).
+        do {
+            try WorktreeFolders.prepare((worktree.path as NSString).deletingLastPathComponent)
+        } catch HostGitRefusal.linkedFolder {
+            throw HostGitRefusal.linkedFolder(.restore)
+        }
         if try await branchExists(worktree.branch, in: project) {
-            let add = try await git.run(["worktree", "add", worktree.path, worktree.branch], in: root)
+            let add = try await WorktreeFolders.addWorktree(
+                git: git, root: root, path: worktree.path, options: [],
+                commitish: [try Self.operand(worktree.branch)])
             guard add.ok else {
                 throw GitError.commandFailed(
                     command: "git worktree add \(worktree.path) \(worktree.branch)",
@@ -1947,8 +2677,9 @@ public actor GitWorktreeManager: WorktreeManaging {
             }
             return .restored
         }
-        let add = try await git.run(
-            ["worktree", "add", "-b", worktree.branch, worktree.path, worktree.baseSHA], in: root)
+        let add = try await WorktreeFolders.addWorktree(
+            git: git, root: root, path: worktree.path, options: ["-b", try Self.operand(worktree.branch)],
+            commitish: [try Self.operand(worktree.baseSHA)])
         guard add.ok else {
             throw GitError.commandFailed(
                 command: "git worktree add -b \(worktree.branch) \(worktree.path) \(worktree.baseSHA)",
@@ -1964,13 +2695,17 @@ public actor GitWorktreeManager: WorktreeManaging {
     /// and removes itself. It has no session row here, so it is never an orphan of this Mac's.
     static func isLaneWorktreePath(_ path: String, worktreeBase: String) -> Bool {
         let lanes = (canonical(worktreeBase) as NSString).appendingPathComponent(".lanes")
-        return canonical(path).hasPrefix(lanes + "/")
+        // By bytes (review 10): a lane folder whose name starts with a combining mark is still below `.lanes`.
+        return HostPathBytes.isStrictlyInside(canonical(path), root: lanes)
     }
 
     public func reconcile(_ project: Project, expected: [Worktree]) async throws -> [Orphan] {
         let root = project.rootPath
-        let listing = try await git.checked(["worktree", "list", "--porcelain"], in: root)
-        let actual = Self.parseWorktreeList(listing, excluding: Self.canonical(root))
+        // Round 6e (review B10): the `-z` listing, read as bytes (`GitPromotionSafety.worktrees`).
+        let mainRoot = Self.canonical(root)
+        let actual = Set(try await GitPromotionSafety.worktrees(in: root, git: git)
+            .map { Self.canonical($0.path) }
+            .filter { $0 != mainRoot })
         let expectedByPath = Dictionary(
             expected.map { (Self.canonical($0.path), $0) }, uniquingKeysWith: { a, _ in a })
 
@@ -1982,22 +2717,32 @@ public actor GitWorktreeManager: WorktreeManaging {
         for worktree in expected where !actual.contains(Self.canonical(worktree.path)) {
             orphans.append(Orphan(kind: .inDBNotGit, path: worktree.path, branch: worktree.branch))
         }
-        _ = try? await git.run(["worktree", "prune"], in: root)
+        // Drop the stale registration of each listed worktree whose folder is gone, one at a time and
+        // by descriptor (host-git plan 3.12.4, H3-D70): no host `worktree prune`, which follows a linked
+        // `<C>/worktrees` and removes everything it finds there. Best-effort, as before.
+        let missing = actual.filter { !FileManager.default.fileExists(atPath: $0) }.sorted()
+        if !missing.isEmpty,
+           case .success(.some(let location)) = HostGitLocationResolver.resolve(
+               cwd: root, args: ["worktree", "list"], callerEnvironment: [:], trust: HostGitTrust.current)
+        {
+            for stale in missing {
+                _ = try? HostGitWorktreeAdmin.prune(
+                    location: location, path: stale, dataRoot: NucleicPaths.dataRoot)
+            }
+        }
         return orphans
     }
 
     // MARK: - git helpers
 
+    // Round 6d (delta review 8 F8, review 10 S3-2): both lists with `-z`, cut at NUL bytes; a name that is not UTF-8
+    // refuses the call (``GitNameList``), where it used to come back mangled.
     private func conflictedPaths(in cwd: String) async throws -> [String] {
-        let out = try await git.checked(
-            ["-c", "core.quotePath=false", "diff", "--name-only", "--diff-filter=U"], in: cwd)
-        return out.split(separator: "\n").map(String.init)
+        try await GitNameList.names(git: git, ["diff", "--name-only", "-z", "--diff-filter=U"], in: cwd)
     }
 
     private func untrackedPaths(in cwd: String) async throws -> [String] {
-        let out = try await git.checked(
-            ["-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard"], in: cwd)
-        return out.split(separator: "\n").map(String.init)
+        try await GitNameList.names(git: git, ["ls-files", "-z", "--others", "--exclude-standard"], in: cwd)
     }
 
     private func untrackedAddedLines(path: String, in cwd: String) async throws -> Int {
@@ -2044,7 +2789,8 @@ public actor GitWorktreeManager: WorktreeManaging {
         return entries
     }
 
-    /// Paths from `git worktree list --porcelain`, excluding the main checkout.
+    /// Paths from `git worktree list --porcelain`, excluding the main checkout. Round 6f (review RB, RB-5): no app code
+    /// calls this line-form parser any more (the callers moved to the strict `-z` listing); it stays for its tests only.
     static func parseWorktreeList(_ text: String, excluding mainRoot: String) -> Set<String> {
         var paths: Set<String> = []
         for line in text.split(separator: "\n") {
@@ -2056,7 +2802,11 @@ public actor GitWorktreeManager: WorktreeManaging {
     }
 
     /// Maps each checked-out local branch to the worktree path holding it, from
-    /// `git worktree list --porcelain`. Detached worktrees (no `branch` line) are skipped.
+    /// `git worktree list --porcelain`. Detached worktrees (no `branch` line) are skipped. Round 6e (review B10): the app
+    /// no longer reads the line form (`integrate` and `reconcile` use `GitPromotionSafety.worktrees`, `-z`). Round 6f
+    /// (review RB, RB-5): until then `ProjectRelocator.verify` and `linkedWorktrees` still read it through
+    /// ``parseWorktreeList(_:excluding:)``; they now read the `-z` listing as well, so no app code calls this, that
+    /// function or `GitPromotionSafety.parseWorktrees(_:)` (the line forms) any more: they stay for their tests only.
     static func parseWorktreeBranches(_ text: String) -> [String: String] {
         var result: [String: String] = [:]
         var currentPath: String?
@@ -2076,5 +2826,577 @@ public actor GitWorktreeManager: WorktreeManaging {
 
     static func canonical(_ path: String) -> String {
         URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+    }
+
+    /// `git diff --numstat -z` (round 6d): `<added>\t<removed>\t<path>\0` per file, or `<added>\t<removed>\t\0<old>\0<new>\0`
+    /// for a rename or copy (the new path is the key). Keyed by the path's bytes; a binary file's `-` counts as 0. Throws
+    /// ``GitNameList/NotUTF8`` for a name that is not UTF-8.
+    static func parseNumstatZ(_ output: String) throws -> [HostPathBytes.PathKey: (added: Int, removed: Int)] {
+        try parseNumstatZ(bytes: Array(output.utf8))
+    }
+
+    /// ``parseNumstatZ(_:)`` on the bytes git wrote (round 6e, review B4): a record whose path is not UTF-8 is left out
+    /// (a rename's pair is skipped whole, so the records after it stay aligned); never throws for a name.
+    static func parseNumstatZ(bytes output: [UInt8]) throws -> [HostPathBytes.PathKey: (added: Int, removed: Int)] {
+        let pieces = HostPathBytes.splitAtNUL(output)
+        var result: [HostPathBytes.PathKey: (added: Int, removed: Int)] = [:]
+        var index = 0
+        while index < pieces.count {
+            // Cut at the first two tab BYTES: the path after them is kept whole, whatever it holds.
+            let bytes = pieces[index]
+            index += 1
+            guard let first = bytes.firstIndex(of: 0x09),
+                  let second = bytes[(first + 1)...].firstIndex(of: 0x09),
+                  let addedText = HostPathBytes.validUTF8(bytes[..<first]),
+                  let removedText = HostPathBytes.validUTF8(bytes[(first + 1)..<second]),
+                  let path = HostPathBytes.validUTF8(bytes[(second + 1)...])
+            else { continue }
+            let counts = (added: Int(addedText) ?? 0, removed: Int(removedText) ?? 0)
+            if path.isEmpty {
+                // A rename or copy: the old and the new path follow as pieces of their own.
+                guard index + 1 < pieces.count else { break }
+                result[HostPathBytes.PathKey(bytes: pieces[index + 1])] = counts
+                index += 2
+            } else {
+                result[HostPathBytes.PathKey(path)] = counts
+            }
+        }
+        return result
+    }
+
+    /// `git diff --name-status -z` (round 6d): `<status>\0<path>\0`, or `<R|C><score>\0<old>\0<new>\0`.
+    static func parseNameStatusZ(_ output: String) throws -> [NameStatusEntry] {
+        try parseNameStatusZ(bytes: Array(output.utf8))
+    }
+
+    /// ``parseNameStatusZ(_:)`` on the bytes git wrote (round 6e, review B4): an entry whose path (or, for a rename, either
+    /// path) is not UTF-8 is left out, the pieces after it read as before; never throws for a name.
+    static func parseNameStatusZ(bytes output: [UInt8]) throws -> [NameStatusEntry] {
+        let pieces = HostPathBytes.splitAtNUL(output)
+        var entries: [NameStatusEntry] = []
+        var index = 0
+        while index < pieces.count {
+            let code: Character = pieces[index].first.map { Character(Unicode.Scalar($0)) } ?? " "
+            index += 1
+            switch code {
+            case "R", "C":
+                guard index + 1 < pieces.count else { return entries }
+                if let old = HostPathBytes.validUTF8(pieces[index]), let new = HostPathBytes.validUTF8(pieces[index + 1]) {
+                    entries.append(.init(status: code == "R" ? .renamed : .copied, path: new, oldPath: old))
+                }
+                index += 2
+            case "A", "M", "D", "T":
+                guard index < pieces.count else { return entries }
+                let status: FileDiff.Status = code == "A" ? .added : code == "D" ? .deleted : .modified
+                // A type change (`T`) was dropped by the line parser; it is a modification of the path.
+                if let path = HostPathBytes.validUTF8(pieces[index]) {
+                    entries.append(.init(status: status, path: path, oldPath: nil))
+                }
+                index += 1
+            default:
+                // `U` (unmerged), `X` and anything unknown carry one path: skipped, as the line parser skipped them.
+                index += 1
+            }
+        }
+        return entries
+    }
+}
+
+// MARK: - Names read from git (round 6d: delta review 8 F8, review 10 S3-2 and S2-10)
+
+/// Lists of file names read from git. Every such list is asked for with `-z` and cut at NUL bytes, never at
+/// `Character`s or line ends: without `-z` git quotes a name holding a tab, a line feed, a `"` or (without
+/// `core.quotePath=false`) any non-ASCII byte, so such a file was never attributed, shipped or removed, and a name with a
+/// line feed split in two. Names handed back to git as pathspecs go with ``literal``, so a file named `*` or `:(glob)x`
+/// is that file.
+///
+/// Round 6e (review B4): the runner's `run` hands its output over as a `String` decoded from UTF-8 with replacement, in
+/// which a name that is not UTF-8 and a valid name that really holds U+FFFD look the same; round 6d refused both, so one
+/// valid name (APFS accepts U+FFFD) failed every chat's promotion with an untrue text and silently stopped residue
+/// capture. The lists are now read as BYTES (``runRaw(git:_:in:env:)``, the runner's `runRedirected` into a private
+/// file), and validity is decided on the bytes before any decoding: a name holding U+FFFD is an ordinary name; only an
+/// entry whose bytes are really not UTF-8 is set aside (``Listing/setAside``; such a name cannot be passed back to git as
+/// an argument), the others proceed. A caller for which a missing entry would be unsafe (the ship's keep-out list, the
+/// journal's proofs) refuses instead (``checkedNames(git:_:in:env:)``), with a text that names the entry, escaped and
+/// bounded, and says what to do.
+enum GitNameList {
+    /// A listing with a name that is not UTF-8, refused by a caller that cannot leave it out.
+    struct NotUTF8: Error, Sendable, Equatable, CustomStringConvertible {
+        let command: String
+        /// The first such entry, as git wrote it (nil when not known).
+        var entry: [UInt8]? = nil
+        /// How many entries of the listing are not UTF-8.
+        var count: Int = 1
+
+        var description: String {
+            let named = entry.map { "the name of a file in it, shown here as \(GitNameList.shownBytes($0))," }
+                ?? "the name of a file in it"
+            let more = count > 1 ? " (and \(count - 1) more)" : ""
+            // Round 6g (H3-D142): the call is named without `git`, so no text shows an unguarded git command.
+            // Round 6h (H3-D159, RA-6): the agent renames or removes the file in its sandbox.
+            return "Nucleic didn't use the list of files from git (`\(command)`): \(named) is not valid UTF-8\(more), "
+                + "and Nucleic can't pass such a name back to git. Ask the agent of one of this project's chats to rename "
+                + "or remove that file, then try again."
+        }
+    }
+
+    /// A command's result with stdout exactly as git wrote it.
+    struct RawResult: Sendable {
+        let status: Int32
+        let stdout: [UInt8]
+        let stderr: String
+        var ok: Bool { status == 0 }
+    }
+
+    /// The names of a `-z` listing that are valid UTF-8, in order, and the entries that are not, as git wrote them.
+    struct Listing: Sendable, Equatable {
+        var names: [String] = []
+        var setAside: [[UInt8]] = []
+    }
+
+    /// The environment that makes every pathspec of a call literal (git's `GIT_LITERAL_PATHSPECS`).
+    static let literal = ["GIT_LITERAL_PATHSPECS": "1"]
+
+    /// `git <args>` through the hardened runner (`runRedirected`, the same rule as `run`), its stdout as bytes: written
+    /// into a file in a fresh private folder (0700) under the temporary directory, read back, removed.
+    static func runRaw(
+        git: GitRunner, _ args: [String], in cwd: String, env: [String: String] = [:]
+    ) async throws -> RawResult {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nucleic-git-names-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(
+            at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("stdout")
+        let result = try await git.runRedirected(args, in: cwd, env: env, stdoutFile: file)
+        let data = (try? Data(contentsOf: file)) ?? Data()
+        return RawResult(status: result.status, stdout: [UInt8](data), stderr: result.stderr)
+    }
+
+    /// ``runRaw(git:_:in:env:)`` of `leading + items`, split as `GitRunner.runSpliced` splits it (only for listings each
+    /// invocation may carry a subset of): stdout concatenated in order, status and stderr from the first failing batch.
+    static func runRawSpliced(
+        git: GitRunner, _ leading: [String], _ items: [String], in cwd: String, env: [String: String] = [:]
+    ) async throws -> RawResult {
+        let runs = GitRunner.batches(items, leading: leading.count)
+        var stdout: [UInt8] = []
+        var failure: RawResult?
+        var last: RawResult?
+        for batch in (runs.isEmpty ? [[]] : runs) {
+            let result = try await runRaw(git: git, leading + batch, in: cwd, env: env)
+            stdout += result.stdout
+            if !result.ok, failure == nil { failure = result }
+            last = result
+        }
+        let representative = failure ?? last
+        return RawResult(status: representative?.status ?? 0, stdout: stdout, stderr: representative?.stderr ?? "")
+    }
+
+    /// The NUL-separated pieces of `bytes`, decided on the bytes: valid UTF-8 (U+FFFD included) is a name, anything else
+    /// is set aside. Empty pieces are dropped unless `keepingEmpty`; a final NUL ends the last piece.
+    static func listing<B: Sequence>(_ bytes: B, keepingEmpty: Bool = false) -> Listing where B.Element == UInt8 {
+        var listing = Listing()
+        for piece in HostPathBytes.splitAtNUL(bytes) {
+            if piece.isEmpty && !keepingEmpty { continue }
+            if let name = HostPathBytes.validUTF8(piece) {
+                listing.names.append(name)
+            } else {
+                listing.setAside.append(piece)
+            }
+        }
+        return listing
+    }
+
+    /// The names of `bytes`, or ``NotUTF8`` naming the first entry that is not UTF-8.
+    static func split(bytes: [UInt8], command: String, keepingEmpty: Bool = false) throws -> [String] {
+        let listing = listing(bytes, keepingEmpty: keepingEmpty)
+        if let first = listing.setAside.first {
+            throw NotUTF8(command: command, entry: first, count: listing.setAside.count)
+        }
+        return listing.names
+    }
+
+    /// The NUL-separated pieces of an already decoded `output` as strings (tests, and outputs that never hold a name
+    /// that is not UTF-8). Round 6e (review B4): a name holding U+FFFD is a name like any other; this form cannot see
+    /// whether the bytes were UTF-8, so every caller that lists FILE NAMES reads bytes (``runRaw(git:_:in:env:)``).
+    static func split(_ output: String, command: String, keepingEmpty: Bool = false) throws -> [String] {
+        try split(bytes: Array(output.utf8), command: command, keepingEmpty: keepingEmpty)
+    }
+
+    /// `git <args>` with `-c core.quotePath=false` in front, its raw stdout bytes (never trimmed: a name may begin or end
+    /// with a blank), or `GitError.commandFailed` for a non-zero exit. `args` must ask for `-z` output.
+    static func output(
+        git: GitRunner, _ args: [String], in cwd: String, env: [String: String] = [:]
+    ) async throws -> [UInt8] {
+        let arguments = ["-c", "core.quotePath=false"] + args
+        let result = try await runRaw(git: git, arguments, in: cwd, env: env)
+        guard result.ok else {
+            throw GitError.commandFailed(
+                command: "git " + arguments.joined(separator: " "), status: result.status, stderr: result.stderr)
+        }
+        return result.stdout
+    }
+
+    /// ``output(git:_:in:env:)`` cut into names (empty pieces dropped); an entry that is not UTF-8 is left out and
+    /// counted in one log line (no name logged). For lists that display, count or hold locks.
+    static func names(
+        git: GitRunner, _ args: [String], in cwd: String, env: [String: String] = [:]
+    ) async throws -> [String] {
+        let listing = listing(try await output(git: git, args, in: cwd, env: env))
+        noteSetAside(listing, command: args.prefix(2).joined(separator: " "))
+        return listing.names
+    }
+
+    /// ``output(git:_:in:env:)`` cut into names, or ``NotUTF8`` when an entry is not UTF-8: for a caller that must not
+    /// go on without it (what the ship keeps out, what the journal proves).
+    static func checkedNames(
+        git: GitRunner, _ args: [String], in cwd: String, env: [String: String] = [:]
+    ) async throws -> [String] {
+        try split(bytes: try await output(git: git, args, in: cwd, env: env), command: args.prefix(2).joined(separator: " "))
+    }
+
+    /// One log line when `listing` set entries aside: the command's first words and the count, never a name.
+    static func noteSetAside(_ listing: Listing, command: String) {
+        guard !listing.setAside.isEmpty else { return }
+        gitWorktreeLog.notice("names not UTF-8 left out count=\(listing.setAside.count, privacy: .public) command=\(command, privacy: .public)")
+    }
+
+    /// An entry as a text shows it: in curly quotation marks, printable ASCII as itself (a backslash, a backtick and the
+    /// quotation marks escaped), every other byte as `\xHH`, at most 80 bytes (then `…`).
+    static func shownBytes(_ bytes: [UInt8]) -> String {
+        var out = ""
+        for byte in bytes.prefix(80) {
+            switch byte {
+            case 0x20...0x7E where byte != 0x5C && byte != 0x60 && byte != 0x22:
+                out.append(Character(Unicode.Scalar(byte)))
+            default:
+                let hex = String(byte, radix: 16, uppercase: true)
+                out += "\\x" + (byte < 0x10 ? "0" : "") + hex
+            }
+        }
+        return "\u{201C}" + out + (bytes.count > 80 ? "\u{2026}" : "") + "\u{201D}"
+    }
+}
+
+// MARK: - Folders below the worktree base (round 6d: delta review 9 F1)
+
+/// Where the app creates, moves or removes a worktree, its folder must be reached from the project without passing a
+/// link below an agent-writable root: an agent that replaces `<project>/.nucleic/worktrees` (or a folder on the way) by
+/// a link to another folder of the user's would otherwise have the chat's worktree created there, and the chat's
+/// container would get that folder read-write. The resolver's own walk decides
+/// (`HostGitLocationResolver.linkFreePath`): links ABOVE every root are followed as before (a base the user configured
+/// outside the project is the user's own path), a link or a non-folder below a root refuses with M29
+/// (`HostGitRefusal.linkedFolder(.worktree)`). Outside every root nothing changes.
+///
+/// Round 6e (reviews of round 6d: B7, C-5): the check and the use are one. The base is opened by that walk and HELD
+/// (`open`). Missing folders are made with `mkdirat` through the walk's descriptors. A new worktree's folder is made
+/// inside the held base by the app (`mkdirat`), and git is started in it by descriptor and told `.`
+/// (`GitRunner.run(_:inHeld:workTree:…)`). Removal goes through descriptors and the descriptor-based worktree
+/// administration, never through `git worktree remove`, which deletes by path (measured: it deleted a victim folder
+/// behind a swapped-in link). After the walk, nothing below the base is created, listed or removed by path.
+enum WorktreeFolders {
+    /// Checks the deepest existing ancestor of `folder` (the walk refuses a missing component below a root, so the part
+    /// that does not exist yet is not asked about), then, when `creating`, makes the missing folders one at a time with
+    /// `mkdir` (which never follows a link at the name it creates) and checks the whole path again.
+    ///
+    /// Round 6e: kept, source-compatible, for the callers not yet moved to `open` (`NvrsionTrunk.ensureTrunk`,
+    /// `GitPromotion.begin`). It is stricter now: the folders are made with `mkdirat` through descriptors, and the whole
+    /// path is opened by a walk that follows no link at all (`open`); the descriptor is then let go. Without `creating`,
+    /// a folder that does not exist yet passes as before, when its existing part passes.
+    static func prepare(_ folder: String, creating: Bool = true) throws {
+        #if os(Windows)
+        let refusal = HostGitRefusal.linkedFolder(.worktree)
+        guard let lexical = HostPathBytes.lexical(folder), lexical.utf8.first == HostPathBytes.slash else {
+            throw refusal
+        }
+        let trust = HostGitTrust.current
+        var existing = lexical
+        var missing: [String] = []
+        while !entryExists(existing) {
+            guard let parent = HostPathBytes.parent(existing) else { throw refusal }
+            missing.append(HostPathBytes.lastComponent(existing))
+            existing = parent
+        }
+        guard HostGitLocationResolver.linkFreePath(existing, trust: trust) != nil else { throw refusal }
+        guard creating, !missing.isEmpty else { return }
+        var current = existing
+        for name in missing.reversed() {
+            current = current == "/" ? "/" + name : current + "/" + name
+            try FileManager.default.createDirectory(atPath: current, withIntermediateDirectories: false)
+        }
+        guard HostGitLocationResolver.linkFreePath(lexical, trust: trust) != nil else { throw refusal }
+        #else
+        do {
+            _ = try open(folder, creating: creating)
+        } catch let failure as SessionFileOpen.Failure where failure.code == ENOENT && !creating {
+            // The folder does not exist yet; its existing part passed `open`'s walk.
+        }
+        #endif
+    }
+
+    #if !os(Windows)
+    /// Round 6e: the folder `folder` (a worktree base, or the folder of one worktree's parent), opened and HELD.
+    /// 1. Its deepest existing ancestor must pass `HostGitLocationResolver.linkFreePath`, as before. That means no link
+    ///    below an agent-writable root, and the links above it (the user's own: a base configured outside the project,
+    ///    `/tmp` → `/private/tmp`) are replaced by their targets.
+    /// 2. Then the walked path plus the missing part is opened from `/` by `HostGitHeldDirectory.open(walking:)`, which
+    ///    follows no link at any component. When `creating`, the missing folders are made (0755) with `mkdirat`
+    ///    relative to the walk's own descriptors.
+    /// The returned object holds the descriptor (see `HostGitHeldDirectory` for ownership); its `path` is the walked
+    /// spelling.
+    /// Throws:
+    /// - M29 (`HostGitRefusal.linkedFolder(.worktree)`) for a link or a non-folder anywhere, or a path that cannot be
+    ///   read by bytes;
+    /// - `SessionFileOpen.Failure(ENOENT)` for a missing folder when not `creating`;
+    /// - `GitError.commandFailed("mkdir", …)` for a folder that cannot be made, as before.
+    static func open(_ folder: String, creating: Bool = true) throws -> HostGitHeldDirectory {
+        let refusal = HostGitRefusal.linkedFolder(.worktree)
+        guard let lexical = HostPathBytes.lexical(folder), lexical.utf8.first == HostPathBytes.slash else {
+            throw refusal
+        }
+        let trust = HostGitTrust.current
+        var existing = lexical
+        var missing: [String] = []
+        while !entryExists(existing) {
+            guard let parent = HostPathBytes.parent(existing) else { throw refusal }
+            missing.append(HostPathBytes.lastComponent(existing))
+            existing = parent
+        }
+        guard let walked = HostGitLocationResolver.linkFreePath(existing, trust: trust),
+              let full = HostPathBytes.lexical(([walked] + missing.reversed()).joined(separator: "/"))
+        else { throw refusal }
+        do {
+            return try HostGitHeldDirectory.open(walking: full, creatingMode: creating ? 0o755 : nil)
+        } catch let failure as SessionFileOpen.Failure {
+            switch failure.code {
+            case ENOENT where !creating:
+                throw failure
+            case ELOOP, ENOTDIR, EINVAL, ESTALE:
+                throw refusal
+            default:
+                throw GitError.commandFailed(
+                    command: "mkdir", status: failure.code, stderr: "could not create the worktree folder")
+            }
+        }
+    }
+
+    #if DEBUG
+    /// Round 6e: test seams, compiled out of release builds. `afterFolderCheck` runs with the worktree's path once
+    /// `addWorktree` has made and holds the new folder (before git runs), and once `removeWorktree` holds the folder it
+    /// will remove (before anything is removed). It only gives a test the moment to swap a folder for a link.
+    enum TestHooks {
+        @TaskLocal static var afterFolderCheck: (@Sendable (_ path: String) -> Void)? = nil
+    }
+    #endif
+    #endif
+
+    /// Round 6e: `git worktree add <options> <path> <commit-ish>`, with nothing below the base reached by path.
+    /// 1. The base (`path`'s parent) is opened and held (`open`; its missing folders made through descriptors).
+    /// 2. The worktree's folder is made by the app inside it (`mkdirat`; an existing entry, a planted link included,
+    ///    answers git's own "already exists").
+    /// 3. In that folder, by descriptor, `git --git-dir=<the project's git directory> worktree add --no-checkout
+    ///    <options> --end-of-options . <commit-ish>` runs with no work tree (`HostGitHeldWorkTree.noWorkTree`). The git
+    ///    directory is the location rule's for `root`; it stays absolute, the accepted part.
+    /// 4. Through the base's descriptor, `<name>` is checked to still be that folder (a real directory, the same device
+    ///    and inode) and its `.git` to be a regular file.
+    /// 5. The checkout runs by descriptor in the same folder: `git reset --hard --no-recurse-submodules`, exactly what
+    ///    `worktree add` runs itself, as an ordinary hardened call with `GIT_WORK_TREE=.` (`.heldFolder`). Round 6f
+    ///    (review RA, S2-2 and S5-1): git starts in that folder by descriptor, but it resolves `.` to a path once at
+    ///    start-up and then works by that path, so the folder is reached by path in the window from git's start to the
+    ///    checkout (about a millisecond, an interval an agent cannot trigger: it happens only while the app makes the
+    ///    worktree). That window is an accepted limit of the first landing (H3-D125).
+    /// On any failure after step 2, the half-made worktree is undone through descriptors: its registration (the entry of
+    /// `<C>/worktrees` whose back-link names this very folder, `HostGitWorktreeAdmin.registration`), then the folder
+    /// (only while `<name>` is still it). A branch the call made is the caller's to delete, as before. The answer is git's
+    /// result (status 128 and git's wording for the app's own refusals); a refusal of the runner is thrown, as before.
+    /// Windows: the call by path, as before.
+    static func addWorktree(
+        git: GitRunner, root: String, path: String, options: [String], commitish: [String]
+    ) async throws -> GitCommandResult {
+        #if os(Windows)
+        return try await git.run(["worktree", "add"] + options + ["--end-of-options", path] + commitish, in: root)
+        #else
+        let name = HostPathBytes.lastComponent(path)
+        guard HostPathBytes.isComponent(name), let parent = HostPathBytes.parent(path) else {
+            throw HostGitRefusal.linkedFolder(.worktree)
+        }
+        let location = try projectLocation(root: root, args: ["worktree", "add"])
+        let base = try open(parent, creating: true)
+        let folder: HostGitHeldDirectory
+        do {
+            folder = try base.makeChild(named: name)
+        } catch let failure as SessionFileOpen.Failure where failure.code == EEXIST {
+            return GitCommandResult(status: 128, stdout: "", stderr: "fatal: '\(path)' already exists\n")
+        } catch {
+            throw HostGitRefusal.linkedFolder(.worktree)
+        }
+        #if DEBUG
+        TestHooks.afterFolderCheck?(path)
+        #endif
+        func undo() {
+            if let registration = try? HostGitWorktreeAdmin.registration(location: location, worktree: folder.descriptor) {
+                try? HostGitWorktreeAdmin.removeAdminDirectory(
+                    location: location, named: registration.name, dataRoot: NucleicPaths.dataRoot)
+            }
+            _ = try? HostGitDescriptorFiles.removeTree(named: name, in: base.descriptor, expected: folder.identity)
+        }
+        do {
+            let add = try await git.run(
+                ["--git-dir=" + location.gitDirectory, "worktree", "add", "--no-checkout"] + options
+                    + ["--end-of-options", "."] + commitish,
+                inHeld: folder, workTree: .noWorkTree)
+            guard add.ok else {
+                undo()
+                return add
+            }
+            guard base.childFolderIdentity(name) == folder.identity,
+                  (try? HostGitDescriptorFiles.readRegularFile(
+                      named: ".git", in: folder.descriptor, limit: HostGitLocationResolver.pointerReadLimit)) != nil
+            else {
+                undo()
+                return GitCommandResult(
+                    status: 128, stdout: "", stderr: "fatal: '\(path)' was replaced while the worktree was made\n")
+            }
+            let checkout = try await git.run(
+                ["reset", "--hard", "--no-recurse-submodules"], inHeld: folder, workTree: .heldFolder)
+            guard checkout.ok else {
+                undo()
+                return checkout
+            }
+            return add
+        } catch {
+            undo()
+            throw error
+        }
+        #endif
+    }
+
+    /// Round 6e: what `git worktree remove --force <path>` did, without `git worktree remove`. git deletes the folder
+    /// BY PATH after its checks, so it follows a link swapped in at any folder above (measured). Here:
+    /// 1. The base is opened and held (`open`, nothing created).
+    /// 2. `<name>` is looked at through the base's descriptor: a link or a non-folder refuses (M29); a missing one leaves
+    ///    only the registration naming `path`, which `HostGitWorktreeAdmin.prune` drops by descriptor (git's own
+    ///    `worktree remove` of a missing folder).
+    /// 3. The folder is opened (`O_NOFOLLOW`) and held, and its registration found by identity
+    ///    (`HostGitWorktreeAdmin.registration`): none is git's "is not a working tree", a `locked` one git's "cannot
+    ///    remove a locked working tree" (one `--force` does not override a lock, as in git).
+    /// 4. The folder and everything below it are removed through descriptors
+    ///    (`HostGitDescriptorFiles.removeTree(named:in:expected:)`, only while `<name>` is still it), then the registration
+    ///    and its profile folder (`HostGitWorktreeAdmin.removeAdminDirectory`).
+    /// The answer has git's shape: status 0, or 128 with git's wording. The location rule's refusal for `root` is thrown,
+    /// as the runner threw it before. Windows: `git worktree remove --force` by path, as before.
+    static func removeWorktree(git: GitRunner, root: String, path: String) async throws -> GitCommandResult {
+        #if os(Windows)
+        return try await git.run(["worktree", "remove", "--force", path], in: root)
+        #else
+        let name = HostPathBytes.lastComponent(path)
+        guard HostPathBytes.isComponent(name), let parent = HostPathBytes.parent(path) else {
+            throw HostGitRefusal.linkedFolder(.worktree)
+        }
+        let location = try projectLocation(root: root, args: ["worktree", "remove", "--force", path])
+        let notWorktree = GitCommandResult(status: 128, stdout: "", stderr: "fatal: '\(path)' is not a working tree\n")
+        func pruneMissing() -> GitCommandResult {
+            let pruned = (try? HostGitWorktreeAdmin.prune(location: location, path: path, dataRoot: NucleicPaths.dataRoot))
+            return pruned == true ? GitCommandResult(status: 0, stdout: "", stderr: "") : notWorktree
+        }
+        let base: HostGitHeldDirectory
+        do {
+            base = try open(parent, creating: false)
+        } catch let failure as SessionFileOpen.Failure where failure.code == ENOENT {
+            return pruneMissing()
+        }
+        var info = stat()
+        guard let kernel = HostPathBytes.kernelPath(name) else { throw HostGitRefusal.linkedFolder(.worktree) }
+        if fstatat(base.descriptor, kernel, &info, AT_SYMLINK_NOFOLLOW) != 0 {
+            guard errno == ENOENT else { throw HostGitRefusal.linkedFolder(.worktree) }
+            return pruneMissing()
+        }
+        guard (info.st_mode & S_IFMT) == S_IFDIR else { throw HostGitRefusal.linkedFolder(.worktree) }
+        let folder: HostGitHeldDirectory
+        do {
+            folder = try base.openChild(named: name)
+        } catch {
+            throw HostGitRefusal.linkedFolder(.worktree)
+        }
+        #if DEBUG
+        TestHooks.afterFolderCheck?(path)
+        #endif
+        let registration: (name: String, locked: Bool)?
+        do {
+            registration = try HostGitWorktreeAdmin.registration(location: location, worktree: folder.descriptor)
+        } catch let refusal as HostGitLocationRefusal {
+            // Round 6j (S6i-1; H3-D188): no repository is known here, so the route key of the project's folder stands in.
+            throw HostGitRefusal.location(refusal, repositoryHash: HostGitRefusal.routeKey(forWorkTree: root))
+        } catch {
+            return GitCommandResult(
+                status: 128, stdout: "", stderr: "fatal: '\(path)': the worktree registry could not be read\n")
+        }
+        guard let registration else { return notWorktree }
+        guard !registration.locked else {
+            return GitCommandResult(
+                status: 128, stdout: "",
+                stderr: "fatal: cannot remove a locked working tree;\nuse 'remove -f -f' to override or unlock first\n")
+        }
+        do {
+            _ = try HostGitDescriptorFiles.removeTree(named: name, in: base.descriptor, expected: folder.identity)
+        } catch let failure as SessionFileOpen.Failure where failure.code == ESTALE || failure.code == ENOTDIR {
+            // Round 6f (review RA, S3-3): the folder was swapped for another, or for a link or file, after it was held
+            // (nothing was removed). No Foundation text is shown: it is not Nucleic's wording and can name a path.
+            return GitCommandResult(
+                status: 128, stdout: "", stderr: "fatal: '\(path)' was replaced while it was being removed\n")
+        } catch {
+            return GitCommandResult(
+                status: 128, stdout: "", stderr: "fatal: '\(path)' could not be removed completely\n")
+        }
+        do {
+            try HostGitWorktreeAdmin.removeAdminDirectory(
+                location: location, named: registration.name, dataRoot: NucleicPaths.dataRoot)
+        } catch {
+            // Round 6g (review RD, RD6f-9 b): the folder is gone; only its registration stayed. Said as such, never as
+            // "replaced" (an errno of the registration's removal is not the folder's).
+            return GitCommandResult(
+                status: 128, stdout: "",
+                stderr: "fatal: '\(path)' was removed, but its registration in the repository couldn't be removed\n")
+        }
+        return GitCommandResult(status: 0, stdout: "", stderr: "")
+        #endif
+    }
+
+    #if !os(Windows)
+    /// The location rule's answer for the project at `root` (as the runner would give `git … in: root`); its refusal is
+    /// thrown as the runner throws it, and "no repository" is git's own failure. A quarantined repository is refused
+    /// as the runner refuses it (`quarantined`), so the removal that no longer runs git keeps that check.
+    private static func projectLocation(root: String, args: [String]) throws -> HostGitLocation {
+        switch HostGitLocationResolver.resolve(
+            cwd: root, args: args, callerEnvironment: [:], trust: HostGitTrust.current)
+        {
+        case .success(.some(let location)):
+            if HostGitQuarantine.contains(
+                repositoryHash: HostGitProfile.repositoryKey(commonDirectory: location.commonDirectory),
+                commonDirectory: location.commonDirectory)
+            {
+                throw HostGitRefusal.quarantined(
+                    repositoryHash: HostGitNotices.repositoryHash(commonDirectory: location.commonDirectory))
+            }
+            return location
+        case .success(.none):
+            throw GitError.commandFailed(
+                command: "git " + args.prefix(2).joined(separator: " "), status: 128,
+                stderr: "fatal: not a git repository (or any of the parent directories): .git")
+        case .failure(let refusal):
+            // Round 6j (S6i-1; H3-D188): no repository is known here, so the route key of the project's folder stands in.
+            throw HostGitRefusal.location(refusal, repositoryHash: HostGitRefusal.routeKey(forWorkTree: root))
+        }
+    }
+    #endif
+
+    /// Whether anything (a folder, a file, a link, dangling or not) exists at `path` (`lstat`, never following it).
+    private static func entryExists(_ path: String) -> Bool {
+        #if os(Windows)
+        return FileManager.default.fileExists(atPath: path)
+        #else
+        var info = stat()
+        return lstat(path, &info) == 0
+        #endif
     }
 }

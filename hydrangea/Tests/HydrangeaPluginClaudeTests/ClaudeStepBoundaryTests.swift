@@ -58,7 +58,7 @@ import HydrangeaRuntime
         }
         // The hook log is the ground truth for which hooks fired, in which order.
         let log = try String(
-            contentsOf: results.appendingPathComponent("\(run)/hooks.log"), encoding: .utf8)
+            contentsOf: results.appendingPathComponent("\(run)/hooks.log.txt"), encoding: .utf8)
         let fired = log.split(separator: "\n").filter { $0.contains("PreToolUse #") }
             .compactMap { $0.split(separator: " ").first { $0.hasPrefix("id=") }?.dropFirst(3) }
             .map(String.init)
@@ -280,7 +280,7 @@ extension ClaudeStepBoundaryTests {
             checkpoint: checkpoint, spec: Self.spec(), transcriptPath: nil)
 
         let log = try String(
-            contentsOf: Self.results.appendingPathComponent("r-D2-diffnew-rewrite/hooks.log"),
+            contentsOf: Self.results.appendingPathComponent("r-D2-diffnew-rewrite/hooks.log.txt"),
             encoding: .utf8)
         let fired = log.split(separator: "\n").filter { $0.contains("PreToolUse #") }
             .compactMap { $0.split(separator: " ").first { $0.hasPrefix("id=") }?.dropFirst(3) }

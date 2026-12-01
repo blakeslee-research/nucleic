@@ -11,7 +11,7 @@ import Testing
 /// phone kept reading a `routedLevel` for a pair the chat no longer ran. An unrouted chat published
 /// no stop at all, so each device guessed one from the pair and the guesses could differ.
 @MainActor
-@Suite("Remote Intelligence sync", .serialized, .isolatedContainerSettings)
+@Suite("Remote Intelligence sync", .serialized, .isolatedContainerSettings, .hostGitTestTrust)
 struct RemoteIntelligenceSyncTests {
     private func makeStore(repo: GitTestRepo) -> AppStore {
         let database = try! GRDBMetadataStore(path: nil)

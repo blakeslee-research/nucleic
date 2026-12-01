@@ -150,11 +150,51 @@ public actor HydrangeaNode {
     var committedClient: HydrangeaCommittedClient?
     var outboundPairingTasks: [UUID: Task<MeshPeer, Error>] = [:]
     var peerSnapshot: HydrangeaPeerSnapshot?
+    /// Tenancy T4: bumped after every published or cleared peer snapshot and every runner card
+    /// change, so the node view layer waits on it instead of reading `events` (which has one reader).
+    package nonisolated let viewChanges = HydrangeaNodeViewChangeFeed()
     var nextPeerSequence: UInt64 = 0
     var runnerPresenceByHost: [String: RunnerPresence] = [:]
     var runnerPresenceOriginByHost: [String: String] = [:]
     var runnerPresenceCursorByOrigin: [String: UInt64] = [:]
+    /// Per host, the highest-sequence runner-presence cast (a card that decodes, or a tombstone)
+    /// this node has SEEN for it by any route: live (before the cursor check) or a row of any
+    /// catch-up batch (`recordPresenceCast`). Also a tombstone the node makes itself: when the
+    /// origin's own complete reset lacks a host, the host's entry becomes a tombstone at the
+    /// reset's tip (memory only, never sent), so only a cast above that tip brings it back. A
+    /// reset never puts back anything older (`applyRunnerPresenceReset`). One entry per host key;
+    /// dropped only when the origin is forgotten (`forgetRunnerPresenceOrigin`).
+    var presenceHighestCastByHost: [String: WireCast] = [:]
     var lastPublishedRunnerPresence: RunnerPresence?
+    /// Whether a `publishPresenceNow` holds the single publication slot (`beginPresencePublication`).
+    var presencePublicationHeld = false
+    /// `publishPresenceNow` calls queued for the publication slot, resumed in order by `endPresencePublication`.
+    var presencePublicationWaiters: [CheckedContinuation<Void, Never>] = []
+    /// `stop()` calls waiting for the slot's holder to finish (`awaitPresencePublicationInFlight`),
+    /// each resumed once, by `endPresencePublication` or by its own timeout.
+    var presencePublicationReleaseWatchers: [UUID: CheckedContinuation<Void, Never>] = [:]
+    /// Set by `stop()` on a node that was running, cleared by `start()`. While set the node writes
+    /// no presence card (`schedulePresencePublication`, `publishPresenceNow`): a stopped node's
+    /// card would land in the durable cast store after `stop()` returned, possibly above what a
+    /// node started over the same store has published since. A node that never ran is not
+    /// affected: the launch path stops a fresh node before starting it.
+    var presencePublicationStopped = false
+    /// A publication was asked for while `presencePublicationStopped` was set; `start()` then
+    /// schedules one, so the request is not lost.
+    var presencePublicationDroppedWhileStopped = false
+    /// `stop()` calls that have not yet reached the release point at the end of their teardown.
+    /// One that reaches it while any other has not waits (`stopCompletionWaiters`); the last one
+    /// there resumes them all. A `stop()` that arrives while others are before the point returns
+    /// only once none is; only a `stop()` begun after the last one before the point has passed it
+    /// is not waited for (see the comment at the release point in `stop()`).
+    var stopsInFlight = 0
+    var stopCompletionWaiters: [CheckedContinuation<Void, Never>] = []
+    /// Bumped each time the last `stop()` out of the release point resumes the waiters there. A
+    /// waiting `stop()`'s log timer logs only while it is unchanged since that `stop()` parked.
+    var stopReleaseGeneration: UInt64 = 0
+    /// How long a `stop()` waits at the release point before it logs, once, that it is still
+    /// waiting for another `stop()`. A log line only: it never ends the wait.
+    static let stopReleaseWaitLogBound: Duration = .seconds(10)
     /// The launch-time durable runner-presence read in flight, nil once it has landed (or was
     /// dropped). It is NOT awaited by the client start: `runtime.start()` runs while it is parked
     /// and `applyPresenceSeed` merges it in when it lands (see `seedRunnerPresence`). Only the
@@ -188,6 +228,16 @@ public actor HydrangeaNode {
     var dispatchOperationHeld = false
     var dispatchOperationWaiters: [CheckedContinuation<Void, Never>] = []
     var dispatchDrainTask: Task<Void, Never>?
+    /// A drain was requested while `dispatchDrainTask` ran; `dispatchDrainFinished` runs it once more.
+    var dispatchDrainRequestedAgain = false
+    /// A requested drain found a dispatch operation in progress; `releaseDispatchOperation` re-requests it.
+    var dispatchDrainAwaitsOperation = false
+    /// No drain task runs, none is requested again, and none waits for a dispatch operation: read
+    /// in one actor turn, so a re-run cannot start or finish between the three reads. Read only
+    /// by tests, which need the three reads in one turn, so it lives on the node.
+    var dispatchDrainIsIdle: Bool {
+        dispatchDrainTask == nil && !dispatchDrainRequestedAgain && !dispatchDrainAwaitsOperation
+    }
 
     // Rebalance scheduling is wholly actor-owned: one debounced timer, one live sweep, and
     // cooldown/in-flight state that no app task can race under node ownership.
@@ -240,6 +290,33 @@ public actor HydrangeaNode {
     /// a build that predates guests.
     var advertisesCanHoldGuests = true
     func setAdvertisesCanHoldGuestsForTesting(_ value: Bool) { advertisesCanHoldGuests = value }
+    /// Whether this node advertises `canEnforceGuests` (tenancy plan §7.1, owner decision s) on its
+    /// host `Welcome` and its client `Hello`. Always true in production: every node of this build
+    /// enforces the guest rules at every serving site. A test seam so a node can stand in for a
+    /// build that holds guests but does not enforce them (build 1042), which is then sent no guest.
+    var advertisesCanEnforceGuests = true
+    func setAdvertisesCanEnforceGuestsForTesting(_ value: Bool) {
+        advertisesCanEnforceGuests = value
+    }
+    /// Whether this node advertises `canHoldVaultEntries` (credential vault plan §6.1, W4) on its host `Welcome` and its
+    /// client `Hello`: true exactly when `Delegates.vault` is set and its store and sealing key resolve at start
+    /// (`HydrangeaNode+Vault.swift`).
+    var advertisesCanHoldVaultEntries = false
+    /// A test seam: false stands in for a build without the vault (1042), so peers send this node nothing vault and the
+    /// node runs no replicator. Set before `start()`.
+    func setAdvertisesCanHoldVaultEntriesForTesting(_ value: Bool) {
+        vaultState.disabledForTesting = !value
+        advertisesCanHoldVaultEntries = value && vaultState.resolution != nil
+    }
+    /// The vault's resolved host half and its replicator, built once the server's identity is known.
+    var vaultState = HydrangeaNodeVaultState()
+    /// The fill service's state (credential vault plan §6.2 P6, `HydrangeaNode+VaultFill.swift`): the executor registry
+    /// for this device, the broker's transport and the settings of the fill view. `advertisesCanHostVaultExecutors` is
+    /// derived from the vault's own resolution there, not stored.
+    var vaultFillState = HydrangeaNodeVaultFillState()
+    /// The (site, device) pairs a candidate-list backstop has already logged a guest exclusion for
+    /// (G10, G11), so each line is written once per device and site, not on every election.
+    var loggedGuestExclusions: Set<String> = []
     /// Grants other hosts issued to this node when it paired as a guest; local file under the
     /// persistence root (in memory when there is none). Never sent on the wire.
     /// Built on first use (a `lazy var` with an isolated initializer does not compile in an actor).
@@ -425,6 +502,11 @@ public actor HydrangeaNode {
         let traceStore = HydrangeaTraceStore(
             shardStoreRoot: configuration.durabilityStoreRoot,
             keyProvider: traceKeyring.keyProvider)
+        // Deferred from construction, not from install: the durability runtime's install sets it
+        // too, but only if the replication slot is already filled by then, and a store that missed
+        // it kept inline walks for the life of the process (1042). Idempotent; the install's call
+        // is now a no-op.
+        traceStore.shards.setUsageMeasurementDeferred(true)
         let traceReplication = HydrangeaNodeTraceReplication(
             store: traceStore, keyring: traceKeyring, now: dependencies.clock.now)
         durabilityRuntimeBox.traceReplication.install(traceReplication)
@@ -529,6 +611,13 @@ public actor HydrangeaNode {
             desiredRunning = true
             desiredRevision &+= 1
         }
+        // Presence may be written again; one asked for while stopped goes out now (debounced, so
+        // it composes the card as it is once the start has moved on).
+        presencePublicationStopped = false
+        if presencePublicationDroppedWhileStopped {
+            presencePublicationDroppedWhileStopped = false
+            schedulePresencePublication()
+        }
         startServerWatchdog()
         startHostConditionSubscription()
         startEvacuationTriggers()
@@ -540,6 +629,8 @@ public actor HydrangeaNode {
         laps.lap("lanes")
         await startWorkspaceLeases()
         laps.lap("workspaceLeases")
+        await startVault()
+        await startVaultFill()
         guard committedServer == nil else {
             if !detaching { await serverCommitFollowUp?.value }
             return
@@ -571,9 +662,14 @@ public actor HydrangeaNode {
     /// `start()`, `restartTransports(_:cause:)` or `resetIdentityAndPairings()` is running stays
     /// that caller's to await.
     public func stop() async {
+        // Counted before anything here awaits; released at the release point below.
+        stopsInFlight += 1
         // Run intent goes first, before anything here awaits: a reconcile or a recovery attempt
         // that resumes during the awaits below sees it and starts nothing, and a failure's
         // cleanup in flight is fenced off (`endServerRecoveryForStop`).
+        // A node that never ran keeps publishing: the launch path stops a fresh node before
+        // starting it (`presencePublicationStopped`).
+        let wasRunning = desiredRunning
         desiredRunning = false
         desiredRevision &+= 1
         startingGenerationID = nil
@@ -584,14 +680,81 @@ public actor HydrangeaNode {
         await convergenceService?.stop()
         await laneService?.stop()
         await stopWorkspaceLeases()
+        await stopVault()
+        await stopVaultFill()
         cancelDispatchScheduling()
         await stopEvacuationTriggers()
+        // After the departure notice's clearing card above (it goes out before this returns);
+        // from here no presence card is written, and a debounced one that fires later writes
+        // nothing. Not when a `start()` came in during the awaits above (it wants to run again).
+        // A publication already past its pre-write check is waited for, so its write has landed
+        // when `stop()` returns, unless the wait's bound (`presenceStopPublicationWaitBound`)
+        // elapses first: that is logged (`presence: stop() went on after ...`), and that one
+        // write can then still land after `stop()` returned. Every `stop()` that finds the flag
+        // set waits, not only the one that set it. A second `stop()` that gets here before an
+        // earlier one has set the flag (the earlier one is still in its awaits above) does not
+        // wait here; it waits for that `stop()` at the release point below. A node that never
+        // ran sets no flag and waits for nothing here.
+        if wasRunning, !desiredRunning { presencePublicationStopped = true }
+        if presencePublicationStopped, !desiredRunning {
+            await awaitPresencePublicationInFlight(upTo: Self.presenceStopPublicationWaitBound)
+        }
         stopHostConditionSubscription()
         await stopDurabilityProducer()
         await closePairingState(reason: .serverStopped, cancelHostSecret: true)
         await tearDownCommittedServer(reason: .stop, publishOff: true)
         await persistenceCoordinator.drainBackgroundPreparations()
         await recoveryLoop?.value
+        // The release point. Each await above stops or drains one of the node's own writers. The
+        // node's background tasks (the dispatch drain, the rebalance sweep, the debounced
+        // presence publication, the host-condition subscription, the watchdog) are cancelled
+        // above, not awaited: a write of theirs already under way can land after `stop()`
+        // returns (a debounced presence card that fires later writes nothing once the presence flag is set).
+        // Below this point is only the reconcile of a `start()` that came in, which can wait on a
+        // transport login. Only the last `stop()` out of this point (the one whose decrement
+        // reaches zero) runs it, so no `stop()` waits for another's reconcile; every teardown
+        // above has ended before that decrement, so when a `start()` came in the stops reconcile
+        // once, after all of them. A `stop()` that waits here returns as soon as it is resumed.
+        // What holds: a `stop()` that gets here while others are before this point returns only
+        // once none is: every `stop()` in flight when it got here, and every one begun before the
+        // last of them got here, has passed this point. A `stop()` begun after that is not waited
+        // for, and can still be before this point when a resumed one returns (it tears down a
+        // node that is already stopped, unless a `start()` came in). So a caller (a storage
+        // relocation) may move the store once its own `stop()` returns, whichever of two
+        // overlapping calls it made, unless a `start()` came in meanwhile (the node then runs
+        // again). A caller can thereby wait for another call's teardown awaits above, which are
+        // not bounded (a wait here longer than `stopReleaseWaitLogBound` is logged once, and goes
+        // on), and a steady stream of overlapping stops would keep all of them waiting
+        // (accepted: stops are rare). `start()` neither waits for this nor cancels it. A
+        // cancelled caller still waits and is resumed once.
+        // Invariant: nothing awaited above may call `stop()` again, or that inner call waits for
+        // ever. It holds because the node's `stop()` is reached only from four entry points: the
+        // app's `startSyncServer`, `stopSyncServer` and `resetHydrangeaMeshConfig`, and the
+        // daemon's `stop()`. Each starts at a UI action, a launch or settings task, a signal or
+        // console handler, or the app's store-root retry task, and the node awaits none of those.
+        stopsInFlight -= 1
+        guard stopsInFlight == 0 else {
+            // Logs once if this wait outlasts the bound; it never ends the wait. Isolated to the
+            // node: it reads the release generation after its sleep, so a timer that fires after
+            // this `stop()` was resumed, but before it ran to `cancel()` below, logs nothing.
+            let parkedIn = stopReleaseGeneration
+            let bound = Self.stopReleaseWaitLogBound
+            let clock = serverDependencies.clock
+            let waitLog = Task {
+                do { try await clock.sleep(bound) } catch { return }
+                guard self.stopReleaseGeneration == parkedIn else { return }
+                self.serverRecoveryPolicy.log(
+                    .notice,
+                    "stop(): still waiting at the release point after \(bound) for another stop() to finish its teardown (\(self.stopsInFlight) before the point)")
+            }
+            await withCheckedContinuation { stopCompletionWaiters.append($0) }
+            waitLog.cancel()
+            return
+        }
+        stopReleaseGeneration &+= 1
+        let waiters = stopCompletionWaiters
+        stopCompletionWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
         if desiredRunning { await reconcileServerIfNeeded() }
     }
 
@@ -661,7 +824,25 @@ public actor HydrangeaNode {
     }
 
     public func respondToInboundPairing(_ response: HydrangeaInboundPairingResponse) async {
-        guard pendingInboundPairing?.request.requestID == response.requestID else { return }
+        guard let pending = pendingInboundPairing,
+              pending.request.requestID == response.requestID
+        else { return }
+        // G6 (tenancy plan §7.1.2): the user's answer, with what the device declared.
+        let request = pending.request
+        let short = request.deviceID.prefix(8)
+        let line: String
+        switch response.resolution {
+        case .declined:
+            line = "pairing: \(short) answered: declined"
+        case .member:
+            line = "pairing: \(short) answered as member (declared \(request.kind.rawValue))"
+        case .guest(let terms):
+            let projects = terms.projects.contains(GuestGrant.allProjects)
+                ? "all" : String(terms.projects.count)
+            line = "pairing: \(short) answered as guest (declared \(request.kind.rawValue); "
+                + "\(terms.grants.map(\.rawValue).joined(separator: ",")); projects \(projects))"
+        }
+        diagnosticsLog.append(subsystem: .server, message: line, at: serverDependencies.clock.now())
         await resolveInboundPairing(
             resolution: response.resolution,
             reason: response.approved ? .approved : .declined)
@@ -718,6 +899,8 @@ public actor HydrangeaNode {
         desiredRevision &+= 1
         startingGenerationID = nil
         serverResetInFlight = true
+        // Read before the invalidation below: this host's own card is not a peer's to forget.
+        let presenceSelfHostID = serverDependencies.ownerDeviceIDProvider.value()
         await stopDurabilityProducer()
         serverDependencies.ownerDeviceIDProvider.invalidate()
         await closePairingState(reason: .serverRestarted, cancelHostSecret: true)
@@ -740,6 +923,11 @@ public actor HydrangeaNode {
             throw error
         }
         pairedDeviceSnapshot = []
+        // The app forgets every peer's casts once this returns (its cursors go to zero): forget
+        // their presence too, or an old record would refuse the fresh rows a reset brings back.
+        for origin in runnerPresenceOrigins().sorted() where origin != presenceSelfHostID {
+            forgetRunnerPresenceOrigin(origin)
+        }
         await publishServerDiagnostics(
             state: .off,
             activeTransports: [],
@@ -749,6 +937,7 @@ public actor HydrangeaNode {
         eventsContinuation.yield(.pairedDevicesChanged([]))
         await serverDependencies.migrationHook.nodePairedDevicesChanged([])
         peerSnapshot = nil
+        viewChanges.bump()
         nextPeerSequence = 0
         lastGossipedRoster = nil
 

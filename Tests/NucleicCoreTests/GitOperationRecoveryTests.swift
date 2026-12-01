@@ -298,7 +298,9 @@ struct GitOperationRecoveryTests {
         defer { f.repo.cleanup() }
         try await crash(f, at: .stashReceipt)
         try f.repo.write("other.txt", "someone else\n")
-        try await f.repo.run(["stash", "push", "--include-untracked", "-m", "unrelated work"])
+        // The other stash is the user's or the agent's own, made with their own git, not by the app: `stash push` through
+        // the app's runner is refused unless it runs on the app's checked copy of the index (`GitRunner.stashIndexGate`).
+        try plainGit(["stash", "push", "--include-untracked", "-m", "unrelated work"], in: f.repo.root)
 
         _ = await recover(f)
         let remaining = try await stashes(f)
@@ -308,6 +310,41 @@ struct GitOperationRecoveryTests {
         #expect(f.repo.read("scratch.txt") == "uncommitted\n")
         #expect(f.repo.read("other.txt") == nil)
         #expect(try records(f).isEmpty)
+    }
+
+    /// Plain git, as a user or an agent runs it (not the app's runner): `/usr/bin/env git` in `directory` with this test
+    /// process's environment less the variables that name another repository or index, and an identity given by `-c` so
+    /// that it does not depend on the machine's configuration. A hard wait bound; throws unless the exit status is 0.
+    private func plainGit(_ arguments: [String], in directory: String, timeout: TimeInterval = 60) throws {
+        var environment = ProcessInfo.processInfo.environment
+        for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"] { environment[key] = nil }
+        let shown = "git " + arguments.joined(separator: " ")
+        let outputPath = NSTemporaryDirectory() + "/plain-git-\(UUID().uuidString)"
+        FileManager.default.createFile(atPath: outputPath, contents: Data())
+        defer { try? FileManager.default.removeItem(atPath: outputPath) }
+        let output = try FileHandle(forWritingTo: URL(fileURLWithPath: outputPath))
+        defer { try? output.close() }
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = ["git", "-c", "user.name=Plain Git", "-c", "user.email=plain@test.invalid"] + arguments
+        process.environment = environment
+        process.currentDirectoryURL = URL(fileURLWithPath: directory)
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = output
+        process.standardError = output
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
+        try process.run()
+        if exited.wait(timeout: .now() + timeout) == .timedOut {
+            process.terminate()
+            if exited.wait(timeout: .now() + 5) == .timedOut { kill(process.processIdentifier, SIGKILL) }
+            throw GitError.commandFailed(command: shown, status: -1, stderr: "timed out after \(timeout) s")
+        }
+        guard process.terminationStatus == 0 else {
+            let text = String(decoding: FileManager.default.contents(atPath: outputPath) ?? Data(), as: UTF8.self)
+            throw GitError.commandFailed(command: shown, status: process.terminationStatus, stderr: text)
+        }
     }
 
     /// Someone moved the target after the stash: applying would be a guess, so recovery asks,
@@ -423,14 +460,16 @@ struct GitOperationRecoveryTests {
     @Test func integrationRefusesATargetMidMerge() async throws {
         let f = try await fixture(branchFiles: ["feature.txt": "feature\n"], dirty: false)
         defer { f.repo.cleanup() }
-        // The user's own conflicted merge in the root checkout.
-        try await f.repo.run(["checkout", "-b", "side"])
+        // The user's own conflicted merge in the root checkout: every step is the user's git, so plain git (the
+        // profile refuses `commit -a`, plan 3.12.4; fixture rule of h3-round-6b "For the plan" 6; h3-int-3b E11).
+        #expect(try await f.repo.plain(["checkout", "-b", "side"]) == 0)
         try f.repo.write("README.md", "side\n")
-        try await f.repo.run(["commit", "-am", "side"])
-        try await f.repo.run(["checkout", "main"])
+        #expect(try await f.repo.plain(["commit", "-am", "side"]) == 0)
+        #expect(try await f.repo.plain(["checkout", "main"]) == 0)
         try f.repo.write("README.md", "main\n")
-        try await f.repo.run(["commit", "-am", "main"])
-        _ = try await f.repo.run(["merge", "side"])
+        #expect(try await f.repo.plain(["commit", "-am", "main"]) == 0)
+        // Plain git: the user's own merge, not the app's (git's conflict exit status is 1).
+        #expect(try await f.repo.plain(["merge", "side"]) == 1)
         let markers = f.repo.read("README.md")
 
         await #expect(throws: GitOperationSafety.UnsafeCheckout.self) {
@@ -486,5 +525,180 @@ struct GitOperationRecoveryTests {
         #expect(result.items.map(\.kind) == [.journalUnreadable])
         #expect(f.repo.read("scratch.txt") == nil)
         #expect(try await stashes(f).count == 1)
+    }
+}
+
+// MARK: - H3 journal fix: a record acts only on its own repository, and only with arguments of the app's own shapes
+
+/// The journal lies in `<C>/nucleic-operations`, which an agent can write, so it can plant or edit a record at any time.
+/// Recovery used to trust the content: a record planted in repository A that named repository B made recovery apply,
+/// drop and pin in B. Now a record is acted on only when every repository it names is the one whose journal holds it and
+/// every field is in the shape the app writes (`GitOperationRecordCheck`); any other record is reported like an
+/// unreadable one (`.journalUnreadable`, "operations on this repository wait") and nothing runs. The honest kills above
+/// all still recover as before; the last test here re-runs one through a full rejection cycle.
+extension GitOperationRecoveryTests {
+    /// What recovery could change in a repository, read without any git that writes: the index file's bytes, every ref
+    /// with its object (the stash among them), the stash's reflog, and every file of the work tree outside `.git`.
+    private struct RepositoryBytes: Equatable {
+        var index: Data?
+        var refs: String
+        var stashLog: String
+        var tree: [String: Data]
+    }
+
+    private func bytes(of repo: GitTestRepo) async throws -> RepositoryBytes {
+        let fm = FileManager.default
+        let index = fm.contents(atPath: (repo.root as NSString).appendingPathComponent(".git/index"))
+        let refs = try await repo.git.checked(["for-each-ref", "--format=%(objectname) %(refname)"], in: repo.root)
+        let stashLog = try await repo.run(["log", "-g", "--format=%H %gs", "refs/stash"]).stdout
+        var tree: [String: Data] = [:]
+        for path in try fm.subpathsOfDirectory(atPath: repo.root) where path != ".git" && !path.hasPrefix(".git/") {
+            let full = (repo.root as NSString).appendingPathComponent(path)
+            var isDirectory: ObjCBool = false
+            if fm.fileExists(atPath: full, isDirectory: &isDirectory), !isDirectory.boolValue {
+                tree[path] = fm.contents(atPath: full) ?? Data()
+            }
+        }
+        return RepositoryBytes(index: index, refs: refs, stashLog: stashLog, tree: tree)
+    }
+
+    /// Writes `record` into `f`'s journal as an agent would: a plain file, no lock.
+    private func plant(_ record: GitOperationRecord, in f: Fixture) throws {
+        try FileManager.default.createDirectory(atPath: f.journal.directory, withIntermediateDirectories: true)
+        try GitOperationJournal.encode(record).write(to: URL(fileURLWithPath: f.journal.recordPath(record.operationID)))
+    }
+
+    /// A `reclaim` record planted in A whose `commonDir` names B (its checkouts name a path that does not exist, so
+    /// reclaim recovery falls back to running git in the record's `commonDir`), pinning a commit of B that no branch
+    /// holds. Before: recovery ran `cat-file`, `for-each-ref` and `update-ref -m "nucleic recovery pin"
+    /// refs/nucleic-recovery/<op>/tip <commit> ""` in B, creating a ref there, and showed a "branch retained" item. Now
+    /// nothing runs in B (refs, index, stash and work tree byte for byte as before), the record stays in A's journal and is
+    /// reported as needing attention (`.journalUnreadable`).
+    /// Protects, in `GitOperationRecordCheck.repositoryRejection`, the identity comparison of the record's directories
+    /// (`case .present(let identity): if identity != repository { return field }`) for `record.commonDir`.
+    @Test func aRecordWhoseCommonDirectoryNamesAnotherRepositoryRunsNothingThere() async throws {
+        let a = try await fixture(dirty: false)
+        defer { a.repo.cleanup() }
+        let b = try await fixture(dirty: false)
+        defer { b.repo.cleanup() }
+        // A commit of B that no branch holds: what a reclaim that deleted its branch keeps pinned.
+        try await b.repo.git.checked(["checkout", "-q", "-b", "doomed"], in: b.repo.root)
+        try b.repo.write("doomed.txt", "doomed\n")
+        try await b.repo.git.checked(["add", "-A"], in: b.repo.root)
+        try await b.repo.git.checked(["commit", "-q", "-m", "doomed"], in: b.repo.root)
+        let orphan = try await b.repo.revParse("HEAD")
+        try await b.repo.git.checked(["checkout", "-q", "main"], in: b.repo.root)
+        try await b.repo.git.checked(["branch", "-D", "doomed"], in: b.repo.root)
+        let before = try await bytes(of: b.repo)
+
+        let op = GitOperationJournal.newOperationID()
+        let gone = (a.repo.container as NSString).appendingPathComponent("gone")
+        let checkout = GitOperationSafety.CheckoutIdentity(worktreePath: gone, gitDir: "", commonDir: a.commonDir)
+        let now = Date()
+        try plant(GitOperationRecord(
+            schemaVersion: GitOperationRecord.currentSchemaVersion, operationID: op,
+            kind: GitOperationRecord.reclaimKind, createdAt: now, updatedAt: now, owner: .current,
+            commonDir: b.commonDir,
+            target: .init(
+                checkout: checkout, ref: "refs/heads/doomed", oidBefore: orphan, originalBranch: nil,
+                originalHeadOID: nil),
+            source: .init(checkout: checkout, branch: "doomed", oid: orphan),
+            strategy: "reclaim", commitMessage: "", stash: nil, resultOID: nil, resync: nil,
+            phase: .integrating, outcome: nil, attention: nil, acknowledgedAt: nil, history: [],
+            reclaim: .init(
+                flavor: .reclaim, step: .branchDeleted, repoRoot: gone, worktreePath: gone, branch: "doomed",
+                deletesBranch: true, directoryPresent: false, branchTip: orphan,
+                tipRef: GitOperationJournal.recoveryRef(op, "tip"), headOID: nil, headRef: nil,
+                branchTipFinal: orphan, wipCommitted: false, removal: "removed", note: nil)), in: a)
+
+        let result = await recover(a)
+        #expect(result.items.map(\.kind) == [.journalUnreadable])
+        #expect(result.recovered.isEmpty)
+        #expect(try await bytes(of: b.repo) == before)
+        #expect(try await b.repo.run(
+            ["rev-parse", "--verify", "--quiet", GitOperationJournal.recoveryRef(op, "tip")]).ok == false)
+        #expect(FileManager.default.fileExists(atPath: a.journal.recordPath(op)))
+    }
+
+    /// An integration record planted in A whose `commonDir` is A's own but whose target and source checkouts are B's
+    /// root and B's session worktree, at B's interrupted state (B's own operation was killed after its stash receipt, and
+    /// its record is gone from B's journal). Before: recovery probed B, applied B's stash into B's work tree by its object
+    /// id, dropped the entry from B's stash list and completed. Now nothing runs in B (byte for byte as before, the
+    /// user's changes stay in B's stash) and the record is reported as needing attention.
+    /// Protects, in `GitOperationRecordCheck.repositoryRejection`, the resolution of each checkout path the record names
+    /// (`HostGitLocationResolver.resolve(cwd: path, …)` and the `identity == repository` guard after it).
+    @Test func aRecordWhoseCheckoutIsInAnotherRepositoryRunsNothingThere() async throws {
+        let a = try await fixture(dirty: false)
+        defer { a.repo.cleanup() }
+        let b = try await fixture()
+        defer { b.repo.cleanup() }
+        try await crash(b, at: .stashReceipt)
+        let interrupted = try #require(try records(b).first)
+        #expect(interrupted.phase == .stashed)
+        try FileManager.default.removeItem(atPath: b.journal.recordPath(interrupted.operationID))
+        let before = try await bytes(of: b.repo)
+
+        // Consistent in every shape the app writes: its own ID, its own pin name, its own label, A's common directory.
+        let op = GitOperationJournal.newOperationID()
+        var planted = interrupted
+        planted.operationID = op
+        planted.commonDir = a.commonDir
+        planted.target.checkout.commonDir = a.commonDir
+        planted.source.checkout.commonDir = a.commonDir
+        planted.stash?.label = "nucleic-autoship \(op): set aside main changes before merge"
+        planted.stash?.recoveryRef = GitOperationJournal.recoveryRef(op)
+        try plant(planted, in: a)
+
+        let result = await recover(a)
+        #expect(result.items.map(\.kind) == [.journalUnreadable])
+        #expect(result.recovered.isEmpty)
+        #expect(try await bytes(of: b.repo) == before)
+        #expect(b.repo.read("scratch.txt") == nil)
+        #expect(FileManager.default.fileExists(atPath: a.journal.recordPath(op)))
+    }
+
+    /// An interrupted integration's own record (killed after its stash receipt), edited one field at a time into a shape
+    /// the app never writes. Each is reported as needing attention and nothing runs: the stash and its pin stay, the
+    /// user's changes are not applied. Put back, the honest record recovers exactly as before. Without the guarded line
+    /// each edit was acted on (the restoration ran, or the record was settled as retained, needing a decision, or foreign).
+    /// Protects, in `GitOperationRecordCheck.shapeRejection`: `stash.recoveryRef == recoveryRef(op)` (a ref outside the
+    /// app's namespaces; another operation's pin), `isObjectID(stash.oid)` (a name, and capitals, which git accepts, V on
+    /// 2.47.3), `isBranchName(record.source.branch)` (a leading dash; a rebase's recovery passes it to `rev-parse`),
+    /// `isAbsolutePath(checkout.worktreePath)`, the `default: return "kind"` of the kind switch, and
+    /// `integrateStrategies.contains(record.strategy)`.
+    @Test func recordsOutsideTheShapesTheAppWritesAreNeverActedOn() async throws {
+        let f = try await fixture()
+        defer { f.repo.cleanup() }
+        try await crash(f, at: .stashReceipt)
+        let honest = try #require(try records(f).first)
+        let oid = try #require(honest.stash?.oid)
+        let path = f.journal.recordPath(honest.operationID)
+        let pin = GitOperationJournal.recoveryRef(honest.operationID)
+        let edits: [(String, (inout GitOperationRecord) -> Void)] = [
+            ("a ref outside the app's namespaces", { $0.stash?.recoveryRef = "refs/heads/main" }),
+            ("another operation's pin", { $0.stash?.recoveryRef = GitOperationJournal.recoveryRef("gop-0123") }),
+            ("a name where an object id belongs", { $0.stash?.oid = "main" }),
+            ("an object id in capitals", { $0.stash?.oid = oid.uppercased() }),
+            ("a branch starting with a dash", { $0.source.branch = "--orphan" }),
+            ("a checkout path that is not absolute", { $0.target.checkout.worktreePath = "-C" }),
+            ("an unknown operation kind", { $0.kind = "transmogrify" }),
+            ("an unknown strategy", { $0.strategy = "octopus" }),
+        ]
+        for (name, edit) in edits {
+            var record = honest
+            edit(&record)
+            try GitOperationJournal.encode(record).write(to: URL(fileURLWithPath: path))
+            let result = await recover(f)
+            #expect(result.items.map(\.kind) == [.journalUnreadable], "\(name)")
+            #expect(result.recovered.isEmpty, "\(name)")
+            #expect(f.repo.read("scratch.txt") == nil, "\(name)")
+            #expect(try await stashes(f).map(\.oid) == [oid], "\(name)")
+            #expect(try await recoveryRefs(f) == [pin], "\(name)")
+            #expect(try records(f).isEmpty, "\(name)")
+        }
+
+        try GitOperationJournal.encode(honest).write(to: URL(fileURLWithPath: path))
+        _ = await recover(f)
+        try await expectDirtRestoredAndSettled(f)
     }
 }

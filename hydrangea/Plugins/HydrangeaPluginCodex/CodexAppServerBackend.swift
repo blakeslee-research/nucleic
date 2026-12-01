@@ -320,21 +320,20 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
 
     /// Where a standby stages a lane's rollout so `thread/resume` on it finds the thread:
     /// `<codexHome>/<relativePath>`, the same layout as on the owner, and the thread it resumes
-    /// (the UUID that ends the rollout's file name). Nil for anything that is not a plain
-    /// `sessions/…/rollout-…-<thread>.jsonl` path.
+    /// (the UUID that ends the rollout's file name). Nil for anything that is not exactly a rollout
+    /// path Codex writes, `sessions/YYYY/MM/DD/rollout-YYYY-MM-DDThh-mm-ss-<thread>.jsonl`.
+    ///
+    /// h3-sdk-fix-5-q2: the relative path can come from a peer, so it is judged by BYTES
+    /// (`CodexStepBoundary.rolloutShape`, the app's `CodexRolloutPath.parse`). The `Character` split
+    /// this replaced did not see a `/` followed by U+0301 or preceded by U+0600 (one cluster each), so
+    /// `sessions/` + (`../` U+0301 `q` U+0600 `/..` `/`)ⁿ + a rollout name passed and climbed out of
+    /// `codexHome`.
     public nonisolated static func stagedRolloutPlacement(
         relativePath: String, codexHome: String
     ) -> (url: URL, threadID: String)? {
-        let parts = relativePath.split(separator: "/", omittingEmptySubsequences: false)
-        guard parts.count >= 2, parts.first == "sessions", relativePath.hasSuffix(".jsonl"),
-            parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." })
-        else { return nil }
-        let name = String(parts.last!.dropLast(".jsonl".count))
-        guard name.hasPrefix("rollout-"), name.count > 36 + "rollout-".count else { return nil }
-        let threadID = String(name.suffix(36))
-        guard UUID(uuidString: threadID) != nil else { return nil }
+        guard let shape = CodexStepBoundary.rolloutShape(relativePath) else { return nil }
         return (URL(fileURLWithPath: codexHome, isDirectory: true)
-            .appendingPathComponent(relativePath), threadID)
+            .appendingPathComponent(shape.relativePath), shape.threadID)
     }
 
     // B6: a suspended attach shares the ordinary resume loop and its teardown.

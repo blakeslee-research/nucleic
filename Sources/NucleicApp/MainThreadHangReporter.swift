@@ -39,7 +39,24 @@ final class MainThreadHangReporter: @unchecked Sendable {
     private static let maxReportsOnDisk = 10
 
     private let log = Logger(subsystem: "com.nucleic", category: "hang")
-    private let queue = DispatchQueue(label: "nucleic.hang-watchdog", qos: .utility)
+    let queue = DispatchQueue(label: "nucleic.hang-watchdog", qos: .utility)
+
+    /// Starts the sampler for one report and calls `finished` with its exit status, from any
+    /// thread, when it ends. Throws if it cannot be launched. The seam tests stub.
+    typealias SamplerLauncher = @Sendable (
+        _ file: URL, _ finished: @escaping @Sendable (Int32) -> Void
+    ) throws -> Void
+    private let launchSampler: SamplerLauncher
+    private let reportsDirectoryOverride: URL?
+
+    init(
+        launchSampler: @escaping SamplerLauncher = MainThreadHangReporter.launchSystemSampler,
+        reportsDirectory: URL? = nil
+    ) {
+        self.launchSampler = launchSampler
+        self.reportsDirectoryOverride = reportsDirectory
+    }
+
     private var timer: DispatchSourceTimer?
     /// The per-tick ping, built once in `start()` and re-dispatched to the main queue each
     /// heartbeat. Prebuilt because `DispatchQueue.async { … }` evaluates its defaulted
@@ -56,6 +73,10 @@ final class MainThreadHangReporter: @unchecked Sendable {
     private var pingInFlight = false
     /// When the current hang was first detected; nil while responsive.
     private var hangStart: Date?
+    /// Whether a `sample` child is running: set when one is launched, cleared when it ends (or
+    /// fails to launch). While set, a new detection neither starts another sampler nor spends a
+    /// slot of the hourly budget — the running report already covers that stall.
+    private var samplerRunning = false
     private var budget = HangSampleBudget(
         limit: MainThreadHangReporter.maxReportsPerHour,
         window: MainThreadHangReporter.reportBudgetWindow)
@@ -109,9 +130,15 @@ final class MainThreadHangReporter: @unchecked Sendable {
 
     /// Samples our own process into a timestamped report file. Runs on `queue`; the `sample`
     /// child does the profiling, so the watchdog stays free to notice recovery.
-    private func captureHang(silentFor: TimeInterval) {
+    func captureHang(silentFor: TimeInterval) {
+        // One sampler at a time: a stall that recovers and recurs while the first report is still
+        // being written is the same stall, and must not spend a second slot of the hourly budget.
+        guard !samplerRunning else {
+            log.error("hang: sampler already running; not starting another")
+            return
+        }
         guard budget.admit(now: ContinuousClock.now) else { return }
-        let dir = Self.reportsDirectory()
+        let dir = reportsDirectoryOverride ?? Self.reportsDirectory()
         let stamp = ISO8601DateFormatter().string(from: Date())
             .replacingOccurrences(of: ":", with: "-")
         let file = dir.appendingPathComponent("hang-\(stamp).txt")
@@ -119,6 +146,39 @@ final class MainThreadHangReporter: @unchecked Sendable {
             "Main thread unresponsive for \(silentFor, format: .fixed(precision: 1))s — sampling to \(file.path, privacy: .public)")
         let detectedAt = Date()
         let contextBox = HangContextBox()
+        samplerRunning = true
+        do {
+            try launchSampler(file) { [weak self] status in
+                guard let self else { return }
+                // Hops onto `queue`, which is still executing this method if the sampler ended at
+                // once, so `contextBox.text` below is written before this body reads it.
+                self.queue.async {
+                    self.samplerRunning = false
+                    if status == 0 {
+                        let signatures = HangSignature.annotate(
+                            reportAt: file, contextHeader: contextBox.text)
+                        let suffix = signatures.isEmpty
+                            ? "" : " — signatures: " + signatures.map(\.rawValue).joined(separator: ", ")
+                        self.log.error(
+                            "Hang sample written to \(file.path, privacy: .public)\(suffix, privacy: .public)")
+                    } else {
+                        self.log.error("Hang sample failed (exit \(status))")
+                    }
+                    Self.pruneReports(in: dir)
+                }
+            }
+            contextBox.text = Self.contextHeader(
+                silentFor: silentFor, samplerStartLag: Date().timeIntervalSince(detectedAt))
+        } catch {
+            samplerRunning = false
+            log.error("Could not launch /usr/bin/sample: \(String(describing: error), privacy: .public)")
+        }
+    }
+
+    /// The real sampler: `/usr/bin/sample` against our own pid, writing one report file.
+    static func launchSystemSampler(
+        file: URL, finished: @escaping @Sendable (Int32) -> Void
+    ) throws {
         let sample = Process()
         // `.userInitiated`, not `.utility`: on a saturated machine a utility-QoS sampler started 3–9 s
         // after detection and captured only the aftermath of the hang.
@@ -126,35 +186,12 @@ final class MainThreadHangReporter: @unchecked Sendable {
         sample.executableURL = URL(fileURLWithPath: "/usr/bin/sample")
         sample.arguments = [
             String(ProcessInfo.processInfo.processIdentifier),
-            String(Self.sampleSeconds), "-file", file.path,
+            String(sampleSeconds), "-file", file.path,
         ]
         sample.standardOutput = FileHandle.nullDevice
         sample.standardError = FileHandle.nullDevice
-        sample.terminationHandler = { [weak self] process in
-            guard let self else { return }
-            self.queue.async {
-                if process.terminationStatus == 0 {
-                    let signatures = HangSignature.annotate(
-                        reportAt: file, contextHeader: contextBox.text)
-                    let suffix = signatures.isEmpty
-                        ? "" : " — signatures: " + signatures.map(\.rawValue).joined(separator: ", ")
-                    self.log.error(
-                        "Hang sample written to \(file.path, privacy: .public)\(suffix, privacy: .public)")
-                } else {
-                    self.log.error("Hang sample failed (exit \(process.terminationStatus))")
-                }
-                Self.pruneReports(in: dir)
-            }
-        }
-        do {
-            try sample.run()
-            // Written before the termination handler can run: that handler hops onto `queue`, which
-            // is still executing this method.
-            contextBox.text = Self.contextHeader(
-                silentFor: silentFor, samplerStartLag: Date().timeIntervalSince(detectedAt))
-        } catch {
-            log.error("Could not launch /usr/bin/sample: \(String(describing: error), privacy: .public)")
-        }
+        sample.terminationHandler = { process in finished(process.terminationStatus) }
+        try sample.run()
     }
 
     /// Carries the report header from `captureHang` to the sampler's termination handler.

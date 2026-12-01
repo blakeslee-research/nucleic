@@ -275,9 +275,20 @@ public actor HydrangeaNodeTraceReplication {
     }
 
     /// The trace root's strict usage by project, for the service to count with its own store's;
-    /// nil when it cannot be read.
+    /// nil when it cannot be read *or when any trace project is not yet measured* (the trace store
+    /// defers its measures, and the strict total throws for a project still awaiting its walk).
+    /// That nil means "unknown", never "nothing": trace projects share the main project ids, so a
+    /// replica's trace bytes count against the cap, and the service's budget answers unknown while
+    /// this does (``HydrangeaService/setAuxiliaryUsage(_:)``) rather than count the root as zero.
+    /// The provider's type is public API, so it stays this one-value answer.
+    ///
+    /// A trace root that does not exist yet (`lstat` says ENOENT, the state of every node that has
+    /// not received a trace segment) holds nothing: that is a known zero, as the capacity
+    /// admission above treats it. Answering nil for it left a fresh node's budget unknown, so it
+    /// advertised no capacity and was never placed as a replica.
     public func strictUsage() async -> HydrangeaStoreTotalUsage? {
-        try? await store.shards.strictTotalUsage()
+        if Self.storeRootIsAbsent(store.root) { return .zero }
+        return try? await store.shards.strictTotalUsage()
     }
 
     /// Bytes the trace root holds (accounting counts both roots).

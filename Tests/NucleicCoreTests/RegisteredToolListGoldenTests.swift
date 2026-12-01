@@ -493,11 +493,21 @@ import Testing
                 conflictCoordinator: nil, brokers: brokers))
         let session = SessionID(rawValue: "lease-emit")
         let log = EventLog()
+        // Round 6i (class T): the copy is now prepared (the worktree walked, the source opened) BEFORE the
+        // card, so the card needs a real worktree and a real source; both are scratch files, never a system
+        // path.
+        let scratch = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nucleic-tests-6ik1-\(UUID().uuidString.prefix(8).lowercased())", isDirectory: true)
+        let worktreeFolder = scratch.appendingPathComponent("repo", isDirectory: true)
+        try FileManager.default.createDirectory(at: worktreeFolder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let sourceFile = scratch.appendingPathComponent("hosts")
+        try Data("127.0.0.1 localhost\n".utf8).write(to: sourceFile)
         let request = ToolEndpointRequest(
             sessionID: session, backend: .claudeCode, placement: .host,
             grants: PlatformToolGrants(),
             extensions: RunExtensions().withPlatformToolRunScope(
-                PlatformToolRunScope(worktree: "/repo", autoApprove: false)))
+                PlatformToolRunScope(worktree: worktreeFolder.path, autoApprove: false)))
         let lease = try await endpoint.lease(
             request, callbacks: ToolEndpointCallbacks(emit: { kind, _ in log.record(kind) }))
         var http = URLRequest(url: URL(string: lease.url)!)
@@ -509,7 +519,7 @@ import Testing
             "params": .object([
                 "name": .string("copy_artifact"),
                 "arguments": .object([
-                    "source": .string("/etc/hosts"), "destination": .string("artifacts/hosts"),
+                    "source": .string(sourceFile.path), "destination": .string("artifacts/hosts"),
                 ]),
             ]),
         ]).encodedData()
@@ -558,12 +568,12 @@ import Testing
             "linux_container schema=b519f989b1fd78f0 entry=c19e72622a0a6dde",
             "linux_vm_computer schema=836370b070be17c9 entry=673664c6fac1181a",
             "linux_vm_computer_batch schema=a27394d176fe2cb1 entry=5d7c199fd2e2e9af",
-            "linux_vm_control schema=4d5fd8423250daea entry=6293d7c2c1cb80c6",
+            "linux_vm_control schema=4d5fd8423250daea entry=c3e120f30a454e07",
             "linux_vm_exec schema=07119eb811500ee2 entry=25aac7d0a072fd48",
             "mac_vm_clear_notifications schema=efddc7bd8bbcef73 entry=6fb5273fe5d1ada0",
             "mac_vm_computer schema=5b019c8d2edaf6d5 entry=ad70ccae8f532d76",
             "mac_vm_computer_batch schema=32a96e0257f426b4 entry=5301f942f4ab15cc",
-            "mac_vm_control schema=4d5fd8423250daea entry=0582acd70b860451",
+            "mac_vm_control schema=4d5fd8423250daea entry=ab4dc96a4c1f797b",
             "mac_vm_exec schema=6fb3ef4eb4c2e01b entry=ee258248c462c203",
             "mac_vm_request_operator schema=2782e26cc862a49c entry=41ce520652ef3889",
             "nucleic_ask_user schema=e2ae8821812032f8 entry=0496f0ff636545e2",
@@ -591,7 +601,7 @@ import Testing
         ],
         "mac-exec": [
             "copy_artifact schema=a21880263c450d4d entry=1a628e772c580e77",
-            "mac_vm_control schema=4d5fd8423250daea entry=0582acd70b860451",
+            "mac_vm_control schema=4d5fd8423250daea entry=ab4dc96a4c1f797b",
             "mac_vm_exec schema=6fb3ef4eb4c2e01b entry=ee258248c462c203",
             "nucleic_ask_user schema=e2ae8821812032f8 entry=0496f0ff636545e2",
             "nucleic_monitor schema=efff7df48fd23524 entry=e624e3b6dc72dcf2",
@@ -602,7 +612,7 @@ import Testing
             "mac_vm_clear_notifications schema=efddc7bd8bbcef73 entry=6fb5273fe5d1ada0",
             "mac_vm_computer schema=5b019c8d2edaf6d5 entry=ad70ccae8f532d76",
             "mac_vm_computer_batch schema=32a96e0257f426b4 entry=5301f942f4ab15cc",
-            "mac_vm_control schema=4d5fd8423250daea entry=0582acd70b860451",
+            "mac_vm_control schema=4d5fd8423250daea entry=ab4dc96a4c1f797b",
             "mac_vm_request_operator schema=2782e26cc862a49c entry=41ce520652ef3889",
             "nucleic_ask_user schema=e2ae8821812032f8 entry=0496f0ff636545e2",
             "nucleic_monitor schema=efff7df48fd23524 entry=e624e3b6dc72dcf2",
@@ -610,7 +620,7 @@ import Testing
         ],
         "linux-exec": [
             "copy_artifact schema=a21880263c450d4d entry=1a628e772c580e77",
-            "linux_vm_control schema=4d5fd8423250daea entry=6293d7c2c1cb80c6",
+            "linux_vm_control schema=4d5fd8423250daea entry=c3e120f30a454e07",
             "linux_vm_exec schema=07119eb811500ee2 entry=25aac7d0a072fd48",
             "nucleic_ask_user schema=e2ae8821812032f8 entry=0496f0ff636545e2",
             "nucleic_monitor schema=efff7df48fd23524 entry=e624e3b6dc72dcf2",
@@ -620,7 +630,7 @@ import Testing
             "copy_artifact schema=a21880263c450d4d entry=1a628e772c580e77",
             "linux_vm_computer schema=836370b070be17c9 entry=673664c6fac1181a",
             "linux_vm_computer_batch schema=a27394d176fe2cb1 entry=5d7c199fd2e2e9af",
-            "linux_vm_control schema=4d5fd8423250daea entry=6293d7c2c1cb80c6",
+            "linux_vm_control schema=4d5fd8423250daea entry=c3e120f30a454e07",
             "nucleic_ask_user schema=e2ae8821812032f8 entry=0496f0ff636545e2",
             "nucleic_monitor schema=efff7df48fd23524 entry=e624e3b6dc72dcf2",
             "nucleic_review_plan schema=a995e8c8dc17458a entry=d083828a2879f704",
@@ -652,12 +662,12 @@ import Testing
             "host_exec schema=d5db3d672aa6fd0e entry=d8d2f454a95aeec3",
             "linux_vm_computer schema=836370b070be17c9 entry=673664c6fac1181a",
             "linux_vm_computer_batch schema=a27394d176fe2cb1 entry=5d7c199fd2e2e9af",
-            "linux_vm_control schema=4d5fd8423250daea entry=6293d7c2c1cb80c6",
+            "linux_vm_control schema=4d5fd8423250daea entry=c3e120f30a454e07",
             "linux_vm_exec schema=07119eb811500ee2 entry=25aac7d0a072fd48",
             "mac_vm_clear_notifications schema=efddc7bd8bbcef73 entry=6fb5273fe5d1ada0",
             "mac_vm_computer schema=5b019c8d2edaf6d5 entry=ad70ccae8f532d76",
             "mac_vm_computer_batch schema=32a96e0257f426b4 entry=5301f942f4ab15cc",
-            "mac_vm_control schema=4d5fd8423250daea entry=0582acd70b860451",
+            "mac_vm_control schema=4d5fd8423250daea entry=ab4dc96a4c1f797b",
             "mac_vm_exec schema=6fb3ef4eb4c2e01b entry=ee258248c462c203",
             "mac_vm_request_operator schema=2782e26cc862a49c entry=41ce520652ef3889",
             "nucleic_ask_user schema=e2ae8821812032f8 entry=0496f0ff636545e2",
@@ -670,12 +680,12 @@ import Testing
             "linux_container schema=b519f989b1fd78f0 entry=c19e72622a0a6dde",
             "linux_vm_computer schema=836370b070be17c9 entry=673664c6fac1181a",
             "linux_vm_computer_batch schema=a27394d176fe2cb1 entry=5d7c199fd2e2e9af",
-            "linux_vm_control schema=4d5fd8423250daea entry=6293d7c2c1cb80c6",
+            "linux_vm_control schema=4d5fd8423250daea entry=c3e120f30a454e07",
             "linux_vm_exec schema=07119eb811500ee2 entry=25aac7d0a072fd48",
             "mac_vm_clear_notifications schema=efddc7bd8bbcef73 entry=6fb5273fe5d1ada0",
             "mac_vm_computer schema=5b019c8d2edaf6d5 entry=ad70ccae8f532d76",
             "mac_vm_computer_batch schema=32a96e0257f426b4 entry=5301f942f4ab15cc",
-            "mac_vm_control schema=4d5fd8423250daea entry=0582acd70b860451",
+            "mac_vm_control schema=4d5fd8423250daea entry=ab4dc96a4c1f797b",
             "mac_vm_exec schema=6fb3ef4eb4c2e01b entry=ee258248c462c203",
             "mac_vm_request_operator schema=2782e26cc862a49c entry=41ce520652ef3889",
             "nucleic_ask_supervisor schema=a117fd958579aa9d entry=e1b715d0f8e66aa0",

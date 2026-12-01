@@ -45,6 +45,12 @@ public actor SyncHost {
     /// link is never falsely dropped; slightly above the client's own 55s deadline so the client
     /// reconnects first and this is the backstop. Tests shrink it.
     private let connectionLivenessDeadline: Duration
+    /// T3 (finding 5): how long a connection waits for the answer to a pairing ask before it reads
+    /// as declined (`ConnectionHandler.awaitPairingAnswer`). Internal, not an init parameter (no
+    /// public API change); tests shrink it with `setPairingAnswerCap(_:)`.
+    private(set) var pairingAnswerCap: Duration = ConnectionHandler.defaultPairingAnswerCap
+    /// Test seam for `pairingAnswerCap`; applies to connections accepted afterwards.
+    func setPairingAnswerCap(_ cap: Duration) { pairingAnswerCap = cap }
     /// How many unwritten outbound bytes a connection may queue before it may be closed as a slow
     /// consumer (see `ConnectionHandler`'s outbound backpressure). Well above a healthy Mac
     /// peer's shard-serving window (4 frames of up to 16 MiB). Tests shrink it.
@@ -152,6 +158,10 @@ public actor SyncHost {
     /// The newest authenticated connection per device (mesh P4 dedup).
     private var handlersByDevice: [String: ConnectionHandler] = [:]
     private var pairingSecret: Data?
+    /// The secret `beginPairing(localRenderer: true)` minted, while it is also the active `pairingSecret`. The mark belongs
+    /// to that one secret (it is the secret itself, compared by value): every place that clears or replaces
+    /// `pairingSecret` clears this too, and `isLocalRendererSecret` also requires the two to be equal.
+    private var localRendererSecret: Data?
     private var acceptTask: Task<Void, Never>?
     private var broadcastTask: Task<Void, Never>?
     /// In-flight direct-path upgrades (Hydrangea direct, SYNC §3.3), keyed by connection
@@ -306,6 +316,7 @@ public actor SyncHost {
                 await self?.fanout(broadcast)
             }
         }
+        startGuestProjectKeysTask()
     }
 
     public func stop() async {
@@ -326,11 +337,13 @@ public actor SyncHost {
         acceptStreamEnded = false
         acceptTask?.cancel(); acceptTask = nil
         broadcastTask?.cancel(); broadcastTask = nil
+        stopGuestProjectKeysTask()
         listener?.stop(); listener = nil
         for handler in handlers { await handler.close() }
         handlers.removeAll()
         handlersByDevice.removeAll()
         pairingSecret = nil
+        localRendererSecret = nil
     }
 
     private func superviseLeaves(_ routes: [SupervisedListenerRoute], epoch: UInt64) {
@@ -509,7 +522,8 @@ public actor SyncHost {
             refusesV2Offers: refusesV2Offers,
             outboundBacklogLimit: outboundBacklogLimit,
             outboundStallWindow: outboundBacklogStallWindow,
-            bulkHighWater: bulkBacklogHighWater, budget: budget)
+            bulkHighWater: bulkBacklogHighWater, budget: budget,
+            pairingAnswerCap: pairingAnswerCap)
         Task { await handler.run() }
     }
 
@@ -519,6 +533,13 @@ public actor SyncHost {
     /// upgrade attempt for the connection; every reply routes back through the handler's
     /// sealed sender so the signaling never leaves the Noise session.
     func handleDirectOffer(_ offer: DirectPunchOffer, from handler: ConnectionHandler) async {
+        // The token is the peer's and is stamped on every probe and RUDP datagram; a wrong length (any connected device
+        // can send one, a guest included) is a malformed offer, declined like an unavailable upgrade and never punched
+        // with. The connection stays up; no upgrader is registered, so a later `directSelect` is declined too.
+        guard offer.token.count == PunchWire.tokenLength else {
+            await handler.deliverDirectDecline("malformed direct offer")
+            return
+        }
         guard directPathEnabled ?? DirectPathSetting.enabled(),
               let mux = handler.muxChannel, mux.canAttachDirect,
               directUpgraders[handler.id] == nil
@@ -624,9 +645,45 @@ public actor SyncHost {
         return true
     }
 
+    /// Whether `deviceID`'s current connection advertised `canHoldVaultEntries` on its `Hello` (credential vault plan
+    /// §6.1). False when the device is not connected.
+    package func clientAdvertisesVaultEntries(_ deviceID: String) async -> Bool {
+        guard let handler = handlersByDevice[deviceID] else { return false }
+        return await handler.advertisesVaultEntries
+    }
+
+    /// Ask one connected device for credentials (`HostMsg.credentialNeeded`), outside the post-hello push: the vault
+    /// replicator asks a client for the vault kinds it advertises newer than what this host holds (vault plan §6.1.2).
+    /// The handler's filters apply (never to a guest; no vault kind to a client without `canHoldVaultEntries`). False
+    /// when the device is not connected.
+    @discardableResult
+    package func pushCredentialNeed(to deviceID: String, _ need: WireCredentialNeed) async -> Bool {
+        guard let handler = handlersByDevice[deviceID] else { return false }
+        await handler.deliverCredentialNeed(need)
+        return true
+    }
+
     /// Fan a mesh-wide credential deletion out to every connected device except `excluding`
     /// (the sender — it deleted its own copy before sending, so echoing back is pure waste).
+    ///
+    /// The embedder's entry point. Credential vault plan §6.1 (W4, as on the thirteenth path): a vault deletion originates
+    /// only through the node's replicator, never from the embedder, so every `vault-entry/` kind (a malformed one
+    /// included) is dropped here before the fan-out.
     public func broadcastCredentialRevocation(
+        _ tombstones: [CredentialTombstone], excluding deviceID: String? = nil
+    ) async {
+        let outgoing = tombstones.filter { !$0.kind.isVaultEntry }
+        if outgoing.count != tombstones.count {
+            MeshRosterLog.notice(
+                "vault: dropped \(tombstones.count - outgoing.count) tombstone(s) from the embedder")
+        }
+        await broadcastCredentialRevocationKeepingVaultKinds(outgoing, excluding: deviceID)
+    }
+
+    /// `broadcastCredentialRevocation` without the embedder filter: for the node, whose tombstones (vault ones included)
+    /// have been through its replicator's checks before they are relayed. `deliverCredentialRevocation` still keeps vault
+    /// kinds from a guest and from a connection without `canHoldVaultEntries`.
+    package func broadcastCredentialRevocationKeepingVaultKinds(
         _ tombstones: [CredentialTombstone], excluding deviceID: String? = nil
     ) async {
         guard !tombstones.isEmpty else { return }
@@ -831,6 +888,19 @@ public actor SyncHost {
     /// registered phone whose last-pushed state differs. Deduped so an unchanged glance is skipped.
     private func performLiveActivityPush() async {
         guard let pushRelay, !liveActivityTokens.isEmpty || !pushToStartTokens.isEmpty else { return }
+        // Backstop (tenancy plan §7.1, table C): the glance is the whole mesh's aggregate, so no
+        // guest pin is pushed one. `ConnectionHandler` drops a guest's registrations, so none should
+        // be here; one that is (a member that became a guest, T3-9) is forgotten.
+        let guestIDs = Set(await store.all().filter(\.isGuest).map(\.deviceID))
+        for deviceID in guestIDs {
+            liveActivityTokens[deviceID] = nil
+            pushToStartTokens[deviceID] = nil
+            pushStarted.remove(deviceID)
+            heldDoneGlance.remove(deviceID)
+            lastLiveActivity[deviceID] = nil
+            lastLiveActivityPushAt[deviceID] = nil
+        }
+        guard !liveActivityTokens.isEmpty || !pushToStartTokens.isEmpty else { return }
         let summaries = await bridge.sessionSummaries()
         let snapshot = LiveActivitySnapshot.build(from: summaries)
         // When work just finished, the "Done" glance is the finished sessions to *hold* on an away
@@ -974,7 +1044,8 @@ public actor SyncHost {
             let question = req.toolName == AskUserQuestion.toolName
             let connected = await connectedDeviceIDs()
             for device in await store.all() {
-                guard let token = device.pushToken, !token.isEmpty,
+                // A guest is never woken (tenancy plan §7.1, table C), whatever token it holds.
+                guard !device.isGuest, let token = device.pushToken, !token.isEmpty,
                       !connected.contains(device.deviceID),
                       // A phone that already has a Live Activity on screen gets an *alerting* glance
                       // update instead (performLiveActivityPush makes the same broadcast sound/vibrate
@@ -996,7 +1067,7 @@ public actor SyncHost {
         if case .approvalResolved = broadcast, let pushRelay, await totalPendingApprovals() == 0 {
             let connected = await connectedDeviceIDs()
             for device in await store.all() {
-                guard let token = device.pushToken, !token.isEmpty,
+                guard !device.isGuest, let token = device.pushToken, !token.isEmpty,
                       !connected.contains(device.deviceID) else { continue }
                 Task { await pushRelay.clear(deviceID: device.deviceID) }
             }
@@ -1034,15 +1105,24 @@ public actor SyncHost {
     /// Begin a pairing window: mint a one-time secret and return the QR payload to display.
     /// The secret stays active until a device completes pairing (`didPair`) or `cancelPairing`.
     /// The connection hints describe whichever transport the host's listener is bound to.
+    ///
+    /// `localRenderer` marks the secret this call mints as the host's own local renderer's (the Windows host daemon's WinUI
+    /// front end, whose code goes into an owner-only file and is used over the loopback interface). A first pairing made
+    /// with that exact secret over a loopback connection is pinned as a member without asking the user, and never with a
+    /// guest grant; a hello that requests grants over it is refused. The mark is that one secret's: it is gone when a
+    /// pairing consumes the secret, on `cancelPairing`, on `stop()`, and when a later `beginPairing` (marked or not) replaces
+    /// the secret. Every other first pairing is asked about as before. Default false.
     public func beginPairing(
         lanHost: String? = nil, lanPort: UInt16? = nil,
         lanCandidates: [WireLANEndpoint]? = nil,
         transport: SyncTransportHint? = nil,
         tailnetHost: String? = nil, tailnetPort: UInt16? = nil,
-        relay: WireRelayMembership? = nil
+        relay: WireRelayMembership? = nil,
+        localRenderer: Bool = false
     ) async -> PairingPayload {
         let secret = PairingPayload.freshSecret()
         pairingSecret = secret
+        localRendererSecret = localRenderer ? secret : nil
         return PairingPayload(
             hostName: await bridge.hostInfo.hostName,
             hostStaticKey: identity.staticPublicKey,
@@ -1054,7 +1134,131 @@ public actor SyncHost {
             relayRoomID: relay?.roomID, relayMembershipToken: relay?.token, relayURL: relay?.url)
     }
 
-    public func cancelPairing() { pairingSecret = nil }
+    public func cancelPairing() {
+        pairingSecret = nil
+        localRendererSecret = nil
+    }
+
+    /// Re-reads the pin of every registered connection and closes a guest's connection when its pin is gone (revoked), is no
+    /// longer a guest, has no grant naming it, or carries a grant revision other than the one its `Welcome` carried (the guest
+    /// learns the new grant on reconnect). A connection welcomed as a member closes when its pin is now a guest (T3-9, a revision
+    /// change) or carries another static key, but not merely because its pin is gone: a tombstoned member's connection stays
+    /// open, as before T3, so the roster carrying the tombstone can still be gossiped to it. Idempotent; one store read per
+    /// connection.
+    package func reauthorizeGuests() async {
+        // A copy: each close unregisters its handler from `handlers` while this walks.
+        let registered = handlers
+        for handler in registered { _ = await handler.reauthorize() }
+    }
+
+    // MARK: - Guest project keys (tenancy T4)
+
+    /// T4: how often the host re-reads `bridge.guestProjectKeys()` while a guest connection is open. A test seam; set it
+    /// with `setGuestProjectKeysInterval(_:)` before `start`, since a property of an actor cannot be assigned from outside.
+    package var guestProjectKeysInterval: Duration = .seconds(30)
+
+    package func setGuestProjectKeysInterval(_ interval: Duration) {
+        guestProjectKeysInterval = interval
+    }
+
+    /// The one task that reads the guests' project keys for every guest connection (before T4 each connection read them
+    /// itself, inline on the fan-out path). It runs from `start` to `stop`, wakes every `guestProjectKeysInterval` or when a
+    /// connection asks, and reads the bridge only while a registered handler is serving a guest.
+    private var guestProjectKeysTask: Task<Void, Never>?
+    /// The task's current wait, cancelled by `requestGuestProjectKeysRefresh()` to end it early.
+    private var guestProjectKeysSleeper: Task<Void, Never>?
+    /// A refresh was asked for after the current pass's read began (the flag is cleared where the pass takes its
+    /// generation, and a request sets it where it bumps it); the pass that finds it set runs again at once.
+    private var guestProjectKeysRefreshRequested = false
+    /// The fence between project-set changes and reads. Every request bumps it; a pass takes the value before it reads and
+    /// hands it to the connections with the keys (`ConnectionHandler.noteGuestProjectKeys(_:readGeneration:)`). A
+    /// connection whose project set changed needs a read that started at or after the number its request got, so keys
+    /// read before the change never end its stale mark. Only grows; `start` and `stop` leave it alone.
+    private var guestProjectKeysGeneration: UInt64 = 0
+
+    /// T4: re-read the keys now, in the host's task (a dashboard's project set changed). Never waits for the read, and
+    /// wakes no task before `start` or after `stop`. Returns the bumped generation: a read that STARTED at or after it
+    /// (it carries the generation it started with) sees every change made before this call.
+    @discardableResult
+    package func requestGuestProjectKeysRefresh() -> UInt64 {
+        guestProjectKeysGeneration += 1
+        guard guestProjectKeysTask != nil else { return guestProjectKeysGeneration }
+        guestProjectKeysRefreshRequested = true
+        guestProjectKeysSleeper?.cancel()
+        return guestProjectKeysGeneration
+    }
+
+    private func startGuestProjectKeysTask() {
+        guestProjectKeysTask?.cancel()
+        guestProjectKeysSleeper?.cancel()
+        guestProjectKeysSleeper = nil
+        guestProjectKeysRefreshRequested = false
+        // `self` is held only inside each `runGuestProjectKeysPass()`, not across the wait, so a host nobody stopped can
+        // still be released.
+        guestProjectKeysTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let wait = await self?.runGuestProjectKeysPass() else { return }
+                await withTaskCancellationHandler {
+                    await wait.value
+                } onCancel: {
+                    wait.cancel()
+                }
+            }
+        }
+    }
+
+    private func stopGuestProjectKeysTask() {
+        guestProjectKeysTask?.cancel(); guestProjectKeysTask = nil
+        guestProjectKeysSleeper?.cancel(); guestProjectKeysSleeper = nil
+        guestProjectKeysRefreshRequested = false
+    }
+
+    /// One pass: while some registered handler serves a guest, reads the keys once and hands them, with the generation the
+    /// read started at, to each such handler. Returns the wait before the next pass; an already finished one when the host
+    /// stopped or a request came in after the read began, so the loop runs again (or ends) at once.
+    ///
+    /// A finished read is never discarded: it goes to every guest connection, and each decides by generation whether its
+    /// stale mark clears (`ConnectionHandler.noteGuestProjectKeys`). So project-set changes that keep coming cannot stop
+    /// the periodic update for the others, and the bound for a stale guest is: it is caught up by the first read that
+    /// STARTS after its last project-set change (that read is applied to it whatever happens meanwhile; the pass that
+    /// finds a later request runs again at once, and the guest waits for a read that started after that one too).
+    ///
+    /// V9 is logged here, once per pass, and only when some connection's keys changed (by project id and key).
+    private func runGuestProjectKeysPass() async -> Task<Void, Never> {
+        // The generation and the flag move together, with no suspension between: a request that finds the flag set after
+        // this bumped the generation after the read below started, and is not covered by it.
+        guestProjectKeysRefreshRequested = false
+        let readGeneration = guestProjectKeysGeneration
+        var guests: [ConnectionHandler] = []
+        for handler in Array(handlers) {
+            if await handler.servesGuest { guests.append(handler) }
+        }
+        if !guests.isEmpty {
+            let keys = await bridge.guestProjectKeys()
+            var reached = 0
+            var changedFrom: Int?
+            var dropped = 0
+            for handler in guests {
+                let applied = await handler.noteGuestProjectKeys(keys, readGeneration: readGeneration)
+                guard applied.applied else { continue }
+                reached += 1
+                if applied.changed {
+                    changedFrom = changedFrom ?? applied.before
+                    dropped += applied.dropped
+                }
+            }
+            if let changedFrom {
+                GuestServingPolicy.logProjectKeysRefreshed(
+                    guestConnections: reached, before: changedFrom, after: keys.count, dropped: dropped)
+            }
+        }
+        guard !Task.isCancelled, !guestProjectKeysRefreshRequested else { return Task {} }
+        let interval = guestProjectKeysInterval
+        let sleeper = Task<Void, Never> { try? await Task.sleep(for: interval) }
+        guestProjectKeysSleeper = sleeper
+        return sleeper
+    }
+
     public func pairedDevices() async -> [PairedDevice] { await store.all() }
     public func revoke(deviceID: String) async { await store.remove(deviceID) }
 
@@ -1088,7 +1292,27 @@ public actor SyncHost {
     }
 
     func activePairingSecret() -> Data? { pairingSecret }
-    func didPair() { pairingSecret = nil }
+    func didPair() {
+        pairingSecret = nil
+        localRendererSecret = nil
+    }
+
+    /// Whether `secret` is the active pairing secret and was minted by `beginPairing(localRenderer: true)`. By value, so a
+    /// secret that was consumed, cancelled or replaced since a handshake used it answers false.
+    func isLocalRendererSecret(_ secret: Data) -> Bool {
+        guard let marked = localRendererSecret else { return false }
+        return pairingSecret == marked && marked == secret
+    }
+
+    /// Atomically (no suspension between the check and the clear) consumes `secret` if it is still the active, marked
+    /// local-renderer secret; true means this caller holds the one use of it. A second joiner that handshook with the same
+    /// code before the first finished finds it gone and is asked about like any other.
+    func claimLocalRendererSecret(_ secret: Data) -> Bool {
+        guard isLocalRendererSecret(secret) else { return false }
+        pairingSecret = nil
+        localRendererSecret = nil
+        return true
+    }
 }
 
 // MARK: - Listener supervision types (atlas 2026-10-28)

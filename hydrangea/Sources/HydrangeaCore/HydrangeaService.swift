@@ -273,7 +273,10 @@ public final class HydrangeaService {
     private let usageProvider: (@Sendable () async -> (total: UInt64, counted: UInt64)?)?
     /// Bytes held outside the service's own store that count against the same cap: the node's
     /// `hydrangea-trace/` root (C3 §3.2). Per project, so the same holding-ledger allow-list
-    /// decides what counts. Nil, or an answer of nil, adds nothing.
+    /// decides what counts. No provider adds nothing. An answer of nil means the root's usage is
+    /// unknown (a project not yet measured, or an unreadable root): the budget's ``currentUsage()``
+    /// then answers unknown too, while ``strictCombinedUsage()`` (a display and admission read
+    /// that must not stall on a trace root) adds nothing.
     private var auxiliaryUsage: (@Sendable () async -> HydrangeaStoreTotalUsage?)?
     /// An injected provider (tests, embedders) is called inline on every evaluation, exactly as
     /// before. Nil on the default path, which reads ``volumeFreeCache`` instead: the volume query
@@ -565,18 +568,25 @@ public final class HydrangeaService {
     }
 
     /// The manifest `project` block (identity triple + localOnly), probed once per project.
+    ///
+    /// h3-sdk-fix-6-r2 (review sdk-3 F-9): cached only when git really answered both reads (`identityReads`): a read
+    /// refused before git ran (the profile could not be built), one that could not be spawned or timed out, or a
+    /// `remote get-url` that exited other than 0 or 2, gives this call's block (no remote, `localOnly`) but is not kept,
+    /// so the next call probes again; before, such a failure marked the project local-only for the rest of the run. One
+    /// `remote get-url origin` now serves both the normalised remote (review sdk-3 F-1: `normalizedRemote`, host and path
+    /// only) and the stripped clone URL. A remote that cannot be normalised safely is published as no remote at all (no
+    /// normalised remote, no clone URL, `localOnly`), exactly like a project without one.
     private func projectRef(for project: ProjectInput) async -> HydrangeaManifest.ProjectRef {
         if let cached = projectRefs[project.uuid] { return cached }
-        let identity = try? await TransferGitProbe(git: git).repoIdentity(
-            rootPath: project.rootPath)
-        let rawOrigin = try? await git.checked(
-            ["remote", "get-url", "origin"], in: project.rootPath)
+        let reads = await TransferGitProbe(git: git).identityReads(rootPath: project.rootPath)
+        let normalizedRemote = reads.origin.rawURL.flatMap(TransferGitProbe.normalizedRemote)
+        let rawOrigin = normalizedRemote == nil ? nil : reads.origin.rawURL
         let ref = HydrangeaManifest.ProjectRef(
-            uuid: project.uuid, rootCommitSHA: identity?.rootCommitSHA,
-            normalizedRemote: identity?.normalizedRemote,
+            uuid: project.uuid, rootCommitSHA: reads.rootCommitSHA,
+            normalizedRemote: normalizedRemote,
             cloneURL: rawOrigin.flatMap(ProjectDescriptor.publishableCloneURL),
-            localOnly: identity?.normalizedRemote == nil)
-        projectRefs[project.uuid] = ref
+            localOnly: normalizedRemote == nil)
+        if reads.answered { projectRefs[project.uuid] = ref }
         return ref
     }
 
@@ -619,11 +629,114 @@ public final class HydrangeaService {
     /// when the directories still match it, and re-measures strictly in the background; this
     /// service asks to hear when that lands (``bindUsageVerification()``) and evaluates the
     /// budget again from the measured figures.
+    ///
+    /// One unmeasured project does not blank the budget when it provably does not matter to it
+    /// (1042: nine restored accounts, one placeholder, and the whole Mac advertised nothing). The
+    /// cap and the advertisement read only the bytes *counted against the cap*, which is an
+    /// allow-list over the holding ledger (``bytesCountedAgainstCap(from:)``); so a project whose
+    /// walk is still deferred is skipped here only if its ledger is present and says it is exempt
+    /// (`.owner`, `.materialized`, `.unknown` — the user's own project, not a replication
+    /// obligation), which makes the counted figure exact without it. A project that counts (or
+    /// whose ledger is absent or unreadable, which may yet be written as a replica's) leaves the
+    /// answer unknown, exactly as before: there is no lower bound to use instead — see
+    /// ``HydrangeaShardStore/strictUsageReading(now:)``. `total` is then a lower bound, a display
+    /// figure no decision reads (``HydrangeaStorageBudgetSnapshot/bytesUsedTotal`` is only shown).
+    /// Admission and eviction preparation keep the strict, all-or-nothing read.
+    ///
+    /// The trace root is held to the same rule, more bluntly: its projects share the main
+    /// project ids, so a replica's trace bytes count against the cap, and an installed auxiliary
+    /// provider (``setAuxiliaryUsage(_:)``) that answers nil — a trace project not yet measured,
+    /// or a root that cannot be read — makes the answer unknown here, never the trace root counted
+    /// as zero (which would advertise capacity the node does not have). The provider's type is
+    /// public, so it cannot report *which* project is unmeasured and no exemption test is applied
+    /// to it; the log line names the trace root.
     private func currentUsage() async -> (total: UInt64, counted: UInt64)? {
-        if let usageProvider { return await usageProvider() }
+        if let usageProvider {
+            budgetUsageUnknownDetail = "usage provider answered nothing"
+            return await usageProvider()
+        }
         await bindUsageVerification()
-        guard let usage = try? await strictCombinedUsage() else { return nil }
+        let reading: HydrangeaStoreUsageReading
+        do {
+            reading = try await store.strictUsageReading()
+        } catch {
+            budgetUsageUnknownDetail = "strict read failed: \(error)"
+            return nil
+        }
+        for project in reading.unmeasured {
+            if await unmeasuredProjectIsExemptFromCap(project) { continue }
+            budgetUsageUnknownDetail =
+                "project=\(project.uuidString.prefix(8)) unmeasured,"
+                + " \(reading.unmeasured.count) of \(reading.projectCount) projects"
+            return nil
+        }
+        var extra: HydrangeaStoreTotalUsage?
+        if let provider = auxiliaryUsage {
+            guard let answer = await provider() else {
+                budgetUsageUnknownDetail = "trace root usage unavailable"
+                    + " (a trace project is unmeasured, or the root is unreadable)"
+                return nil
+            }
+            extra = answer
+        }
+        let usage = Self.mergingAuxiliary(reading.measured, extra)
         return (total: usage.bytesTotal, counted: await bytesCountedAgainstCap(from: usage))
+    }
+
+    /// Whether `project`'s bytes are certain not to count against the cap: only a *present* ledger
+    /// whose reason ``holdingReasonCountsAgainstCap(_:)`` says is exempt. An absent or unreadable
+    /// ledger may yet be written as a replica's, so it is not exempt here, although
+    /// ``bytesCountedAgainstCap(from:)`` skips a project it cannot read a ledger for.
+    private func unmeasuredProjectIsExemptFromCap(_ project: UUID) async -> Bool {
+        guard case .present(let ledger) = await store.holdingLedger(project: project) else {
+            return false
+        }
+        return !Self.holdingReasonCountsAgainstCap(ledger.holdingReason)
+    }
+
+    /// ``strictCombinedUsage()``'s sum of the main and auxiliary roots, project by project, for a
+    /// main reading that is already in hand.
+    private static func mergingAuxiliary(
+        _ main: HydrangeaStoreTotalUsage, _ extra: HydrangeaStoreTotalUsage?
+    ) -> HydrangeaStoreTotalUsage {
+        guard let extra else { return main }
+        func add(_ lhs: UInt64, _ rhs: UInt64) -> UInt64 {
+            let sum = lhs.addingReportingOverflow(rhs)
+            return sum.overflow ? UInt64.max : sum.partialValue
+        }
+        var byProject = main.bytesByProject
+        for (project, bytes) in extra.bytesByProject {
+            byProject[project] = add(byProject[project] ?? 0, bytes)
+        }
+        return HydrangeaStoreTotalUsage(
+            bytesTotal: add(main.bytesTotal, extra.bytesTotal), bytesByProject: byProject)
+    }
+
+    /// Why the last ``currentUsage()`` answered unknown, for the transition line.
+    private var budgetUsageUnknownDetail = "usage unavailable"
+    /// When the budget's usage went unknown, while it still is: the edge the two `budget:` lines
+    /// are logged on.
+    private var budgetUsageUnknownSince: ContinuousClock.Instant?
+    /// The `budget:` transition lines logged so far. Test observability.
+    private(set) var budgetTransitionLines: [String] = []
+
+    /// Logs the budget's usage turning unknown, and known again — once per transition, never per
+    /// evaluation (1042 logged neither, so "unknown, never zero" could not be checked from a log).
+    private func noteBudgetUsage(_ usage: (total: UInt64, counted: UInt64)?) {
+        let line: String
+        if let usage {
+            guard let since = budgetUsageUnknownSince else { return }
+            budgetUsageUnknownSince = nil
+            let parts = since.duration(to: ContinuousClock.now).components
+            let ms = Int(parts.seconds) * 1000 + Int(parts.attoseconds / 1_000_000_000_000_000)
+            line = "budget: usage known again bytes=\(usage.total) after \(ms) ms"
+        } else {
+            guard budgetUsageUnknownSince == nil else { return }
+            budgetUsageUnknownSince = ContinuousClock.now
+            line = "budget: usage unknown (\(budgetUsageUnknownDetail)), advertising nothing"
+        }
+        budgetTransitionLines.append(line)
+        compactionLog.notice("\(line, privacy: .public)")
     }
 
     private var usageVerificationBound = false
@@ -656,8 +769,13 @@ public final class HydrangeaService {
     /// Writes the usage accounts that have moved since they were last written — this service's
     /// store and every bound sibling's — so a quit inside the persistence debounce does not leave
     /// the next launch with a stale file or none. For the app's termination path
-    /// (`NSApplication.willTerminateNotification`); an account that is still only restored is
-    /// not written, and a launch that finds no file walks.
+    /// (`NSApplication.willTerminateNotification`). An account that is still only restored *is*
+    /// written here, because every tracked change since the restore has kept its figures exact:
+    /// one `unverifiedGenerations` deeper than the file it came from. Only one that came from a
+    /// verified file is written: a file already at generation 1 whose project changed this
+    /// session was unlinked at the first change and is not written again, so the next launch
+    /// walks it (see ``HydrangeaShardStore/flushUsageAccounts(atQuit:)``). A placeholder holds no
+    /// figures and is never written.
     public func flushUsageAccounts() async {
         await store.flushUsageAccounts()
         for sibling in auxiliaryUsageStores { await sibling.flushUsageAccounts() }
@@ -701,6 +819,7 @@ public final class HydrangeaService {
         let previousAdvertisement = await currentStorageAdvertisement()
         let usage = await currentUsage()
         guard self.policy == policy else { return }
+        noteBudgetUsage(usage)
         let volumeFreeBytes = currentVolumeFreeBytes()
         lastBudget = HydrangeaStorageBudget.evaluate(
             role: policy.role,
@@ -910,7 +1029,7 @@ public final class HydrangeaService {
             let session = session.with(project: project)
             guard await enrollmentState(for: session.project) == .enrolled else { continue }
             guard admission[session.project.uuid] == .admitted else { continue }
-            guard custodyKeyEnsured(for: session.project) else { continue }
+            guard custodyKeyEnsured(for: session.project, periodic: true) else { continue }
 
             let cadence = cadence(for: session.sessionID)
             if let last = lastTicked[session.sessionID],
@@ -937,14 +1056,24 @@ public final class HydrangeaService {
     /// refuse against the caller's own lease, and the waiting variant would deadlock on it — so a
     /// project whose writer is held is skipped by the caller declining to call, never by anything
     /// here.
+    ///
+    /// The periodic pass: its key gate is the polling one (see
+    /// ``custodyKeyEnsured(for:periodic:)``). ``captureNow(projectUUID:sessionID:project:session:now:)``
+    /// runs the same body with the one-off gate.
     public func tickProject(_ project: ProjectInput, now: Date = Date()) async {
+        await tickProject(project, now: now, periodicKeyGate: true)
+    }
+
+    private func tickProject(
+        _ project: ProjectInput, now: Date, periodicKeyGate: Bool
+    ) async {
         guard let owner = ownerDeviceID() else {
             skipProduction("tickProject")
             return
         }
         guard await captureAdmission(projectUUID: project.uuid) == .admitted else { return }
         guard await enrollmentState(for: project) == .enrolled else { return }
-        guard custodyKeyEnsured(for: project) else { return }
+        guard custodyKeyEnsured(for: project, periodic: periodicKeyGate) else { return }
         var cadence = projectCadence(for: project.uuid)
         if let last = projectLastTicked[project.uuid],
             now.timeIntervalSince(last) < cadence.interval
@@ -998,6 +1127,10 @@ public final class HydrangeaService {
     /// capture claim, or a reader lease on the project's fence. The rate limit (one in flight and
     /// one per 2 s per stream) is the caller's too, on the node's clock. Returns whether capture
     /// was admitted; a refused project captures nothing and keeps its cadence.
+    ///
+    /// A capture is a one-off action, so both forms take the one-off key gate: a recovery miss or
+    /// failure another lookup recorded a moment ago is never served to it (the project form used
+    /// to inherit the cadence pass's polling gate and could be refused for up to 60 s).
     @discardableResult
     public func captureNow(
         projectUUID: UUID, sessionID: String?,
@@ -1012,7 +1145,7 @@ public final class HydrangeaService {
             return true
         }
         noteProjectActivity(projectUUID: projectUUID)
-        await tickProject(project, now: now)
+        await tickProject(project, now: now, periodicKeyGate: false)
         return true
     }
 
@@ -2444,8 +2577,10 @@ public final class HydrangeaService {
     public func compactSessionHistory(
         _ sessionID: String, project: ProjectInput, repoPath: String
     ) async -> UInt64? {
+        // A one-off action (Clean Up): it always attempts key recovery, never a recorded miss.
         let judgement = await judgeSessionHistoryCompaction(
-            sessionID, project: project, repoPath: repoPath, allowStaging: true)
+            sessionID, project: project, repoPath: repoPath, allowStaging: true,
+            periodicKeyGate: false)
         if case .compacted(let superseded) = judgement.verdict { return superseded }
         return nil
     }
@@ -2461,6 +2596,17 @@ public final class HydrangeaService {
     public func judgeSessionHistoryCompaction(
         _ sessionID: String, project: ProjectInput, repoPath: String, allowStaging: Bool
     ) async -> HydrangeaCompactionJudgement {
+        // The storage sweep's entry point: a poll, so its key gate tolerates a recent recovery
+        // miss (see ``custodyKeyEnsured(for:periodic:)``).
+        await judgeSessionHistoryCompaction(
+            sessionID, project: project, repoPath: repoPath, allowStaging: allowStaging,
+            periodicKeyGate: true)
+    }
+
+    private func judgeSessionHistoryCompaction(
+        _ sessionID: String, project: ProjectInput, repoPath: String, allowStaging: Bool,
+        periodicKeyGate: Bool
+    ) async -> HydrangeaCompactionJudgement {
         // Each refusal names itself (1036: 1,045 sessions were skipped for a reason the log never
         // gave). All of them say nothing about the chain, so none is a judgement.
         guard await captureAdmission(projectUUID: project.uuid) == .admitted else {
@@ -2469,7 +2615,7 @@ public final class HydrangeaService {
         guard await enrollmentState(for: project) == .enrolled else {
             return HydrangeaCompactionJudgement(verdict: .skipped, reason: .notEnrolled)
         }
-        guard custodyKeyEnsured(for: project) else {
+        guard custodyKeyEnsured(for: project, periodic: periodicKeyGate) else {
             return HydrangeaCompactionJudgement(verdict: .skipped, reason: .noCustodyKey)
         }
         guard let owner = ownerDeviceID() else {
@@ -2821,13 +2967,39 @@ public final class HydrangeaService {
     /// produced content encrypted under a key no other device in the fleet, the project's owner
     /// included, could ever open; for a project whose keys were revoked it also silently re-armed
     /// the runner as a writer on a project it had been cut off from.
-    private func custodyKeyEnsured(for project: ProjectInput) -> Bool {
+    ///
+    /// `periodic` is for the callers that POLL this gate on a timer (the producer tick, the storage
+    /// sweep's compaction judge). Each escrow ask is a synchronous Keychain round trip on the main
+    /// actor (`tickProject -> custodyKeyEnsured -> ensureKey -> HydrangeaKeyEscrow.recover ->
+    /// SecItemCopyMatching` in three build-1041 hang reports), so for a key that is not held the
+    /// polling form asks at most once per 60 s per slot: after the escrow answered "found nothing"
+    /// (which only stands on a device that may not mint; one that may mints at once), and after a
+    /// recovery that THREW (the shape that repeats on a Mac). Either remembered answer is reported
+    /// as "unavailable for now", which this gate turns into `false` exactly as for a fresh one, and
+    /// neither ever mints. On a held key whose escrow write failed, the polling form also retries
+    /// that Keychain write at most once per 60 s. A one-off action (a capture, including
+    /// ``captureNow(projectUUID:sessionID:project:session:now:)`` without a session, a delivery, a
+    /// lock append, a delete) keeps `periodic: false` and always attempts recovery, so a key that
+    /// just arrived is never refused for a stale answer.
+    private func custodyKeyEnsured(for project: ProjectInput, periodic: Bool = false) -> Bool {
         let key: HydrangeaCrypto.ProjectKey
         do {
             key = custody.canMintProjectKeys
-                ? try custody.ensureKey(for: project.uuid)
-                : try custody.requireExistingKey(for: project.uuid, generation: 1)
+                ? try custody.ensureKey(
+                    for: project.uuid, toleratingRecentRecoveryMiss: periodic)
+                : try custody.requireExistingKey(
+                    for: project.uuid, generation: 1, toleratingRecentRecoveryMiss: periodic)
         } catch {
+            // Edge-triggered: one line when the periodic gate first finds the key unavailable,
+            // after which the escrow is asked at most every 60 s. Re-armed by the key arriving.
+            // A recovery that throws surfaces its own error on the first pass and
+            // `keyUnavailable` (the remembered failure) on the next, so it logs one pass later.
+            if periodic, case HydrangeaKeyCustodyError.keyUnavailable = error,
+                periodicCustodyUnavailable.insert(project.uuid).inserted
+            {
+                print("custody: project=\(project.uuid.uuidString.prefix(8)) key unavailable;"
+                    + " recovery retried at most every 60 s")
+            }
             // A revoked, never-delivered, or no-longer-readable key is a routine state for a runner
             // that has been cut off from a project it once materialized — a diagnostic, not a
             // crash. The caller stops, which is the whole point: no head, no shard, no inventory
@@ -2836,9 +3008,14 @@ public final class HydrangeaService {
                 projectUUID: project.uuid, "hydrangea-project-key-unavailable")
             return false
         }
+        periodicCustodyUnavailable.remove(project.uuid)
         recordKeyEnrollment(project.uuid, key: key)
         return true
     }
+
+    /// Projects the periodic key gate has found unavailable and logged since a key last arrived:
+    /// the edge state of the `custody: project=… key unavailable` line. Internal for tests.
+    private(set) var periodicCustodyUnavailable: Set<UUID> = []
 
     // MARK: - Producer key inventory (slice-4 §3.1)
 
@@ -3717,6 +3894,18 @@ public final class HydrangeaService {
         await Self.bytesCountedAgainstCap(store: store, from: usage)
     }
 
+    /// The allow-list itself, the one copy: a holding reason counts against the cap only if it is
+    /// a replication obligation this device took on. `.materialized` joins `.owner` on the exempt
+    /// side because it is the user's own project living here, so counting it against the mirror
+    /// cap would let a materialized project push the device over cap and trigger eviction of the
+    /// replicas it is supposed to be holding. Exhaustive on purpose: a new reason must be placed.
+    nonisolated static func holdingReasonCountsAgainstCap(_ reason: HydrangeaHoldingReason) -> Bool {
+        switch reason {
+        case .pinned, .replica, .unassigned: return true
+        case .owner, .materialized, .unknown: return false
+        }
+    }
+
     /// ``bytesCountedAgainstCap(from:)`` over a captured store, so the viewer snapshot can read it
     /// off the main actor.
     nonisolated static func bytesCountedAgainstCap(
@@ -3726,14 +3915,7 @@ public final class HydrangeaService {
         for (projectUUID, bytes) in usage.bytesByProject {
             guard case .present(let ledger) = await store.holdingLedger(project: projectUUID)
             else { continue }
-            switch ledger.holdingReason {
-            case .pinned, .replica, .unassigned: break
-            // `.materialized` joins `.owner` on the exempt side for the same reason: it is the
-            // user's own project living here, not a replication obligation this device took on,
-            // so counting it against the mirror cap would let a materialized project push the
-            // device over cap and trigger eviction of the replicas it is supposed to be holding.
-            case .owner, .materialized, .unknown: continue
-            }
+            guard holdingReasonCountsAgainstCap(ledger.holdingReason) else { continue }
             let sum = counted.addingReportingOverflow(bytes)
             counted = sum.overflow ? UInt64.max : sum.partialValue
         }

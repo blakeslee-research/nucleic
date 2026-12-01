@@ -124,8 +124,21 @@ final class EditorModel {
         if size > Self.editableCap {
             url = newURL; reset(.readOnly("File is too large to edit (\(size / 1024) KB).")); return
         }
-        guard let data = try? Data(contentsOf: newURL),
-              let string = String(data: data, encoding: .utf8) else {
+        // Round 6j (F-1, H3-D200): the file is read by the bounded, non-blocking, regular-file-only reader. A FIFO an agent
+        // named `README.md` is refused before it is opened (`Data(contentsOf:)` waited for a writer on the main thread).
+        let data: Data
+        do {
+            data = try HostFileReads.readRegularFile(atPath: newURL.path, limit: Self.editableCap)
+        } catch {
+            url = newURL
+            if HostFileReads.isNotRegular(error) {
+                reset(.readOnly(HostWriteTexts.editorNotARegularFile))
+            } else {
+                reset(.readOnly("Couldn't read this file."))
+            }
+            return
+        }
+        guard let string = String(data: data, encoding: .utf8) else {
             url = newURL; reset(.readOnly("Binary file — no text preview.")); return
         }
         url = newURL

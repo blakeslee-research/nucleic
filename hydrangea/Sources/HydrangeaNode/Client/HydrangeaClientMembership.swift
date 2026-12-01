@@ -69,10 +69,17 @@ extension HydrangeaNode {
     }
 
     func revokeNodePairedDevice(id: String) async -> Bool {
+        // The app forgets the device's casts after a revoke, whatever this returns: its presence
+        // goes here too, so a fresh reset from it later is not refused by an old record.
+        forgetRunnerPresenceOrigin(id)
         guard let server = currentCommittedServer(),
               await server.store.device(id) != nil,
               currentCommittedServer(expectedGenerationID: server.generationID) != nil
-        else { return false }
+        else {
+            // Again: a batch from the device already on its way may have landed during the awaits.
+            forgetRunnerPresenceOrigin(id)
+            return false
+        }
         // The durable local tombstone must not wait on the best-effort Relay request.
         await server.host.tombstone(deviceID: id)
         await refreshPairedDevices(expectedGenerationID: server.generationID)
@@ -90,6 +97,9 @@ extension HydrangeaNode {
                     + error.localizedDescription,
                 at: serverDependencies.clock.now())
         }
+        // Again, now the link is closed: a batch from the device (or a mirror's forward of its
+        // casts) already queued when the first forget ran put its card, record or cursor back.
+        forgetRunnerPresenceOrigin(id)
         return true
     }
 
@@ -186,10 +196,14 @@ extension HydrangeaNode {
 
     func leaveNodeMesh() async -> [String] {
         guard let server = currentCommittedServer() else { return [] }
+        // T3-11 (owner decision y): the departing set is every session-owning pin and every guest
+        // pin, whatever kind the guest declares, since its grant was given by the mesh this node
+        // is leaving. Phones and member `headless` pins stay.
         let devices = await server.store.all()
-            .filter { $0.kind.canOwnSessions }
+            .filter { $0.kind.canOwnSessions || $0.isGuest }
             .sorted { $0.deviceID < $1.deviceID }
         var tombstonedDeviceIDs: [String] = []
+        var tombstonedGuests = 0
         // Complete the whole local batch before the first best-effort Relay request.
         for device in devices {
             guard currentCommittedServer(expectedGenerationID: server.generationID) != nil else {
@@ -197,7 +211,14 @@ extension HydrangeaNode {
             }
             await server.host.tombstone(deviceID: device.deviceID)
             tombstonedDeviceIDs.append(device.deviceID)
+            if device.isGuest { tombstonedGuests += 1 }
         }
+        diagnosticsLog.append(
+            subsystem: .server,
+            message: "mesh: leaving the mesh tombstoned \(tombstonedGuests) guest(s)",
+            at: serverDependencies.clock.now())
+        // The refresh sees the guests' pins gone, so `reauthorizeGuests()` closes their live
+        // connections; the relay loop below revokes their memberships with the members'.
         await refreshPairedDevices(expectedGenerationID: server.generationID)
         if let client = currentCommittedClient(expectedGenerationID: server.generationID) {
             await client.runtime.reconcile()

@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaProtocol
 import HydrangeaRuntime
 import HydrangeaWorkspaceRuntime
 import HydrangeaWorkspaces
@@ -140,7 +141,11 @@ final class HostChildProcess: ProcessHandle, @unchecked Sendable {
             envp.forEach { free($0) }
         }
         var pid: pid_t = 0
-        let result = posix_spawn(&pid, path, &actions, nil, argv, envp)
+        // An empty signal mask for the child: it would otherwise inherit this thread's, with
+        // SIGTERM, SIGINT and SIGHUP blocked, and never receive the signals sent to stop it.
+        let result = SpawnSignalMask.withEmptyMaskAttributes { attributes in
+            posix_spawn(&pid, path, &actions, attributes, argv, envp)
+        }
         guard result == 0 else { throw HostChildProcessError.spawn(path, result) }
         return pid
     }

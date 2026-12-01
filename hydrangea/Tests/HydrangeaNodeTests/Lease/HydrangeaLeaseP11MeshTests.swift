@@ -76,7 +76,13 @@ struct HydrangeaLeaseP11MeshTests {
         #expect(await r.events.texts.first?.contains("owner-only") == true)
         #expect(await r.broker.resolve(card.id, .allow(), by: "owner") == .resolved)
         #expect(await leaseEventually { await r.events.texts.count == 2 })
-        #expect(await r.events.texts[1].contains("allow"))
+        // h3-sdk-fix-7 (class T): the wait above only records its failure; an index past the end ends the test process.
+        let approvalTexts = await r.events.texts
+        guard approvalTexts.count >= 2 else {
+            Issue.record("only \(approvalTexts.count) of the 2 event texts arrived (h3-sdk-fix-7: index after a wait)")
+            return
+        }
+        #expect(approvalTexts[1].contains("allow"))
         let cli = try #require(await r.local.processes.first)
         #expect(cli.exec.argv == ["fake-agent"])
         #expect(cli.exec.attribution?.sessionID == F.session)
@@ -106,6 +112,11 @@ struct HydrangeaLeaseP11MeshTests {
         #expect(await r.events.failure == nil)
         #expect(await r.events.texts == (0..<100).map(String.init))
         #expect(r.box.resumes.count == 2)
+        // h3-sdk-fix-7 (class T): the waits above only record their failure; an index past the end ends the test process.
+        guard r.box.resumes.count >= 2 else {
+            Issue.record("only \(r.box.resumes.count) of the 2 resumes happened (h3-sdk-fix-7: index after a wait)")
+            return
+        }
         #expect(r.box.resumes[1]?.epoch == (try await r.mesh.grantor()).epoch)
         #expect(await r.local.processes.count == 1)
     }

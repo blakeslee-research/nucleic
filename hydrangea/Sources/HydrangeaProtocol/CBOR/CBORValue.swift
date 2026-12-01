@@ -124,18 +124,44 @@ enum CBORParseError: Error, Equatable {
     case indefiniteLengthUnsupported
     case invalidUTF8
     case trailingBytes
+    /// Arrays and maps nested deeper than `CBORValue.maximumNestingDepth`.
+    case nestingTooDeep
 }
 
 extension CBORValue {
-    /// Parse exactly one top-level item; throws if trailing bytes remain.
+    /// The deepest nesting of arrays and maps the parser accepts; the top-level item is depth 1.
+    /// The package's typed messages reach depth 7 (the deepest item in `hydrangea/fixtures/`, a
+    /// hydrangead `sessionEvents` reply); free-form `JSONValue` content (tool inputs, agent
+    /// payloads) adds its own nesting below that, rarely more than a few dozen levels.
+    ///
+    /// The bound is set by the `Codable` pass, the deepest recursion of the three (parse, decode,
+    /// release): measured on a debug build (aarch64, Swift 6.3), decoding nested `JSONValue`
+    /// objects costs about 4 KiB of stack per level (arrays about 2.9 KiB; an optimised build about
+    /// 2.6 KiB), so a 512 KiB thread (a Darwin secondary or cooperative-pool thread) overflowed at
+    /// 129 levels. 64 levels use about 260 KB in the worst case, half that stack, leaving the other
+    /// half for the caller. `CBOREncoder` refuses to produce deeper nesting, so a sender learns of
+    /// it instead of the receiver dropping the message.
+    static let maximumNestingDepth = 64
+
+    /// The most elements an array or map reserves room for up front. Only a capacity hint: a
+    /// longer collection still decodes in full, growing as it goes. Without the cap, every level
+    /// of a nested chain would reserve room for a count bounded only by the remaining input.
+    static let maximumReservedCapacity = 1024
+
+    /// Parse exactly one top-level item; throws if trailing bytes remain. Total on hostile bytes:
+    /// any length or count longer than the input that remains is `truncated` (so none is ever
+    /// converted to `Int` out of range or reserved for), and nesting past `maximumNestingDepth`
+    /// is `nestingTooDeep`.
     static func parse(_ bytes: [UInt8]) throws -> CBORValue {
         var cursor = 0
-        let value = try parseItem(bytes, &cursor)
+        let value = try parseItem(bytes, &cursor, depth: 1)
         guard cursor == bytes.count else { throw CBORParseError.trailingBytes }
         return value
     }
 
-    private static func parseItem(_ bytes: [UInt8], _ cursor: inout Int) throws -> CBORValue {
+    private static func parseItem(
+        _ bytes: [UInt8], _ cursor: inout Int, depth: Int
+    ) throws -> CBORValue {
         guard cursor < bytes.count else { throw CBORParseError.truncated }
         let initial = bytes[cursor]; cursor += 1
         let major = initial >> 5
@@ -147,26 +173,30 @@ extension CBORValue {
         case 1:
             return .negative(try readLength(bytes, &cursor, info: info, major: major))
         case 2:
-            let count = Int(try readLength(bytes, &cursor, info: info, major: major))
+            let count = try readCount(bytes, &cursor, info: info, major: major, minimumItemBytes: 1)
             return .bytes(try take(bytes, &cursor, count))
         case 3:
-            let count = Int(try readLength(bytes, &cursor, info: info, major: major))
+            let count = try readCount(bytes, &cursor, info: info, major: major, minimumItemBytes: 1)
             let raw = try take(bytes, &cursor, count)
             guard let s = String(bytes: raw, encoding: .utf8) else { throw CBORParseError.invalidUTF8 }
             return .text(s)
         case 4:
-            let count = Int(try readLength(bytes, &cursor, info: info, major: major))
+            guard depth <= maximumNestingDepth else { throw CBORParseError.nestingTooDeep }
+            // Every element takes at least one byte.
+            let count = try readCount(bytes, &cursor, info: info, major: major, minimumItemBytes: 1)
             var items: [CBORValue] = []
-            items.reserveCapacity(count)
-            for _ in 0..<count { items.append(try parseItem(bytes, &cursor)) }
+            items.reserveCapacity(min(count, maximumReservedCapacity))
+            for _ in 0..<count { items.append(try parseItem(bytes, &cursor, depth: depth + 1)) }
             return .array(items)
         case 5:
-            let count = Int(try readLength(bytes, &cursor, info: info, major: major))
+            guard depth <= maximumNestingDepth else { throw CBORParseError.nestingTooDeep }
+            // Every pair takes at least two bytes.
+            let count = try readCount(bytes, &cursor, info: info, major: major, minimumItemBytes: 2)
             var pairs: [(CBORValue, CBORValue)] = []
-            pairs.reserveCapacity(count)
+            pairs.reserveCapacity(min(count, maximumReservedCapacity))
             for _ in 0..<count {
-                let k = try parseItem(bytes, &cursor)
-                let v = try parseItem(bytes, &cursor)
+                let k = try parseItem(bytes, &cursor, depth: depth + 1)
+                let v = try parseItem(bytes, &cursor, depth: depth + 1)
                 pairs.append((k, v))
             }
             return .map(pairs)
@@ -216,8 +246,26 @@ extension CBORValue {
         }
     }
 
+    /// A string length or an array/map count, refused as `truncated` when the bytes that remain
+    /// could not hold that many items of at least `minimumItemBytes` each. A count that passes
+    /// therefore fits in `Int` and is no larger than the input justifies.
+    private static func readCount(
+        _ bytes: [UInt8], _ cursor: inout Int, info: UInt8, major: UInt8, minimumItemBytes: Int
+    ) throws -> Int {
+        let length = try readLength(bytes, &cursor, info: info, major: major)
+        let remaining = bytes.count - cursor
+        guard remaining >= 0,
+              length <= UInt64(remaining / minimumItemBytes),
+              let count = Int(exactly: length)
+        else { throw CBORParseError.truncated }
+        return count
+    }
+
     private static func take(_ bytes: [UInt8], _ cursor: inout Int, _ count: Int) throws -> [UInt8] {
-        guard count >= 0, cursor + count <= bytes.count else { throw CBORParseError.truncated }
+        // `count <= remaining`, not `cursor + count <= bytes.count`, which overflows on a huge count.
+        guard count >= 0, cursor >= 0, cursor <= bytes.count, count <= bytes.count - cursor else {
+            throw CBORParseError.truncated
+        }
         defer { cursor += count }
         return Array(bytes[cursor..<cursor + count])
     }

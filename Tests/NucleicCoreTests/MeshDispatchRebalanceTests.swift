@@ -8,7 +8,7 @@ import HydrangeaTransfer
 @MainActor
 @Suite(
     "Mesh dispatch rebalance", .serialized, .isolatedContainerSettings,
-    .serializedHydrangeaNodeOverride)
+    .serializedHydrangeaNodeOverride, .hostGitTestTrust)
 struct MeshDispatchRebalanceTests {
     private let tick = Date(timeIntervalSince1970: 1_700_000_000)
 

@@ -69,6 +69,12 @@ struct HydrangeaLeaseVMGuestTraceTests {
 
         #expect(await leaseEventually { sink.taken.count == 4 })
         let taken = sink.taken
+        // h3-sdk-linux-2 (class T): the wait above only RECORDS its failure; under load fewer than four events had
+        // arrived and `taken[3]` below trapped, which ends the whole test process. Record and stop instead.
+        guard taken.count >= 4 else {
+            Issue.record("only \(taken.count) of the 4 trace events arrived: \(taken.map(\.body))")
+            return
+        }
         guard case .environment(let reported) = taken[0].body else {
             Issue.record("the first event is not the environment: \(taken[0].body)")
             return
@@ -107,7 +113,15 @@ struct HydrangeaLeaseVMGuestTraceTests {
         let source = FakeGuestObservationSource(tap: tap, guest: Self.guestName)
         #expect(!source.emit([.fileWrite(path: "/work/a"), .connect(target: "tcp4 1.2.3.4:443")]))
         // Another guest is hosted; this one is still not.
-        tap.host(guest: "someone-elses-vm", as: Self.hosted(lease.id))
+        // h3-sdk-fix-5-q1 (h3-sdk-int-2, F6): the other guest is hosted as a CONTAINER, which queues nothing at
+        // `host(guest:)` (its environment comes from a gate this test has none of). Hosted as a VM it declared its
+        // launcher environment at once (`LeaseGuestTraceTap.host(guest:)` → `ingest(environment:)` → the consumer
+        // task), and that environment, for a guest really hosted under this LIVE lease, reached the owner whenever the
+        // consumer ran before the `forget` below: correct behaviour of the tap, and a race of this test's own (it failed
+        // 1 run in 18, later 10 in 18, with no lease code changed). With nothing queued, `sink.calls` and the ring stay empty in
+        // every order, and they still prove what they did: neither the unhosted guest's reports nor the reports made
+        // after the lease was forgotten reach anyone.
+        tap.host(guest: "someone-elses-vm", as: Self.hosted(lease.id, class: .sessionContainer))
         #expect(!source.emit([.fileWrite(path: "/work/a")]))
         tap.forget(leaseID: lease.id)
         #expect(!FakeGuestObservationSource(tap: tap, guest: "someone-elses-vm")

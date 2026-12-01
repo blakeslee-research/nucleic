@@ -216,6 +216,27 @@ struct HydrangeaTraceReplicationTests {
             await unknownMain.store.head(projectUUID: Self.project, sessionID: Self.session) == nil)
     }
 
+    /// What the service's budget reads: `strictUsage()` is nil while any trace project is not
+    /// measured yet — an unknown the service must not count as zero (a replica's trace bytes count
+    /// against the cap) — and the by-project figures once it is.
+    @Test func theStrictUsageAnswerIsNilWhileATraceProjectIsUnmeasuredAndKnownOtherwise() async throws {
+        let seed = Data("a shard already on disk".utf8)
+
+        let unmeasured = try Host()
+        try await unmeasured.store.shards.putShard(
+            ciphertext: seed, expectedID: HydrangeaCrypto.blobID(seed), projectUUID: Self.project)
+        unmeasured.store.shards.setUsageMeasurementDeferred(true)
+        #expect(await unmeasured.replication.strictUsage() == nil,
+                "an unmeasured trace project is unknown, not an empty root")
+
+        let measured = try Host()
+        try await measured.store.shards.putShard(
+            ciphertext: seed, expectedID: HydrangeaCrypto.blobID(seed), projectUUID: Self.project)
+        let usage = try #require(await measured.replication.strictUsage())
+        #expect((usage.bytesByProject[Self.project] ?? 0) > 0)
+        #expect(usage.bytesTotal == usage.bytesByProject[Self.project])
+    }
+
     /// A trace root that does not exist yet is a known zero, not an unknown: a fresh node admits
     /// under a cap. A root that exists but cannot be read as a store (here a regular file where
     /// the directory belongs, which holds even when the tests run as root) still defers.
@@ -243,6 +264,31 @@ struct HydrangeaTraceReplicationTests {
             await unreadable.store.head(projectUUID: Self.project, sessionID: Self.session) == nil)
     }
 
+    /// The budget's read draws the same line (1043): a trace root that does not exist yet answers a
+    /// known zero, so a fresh node's budget stays known and it is still placed as a replica; a root
+    /// that exists but cannot be read, or holds a project not yet measured, stays unknown (nil).
+    @Test func theStrictUsageOfAnAbsentTraceRootIsZeroAndOfAnUnreadableOneUnknown() async throws {
+        let fresh = try Host()
+        fresh.store.shards.setUsageMeasurementDeferred(true)
+        #expect(HydrangeaNodeTraceReplication.storeRootIsAbsent(fresh.store.root))
+        #expect(await fresh.replication.strictUsage() == .zero)
+
+        let unreadable = try Host()
+        try FileManager.default.createDirectory(
+            at: unreadable.store.root.deletingLastPathComponent(), withIntermediateDirectories: true)
+        #expect(FileManager.default.createFile(
+            atPath: unreadable.store.root.path, contents: Data("not a store".utf8)))
+        #expect(await unreadable.replication.strictUsage() == nil)
+
+        let seed = Data("a shard already on disk".utf8)
+        let unmeasured = try Host()
+        try await unmeasured.store.shards.putShard(
+            ciphertext: seed, expectedID: HydrangeaCrypto.blobID(seed), projectUUID: Self.project)
+        unmeasured.store.shards.setUsageMeasurementDeferred(true)
+        #expect(!HydrangeaNodeTraceReplication.storeRootIsAbsent(unmeasured.store.root))
+        #expect(await unmeasured.replication.strictUsage() == nil)
+    }
+
     /// The production seams — the `.live` factory and `installIfNeeded` beside the trace root's
     /// binding — are what switch both stores to the deferred measure; the default stays inline.
     @MainActor
@@ -266,6 +312,32 @@ struct HydrangeaTraceReplicationTests {
         let service = try #require(await box.withRuntime { $0 } as? HydrangeaService)
         #expect(service.store.usageMeasurementDeferred)
         #expect(host.store.shards.usageMeasurementDeferred)
+    }
+
+    /// 1042: the trace store was switched to the deferred measure by `installIfNeeded`, and only if
+    /// the replication slot was already filled; a store that missed it measured inline for the life
+    /// of the process. The node sets it where it builds the store, so it is deferred before the
+    /// durability runtime is installed — or if it never is.
+    @MainActor
+    @Test func theNodesTraceStoreIsDeferredFromConstruction() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hydrangea-trace-deferred-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let delegates = HydrangeaNode.Delegates(
+            host: NodeTestHostDelegate(), durability: NodeTestEmptyDurabilityDataSource(),
+            dispatch: nil)
+        let dependencies = HydrangeaNodeServerDependencies.live(
+            hostObservation: delegates.hostObservation, hostControl: delegates.hostControl)
+        let node = HydrangeaNode(
+            uncheckedForTesting: .init(
+                hostName: "Deferred", selfKind: .mac,
+                transports: .init(enabled: [], directPathEnabled: false),
+                inboundPairingPolicy: .requireApproval, durabilityStoreRoot: root,
+                profile: .headless),
+            delegates: delegates, serverDependencies: dependencies)
+        // No durability runtime has been installed: nothing but the construction did this.
+        #expect(node.traceReplication.store.shards.usageMeasurementDeferred)
+        #expect(node.trace.store.shards.usageMeasurementDeferred)
     }
 
     @Test func evictingAProjectRemovesItsTraceDirectory() async throws {

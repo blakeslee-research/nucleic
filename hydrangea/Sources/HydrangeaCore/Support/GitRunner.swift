@@ -1,5 +1,6 @@
 // Extraction shim: replaces Sources/NucleicCore/Git/GitRunner.swift for the standalone package.
 import Foundation
+import HydrangeaProtocol
 
 /// Result of one `git` invocation.
 public struct GitCommandResult: Sendable {
@@ -59,19 +60,32 @@ public struct GitRunner: Sendable {
     nonisolated(unsafe) private static var installedSearchEnvironmentAugmenter:
         (@Sendable ([String: String]) -> [String: String])?
 
+    #if DEBUG
+    /// h3-sdk-fix-7: tests only; called with the `init` target's resolved path after the last check, before the spawn.
+    /// Task-local, never process-wide.
+    @TaskLocal static var testAfterInitCheck: (@Sendable (String) -> Void)? = nil
+    #endif
+
     public init(executable: String = "git") {
         self.executable = executable
     }
 
-    /// Point `process` at an executable. Foundation `Process` requires a concrete URL, so a
-    /// bare `git` name is resolved from the environment's PATH.
+    /// Point `process` at an executable and give it its arguments and environment
+    /// (hydrangea/docs/HYDRANGEA_HOST_GIT_HARDENING_PLAN.md, sections 3.1, 3.4 and 3.12.7). Foundation `Process` requires a
+    /// concrete URL, so a bare name is resolved from the search environment's PATH, keeping only absolute entries outside
+    /// the work tree that contains `cwd`: no entry is resolved against `cwd`. A resolved `git` is started by the SDK's rule
+    /// (`HostGitHardening`); for a profiled call this returns the after-steps to run once the child has exited 0. Any other
+    /// program is passed through with today's environment (3.1 step 2). Runs before the spawn slot is taken: the profile
+    /// builder and the listings may run git through this runner themselves.
     private func pointAtExecutable(
         _ process: Process, args: [String], cwd: String, env: [String: String]
-    ) throws {
+    ) async throws -> HostGitCallState? {
         var searchEnvironment = ProcessInfo.processInfo.environment
         for (key, value) in env { searchEnvironment[key] = value }
+        var augmentedEnvironment: [String: String]?
         if let augment = Self.searchEnvironmentAugmenter {
-            searchEnvironment = augment(searchEnvironment)
+            searchEnvironment = Self.augmentedSearchEnvironment(searchEnvironment, augment)
+            augmentedEnvironment = searchEnvironment
         }
 
         let manager = FileManager.default
@@ -85,7 +99,6 @@ public struct GitRunner: Sendable {
                     .standardizedFileURL)
         } else {
             #if os(Windows)
-            let separator: Character = ";"
             let extensions = (searchEnvironment["PATHEXT"] ?? ".COM;.EXE;.BAT;.CMD")
                 .split(separator: ";", omittingEmptySubsequences: true)
                 .map(String.init)
@@ -94,16 +107,10 @@ public struct GitRunner: Sendable {
                     + extensions.map { executable + $0.uppercased() }
                 : [executable]
             #else
-            let separator: Character = ":"
             let names = [executable]
             #endif
-            let base = URL(fileURLWithPath: cwd, isDirectory: true)
-            for component in (searchEnvironment["PATH"] ?? "")
-                .split(separator: separator, omittingEmptySubsequences: false)
-            {
-                let directory = component.isEmpty
-                    ? base
-                    : URL(fileURLWithPath: String(component), relativeTo: base)
+            for entry in HostGitHardening.filteredSearchPath(searchEnvironment["PATH"], cwd: cwd) {
+                let directory = URL(fileURLWithPath: entry, isDirectory: true)
                 for name in names {
                     candidates.append(directory.appendingPathComponent(name).standardizedFileURL)
                 }
@@ -120,8 +127,558 @@ public struct GitRunner: Sendable {
         guard let target else {
             throw GitError.spawnFailed("\(executable): not found on PATH")
         }
-        process.executableURL = target
-        process.arguments = args
+
+        guard HostGitHardening.isGit(resolvedPath: target.path) else {
+            // Pass-through (3.1 step 2, H3-D58): today's prelude, unchanged.
+            process.executableURL = target
+            process.arguments = args
+            var environment = ProcessInfo.processInfo.environment
+            environment["GIT_TERMINAL_PROMPT"] = "0"
+            environment["GIT_OPTIONAL_LOCKS"] = "0"
+            for (key, value) in env { environment[key] = value }
+            process.environment = environment
+            return nil
+        }
+
+        // The program and its version (3.4): Apple's shim resolved, probed once per file identity, never refused.
+        guard
+            let resolved = await HostGitSDKVersionCache.shared.resolve(
+                target.path, inheritedEnvironment: searchEnvironment)
+        else {
+            throw GitError.spawnFailed("\(executable): not found on PATH")
+        }
+
+        // The location (3.5.3 with step 5a).
+        let found: (workTree: String?, gitDirectory: String, commonDirectory: String)?
+        switch HostGitHardening.location(cwd: cwd, args: args) {
+        case .failure(let refusal): throw refusal
+        case .success(let location): found = location
+        }
+        let verbAt = HostGitHardening.verbIndex(of: args)
+        let verb = verbAt.map { args[$0] } ?? ""
+        let verbArguments = verbAt.map { Array(args[($0 + 1)...]) } ?? []
+
+        // h3-sdk-fix-4-p2 (review 7 F2): an `init` keeps the identity of every folder on its target's resolved path,
+        // compared again immediately before the spawn and after the call (`checkInitTargetBeforeSpawn`,
+        // `checkInitTarget`). The package has no quarantine (4.3), so F4 has no counterpart here.
+        var initTarget: HostGitSDKInitTarget?
+        if found == nil, verb == "init" {
+            switch HostGitHardening.initTarget(args: args, cwd: cwd) {
+            case .failure(let refusal): throw refusal
+            case .success(let target): initTarget = target
+            }
+        }
+
+        // Step 5b and the alternates rule (reviews MF3, MF4) for every located call, before anything else runs; the
+        // record is compared again once the child has exited (`checkWrittenNames`). Told this very call (h3-sdk-fix-3,
+        // the app's round 5b): a verb that updates other refs walks every ref and reflog, now and after the call.
+        var writtenNames: HostGitSDKWrittenNames?
+        if let found {
+            let packageRoot = HostGitSDKProfile.root(augmentedSearchEnvironment: augmentedEnvironment)
+            switch HostGitHardening.writtenNames(
+                gitDirectory: found.gitDirectory, commonDirectory: found.commonDirectory,
+                packageRoot: packageRoot, forCall: args)
+            {
+            case .failure(let refusal): throw refusal
+            case .success(let record): writtenNames = record
+            }
+        }
+
+        // The profile (3.12.7) for every located call that is not an inert query.
+        var profileDirectory: String?
+        var requiredFilters: [String] = []
+        var afterSteps: HostGitAfterSteps?
+        var repositoryHold: HostGitSDKRepositoryHold?
+        if let found, !Self.isInertQuery(verb: verb, arguments: verbArguments) {
+            guard let root = HostGitSDKProfile.root(augmentedSearchEnvironment: augmentedEnvironment) else {
+                throw HostGitSDKRefusal.profileUnavailable
+            }
+            if HostGitSDKProfile.refusedArgument(in: args) != nil {
+                throw HostGitSDKRefusal.verbRefusedInProfile
+            }
+            switch await HostGitSDKProfile.builtProfile(
+                commonDirectory: found.commonDirectory, gitDirectory: found.gitDirectory,
+                isBare: found.workTree == nil, root: root, gitExecutable: resolved.path, workTree: found.workTree)
+            {
+            case .failure(let refusal): throw refusal
+            case .success(let built):
+                // A repository excludes or attributes file that could not be copied: staging verbs unavailable,
+                // reads keep running (3.12.2, review S1).
+                if built.stagingUnavailable, HostGitHardening.stagesOrChecksOut(args) {
+                    throw HostGitSDKRefusal.profileUnavailable
+                }
+                profileDirectory = built.directory
+                requiredFilters = built.requiredFilters
+            }
+            guard let directory = profileDirectory else { throw HostGitSDKRefusal.profileUnavailable }
+            // `commonIdentity`: the `lstat` of `C` before the spawn, which the replay compares (3.12.7, H3-D83).
+            guard let identity = Self.directoryIdentity(found.commonDirectory) else {
+                throw HostGitSDKRefusal.profileUnavailable
+            }
+            // A config-writing call holds the builder's gate of `C` from its before-listing to its installed replay
+            // (review S9), taken now that the profile is built and before any spawn slot; released by the run's
+            // `defer`, or below when the prelude throws.
+            repositoryHold = HostGitHardening.isConfigWriting(args)
+                ? await HostGitSDKProfile.holdRepository(commonDirectory: found.commonDirectory) : nil
+            afterSteps = HostGitAfterSteps(
+                repositoryHold: repositoryHold,
+                gitExecutable: resolved.path, verb: verb, verbArguments: verbArguments,
+                commonDirectory: found.commonDirectory, commonDevice: identity.device,
+                commonInode: identity.inode, profileDirectory: directory, profileRoot: root,
+                configBefore: FileManager.default.contents(atPath: directory + "/config"),
+                fixUpPath: Self.worktreePathToFix(verb: verb, arguments: verbArguments, cwd: cwd),
+                removedAdminDirectoryName: Self.adminDirectoryNameBeforeRemoval(
+                    verb: verb, arguments: verbArguments, cwd: cwd, commonDirectory: found.commonDirectory))
+        }
+
+        // The command (3.1 steps 6 and 7). The search path is the child's PATH, filtered by `prepare`.
+        var callerEnvironment = env
+        if let searchPath = searchEnvironment["PATH"] { callerEnvironment["PATH"] = searchPath }
+        switch HostGitHardening.prepare(
+            args: args, callerEnvironment: callerEnvironment,
+            inheritedEnvironment: ProcessInfo.processInfo.environment, cwd: cwd,
+            gitVersion: resolved.version, profileCommonDirectory: profileDirectory,
+            requiredFilters: requiredFilters, commonDirectory: found?.commonDirectory)
+        {
+        case .failure(let refusal):
+            repositoryHold?.release()
+            throw refusal
+        case .success(let prepared):
+            process.executableURL = URL(fileURLWithPath: resolved.path)
+            process.arguments = prepared.arguments
+            process.environment = prepared.environment
+        }
+        // h3-sdk-fix-5-q2 (the app's `hostgit.autostash.raced`): a gated call's location, looked at again after the call.
+        var autostashLook: HostGitAutostashLook?
+        if let found, HostGitHardening.appliesAutostash(verb: verb, rest: verbArguments) {
+            autostashLook = HostGitAutostashLook(
+                gitDirectory: found.gitDirectory, commonDirectory: found.commonDirectory, verb: verb)
+        }
+        // h3-sdk-int-4 (assigned correction two): a located call without the profile, so that a timeout is its refusal.
+        var unprofiledRead: HostGitUnprofiledRead?
+        if let found, !verb.isEmpty, Self.isInertQuery(verb: verb, arguments: verbArguments) {
+            unprofiledRead = HostGitUnprofiledRead(verb: verb, commonDirectory: found.commonDirectory)
+        }
+        return HostGitCallState(
+            afterSteps: afterSteps, writtenNames: writtenNames, initTarget: initTarget, autostashLook: autostashLook,
+            unprofiledRead: unprofiledRead, verb: verb, commonDirectory: found?.commonDirectory,
+            drains: HostGitHardening.verbClass(of: args) != .read && (found != nil || initTarget != nil))
+    }
+
+    /// What a hardened git call checks once its child has exited: the after-steps of a profiled call, and the record of
+    /// step 5b and the alternates rule for every located call (reviews MF3, MF4); for an `init`, its target's record;
+    /// for a call the autostash gate let through, its location (h3-sdk-fix-5-q2).
+    private struct HostGitCallState: Sendable {
+        let afterSteps: HostGitAfterSteps?
+        let writtenNames: HostGitSDKWrittenNames?
+        var initTarget: HostGitSDKInitTarget? = nil
+        var autostashLook: HostGitAutostashLook? = nil
+        var unprofiledRead: HostGitUnprofiledRead? = nil
+        /// h3-sdk-fix-9 (S8-1): the call's verb and common directory, for the log line of a refusal at the output limit.
+        var verb: String = ""
+        var commonDirectory: String? = nil
+        /// h3-sdk-fix-10 (P10-5, H3-D228): set at construction (`pointAtExecutable`): the call is not a read
+        /// (`HostGitHardening.verbClass(of:) != .read`) and has a location or an `init` target. Read only through
+        /// `drainsPastLimit`. A `clone` and a `config --file` write have neither (`HostGitHardening.location` is nil for
+        /// them and only `init` sets a target), so `drains` stays false for them: they are still ended at their limit
+        /// (a stated limit of round 10; the app drains `clone`).
+        var drains: Bool = false
+    }
+
+    /// h3-sdk-fix-10 (P10-5, R9-4, H3-D228; twin of the app's H3-D178): whether a call whose captured stream (or output
+    /// file) passes its limit is let run to its end instead of killed. True for a call that is not a read (a write, a
+    /// hook-firing or a network call) with a location or an `init` target: its readers stop keeping bytes and read on to
+    /// EOF (its time limit still kills it), its after-call checks and the profile's after-steps run on git's real exit
+    /// status, and only then it throws `.readOutputTooLarge`. False for a read, a call with neither a location nor an
+    /// `init` target (programs that are not git, the probes, `ls-remote <url>`: no state), which are killed as in round
+    /// 9. So are a `clone` and a `config --file` write: they have neither a location nor an `init` target, so they are
+    /// still ended at their limit (a stated limit of round 10). The ONE switch of the drain: `runCapturing`,
+    /// `runRedirectedCapturing` and `runStreamingInput` ask it.
+    private static func drainsPastLimit(_ call: HostGitCallState?) -> Bool {
+        call?.drains ?? false
+    }
+
+    /// h3-sdk-int-4 (assigned correction two): a located call that ran WITHOUT the profile (an inert query). A read
+    /// without the profile is bounded by the runner's cap for such reads (`effectiveTimeout`); killed at the cap it throws
+    /// `HostGitSDKRefusal.readTimedOut` (`HostGitHardening.unprofiledReadTimedOut`). h3-sdk-fix-8 (S7-2): each stream it
+    /// prints is kept up to `capturedOutputLimit` bytes; past that its group is killed and it throws
+    /// `HostGitSDKRefusal.readOutputTooLarge`. It is never streamed (`runStreamingInput` refuses it).
+    private struct HostGitUnprofiledRead: Sendable {
+        let verb: String
+        let commonDirectory: String
+    }
+
+    /// h3-sdk-fix-8 (S7-2; the app's Y6g-3 (b), 8 MiB): the byte limit of each captured stream of `call`.
+    /// h3-sdk-fix-9 (S8-1): EVERY call has one now (`HostGitHardening.capturedStreamLimit`): the caller's `explicit` one
+    /// or `defaultCapturedOutputLimit` (64 MiB) for profiled calls, calls with no location, programs that are not git
+    /// and streamed calls; for a read without the profile at most `capturedOutputLimit` (8 MiB) whatever the caller
+    /// passed. Read once per call, in the caller's task (the DEBUG overrides are task-local). Nil only where a DEBUG
+    /// override is not positive.
+    private static func capturedOutputLimit(_ call: HostGitCallState?, explicit: Int?) -> Int? {
+        HostGitHardening.capturedStreamLimit(unprofiledRead: call?.unprofiledRead != nil, explicit: explicit)
+    }
+
+    /// h3-sdk-fix-8 (S7-2), h3-sdk-fix-9 (S8-1, S8-9): the refusal of a call whose captured stream or output file passed
+    /// its limit (one log line): a read without the profile as round 8 logged it, every other call
+    /// `HostGitHardening.capturedOutputTooLarge` (`repo=-`/`verb=-` for a call with no location or a program that is
+    /// not git, whose state is nil). Never a cut result.
+    private static func outputTooLargeError(_ call: HostGitCallState?) -> any Error {
+        if let read = call?.unprofiledRead {
+            return HostGitHardening.unprofiledReadOutputTooLarge(verb: read.verb, commonDirectory: read.commonDirectory)
+        }
+        return HostGitHardening.capturedOutputTooLarge(verb: call?.verb, commonDirectory: call?.commonDirectory)
+    }
+
+    /// h3-sdk-fix-7 (item 2; the app's RA6f-5): a read without the profile runs at most the cap
+    /// (`HostGitHardening.effectiveUnprofiledReadTimeout`, read once per call by the caller and passed as `cap`); every
+    /// other call keeps `timeout`. A cap that is not positive (only a DEBUG override can make it so) bounds nothing.
+    private static func effectiveTimeout(
+        _ call: HostGitCallState?, _ timeout: TimeInterval, cap: TimeInterval
+    ) -> TimeInterval {
+        guard call?.unprofiledRead != nil, cap > 0 else { return timeout }
+        return timeout <= 0 || timeout > cap ? cap : timeout
+    }
+
+    /// The error a call killed at its deadline throws. A read without the profile is bounded by the runner's cap for such
+    /// reads; killed at the cap it throws `HostGitSDKRefusal.readTimedOut` (`HostGitHardening.unprofiledReadTimedOut`):
+    /// when the caller gave no bound (`timeout <= 0`) or one at least the cap (h3-sdk-fix-7: a tie counts as the cap,
+    /// because the package's own call sites pass exactly `unprofiledReadTimeout`). A caller's shorter bound, and every
+    /// other call, gives `GitError.timedOut` with the bound actually applied (`bound`).
+    private static func timeoutError(
+        _ call: HostGitCallState?, command: String, timeout: TimeInterval, bound: TimeInterval, cap: TimeInterval
+    ) -> any Error {
+        if let read = call?.unprofiledRead, timeout <= 0 || timeout >= cap {
+            return HostGitHardening.unprofiledReadTimedOut(verb: read.verb, commonDirectory: read.commonDirectory)
+        }
+        return GitError.timedOut(command: command, seconds: bound)
+    }
+
+    /// The location of a call the autostash gate let through (`HostGitHardening.appliesAutostash`), its REAL git and
+    /// common directories, for the look after the call.
+    private struct HostGitAutostashLook: Sendable {
+        let gitDirectory: String
+        let commonDirectory: String
+        let verb: String
+    }
+
+    /// After a call the autostash gate let through (h3-sdk-fix-5-q2, the app's `finishAfterCall`): an autostash that
+    /// appeared during the call (planted while git ran, or one git itself stored) is LOGGED, one line, no path
+    /// (`hostgit.autostash.raced`, the app's line with `runner=sdk`). This is the known race the gate cannot close: git
+    /// may already have applied it; the next gated call is refused. Nothing is changed and the result is kept.
+    private static func noteAutostashRaced(_ call: HostGitCallState?) {
+        guard let look = call?.autostashLook,
+            let found = HostGitHardening.autostashFinding(
+                gitDirectory: look.gitDirectory, commonDirectory: look.commonDirectory)
+        else { return }
+        HostGitHardening.log(
+            "hostgit.autostash.raced runner=sdk repo=\(HostGitHardening.repositoryHash(look.commonDirectory)) "
+                + "verb=\(look.verb) what=\(found.code)", notice: true)
+    }
+
+    /// The directory the child starts in: the caller's `cwd`, except for an `init` with no operand and no `-C`, which
+    /// starts in its target's resolved path (h3-sdk-fix-4-p2, review 7 F2: the spawn's own change of directory then
+    /// follows no link swapped into the named path after the check). h3-sdk-fix-7 (item 5): on POSIX such an `init` starts
+    /// in the descriptor `checkInitTargetBeforeSpawn` holds, and this path is used only on Windows.
+    private static func spawnDirectory(_ call: HostGitCallState?, cwd: String) -> URL {
+        guard let target = call?.initTarget, target.runsInTarget else { return URL(fileURLWithPath: cwd) }
+        return URL(fileURLWithPath: target.resolved)
+    }
+
+    /// Immediately before the spawn (h3-sdk-fix-4-p2, review 7 F2): an `init` target that no longer resolves as
+    /// recorded, whose folders changed identity, or that now holds a repository refuses the call (nothing spawned).
+    /// h3-sdk-fix-7 (item 5, H3-D154): for an `init` that runs in its target (`runsInTarget`), the checked folder opened
+    /// `O_DIRECTORY | O_NOFOLLOW` and kept only when its identity is the checked chain's last
+    /// (`HostGitHardening.openedInitTarget`): the child's working directory, set from this descriptor by the spawn, never
+    /// from the path again. A folder that cannot be opened so refuses as a replaced one. Nil for every other call (and on
+    /// Windows, which keeps the path).
+    private static func checkInitTargetBeforeSpawn(_ call: HostGitCallState?) throws -> HostGitSDKHeldDirectory? {
+        guard let target = call?.initTarget else { return nil }
+        guard HostGitHardening.initTargetUnchanged(target, beforeSpawn: true) else {
+            HostGitHardening.log("hostgit.refused runner=sdk repo=- verb=init code=init-target-replaced", notice: true)
+            throw HostGitSDKRefusal.initTargetReplaced
+        }
+        #if os(Windows)
+        return nil
+        #else
+        guard target.runsInTarget else { return nil }
+        guard let descriptor = HostGitHardening.openedInitTarget(target) else {
+            HostGitHardening.log("hostgit.refused runner=sdk repo=- verb=init code=init-target-replaced", notice: true)
+            throw HostGitSDKRefusal.initTargetReplaced
+        }
+        return HostGitSDKHeldDirectory(descriptor)
+        #endif
+    }
+
+    /// h3-sdk-fix-7: the DEBUG seam `testAfterInitCheck`, called with an `init` target's resolved path after the last
+    /// check (and the held descriptor's opening), before the spawn. Nothing in a release build.
+    private static func noteInitChecked(_ call: HostGitCallState?) {
+        #if DEBUG
+        if let target = call?.initTarget, let hook = testAfterInitCheck { hook(target.resolved) }
+        #endif
+    }
+
+    /// After an `init` that exited 0 (h3-sdk-fix-4-p2, review 7 F2): a target that changed, or a result that holds a
+    /// link (inspected through a descriptor), fails the call with status 128 and one line, as step 5b's after-call
+    /// comparison does (the package has no quarantine).
+    private static func checkInitTarget(_ call: HostGitCallState?, _ result: GitCommandResult) -> GitCommandResult {
+        guard let target = call?.initTarget, result.ok, !HostGitHardening.initResultIsClean(target) else { return result }
+        HostGitHardening.log("hostgit.refused runner=sdk repo=- verb=init code=init-target-replaced", notice: true)
+        return GitCommandResult(
+            status: 128, stdout: result.stdout,
+            stderr: result.stderr + "hydrangea: the folder git init wrote into was replaced during the call\n")
+    }
+
+    /// The after-call comparison of step 5b (the app's `ResolverNames.changed`, section 3.5.4): a link, FIFO or wrong
+    /// kind at a written name, a fixed directory gone, or the alternates file changed during the call fails it with
+    /// status 128 and one line (LOG2's code; no path), whatever git's own status was.
+    private static func checkWrittenNames(
+        _ record: HostGitSDKWrittenNames?, _ result: GitCommandResult
+    ) -> GitCommandResult {
+        guard let record, HostGitHardening.writtenNamesChanged(record) else { return result }
+        HostGitHardening.log(
+            "hostgit.refused runner=sdk repo=\(HostGitHardening.repositoryHash(record.commonDirectory)) "
+                + "code=common-child-identity", notice: true)
+        return GitCommandResult(
+            status: 128, stdout: result.stdout,
+            stderr: result.stderr + "hydrangea: the repository's administrative files changed during the call\n")
+    }
+
+    /// The augmenter's output for `environment`, with the profile root's key removed from its input first: only a value
+    /// the augmenter itself adds can name the root, never the call's or the process's environment (3.12.7, review M2).
+    static func augmentedSearchEnvironment(
+        _ environment: [String: String], _ augment: ([String: String]) -> [String: String]
+    ) -> [String: String] {
+        var input = environment
+        input[HostGitSDKProfile.rootEnvironmentKey] = nil
+        return augment(input)
+    }
+
+    /// What a profiled call does after its child exited 0 (3.12.7), gathered before the spawn.
+    private struct HostGitAfterSteps: Sendable {
+        /// A config-writing call's hold of the builder's gate of `C` (review S9); released when the call ends.
+        let repositoryHold: HostGitSDKRepositoryHold?
+        let gitExecutable: String
+        let verb: String
+        let verbArguments: [String]
+        let commonDirectory: String
+        let commonDevice: UInt64
+        let commonInode: UInt64
+        let profileDirectory: String
+        let profileRoot: String
+        /// `S/config`'s bytes before the spawn; the listings run only when they changed.
+        let configBefore: Data?
+        /// The one path `worktree add|move` was given, for the pointer fix-up.
+        let fixUpPath: String?
+        /// The listed admin directory name, taken before `worktree remove --force` (H3-D104).
+        let removedAdminDirectoryName: String?
+    }
+
+    /// A spawn slot released at most once: before the after-steps, or by the call's `defer`.
+    private final class HostGitSpawnSlot: @unchecked Sendable {
+        private let lock = NSLock()
+        private var gate: GitSpawnGate?
+
+        init(_ gate: GitSpawnGate?) { self.gate = gate }
+
+        func release() {
+            let held = lock.withLock { () -> GitSpawnGate? in
+                defer { gate = nil }
+                return gate
+            }
+            held?.release()
+        }
+    }
+
+    /// Section 3.3: `rev-parse` in its path and flag forms, `config` read forms, `worktree list`, `remote` read forms;
+    /// a call with no verb (`--version`) runs nothing either. The app's rule, ported in `HostGitHardening` (review S5).
+    private static func isInertQuery(verb: String, arguments: [String]) -> Bool {
+        HostGitHardening.isInertQuery(verb: verb, arguments: arguments)
+    }
+
+    /// The `(device, inode)` of `path` by `lstat`, never following a link.
+    private static func directoryIdentity(_ path: String) -> (device: UInt64, inode: UInt64)? {
+        #if os(Windows)
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: path),
+            attributes[.type] as? FileAttributeType == .typeDirectory
+        else { return nil }
+        return (0, (attributes[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0)
+        #else
+        var info = stat()
+        guard Foundation.lstat(path, &info) == 0,
+            UInt32(info.st_mode) & UInt32(S_IFMT) == UInt32(S_IFDIR)
+        else { return nil }
+        return (UInt64(truncatingIfNeeded: info.st_dev), UInt64(info.st_ino))
+        #endif
+    }
+
+    /// `<path>` of `worktree add [options] <path> [<commit-ish>]`, or `<new>` of `worktree move <old> <new>`, absolute.
+    private static func worktreePathToFix(verb: String, arguments: [String], cwd: String) -> String? {
+        guard verb == "worktree", let subcommand = arguments.first, subcommand == "add" || subcommand == "move"
+        else { return nil }
+        let positional = worktreePositional(Array(arguments.dropFirst()))
+        let path = subcommand == "add" ? positional.first : (positional.count >= 2 ? positional[1] : nil)
+        return path.map { absolutePath($0, cwd: cwd) }
+    }
+
+    /// Before `worktree remove --force <path>`, the listed name of `<path>`'s admin directory (H3-D104); nil when the
+    /// call is not that form or the name cannot be listed (nothing is removed after; the SDK's next sweep does it).
+    private static func adminDirectoryNameBeforeRemoval(
+        verb: String, arguments: [String], cwd: String, commonDirectory: String
+    ) -> String? {
+        guard verb == "worktree", arguments.first == "remove",
+            arguments.contains(where: { $0 == "--force" || $0 == "-f" || $0 == "-ff" })
+        else { return nil }
+        guard let path = worktreePositional(Array(arguments.dropFirst())).first.map({ absolutePath($0, cwd: cwd) }),
+            case .success(let target?) = HostGitHardening.location(cwd: path, args: ["status"]),
+            target.commonDirectory == commonDirectory,
+            case .success(let name?) = HostGitSDKProfile.listedAdminDirectoryName(
+                commonDirectory: commonDirectory, gitDirectory: target.gitDirectory)
+        else { return nil }
+        return name
+    }
+
+    /// The non-option arguments of a `worktree` subcommand. h3-sdk-fix-8 (S7-5): `--reason` also as git abbreviates it
+    /// (`HostGitHardening.spellsLongOption`), as the refusal of a derived branch name reads it, so its value is never
+    /// taken for the path the pointer fix-up repairs.
+    private static func worktreePositional(_ arguments: [String]) -> [String] {
+        let valued: Set<String> = ["-b", "-B", "--orphan", "--reason"]
+        var result: [String] = []
+        var index = 0
+        var optionsEnded = false
+        while index < arguments.count {
+            let argument = arguments[index]
+            if !optionsEnded, argument == "--" {
+                optionsEnded = true
+            } else if !optionsEnded,
+                valued.contains(argument) || HostGitHardening.spellsLongOption(argument, "--reason")
+            {
+                index += 1
+            } else if optionsEnded || !argument.hasPrefix("-") {
+                result.append(argument)
+            }
+            index += 1
+        }
+        return result
+    }
+
+    private static func absolutePath(_ path: String, cwd: String) -> String {
+        // A leading `/` BYTE (review 10: `"/\u{301}x".hasPrefix("/")` is false for Swift).
+        HostGitHardening.standardized(path.utf8.first == UInt8(ascii: "/") ? path : cwd + "/" + path)
+    }
+
+    /// The after-steps of 3.12.7 for a profiled call whose child exited 0: the config replay (only when `S/config`
+    /// changed), the pointer fix-up, the removal of a removed worktree's `S`, and the link check. A replay that gave up
+    /// fails the call (the SDK has no journal: its operation fails through its own error path and retries).
+    private static func finishProfiledCall(
+        _ result: GitCommandResult, _ steps: HostGitAfterSteps
+    ) async -> GitCommandResult {
+        #if DEBUG
+        if let hook = HostGitHardening.testBeforeReplay { await hook() }   // review SF6's seam
+        #endif
+        var replay = "none"
+        var replayed = 0
+        let configPath = steps.profileDirectory + "/config"
+        let before = steps.configBefore ?? Data()
+        let after = FileManager.default.contents(atPath: configPath) ?? Data()
+        if after != before {
+            if let beforeEntries = await listedConfig(bytes: before, steps: steps),
+                let afterEntries = await listedConfig(bytes: after, steps: steps)
+            {
+                let arguments = HostGitSDKProfile.replayArguments(
+                    before: beforeEntries, after: afterEntries, verb: steps.verb,
+                    arguments: steps.verbArguments, configFile: configPath)
+                if !arguments.isEmpty {
+                    let installed = await HostGitSDKProfile.applyReplay(
+                        arguments: arguments, commonDirectory: steps.commonDirectory,
+                        commonIdentity: (device: steps.commonDevice, inode: steps.commonInode),
+                        gitExecutable: steps.gitExecutable, scratchRoot: steps.profileRoot)
+                    replay = installed ? "ok" : "lost"
+                    replayed = installed ? arguments.count : 0
+                }
+            } else {
+                replay = "lost"
+            }
+        }
+        var fixedPointers = 0
+        if let path = steps.fixUpPath,
+            HostGitSDKProfile.fixUpWorktree(
+                commonDirectory: steps.commonDirectory, profileDirectory: steps.profileDirectory, path: path)
+        {
+            fixedPointers = 1
+        }
+        if let name = steps.removedAdminDirectoryName {
+            HostGitSDKProfile.removeProfile(
+                commonDirectory: steps.commonDirectory, adminDirectoryName: name, root: steps.profileRoot)
+        }
+        let links = checkProfileLinks(steps)
+        if replay != "none" || fixedPointers > 0 || links.rebuilt {
+            HostGitHardening.log(
+                "hostgit.profile.after repo=\(HostGitHardening.repositoryHash(steps.commonDirectory)) "
+                    + "verb=\(steps.verb) replayed=\(replayed) replay=\(replay) fixedPointers=\(fixedPointers) "
+                    + "links=\(links.rebuilt ? "rebuilt" : "ok") head=\(links.headReplaced ? "replaced" : "ok") "
+                    + "pruned=0",
+                notice: replay == "lost" || links.headReplaced)
+        }
+        guard replay != "lost" else {
+            return GitCommandResult(
+                status: 128, stdout: result.stdout,
+                stderr: result.stderr
+                    + "hydrangea: the configuration change could not be copied into the repository\n")
+        }
+        return result
+    }
+
+    /// `git config --file <f> --null --list` of `bytes`, from a copy in a 0700 folder under the profile root that is
+    /// removed on every path. `key\nvalue` is (key, value); a key alone is (key, nil). Nil when the listing failed.
+    private static func listedConfig(bytes: Data, steps: HostGitAfterSteps) async -> [(key: String, value: String?)]? {
+        guard !bytes.isEmpty else { return [] }
+        let manager = FileManager.default
+        let folder = (steps.profileRoot as NSString).appendingPathComponent("listing-\(UUID().uuidString)")
+        defer { try? manager.removeItem(atPath: folder) }
+        do {
+            try manager.createDirectory(
+                atPath: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        } catch {
+            return nil
+        }
+        let copy = (folder as NSString).appendingPathComponent("config")
+        guard manager.createFile(atPath: copy, contents: bytes, attributes: [.posixPermissions: 0o600]),
+            let listing = try? await GitRunner(executable: steps.gitExecutable).run(
+                ["config", "--file", copy, "--null", "--list"], in: HostGitSDKVersionCache.emptyDirectory()),
+            listing.ok
+        else { return nil }
+        return listing.stdout.split(separator: "\0", omittingEmptySubsequences: true).map {
+            entry -> (key: String, value: String?) in
+            guard let newline = entry.firstIndex(of: "\n") else { return (String(entry), nil) }
+            return (String(entry[..<newline]), String(entry[entry.index(after: newline)...]))
+        }
+    }
+
+    /// The after-call link check (3.12.4): an entry of `S` that git replaced by a file or an empty directory is put back
+    /// as the link to the same name in `C`.
+    private static func checkProfileLinks(_ steps: HostGitAfterSteps) -> (rebuilt: Bool, headReplaced: Bool) {
+        let manager = FileManager.default
+        var rebuilt = false
+        var headReplaced = false
+        for name in ["HEAD", "objects", "refs", "packed-refs", "reftable", "worktrees", "rr-cache", "lfs", "shallow"] {
+            let entry = (steps.profileDirectory as NSString).appendingPathComponent(name)
+            guard let attributes = try? manager.attributesOfItem(atPath: entry),
+                let type = attributes[.type] as? FileAttributeType, type != .typeSymbolicLink
+            else { continue }
+            if type == .typeDirectory {
+                guard (try? manager.contentsOfDirectory(atPath: entry))?.isEmpty == true else { continue }
+            } else if type != .typeRegular {
+                continue
+            }
+            guard (try? manager.removeItem(atPath: entry)) != nil,
+                (try? manager.createSymbolicLink(
+                    atPath: entry,
+                    withDestinationPath: (steps.commonDirectory as NSString).appendingPathComponent(name))) != nil
+            else { continue }
+            rebuilt = true
+            if name == "HEAD" { headReplaced = true }
+        }
+        return (rebuilt, headReplaced)
     }
 
     public static let defaultTimeout: TimeInterval = 600
@@ -160,42 +717,87 @@ public struct GitRunner: Sendable {
         return spawnGate
     }
 
+    /// h3-sdk-fix-9 (S8-1): every stream this captures is limited, counted as the bytes arrive; past the limit the
+    /// child's process group is killed and the call throws `HostGitSDKRefusal.readOutputTooLarge` (never a cut result).
+    /// The limit is `HostGitHardening.defaultCapturedOutputLimit` (64 MiB per stream), or 8 MiB for a read without the
+    /// profile; a package caller passes its own with `run(_:in:env:timeout:outputLimit:)`.
+    /// h3-sdk-fix-10 (H3-D228): a call that is not a read, with a location or an init target, is not stopped at the
+    /// limit: it runs to its end (or its time limit), its after-call steps run, then it throws `readOutputTooLarge`.
     @discardableResult
     public func run(
         _ args: [String], in cwd: String, env: [String: String] = [:],
         timeout: TimeInterval = GitRunner.defaultTimeout
     ) async throws -> GitCommandResult {
-        let slot = try await Self.acquireSpawnSlot(timeout: timeout)
-        defer { slot?.release() }
-        let process = Process()
-        try pointAtExecutable(process, args: args, cwd: cwd, env: env)
-        process.currentDirectoryURL = URL(fileURLWithPath: cwd)
+        try await runCapturing(args, in: cwd, env: env, timeout: timeout, outputLimit: nil)
+    }
 
-        var environment = ProcessInfo.processInfo.environment
-        environment["GIT_TERMINAL_PROMPT"] = "0"
-        environment["GIT_OPTIONAL_LOCKS"] = "0"
-        for (key, value) in env { environment[key] = value }
-        process.environment = environment
+    /// h3-sdk-fix-9 (S8-1): `run` with the caller's own byte limit for each captured stream (standard output and
+    /// standard error each): a caller that reads one short answer passes a small one (the follower's marker message), a
+    /// caller whose honest output is larger than the default passes a larger one. A read without the profile is held to
+    /// 8 MiB whatever is passed. A negative limit is 0 (any byte refuses). `package`: the public `run` keeps its shape.
+    @discardableResult
+    package func run(
+        _ args: [String], in cwd: String, env: [String: String] = [:],
+        timeout: TimeInterval = GitRunner.defaultTimeout, outputLimit: Int
+    ) async throws -> GitCommandResult {
+        try await runCapturing(args, in: cwd, env: env, timeout: timeout, outputLimit: outputLimit)
+    }
+
+    private func runCapturing(
+        _ args: [String], in cwd: String, env: [String: String], timeout: TimeInterval, outputLimit explicitLimit: Int?
+    ) async throws -> GitCommandResult {
+        // H3 (3.1, 3.12.7): the hardened prelude runs before the slot is taken, and the slot is given back before the
+        // after-steps, because both may run git through this runner themselves.
+        let process = Process()
+        let call = try await pointAtExecutable(process, args: args, cwd: cwd, env: env)
+        // h3-sdk-fix-7 (item 2): the bound actually applied (a read without the profile runs at most the cap).
+        let cap = HostGitHardening.effectiveUnprofiledReadTimeout
+        let bound = Self.effectiveTimeout(call, timeout, cap: cap)
+        // h3-sdk-fix-8 (S7-2), h3-sdk-fix-9 (S8-1): each captured stream of every call is limited.
+        let outputLimit = Self.capturedOutputLimit(call, explicit: explicitLimit)
+        let afterSteps = call?.afterSteps
+        defer { afterSteps?.repositoryHold?.release() }   // review S9: after the replay, on every path
+        process.currentDirectoryURL = Self.spawnDirectory(call, cwd: cwd)
+        let slot = HostGitSpawnSlot(try await Self.acquireSpawnSlot(timeout: bound))
+        defer { slot.release() }
+        let heldDirectory = try Self.checkInitTargetBeforeSpawn(call)
+        Self.noteInitChecked(call)
 
         let outPipe: Pipe
         let errPipe: Pipe
         let child: GitSpawnedProcess
         do {
-            (outPipe, errPipe, child) = try await Self.spawn(process)
+            (outPipe, errPipe, child) = try await Self.spawn(process, workingDirectory: heldDirectory)
         } catch {
             throw GitError.spawnFailed(
                 "\(process.executableURL?.path ?? executable) (cwd \(cwd)): "
                     + error.localizedDescription)
         }
 
-        let outTask = Task { await Self.readToEnd(outPipe.fileHandleForReading) }
-        let errTask = Task { await Self.readToEnd(errPipe.fileHandleForReading) }
+        // h3-sdk-fix-8 (S7-2): a stream past the limit kills the child's group at once (the reader stops reading and
+        // closes its end, so a child still writing gets SIGPIPE as well).
+        // h3-sdk-fix-10 (P10-5, H3-D228): unless the call `drains` (`drainsPastLimit`): then nothing is killed; the
+        // readers drop every byte past the limit and read on to EOF, so git runs to its end (or its time limit).
+        let drains = Self.drainsPastLimit(call)
+        let overflowed = KilledFlag()
+        let onOverflow: @Sendable () -> Void = {
+            overflowed.set()
+            if !drains { child.terminateGroup(afterGrace: Self.killGraceNanos) }
+        }
+        let outTask = Task {
+            await Self.readToEnd(
+                outPipe.fileHandleForReading, limit: outputLimit, discardPastLimit: drains, onOverflow: onOverflow)
+        }
+        let errTask = Task {
+            await Self.readToEnd(
+                errPipe.fileHandleForReading, limit: outputLimit, discardPastLimit: drains, onOverflow: onOverflow)
+        }
 
         let command = "\(executable) \(args.joined(separator: " "))"
         let killed = KilledFlag()
-        let deadline: Task<Void, Never>? = timeout > 0
+        let deadline: Task<Void, Never>? = bound > 0
             ? Task {
-                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                try? await Task.sleep(nanoseconds: UInt64(bound * 1_000_000_000))
                 guard !Task.isCancelled else { return }
                 killed.set()
                 child.terminateGroup(afterGrace: Self.killGraceNanos)
@@ -213,17 +815,39 @@ public struct GitRunner: Sendable {
         }
         deadline?.cancel()
 
+        // h3-sdk-fix-10 (H3-D228): a call that drained ran to its end, so it does not stop here, unless it was killed
+        // anyway (its time limit, a cancel): then, as round 9, the refusal at the limit comes first and no step runs.
+        if overflowed.isSet && (!drains || killed.isSet) {
+            // As at a time-out: the leader has exited and stays a zombie until the group's SIGKILL sweep (3 s after
+            // the SIGTERM) has run, so the sweep still reaches a straggler of the group; the last reference collects it.
+            if Task.isCancelled { throw CancellationError() }
+            throw Self.outputTooLargeError(call)
+        }
         if killed.isSet {
             _ = await Self.awaitData(outTask, forAtMost: 2)
             _ = await Self.awaitData(errTask, forAtMost: 2)
             if Task.isCancelled { throw CancellationError() }
-            throw GitError.timedOut(command: command, seconds: timeout)
+            throw Self.timeoutError(call, command: command, timeout: timeout, bound: bound, cap: cap)
         }
 
-        return GitCommandResult(
+        // A drained call's readers returned nothing (`readToEnd`), so no byte past the limit reaches these steps.
+        Self.noteAutostashRaced(call)
+        let result = Self.checkInitTarget(call, Self.checkWrittenNames(call?.writtenNames, GitCommandResult(
             status: child.terminationStatus,
             stdout: String(decoding: out, as: UTF8.self),
-            stderr: String(decoding: err, as: UTF8.self))
+            stderr: String(decoding: err, as: UTF8.self))))
+        var finished = result
+        if let afterSteps, result.ok {
+            slot.release()
+            finished = await Self.finishProfiledCall(result, afterSteps)
+        }
+        // h3-sdk-fix-10 (H3-D228): the after-call steps ran on git's real status, once; the output is still no answer
+        // (what the steps returned is dropped: the call throws, carrying none of the discarded bytes).
+        if overflowed.isSet {
+            if Task.isCancelled { throw CancellationError() }
+            throw Self.outputTooLargeError(call)
+        }
+        return finished
     }
 
     private static let killGraceNanos: UInt64 = 3_000_000_000
@@ -258,26 +882,67 @@ public struct GitRunner: Sendable {
     }
 
     /// Runs a command with stdin and/or stdout redirected to files for git's binary plumbing.
+    ///
+    /// h3-sdk-fix-9 (S8-9): the output file is limited too. git writes to a pipe and the runner copies it into
+    /// `stdoutFile`, counting as the bytes arrive; past the limit (`HostGitHardening.redirectedOutputLimit`, 16 GiB, or
+    /// 8 MiB for a read without the profile; a package caller passes its own with
+    /// `runRedirected(_:in:env:stdinFile:stdoutFile:timeout:outputLimit:)`) the child's group is killed, the file is
+    /// emptied and the call throws `HostGitSDKRefusal.readOutputTooLarge`. A file the runner cannot write (a full disk)
+    /// kills the group too and gives status 128. Standard error is captured with `run`'s default limit. Without
+    /// `stdoutFile` the output goes to `/dev/null`, as before.
+    /// h3-sdk-fix-10 (H3-D228): a call that is not a read, with a location or an init target, is not stopped at the
+    /// limit: it runs to its end (or its time limit), its after-call steps run, then it throws `readOutputTooLarge`.
     @discardableResult
     public func runRedirected(
         _ args: [String], in cwd: String, env: [String: String] = [:],
         stdinFile: URL? = nil, stdoutFile: URL? = nil,
         timeout: TimeInterval = GitRunner.defaultTimeout
     ) async throws -> GitCommandResult {
-        let slot = try await Self.acquireSpawnSlot(timeout: timeout)
-        defer { slot?.release() }
-        let process = Process()
-        try pointAtExecutable(process, args: args, cwd: cwd, env: env)
-        process.currentDirectoryURL = URL(fileURLWithPath: cwd)
+        try await runRedirectedCapturing(
+            args, in: cwd, env: env, stdinFile: stdinFile, stdoutFile: stdoutFile, timeout: timeout, outputLimit: nil)
+    }
 
-        var environment = ProcessInfo.processInfo.environment
-        environment["GIT_TERMINAL_PROMPT"] = "0"
-        environment["GIT_OPTIONAL_LOCKS"] = "0"
-        for (key, value) in env { environment[key] = value }
-        process.environment = environment
+    /// h3-sdk-fix-9 (S8-9): `runRedirected` with the caller's own byte limit for the output file (`stdoutFile`); a read
+    /// without the profile is held to 8 MiB whatever is passed; a negative limit is 0. Standard error keeps `run`'s
+    /// default limit. `package`: the public `runRedirected` keeps its shape.
+    @discardableResult
+    package func runRedirected(
+        _ args: [String], in cwd: String, env: [String: String] = [:],
+        stdinFile: URL? = nil, stdoutFile: URL? = nil,
+        timeout: TimeInterval = GitRunner.defaultTimeout, outputLimit: Int
+    ) async throws -> GitCommandResult {
+        try await runRedirectedCapturing(
+            args, in: cwd, env: env, stdinFile: stdinFile, stdoutFile: stdoutFile, timeout: timeout,
+            outputLimit: outputLimit)
+    }
+
+    private func runRedirectedCapturing(
+        _ args: [String], in cwd: String, env: [String: String], stdinFile: URL?, stdoutFile: URL?,
+        timeout: TimeInterval, outputLimit explicitFileLimit: Int?
+    ) async throws -> GitCommandResult {
+        // H3 (3.1, 3.12.7): the hardened prelude runs before the slot is taken, and the slot is given back before the
+        // after-steps, because both may run git through this runner themselves.
+        let process = Process()
+        let call = try await pointAtExecutable(process, args: args, cwd: cwd, env: env)
+        // h3-sdk-fix-7 (item 2): the bound actually applied (a read without the profile runs at most the cap).
+        let cap = HostGitHardening.effectiveUnprofiledReadTimeout
+        let bound = Self.effectiveTimeout(call, timeout, cap: cap)
+        // h3-sdk-fix-8 (S7-2), h3-sdk-fix-9 (S8-1): standard error is limited as `run`'s streams are.
+        let outputLimit = Self.capturedOutputLimit(call, explicit: nil)
+        // h3-sdk-fix-9 (S8-9): the output file is limited as well (copied from a pipe, counted).
+        let fileLimit = HostGitHardening.redirectedFileLimit(
+            unprofiledRead: call?.unprofiledRead != nil, explicit: explicitFileLimit)
+        let afterSteps = call?.afterSteps
+        defer { afterSteps?.repositoryHold?.release() }   // review S9: after the replay, on every path
+        process.currentDirectoryURL = Self.spawnDirectory(call, cwd: cwd)
+        let slot = HostGitSpawnSlot(try await Self.acquireSpawnSlot(timeout: bound))
+        defer { slot.release() }
+        let heldDirectory = try Self.checkInitTargetBeforeSpawn(call)
+        Self.noteInitChecked(call)
 
         var inHandle: FileHandle?
         var outHandle: FileHandle?
+        let outPipe: Pipe?
         let errPipe: Pipe
         let child: GitSpawnedProcess
         do {
@@ -290,13 +955,13 @@ public struct GitRunner: Sendable {
             }
             if let stdoutFile {
                 FileManager.default.createFile(atPath: stdoutFile.path, contents: nil)
-                let handle = try FileHandle(forWritingTo: stdoutFile)
-                outHandle = handle
-                process.standardOutput = handle
+                outHandle = try FileHandle(forWritingTo: stdoutFile)
+                // h3-sdk-fix-9 (S8-9): the child's standard output is a pipe (`spawnRedirected`), copied below.
             } else {
                 process.standardOutput = FileHandle.nullDevice
             }
-            (errPipe, child) = try await Self.spawnRedirected(process)
+            (outPipe, errPipe, child) = try await Self.spawnRedirected(
+                process, workingDirectory: heldDirectory, capturingOutput: stdoutFile != nil)
         } catch {
             try? inHandle?.close()
             try? outHandle?.close()
@@ -309,55 +974,237 @@ public struct GitRunner: Sendable {
             try? outHandle?.close()
         }
 
-        let errTask = Task { await Self.readToEnd(errPipe.fileHandleForReading) }
+        // h3-sdk-fix-10 (P10-5, H3-D228): a call that `drains` is not killed at either limit (standard error's or the
+        // file's): standard error's reader drops what passes its limit and reads on; the copy stops writing the file and
+        // reads on (`copyToEnd`'s `discardPastLimit`); git runs to its end (or its time limit).
+        let drains = Self.drainsPastLimit(call)
+        let overflowed = KilledFlag()
+        let onOverflow: @Sendable () -> Void = {
+            overflowed.set()
+            if !drains { child.terminateGroup(afterGrace: Self.killGraceNanos) }
+        }
+        // h3-sdk-fix-9 (S8-9): the copy owns the output file's handle from here on (it closes it when it ends, so a copy
+        // a straggler keeps alive past a refusal never writes through a descriptor number reused meanwhile).
+        let copyTask: Task<RedirectedCopyOutcome, Never>?
+        if let outPipe, let destination = outHandle {
+            outHandle = nil
+            let source = HandleBox(outPipe.fileHandleForReading)
+            let target = HandleBox(destination)
+            copyTask = Task {
+                await Self.copyToEnd(source, into: target, limit: fileLimit, discardPastLimit: drains) {
+                    child.terminateGroup(afterGrace: Self.killGraceNanos)
+                }
+            }
+        } else {
+            copyTask = nil
+        }
+        let errTask = Task {
+            await Self.readToEnd(
+                errPipe.fileHandleForReading, limit: outputLimit, discardPastLimit: drains, onOverflow: onOverflow)
+        }
         let command = "\(executable) \(args.joined(separator: " "))"
         let killed = KilledFlag()
-        let deadline: Task<Void, Never>? = timeout > 0
+        let deadline: Task<Void, Never>? = bound > 0
             ? Task {
-                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                try? await Task.sleep(nanoseconds: UInt64(bound * 1_000_000_000))
                 guard !Task.isCancelled else { return }
                 killed.set()
                 child.terminateGroup(afterGrace: Self.killGraceNanos)
             }
             : nil
         var err = Data()
+        var copied: RedirectedCopyOutcome = .complete
         await withTaskCancellationHandler {
             await child.termination.wait()
             err = await errTask.value
+            if let copyTask { copied = await copyTask.value }
         } onCancel: {
             killed.set()
             child.terminateGroup(afterGrace: Self.cancellationKillGraceNanos)
         }
         deadline?.cancel()
 
+        // h3-sdk-fix-10 (H3-D228): a call that drained ran to its end (the copy emptied the file if it passed its
+        // limit), so it does not stop here, unless it was killed anyway (its time limit, a cancel): then, as round 9.
+        let overLimit = overflowed.isSet || copied == .overflowed
+        if overLimit && (!drains || killed.isSet) {
+            // As in `run`: the group's SIGKILL sweep still runs; the last reference collects the child.
+            if Task.isCancelled { throw CancellationError() }
+            throw Self.outputTooLargeError(call)
+        }
         if killed.isSet {
             _ = await Self.awaitData(errTask, forAtMost: 2)
+            if let copyTask { _ = await Self.awaitCopy(copyTask, forAtMost: 2) }
             if Task.isCancelled { throw CancellationError() }
-            throw GitError.timedOut(command: command, seconds: timeout)
+            throw Self.timeoutError(call, command: command, timeout: timeout, bound: bound, cap: cap)
         }
-        return GitCommandResult(
+        if copied == .writeFailed && !drains {
+            // h3-sdk-fix-9 (S8-9): git would have failed its own write; the copy failed it instead (group killed).
+            return GitCommandResult(
+                status: 128, stdout: "",
+                stderr: String(decoding: err, as: UTF8.self)
+                    + "hydrangea: git's output could not be written to its file\n")
+        }
+        Self.noteAutostashRaced(call)
+        let result = Self.checkInitTarget(call, Self.checkWrittenNames(call?.writtenNames, GitCommandResult(
             status: child.terminationStatus,
             stdout: "",
-            stderr: String(decoding: err, as: UTF8.self))
+            stderr: String(decoding: err, as: UTF8.self))))
+        var finished = result
+        if let afterSteps, result.ok {
+            slot.release()
+            finished = await Self.finishProfiledCall(result, afterSteps)
+        }
+        // h3-sdk-fix-10 (H3-D228): the after-call steps ran on git's real status, once; then the drained call fails:
+        // past a limit it throws (the file is empty), and a file that could not be written gives status 128 (the
+        // file is empty too: `copyToEnd`).
+        if overLimit {
+            if Task.isCancelled { throw CancellationError() }
+            throw Self.outputTooLargeError(call)
+        }
+        if copied == .writeFailed {
+            return GitCommandResult(
+                status: 128, stdout: "",
+                stderr: String(decoding: err, as: UTF8.self)
+                    + "hydrangea: git's output could not be written to its file\n")
+        }
+        return finished
     }
 
+    /// h3-sdk-fix-7 (item 5): `workingDirectory`, when held, is the child's working directory by descriptor
+    /// (`GitSpawnedProcess.launch`); it crosses the spawn queue as is (`Sendable`). h3-sdk-fix-9 (S8-9): with
+    /// `capturingOutput` the child's standard output is a pipe too, created on the spawn queue like the others.
     private static func spawnRedirected(
-        _ process: Process
-    ) async throws -> (err: Pipe, child: GitSpawnedProcess) {
+        _ process: Process, workingDirectory: HostGitSDKHeldDirectory? = nil, capturingOutput: Bool = false
+    ) async throws -> (out: Pipe?, err: Pipe, child: GitSpawnedProcess) {
         let box = ProcessBox(process)
         return try await withCheckedThrowingContinuation { continuation in
             spawnQueue.async {
+                let outPipe: Pipe? = capturingOutput ? Pipe() : nil
+                if let outPipe { box.process.standardOutput = outPipe }
                 let errPipe = Pipe()
                 box.process.standardError = errPipe
                 do {
-                    let child = try GitSpawnedProcess.launch(box.process)
+                    let child = try GitSpawnedProcess.launch(box.process, workingDirectory: workingDirectory)
                     GitSpawnedProcess.closeParentPipeEndsAfterSpawn(
-                        stdin: nil, stdout: nil, stderr: errPipe)
-                    continuation.resume(returning: (errPipe, child))
+                        stdin: nil, stdout: outPipe, stderr: errPipe)
+                    continuation.resume(returning: (outPipe, errPipe, child))
                 } catch {
                     continuation.resume(throwing: error)
                 }
             }
+        }
+    }
+
+    /// h3-sdk-fix-9 (S8-9): how the copy of a redirected call's output into its file ended.
+    private enum RedirectedCopyOutcome: Sendable, Equatable { case complete, overflowed, writeFailed }
+
+    /// h3-sdk-fix-9 (S8-9): `awaitData` for the output file's copy.
+    private static func awaitCopy(
+        _ task: Task<RedirectedCopyOutcome, Never>, forAtMost seconds: TimeInterval
+    ) async -> RedirectedCopyOutcome? {
+        let gate = GitTimeoutResumeGate()
+        return await withCheckedContinuation { continuation in
+            let sleeper = Task {
+                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                if gate.claim() { continuation.resume(returning: nil) }
+            }
+            Task {
+                let outcome = await task.value
+                if gate.claim() {
+                    sleeper.cancel()
+                    continuation.resume(returning: outcome)
+                }
+            }
+        }
+    }
+
+    /// h3-sdk-fix-9 (S8-9): copy `source` (the read end of the child's standard output) into `destination` (the caller's
+    /// file) on a dedicated thread, chunk by chunk (`limitedReadChunk`), counting as the bytes arrive. When a chunk would
+    /// take the total past `limit`, nothing of it is written: `onStop` runs once (the caller kills the child's group),
+    /// the file is emptied (`truncate(atOffset: 0)`, so a refused flood does not keep the disk) and the copy ends
+    /// `.overflowed`. A write that fails (a full disk) ends it the same way with `.writeFailed`. Both handles are closed
+    /// by the copy when it ends (the read end first, so a child still writing gets SIGPIPE). A nil `limit` (only a DEBUG
+    /// override that is not positive) copies everything.
+    ///
+    /// h3-sdk-fix-10 (P10-5, H3-D228): with `discardPastLimit` (a call that drains), neither end stops the child: past
+    /// the limit, or after a failed write, nothing more is written, the chunks are read into the same buffer and
+    /// dropped up to EOF (the child is never blocked on a full pipe nor sent SIGPIPE), `onStop` is NOT run, the file is
+    /// emptied at the end and the copy ends `.overflowed` or `.writeFailed` as above. At most one chunk is ever held.
+    private static func copyToEnd(
+        _ source: HandleBox, into destination: HandleBox, limit: Int?, discardPastLimit: Bool = false,
+        onStop: @escaping @Sendable () -> Void
+    ) async -> RedirectedCopyOutcome {
+        await withCheckedContinuation { (continuation: CheckedContinuation<RedirectedCopyOutcome, Never>) in
+            let thread = Thread {
+                var outcome = RedirectedCopyOutcome.complete
+                var total = 0
+                #if os(Windows)
+                while true {
+                    guard let chunk = try? source.handle.read(upToCount: Self.limitedReadChunk), !chunk.isEmpty
+                    else { break }
+                    // h3-sdk-fix-10: a draining copy that has stopped writing drops the chunk and reads on.
+                    if outcome != .complete { continue }
+                    if let limit, total + chunk.count > limit {
+                        outcome = .overflowed
+                        if discardPastLimit { continue }
+                        break
+                    }
+                    guard (try? destination.handle.write(contentsOf: chunk)) != nil else {
+                        outcome = .writeFailed
+                        if discardPastLimit { continue }
+                        break
+                    }
+                    total += chunk.count
+                }
+                #else
+                let input = source.handle.fileDescriptor
+                let output = destination.handle.fileDescriptor
+                var buffer = [UInt8](repeating: 0, count: Self.limitedReadChunk)
+                copying: while input >= 0 {
+                    let count = buffer.withUnsafeMutableBytes { raw -> Int in
+                        Foundation.read(input, raw.baseAddress, raw.count)
+                    }
+                    if count < 0 {
+                        if errno == EINTR { continue }
+                        break
+                    }
+                    if count == 0 { break }   // end of file: every write end is closed
+                    // h3-sdk-fix-10: a draining copy that has stopped writing drops the chunk and reads on.
+                    if outcome != .complete { continue }
+                    if let limit, total + count > limit {
+                        outcome = .overflowed
+                        if discardPastLimit { continue }
+                        break
+                    }
+                    var written = 0
+                    while written < count {
+                        let step = buffer.withUnsafeBytes { raw -> Int in
+                            guard let base = raw.baseAddress else { return -1 }
+                            return Foundation.write(output, base + written, count - written)
+                        }
+                        if step > 0 {
+                            written += step
+                            continue
+                        }
+                        if step < 0, errno == EINTR { continue }
+                        outcome = .writeFailed
+                        if discardPastLimit { continue copying }
+                        break copying
+                    }
+                    total += count
+                }
+                #endif
+                try? source.handle.close()
+                if outcome != .complete {
+                    if !discardPastLimit { onStop() }
+                    try? destination.handle.truncate(atOffset: 0)
+                }
+                try? destination.handle.close()
+                continuation.resume(returning: outcome)
+            }
+            thread.name = "hydrangea.gitrunner.redirect"
+            thread.start()
         }
     }
 
@@ -396,6 +1243,9 @@ public struct GitRunner: Sendable {
     /// stdout and stderr are drained concurrently on dedicated threads (never `DispatchIO` — see
     /// ``drainStreamingOutput(_:abort:)``); the writer and both drains are awaited before this
     /// returns, which is what makes "it returned" mean "no thread of ours is left parked".
+    ///
+    /// h3-sdk-fix-10 (H3-D228): a call that is not a read, with a location or an init target, is not stopped at the
+    /// limit: it runs to its end (or its time limit), its after-call steps run, then it throws `readOutputTooLarge`.
     @discardableResult
     public func runStreamingInput(
         _ args: [String], in cwd: String, env: [String: String] = [:],
@@ -403,14 +1253,23 @@ public struct GitRunner: Sendable {
         produce: @escaping @Sendable (GitStreamingInputSink) async throws -> Void
     ) async throws -> GitCommandResult {
         let process = Process()
-        try pointAtExecutable(process, args: args, cwd: cwd, env: env)
-        process.currentDirectoryURL = URL(fileURLWithPath: cwd)
-
-        var environment = ProcessInfo.processInfo.environment
-        environment["GIT_TERMINAL_PROMPT"] = "0"
-        environment["GIT_OPTIONAL_LOCKS"] = "0"
-        for (key, value) in env { environment[key] = value }
-        process.environment = environment
+        let call = try await pointAtExecutable(process, args: args, cwd: cwd, env: env)
+        // h3-sdk-fix-8 (S7-7): a read without the profile (an inert query) is never streamed: this path has neither the
+        // runner's time cap for such reads (its bound is an idle one) nor the limit on their output. Refused before
+        // anything is spawned (one log line, `code=read-streamed`). The package streams profiled calls only
+        // (`check-ignore`, `index-pack`, `update-ref`); an SDK consumer that streams such a read uses `run` instead.
+        if let read = call?.unprofiledRead {
+            HostGitHardening.log(
+                "hostgit.refused runner=sdk repo=\(HostGitHardening.repositoryHash(read.commonDirectory)) "
+                    + "verb=\(read.verb) code=read-streamed", notice: true)
+            throw HostGitSDKRefusal.verbRefusedInProfile
+        }
+        let afterSteps = call?.afterSteps
+        defer { afterSteps?.repositoryHold?.release() }   // review S9: after the replay, on every path
+        process.currentDirectoryURL = Self.spawnDirectory(call, cwd: cwd)
+        // This path takes no spawn slot: the `init` target is compared again here, just before the pipes and the spawn.
+        let heldDirectory = try Self.checkInitTargetBeforeSpawn(call)
+        Self.noteInitChecked(call)
 
         // One wake-up shared by the writer and both drains: whatever tears the stream down fires
         // it once, and all three threads leave `poll(2)` without waiting on the other end of a
@@ -447,7 +1306,9 @@ public struct GitRunner: Sendable {
                     processBox.process.standardOutput = stdoutPipe
                     processBox.process.standardError = stderrPipe
                     do {
-                        let child = try GitSpawnedProcess.launch(processBox.process) {
+                        let child = try GitSpawnedProcess.launch(
+                            processBox.process, workingDirectory: heldDirectory
+                        ) {
                             idle.noteChildExited()
                         }
                         GitSpawnedProcess.closeParentPipeEndsAfterSpawn(
@@ -468,14 +1329,34 @@ public struct GitRunner: Sendable {
         let command = "\(executable) \(args.joined(separator: " "))"
         let killed = KilledFlag()
 
+        // h3-sdk-fix-9 (S8-1): both drains are limited as `run`'s streams are (`defaultCapturedOutputLimit`; a read
+        // without the profile never gets here). Past the limit the drain fires the abort (the writer and the other
+        // drain let go) and the child's group is killed; the call then throws `.readOutputTooLarge`.
+        let outputLimit = Self.capturedOutputLimit(call, explicit: nil)
+        // h3-sdk-fix-10 (P10-5, H3-D228): a call that `drains` is not torn down at its limit: no abort, no kill; the
+        // drains drop what passes it and read on (`discardPastLimit`), the pump keeps feeding, and the call is refused
+        // once git has run to its end (or its idle time limit) and its after-call steps ran.
+        let drains = Self.drainsPastLimit(call)
+        let overflowed = KilledFlag()
+        let onOverflow: @Sendable () -> Void = {
+            overflowed.set()
+            guard !drains else { return }
+            streamAbort.fire()
+            child.terminateGroup(afterGrace: Self.streamingKillGraceNanos)
+        }
+
         // Drain both pipes from the first byte: `index-pack` reports progress on stderr for the
         // whole life of the transfer, and a full stderr buffer would stop it reading stdin — the
         // producer would then park forever on a chunk the child can never take.
         let outTask = Task {
-            await Self.drainStreamingOutput(outPipe.fileHandleForReading, abort: streamAbort)
+            await Self.drainStreamingOutput(
+                outPipe.fileHandleForReading, abort: streamAbort, limit: outputLimit, discardPastLimit: drains,
+                onOverflow: onOverflow)
         }
         let errTask = Task {
-            await Self.drainStreamingOutput(errPipe.fileHandleForReading, abort: streamAbort)
+            await Self.drainStreamingOutput(
+                errPipe.fileHandleForReading, abort: streamAbort, limit: outputLimit, discardPastLimit: drains,
+                onOverflow: onOverflow)
         }
 
         // The pump owns stdin's write end from here on — the only thing that writes it and the
@@ -554,6 +1435,14 @@ public struct GitRunner: Sendable {
             child.terminateGroup(afterGrace: Self.streamingKillGraceNanos)
         }
 
+        // h3-sdk-fix-10 (H3-D228): a call that drained and ran to its end does not stop here; one that did not complete
+        // anyway (its idle time limit, a cancel, a drain written off after the child's exit, a producer's error) is
+        // refused here as in round 9, with no step run.
+        if overflowed.isSet && (!drains || killed.isSet || producerError != nil) {
+            // h3-sdk-fix-9 (S8-1): before the time-out and the producer's error, which the overflow's abort caused.
+            if Task.isCancelled { throw CancellationError() }
+            throw Self.outputTooLargeError(call)
+        }
         if killed.isSet {
             if Task.isCancelled { throw CancellationError() }
             throw GitError.timedOut(command: command, seconds: timeout)
@@ -561,10 +1450,22 @@ public struct GitRunner: Sendable {
         // A producer failure is the more specific diagnosis than the non-zero exit it caused.
         if let producerError { throw producerError }
 
-        return GitCommandResult(
+        // A drained call's drains returned nothing (`readToEndOrAbort`), so no byte past the limit reaches these steps.
+        Self.noteAutostashRaced(call)
+        let result = Self.checkInitTarget(call, Self.checkWrittenNames(call?.writtenNames, GitCommandResult(
             status: child.terminationStatus,
             stdout: String(decoding: out, as: UTF8.self),
-            stderr: String(decoding: err, as: UTF8.self))
+            stderr: String(decoding: err, as: UTF8.self))))
+        var finished = result
+        if let afterSteps, result.ok {
+            finished = await Self.finishProfiledCall(result, afterSteps)
+        }
+        // h3-sdk-fix-10 (H3-D228): the after-call steps ran on git's real status, once; the output is still no answer.
+        if overflowed.isSet {
+            if Task.isCancelled { throw CancellationError() }
+            throw Self.outputTooLargeError(call)
+        }
+        return finished
     }
 
     /// Start the dedicated blocking stdin writer for one streaming invocation and return the
@@ -617,17 +1518,24 @@ public struct GitRunner: Sendable {
     /// This shim's ``readToEnd(_:)`` is already thread-based but would outlive the child: an
     /// orphaned grandchild holding the pipe's write end keeps it from ever reaching EOF. Polling
     /// the abort signal alongside the descriptor is what bounds that.
+    /// h3-sdk-fix-9 (S8-1): with `limit`, counted as `readToEnd(_:limit:onOverflow:)` counts: past it `onOverflow` runs
+    /// once on the drain's thread and the drain returns nothing.
+    /// h3-sdk-fix-10 (P10-5, H3-D228): with `discardPastLimit` (a call that drains) the drain does not let go at the
+    /// limit: it drops what passes it and reads on to EOF (or the abort), so the child is never blocked on a full pipe.
     private static func drainStreamingOutput(
-        _ handle: FileHandle, abort: StreamingAbortSignal
+        _ handle: FileHandle, abort: StreamingAbortSignal, limit: Int?, discardPastLimit: Bool = false,
+        onOverflow: @escaping @Sendable () -> Void
     ) async -> Data {
         #if os(Windows)
-        return await readToEnd(handle)
+        return await readToEnd(handle, limit: limit, discardPastLimit: discardPastLimit, onOverflow: onOverflow)
         #else
         return await withCheckedContinuation { (continuation: CheckedContinuation<Data, Never>) in
             let box = HandleBox(handle)
             let thread = Thread {
                 // Partial data on early exit is the honest answer, matching `readToEnd`.
-                let data = Self.readToEndOrAbort(box.handle.fileDescriptor, abort: abort)
+                let data = Self.readToEndOrAbort(
+                    box.handle.fileDescriptor, abort: abort, limit: limit, discardPastLimit: discardPastLimit,
+                    onOverflow: onOverflow)
                 try? box.handle.close()
                 continuation.resume(returning: data)
             }
@@ -642,17 +1550,38 @@ public struct GitRunner: Sendable {
     /// the bytes already buffered in the pipe are taken and the thread lets go — a survivor may
     /// hold the write end open forever, and partial output on a torn-down stream is the honest
     /// answer, matching `readToEnd`.
-    private static func readToEndOrAbort(_ fd: Int32, abort: StreamingAbortSignal) -> Data {
+    /// h3-sdk-fix-9 (S8-1): with `limit`, a read that would take the total past it calls `onOverflow` once and returns
+    /// nothing (never a cut stream); at most `limit` bytes are held.
+    /// h3-sdk-fix-10 (P10-5, H3-D228): with `discardPastLimit`, `onOverflow` runs once, what was kept is dropped and
+    /// the loop reads on into the same reused buffer, appending nothing, until EOF or the abort; it returns nothing.
+    /// TW-X6i-2 (the app's H3-D210): while discarding it looks at the abort after every read (`hasFired`), not only
+    /// on `EAGAIN`, so a writer that outlives git and keeps the pipe full cannot keep the drain going.
+    private static func readToEndOrAbort(
+        _ fd: Int32, abort: StreamingAbortSignal, limit: Int? = nil, discardPastLimit: Bool = false,
+        onOverflow: (@Sendable () -> Void)? = nil
+    ) -> Data {
         guard fd >= 0 else { return Data() }
         setStreamingNonBlocking(fd)
         var data = Data()
         var buffer = [UInt8](repeating: 0, count: 64 << 10)
         var aborted = false
+        var discarding = false
         while true {
             let read = buffer.withUnsafeMutableBytes { raw -> Int in
                 Foundation.read(fd, raw.baseAddress, raw.count)
             }
             if read > 0 {
+                if discarding {
+                    if abort.hasFired { break }
+                    continue
+                }
+                if let limit, data.count + read > limit {
+                    onOverflow?()
+                    guard discardPastLimit else { return Data() }
+                    discarding = true
+                    data = Data()
+                    continue
+                }
                 data.append(contentsOf: buffer[0..<read])
                 continue
             }
@@ -671,6 +1600,18 @@ public struct GitRunner: Sendable {
         }
         return data
     }
+
+    #if DEBUG
+    /// h3-sdk-fix-10 (TW-X6i-2; the app's `discardingDrain`): tests only. The streaming drain's loop in discard mode over
+    /// `fd` (a regular file or a pipe the test holds), with a fresh abort signal already fired (`abortFired`) or not.
+    /// Returns the bytes the loop kept. The test reads the descriptor's offset afterwards: a loop that looks at the abort
+    /// stops a chunk past the limit; one that does not reads a regular file to its end.
+    static func testDiscardingDrain(_ fd: Int32, limit: Int, abortFired: Bool) -> Int {
+        let abort = StreamingAbortSignal()
+        if abortFired { abort.fire() }
+        return readToEndOrAbort(fd, abort: abort, limit: limit, discardPastLimit: true, onOverflow: nil).count
+    }
+    #endif
 
     /// Write `chunk` in full to `fd`, parking in `poll(2)` on the descriptor *and* the abort
     /// signal. This is the only way to free a writer blocked on a full pipe whose read end an
@@ -780,6 +1721,15 @@ public struct GitRunner: Sendable {
             lock.lock()
             defer { lock.unlock() }
             return readEnd
+        }
+
+        /// h3-sdk-fix-10 (TW-X6i-2; the app's H3-D210): whether `fire()` has run. A draining reader looks at it after
+        /// every read, so a writer that outlives git cannot keep a discarding drain going: the reader's loop reaches
+        /// `poll(2)` only on `EAGAIN`.
+        var hasFired: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return fired
         }
 
         /// Safe from a cancellation handler and from any thread; repeated calls are no-ops.
@@ -1101,8 +2051,27 @@ public struct GitRunner: Sendable {
         return result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// h3-sdk-fix-9 (S8-1): `checked` with the caller's own byte limit for each captured stream
+    /// (`run(_:in:env:timeout:outputLimit:)`). `package`: the public `checked` keeps its shape.
+    @discardableResult
+    package func checked(
+        _ args: [String], in cwd: String, env: [String: String] = [:],
+        acceptStatuses: Set<Int32> = [0], timeout: TimeInterval = GitRunner.defaultTimeout, outputLimit: Int
+    ) async throws -> String {
+        let result = try await run(args, in: cwd, env: env, timeout: timeout, outputLimit: outputLimit)
+        guard acceptStatuses.contains(result.status) else {
+            throw GitError.commandFailed(
+                command: "git " + args.joined(separator: " "),
+                status: result.status,
+                stderr: result.stderr)
+        }
+        return result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// h3-sdk-fix-7 (item 5): `workingDirectory`, when held, is the child's working directory by descriptor
+    /// (`GitSpawnedProcess.launch`); it crosses the spawn queue as is (`Sendable`).
     private static func spawn(
-        _ process: Process
+        _ process: Process, workingDirectory: HostGitSDKHeldDirectory? = nil
     ) async throws -> (out: Pipe, err: Pipe, child: GitSpawnedProcess) {
         let box = ProcessBox(process)
         return try await withCheckedThrowingContinuation { continuation in
@@ -1113,7 +2082,7 @@ public struct GitRunner: Sendable {
                 box.process.standardError = errPipe
                 box.process.standardInput = FileHandle.nullDevice
                 do {
-                    let child = try GitSpawnedProcess.launch(box.process)
+                    let child = try GitSpawnedProcess.launch(box.process, workingDirectory: workingDirectory)
                     GitSpawnedProcess.closeParentPipeEndsAfterSpawn(
                         stdin: nil, stdout: outPipe, stderr: errPipe)
                     continuation.resume(returning: (outPipe, errPipe, child))
@@ -1135,6 +2104,204 @@ public struct GitRunner: Sendable {
             thread.name = "hydrangea.gitrunner.drain"
             thread.start()
         }
+    }
+
+    /// The bytes read from a limited stream at a time.
+    private static let limitedReadChunk = 64 << 10
+
+    /// h3-sdk-fix-8 (S7-2): `readToEnd` with a byte limit, counted as the bytes arrive (never the whole stream read first
+    /// and measured after): read in chunks of `limitedReadChunk`; when a chunk would take the total past `limit`,
+    /// `onOverflow` runs once on the reader's thread (the caller kills the child's group there), the read end is closed
+    /// and nothing read is returned (an empty `Data`: the caller fails the call, so no cut output is handed on). At most
+    /// `limit` bytes are ever held. A nil `limit` is `readToEnd` as it was.
+    ///
+    /// h3-sdk-fix-10 (P10-5, H3-D228; the app's `discardPastLimit`): with `discardPastLimit` (a call that drains),
+    /// passing the limit runs `onOverflow` once at once (the caller only marks the call), drops what was kept, and the
+    /// read goes ON to EOF into the same reused buffer, appending nothing, so the writer is never blocked or sent
+    /// SIGPIPE and runs to its end; nothing is returned (an empty `Data`). At most `limit` bytes plus one chunk are ever
+    /// held, and none after the limit.
+    private static func readToEnd(
+        _ handle: FileHandle, limit: Int?, discardPastLimit: Bool = false,
+        onOverflow: @escaping @Sendable () -> Void
+    ) async -> Data {
+        guard let limit else { return await readToEnd(handle) }
+        return await withCheckedContinuation { continuation in
+            let box = HandleBox(handle)
+            let thread = Thread {
+                var data = Data()
+                var overflowed = false
+                #if os(Windows)
+                while true {
+                    guard let chunk = try? box.handle.read(upToCount: Self.limitedReadChunk), !chunk.isEmpty else { break }
+                    // h3-sdk-fix-10: draining past the limit: the chunk is dropped, the read goes on to EOF.
+                    if overflowed { continue }
+                    guard data.count + chunk.count <= limit else {
+                        overflowed = true
+                        if discardPastLimit {
+                            onOverflow()
+                            data = Data()
+                            continue
+                        }
+                        break
+                    }
+                    data.append(chunk)
+                }
+                #else
+                let descriptor = box.handle.fileDescriptor
+                var buffer = [UInt8](repeating: 0, count: Self.limitedReadChunk)
+                while descriptor >= 0 {
+                    let count = buffer.withUnsafeMutableBytes { raw -> Int in
+                        Foundation.read(descriptor, raw.baseAddress, raw.count)
+                    }
+                    if count < 0 {
+                        if errno == EINTR { continue }
+                        break
+                    }
+                    if count == 0 { break }   // end of file: every write end is closed
+                    // h3-sdk-fix-10: draining past the limit: the chunk is dropped, the read goes on to EOF.
+                    if overflowed { continue }
+                    guard data.count + count <= limit else {
+                        overflowed = true
+                        if discardPastLimit {
+                            onOverflow()
+                            data = Data()
+                            continue
+                        }
+                        break
+                    }
+                    data.append(contentsOf: buffer[0..<count])
+                }
+                #endif
+                if overflowed && !discardPastLimit {
+                    onOverflow()
+                    data = Data()
+                }
+                try? box.handle.close()
+                continuation.resume(returning: data)
+            }
+            thread.name = "hydrangea.gitrunner.drain"
+            thread.start()
+        }
+    }
+}
+
+extension GitRunner {
+    /// h3-sdk-fix-7 (item 4): one probe child on the runner's own spawn path (`GitSpawnedProcess.launch` →
+    /// `launchPOSIX`: its own process group, the default action for SIGTERM/SIGINT/SIGHUP/SIGQUIT/SIGPIPE, an empty
+    /// signal mask, and on Darwin `POSIX_SPAWN_CLOEXEC_DEFAULT`): `executable` with `arguments` and exactly `environment`,
+    /// in `cwd`, stdin and stderr `/dev/null`, stdout read to its end. Its standard output when it exited 0 within
+    /// `timeout`; nil otherwise (at `timeout`: SIGTERM to its group, SIGKILL after the grace). Never through
+    /// `pointAtExecutable`/`prepare`: the caller composed the whole command (`HostGitSDKVersionCache`'s probes). Takes no
+    /// spawn slot, as the probes never did.
+    ///
+    /// h3-sdk-fix-8 (S7-2; the app's Y6g-3 (b): the probe's output capped at 8 MiB): standard output is kept up to
+    /// `HostGitHardening.capturedOutputLimit` bytes (counted as it arrives); past that the child's group is killed (SIGTERM,
+    /// SIGKILL after the grace) and the probe gives nil, with one log line (`code=probe-output-too-large`), never a cut
+    /// output. Standard error is `/dev/null`, so nothing else is captured. The limit is read in the caller's task.
+    static func runProbeChild(
+        executable: String, arguments: [String], environment: [String: String], cwd: String, timeout: TimeInterval
+    ) async -> String? {
+        let configuredLimit = HostGitHardening.effectiveCapturedOutputLimit
+        let outputLimit: Int? = configuredLimit > 0 ? configuredLimit : nil
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        process.environment = environment
+        process.currentDirectoryURL = URL(fileURLWithPath: cwd)
+        let box = ProcessBox(process)
+        // The pipe is created and the child started on the spawn queue (the fd-inheritance window is process-wide); a
+        // launch that fails is nil, as the old spawner's `Process.run` failure was.
+        let launched: (out: Pipe, child: GitSpawnedProcess)? = await withCheckedContinuation { continuation in
+            spawnQueue.async {
+                let outPipe = Pipe()
+                box.process.standardOutput = outPipe
+                box.process.standardError = FileHandle.nullDevice
+                box.process.standardInput = FileHandle.nullDevice
+                do {
+                    let child = try GitSpawnedProcess.launch(box.process)
+                    GitSpawnedProcess.closeParentPipeEndsAfterSpawn(stdin: nil, stdout: outPipe, stderr: nil)
+                    continuation.resume(returning: (out: outPipe, child: child))
+                } catch {
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+        guard let launched else { return nil }
+        let child = launched.child
+        let outPipe = launched.out
+        // The exit is noticed by the runner's waiter thread (int-4's F6 latency fix, kept by construction).
+        let overflowed = KilledFlag()
+        let outTask = Task {
+            await Self.readToEnd(outPipe.fileHandleForReading, limit: outputLimit) {
+                overflowed.set()
+                child.terminateGroup(afterGrace: Self.killGraceNanos)
+            }
+        }
+        let killed = KilledFlag()
+        let deadline: Task<Void, Never>? = timeout > 0
+            ? Task {
+                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                guard !Task.isCancelled else { return }
+                killed.set()
+                child.terminateGroup(afterGrace: Self.killGraceNanos)
+            }
+            : nil
+        var out = Data()
+        await withTaskCancellationHandler {
+            await child.termination.wait()
+            out = await outTask.value
+        } onCancel: {
+            killed.set()
+            child.terminateGroup(afterGrace: Self.cancellationKillGraceNanos)
+        }
+        deadline?.cancel()
+        if overflowed.isSet {
+            HostGitHardening.log(
+                "hostgit.refused runner=sdk repo=- verb=probe code=probe-output-too-large", notice: true)
+            return nil
+        }
+        if killed.isSet {
+            _ = await Self.awaitData(outTask, forAtMost: 2)
+            return nil
+        }
+        // `terminationStatus` is the exit code, or the signal's number for a child a signal ended: 0 only for exit 0.
+        return child.terminationStatus == 0 ? String(decoding: out, as: UTF8.self) : nil
+    }
+}
+
+#if os(Linux)
+extension GitRunner {
+    /// h3-sdk-fix-9 (S8-5): the most descriptor numbers closed one by one when `/proc` is not mounted.
+    static let descriptorSweepCeiling = 65_536
+
+    /// h3-sdk-fix-9 (S8-5): the descriptors from 3 up that `launchPOSIX` closes in a child on musl (no close-from
+    /// action there), in ascending order. Called on the spawn queue right before the spawn: this process's open
+    /// descriptors as `/proc/self/fd` lists them (the listing's own descriptor is among them; closing a number that is
+    /// no longer open is a no-op in the child). When `/proc/self/fd` cannot be read (`/proc` not mounted), every number
+    /// from 3 to the soft descriptor limit (`sysconf(_SC_OPEN_MAX)`), at most `descriptorSweepCeiling`. Compiled on
+    /// every Linux so a glibc build tests it too; only a musl build spawns with it.
+    static func descriptorsToCloseInChild() -> [Int32] {
+        if let names = try? FileManager.default.contentsOfDirectory(atPath: "/proc/self/fd") {
+            return names.compactMap { Int32($0) }.filter { $0 >= 3 }.sorted()
+        }
+        let reported = sysconf(Int32(_SC_OPEN_MAX))
+        let top = reported > 3 ? min(reported, descriptorSweepCeiling) : descriptorSweepCeiling
+        return (3..<top).map { Int32($0) }
+    }
+}
+#endif
+
+/// h3-sdk-fix-7 (item 5, H3-D154): a descriptor the runner holds as a child's working directory (an `init` target
+/// opened by `HostGitHardening.openedInitTarget`), closed when its last owner lets go, which is after `posix_spawn` has
+/// run the child's file actions (`launchPOSIX` keeps it alive across the call). Declared on every platform so the
+/// spawn helpers keep one signature; only POSIX ever makes one (Windows keeps the path).
+private final class HostGitSDKHeldDirectory: Sendable {
+    let descriptor: Int32
+    init(_ descriptor: Int32) { self.descriptor = descriptor }
+    deinit {
+        #if !os(Windows)
+        _ = close(descriptor)
+        #endif
     }
 }
 
@@ -1210,11 +2377,15 @@ private final class GitSpawnedProcess: @unchecked Sendable {
     }
     #endif
 
+    /// h3-sdk-fix-7 (item 5): `workingDirectory` (POSIX only; Windows never holds one and ignores it) is the child's
+    /// working directory by descriptor, in place of `process.currentDirectoryURL` (`launchPOSIX`).
     static func launch(
-        _ process: Process, onExit: @escaping @Sendable () -> Void = {}
+        _ process: Process, workingDirectory: HostGitSDKHeldDirectory? = nil,
+        onExit: @escaping @Sendable () -> Void = {}
     ) throws -> GitSpawnedProcess {
         let termination = TerminationSignal()
         #if os(Windows)
+        _ = workingDirectory
         process.terminationHandler = { _ in
             onExit()
             termination.fire()
@@ -1222,7 +2393,7 @@ private final class GitSpawnedProcess: @unchecked Sendable {
         try process.run()
         return GitSpawnedProcess(process: process, termination: termination, onExit: onExit)
         #else
-        let pid = try launchPOSIX(process)
+        let pid = try launchPOSIX(process, workingDirectory: workingDirectory)
         let child = GitSpawnedProcess(pid: pid, termination: termination, onExit: onExit)
         child.startWaiter()
         return child
@@ -1354,7 +2525,14 @@ private final class GitSpawnedProcess: @unchecked Sendable {
         thread.start()
     }
 
-    private static func launchPOSIX(_ process: Process) throws -> pid_t {
+    /// h3-sdk-fix-7 (item 5; the app's round 6e): with `workingDirectory`, the child's working directory is that held
+    /// folder, set by `posix_spawn_file_actions_addfchdir` on Darwin (`…_np` on glibc 2.29 and later); no path-based
+    /// working directory is set then (`process.currentDirectoryURL` is ignored). The action runs in the child before exec,
+    /// so the descriptor's `O_CLOEXEC` does not stop it and the child does not inherit it. The caller keeps ownership: the
+    /// reference is held across `posix_spawn` (`withExtendedLifetime`).
+    private static func launchPOSIX(
+        _ process: Process, workingDirectory: HostGitSDKHeldDirectory? = nil
+    ) throws -> pid_t {
         guard let executable = process.executableURL?.path else {
             throw POSIXSpawnFailure("missing executable")
         }
@@ -1374,15 +2552,58 @@ private final class GitSpawnedProcess: @unchecked Sendable {
 
         code = posix_spawnattr_setpgroup(&attributes, 0)
         guard code == 0 else { throw POSIXSpawnFailure(code) }
-        code = posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETPGROUP))
+        // h3-sdk-fix-7 (item 4, H3-D153; the app's integration 6a finding S-T): an ignored disposition and a blocked mask
+        // survive exec; hydrangead ignores SIGTERM and SIGINT on purpose (hydrangead/main.swift:286-287, for its dispatch
+        // signal sources), so its git children ignored the runner's SIGTERM and git's own clean-up of their children (a
+        // dead `fetch` waited on its `upload-pack` until the runner's time-out). Every child starts with the default
+        // action for these and an empty mask.
+        var defaults = sigset_t()
+        sigemptyset(&defaults)
+        for signal in [SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGPIPE] { sigaddset(&defaults, signal) }
+        code = posix_spawnattr_setsigdefault(&attributes, &defaults)
         guard code == 0 else { throw POSIXSpawnFailure(code) }
-        if let cwd = process.currentDirectoryURL?.path {
+        var unblocked = sigset_t()
+        sigemptyset(&unblocked)
+        code = posix_spawnattr_setsigmask(&attributes, &unblocked)
+        guard code == 0 else { throw POSIXSpawnFailure(code) }
+        let signalFlags = POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK
+        #if canImport(Darwin)
+        // Darwin (H3-D153; the app's H3-D138): the child starts with every descriptor closed except those the file
+        // actions below name (the three stdio targets, by `dup2`, `open` or `addinherit_np`); a held working directory is
+        // used by `addfchdir` before exec. No child of this runner is meant to inherit anything else.
+        code = posix_spawnattr_setflags(
+            &attributes, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT | signalFlags))
+        #else
+        code = posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETPGROUP | signalFlags))
+        #endif
+        guard code == 0 else { throw POSIXSpawnFailure(code) }
+        #if os(Linux)
+        // The child would inherit this spawn queue thread's mask, with SIGTERM blocked: a timeout
+        // would then wait out its whole grace and SIGKILL, never terminating the child cleanly.
+        code = SpawnSignalMask.applyEmptyMask(to: &attributes)
+        guard code == 0 else { throw POSIXSpawnFailure(code) }
+        #endif
+        if let workingDirectory {
+            // Darwin: the POSIX.1-2024 name (the SDK deprecates the `_np` twin since macOS 26; the package's deployment
+            // target is above it). glibc: the `_np` name.
+            #if canImport(Darwin)
+            code = posix_spawn_file_actions_addfchdir(&actions, workingDirectory.descriptor)
+            #else
+            code = posix_spawn_file_actions_addfchdir_np(&actions, workingDirectory.descriptor)
+            #endif
+            guard code == 0 else { throw POSIXSpawnFailure(code) }
+        } else if let cwd = process.currentDirectoryURL?.path {
             code = cwd.withCString { posix_spawn_file_actions_addchdir_np(&actions, $0) }
             guard code == 0 else { throw POSIXSpawnFailure(code) }
         }
 
         func addStdio(_ stream: Any?, target: Int32, input: Bool) throws {
-            guard let stream else { return }
+            // h3-sdk-fix-7 (as the app's): every launch wires all three streams explicitly (a pipe, an open file, or
+            // `FileHandle.nullDevice`), so a missing one is a requested redirect without its stream; the child would
+            // inherit this process's descriptor (and on Darwin start without one). Fail the launch instead.
+            guard let stream else {
+                throw POSIXSpawnFailure("stdio for fd \(target) was requested but has no stream")
+            }
             let descriptor: Int32
             if let pipe = stream as? Pipe {
                 for fd in [pipe.fileHandleForReading.fileDescriptor,
@@ -1412,11 +2633,50 @@ private final class GitSpawnedProcess: @unchecked Sendable {
             if descriptor != target {
                 let result = posix_spawn_file_actions_adddup2(&actions, descriptor, target)
                 guard result == 0 else { throw POSIXSpawnFailure(result) }
+            } else {
+                // h3-sdk-fix-7: a stream that already sits at its target number gets no `dup2`; with
+                // `POSIX_SPAWN_CLOEXEC_DEFAULT` it must be named, or the child would start without it.
+                #if canImport(Darwin)
+                let result = posix_spawn_file_actions_addinherit_np(&actions, target)
+                guard result == 0 else { throw POSIXSpawnFailure(result) }
+                #endif
             }
         }
         try addStdio(process.standardInput, target: STDIN_FILENO, input: true)
         try addStdio(process.standardOutput, target: STDOUT_FILENO, input: false)
         try addStdio(process.standardError, target: STDERR_FILENO, input: false)
+        // Descriptors from 3 up, closed in the child after every other file action (h3-sdk-fix-8 S7-3; h3-sdk-fix-9 S8-5,
+        // S8-11). What each platform needs:
+        // - Darwin: nothing here; `POSIX_SPAWN_CLOEXEC_DEFAULT` (above) already starts the child with only the named
+        //   descriptors.
+        // - glibc: `posix_spawn_file_actions_addclosefrom_np`, which glibc declares from 2.34 on: HydrangeaCore now needs
+        //   glibc 2.34 or later to COMPILE on Linux (before round 8, 2.29 for `addfchdir_np`); on an older glibc the build
+        //   fails at this line, never at run time. glibc runs the action with `close_range` (Linux 5.9 and later) and
+        //   falls back to listing `/proc/self/fd`; on a kernel older than 5.9 without `/proc` mounted the action, so the
+        //   spawn, fails, and every call of this runner fails with it (to confirm in glibc's `spawni`).
+        // - musl (the shipped static Linux build, `x86_64-swift-linux-musl`): musl has no close-from action (and a static
+        //   binary has no loader to look one up), so the runner lists this process's open descriptors from
+        //   `/proc/self/fd` right before the spawn, on the spawn queue, and adds one close action for each from 3 up
+        //   (`descriptorsToCloseInChild`). musl runs the actions in order, ignores a close of a descriptor that is not
+        //   open, and moves its own error pipe out of the way of any action that names it. Residual: a descriptor
+        //   another thread opens WITHOUT `O_CLOEXEC` between the listing and the spawn is inherited (a window of
+        //   microseconds; the runner's own pipes are made on this queue and marked close-on-exec). Without `/proc`
+        //   mounted, every number from 3 to the soft descriptor limit (at most `descriptorSweepCeiling`) is closed
+        //   instead; a descriptor numbered above that ceiling would then be inherited.
+        // In every case the action comes after the working directory was set from the held descriptor (above), so that
+        // descriptor is used before it is closed, and after the three stdio targets were put in place; no child of this
+        // runner is meant to inherit anything else (the list in the Darwin comment above).
+        #if canImport(Glibc)
+        // As the package's other glibc launchers (`HydrangeadHostLauncher.spawn`, `HostKernelSpawn.spawn`), which need
+        // glibc 2.34 as well.
+        code = posix_spawn_file_actions_addclosefrom_np(&actions, 3)
+        guard code == 0 else { throw POSIXSpawnFailure(code) }
+        #elseif canImport(Musl)
+        for descriptor in GitRunner.descriptorsToCloseInChild() {
+            code = posix_spawn_file_actions_addclose(&actions, descriptor)
+            guard code == 0 else { throw POSIXSpawnFailure(code) }
+        }
+        #endif
 
         let argv = try CStringVector([executable] + (process.arguments ?? []))
         let environment = process.environment ?? ProcessInfo.processInfo.environment
@@ -1426,8 +2686,10 @@ private final class GitSpawnedProcess: @unchecked Sendable {
         var argvValues = argv.values
         var environmentValues = envp.values
         var pid: pid_t = 0
-        code = posix_spawn(
-            &pid, executable, &actions, &attributes, &argvValues, &environmentValues)
+        // h3-sdk-fix-7 (item 5): the held folder's descriptor stays open until `posix_spawn` has run the file actions.
+        code = withExtendedLifetime(workingDirectory) {
+            posix_spawn(&pid, executable, &actions, &attributes, &argvValues, &environmentValues)
+        }
         guard code == 0, pid > 0 else { throw POSIXSpawnFailure(code == 0 ? EINVAL : code) }
         return pid
     }

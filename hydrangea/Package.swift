@@ -142,6 +142,8 @@ let hydrangeaNodeTarget: Target = .target(
         "HydrangeaTrace",
         // C5 decision 9: the lease service uses the workspace model itself (Foundation-only).
         "HydrangeaWorkspaces",
+        // Track V wave V2: the node routes vault-entry/ kinds to the vault replicator.
+        "HydrangeaVault",
     ])
 
 // The trace model's pure logic (hydrangea/docs/HYDRANGEA_TRACE_C3_PLAN.md §1.1): step matching,
@@ -482,6 +484,10 @@ let hydrangeaNodeTestsTarget: Target = .testTarget(
         "HydrangeaMirror",
         "HydrangeaTrace",
         "HydrangeaWorkspaceRuntime", "HydrangeaRuntime", "HydrangeaToolServer", "HydrangeaPluginKit",
+        "HydrangeaVault",
+        // V3 P6's fill tests register P4's fake executor on a node (HydrangeaNodeVaultFillTests imports it).
+        "HydrangeaVaultExecutorConformance",
+        "HydrangeadCore", "HydrangeadControl",
     ],
     exclude: ["Fixtures", "Drills/Scenarios"])
 
@@ -542,11 +548,49 @@ let publicSuffixDataTarget: Target = .target(
 // Nothing in it crosses the mesh. Its golden corpus is hydrangea/fixtures/vault-entry/v1.
 let vaultTarget: Target = .target(
     name: "HydrangeaVault",
-    dependencies: ["HydrangeaProtocol", "HydrangeaMesh", "HydrangeaPublicSuffixData"])
+    dependencies: [
+        "HydrangeaProtocol", "HydrangeaMesh", "HydrangeaPublicSuffixData",
+        .product(
+            name: "Crypto", package: "swift-crypto",
+            condition: .when(platforms: [.linux, .windows])),
+    ])
 
 let vaultTestsTarget: Target = .testTarget(
     name: "HydrangeaVaultTests",
-    dependencies: ["HydrangeaVault", "HydrangeaMesh", "HydrangeaProtocol"])
+    dependencies: [
+        "HydrangeaVault", "HydrangeaMesh", "HydrangeaProtocol",
+        // V3 P3's broker tests run against P4's fake executor.
+        "HydrangeaVaultExecutorConformance",
+    ])
+
+// The executor conformance suite and the fake executor (vault plan §6.2.4 P4, §8 item 7): the one
+// executor-side piece of the vault that is SDK API, so an agent product's executor can be run
+// against it. A library product; it depends on the vault and the protocol only.
+let vaultExecutorConformanceTarget: Target = .target(
+    name: "HydrangeaVaultExecutorConformance",
+    dependencies: ["HydrangeaVault", "HydrangeaProtocol"])
+
+let vaultExecutorConformanceTestsTarget: Target = .testTarget(
+    name: "HydrangeaVaultExecutorConformanceTests",
+    dependencies: [
+        "HydrangeaVaultExecutorConformance", "HydrangeaVault", "HydrangeaMesh", "HydrangeaProtocol",
+    ])
+
+// The three agent tools of the credential vault (vault plan §3.4, §6.2.4 P5): `credentials_list`,
+// `credentials_fill` and `credentials_request_operator`, served as ordinary `HostTool`s over the
+// fill broker. An internal target with no library product: it exists so that HydrangeaToolServer
+// does not come to depend on the mesh (HydrangeaVault depends on HydrangeaMesh). A host that
+// serves the tools (hydrangead from V4) links it and registers `VaultHostTools.make`.
+let vaultToolsTarget: Target = .target(
+    name: "HydrangeaVaultTools",
+    dependencies: ["HydrangeaVault", "HydrangeaToolServer", "HydrangeaRuntime", "HydrangeaProtocol"])
+
+let vaultToolsTestsTarget: Target = .testTarget(
+    name: "HydrangeaVaultToolsTests",
+    dependencies: [
+        "HydrangeaVaultTools", "HydrangeaVaultExecutorConformance", "HydrangeaVault",
+        "HydrangeaToolServer", "HydrangeaRuntime", "HydrangeaMesh", "HydrangeaProtocol",
+    ])
 
 // The daemon's local control protocol v1 (platform plan D1 slice 2): its CBOR-envelope messages,
 // framing and a Unix-socket client, on HydrangeaProtocol alone so a client links no daemon code.
@@ -614,6 +658,7 @@ let allProducts: [Product] = [
     .library(name: "HydrangeadCore", targets: ["HydrangeadCore"]),
     .library(name: "HydrangeadControl", targets: ["HydrangeadControl"]),
     .library(name: "HydrangeaVault", targets: ["HydrangeaVault"]),
+    .library(name: "HydrangeaVaultExecutorConformance", targets: ["HydrangeaVaultExecutorConformance"]),
     .executable(name: "hydrangead", targets: ["hydrangead"]),
     // Test-only fixtures (see `testSupportTarget`); never linked by a production target.
     .library(name: "HydrangeaTestSupport", targets: ["HydrangeaTestSupport"]),
@@ -678,6 +723,10 @@ let allTargets: [Target] = [
     publicSuffixDataTarget,
     vaultTarget,
     vaultTestsTarget,
+    vaultExecutorConformanceTarget,
+    vaultExecutorConformanceTestsTarget,
+    vaultToolsTarget,
+    vaultToolsTestsTarget,
 ] + (tailscaleKitAvailable
     ? [.binaryTarget(
         name: "TailscaleKit",

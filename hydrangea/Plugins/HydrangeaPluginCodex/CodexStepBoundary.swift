@@ -141,6 +141,14 @@ public enum CodexStepBoundary {
             throw StepResumeError.promptNotAllowed
         }
         guard !spec.fork else { throw StepResumeError.forkNotAllowed }
+        // h3-sdk-fix-5-q2 (the app's transfer review): the checkpoint's relative path can come from a peer. One that is
+        // not exactly a rollout path Codex writes for this thread (`rolloutShape`, by bytes) is never resumed: the
+        // function's existing answer for a rollout it cannot locate, with the name escaped (`printable`).
+        if let relative = checkpoint.native.relativePath {
+            guard let shape = rolloutShape(relative),
+                sameThread(shape.threadID, checkpoint.native.backendSessionID)
+            else { throw StepResumeError.rolloutMissing(path: HydrangeaPathBytes.printable(relative)) }
+        }
         var checked: String?
         if let rolloutPath {
             guard let data = FileManager.default.contents(atPath: rolloutPath) else {
@@ -173,11 +181,19 @@ public enum CodexStepBoundary {
     /// Where the checkpoint's rollout is on this host: `<CODEX_HOME>/<relativePath>`, with
     /// `CODEX_HOME` from the container's env, else this process's (host runs), else `~/.codex`.
     /// Nil when the checkpoint has no relative path or a containerized run names no home.
+    ///
+    /// h3-sdk-fix-5-q2: also nil (the answer for "no relative path") when the relative path, which can come from a
+    /// peer's checkpoint, is not exactly a rollout path Codex writes for the checkpoint's thread (`rolloutShape`, judged
+    /// by bytes): before, `sessions/` followed by `../` + U+0301 + `q` + U+0600 + `/..` repeated was joined as given and
+    /// climbed out of the home. `resumePlan` refuses such a checkpoint itself.
     public static func localRolloutPath(
         checkpoint: AgentStepCheckpoint, spec: ResumeSpec,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> String? {
-        guard let relative = checkpoint.native.relativePath else { return nil }
+        guard let given = checkpoint.native.relativePath, let shape = rolloutShape(given),
+            sameThread(shape.threadID, checkpoint.native.backendSessionID)
+        else { return nil }
+        let relative = shape.relativePath
         let home: String
         if let named = spec.container?.env["CODEX_HOME"], !named.isEmpty {
             home = named
@@ -193,6 +209,89 @@ public enum CodexStepBoundary {
             return nil
         }
         return home + "/" + relative
+    }
+
+    // MARK: - Rollout paths (h3-sdk-fix-5-q2)
+
+    /// A rollout path as Codex writes it below `CODEX_HOME`, checked: the path (only ASCII letters, digits, `-`, `.` and
+    /// `/`) and the thread id that ends its file name.
+    struct RolloutShape: Equatable, Sendable {
+        /// `sessions/YYYY/MM/DD/rollout-YYYY-MM-DDThh-mm-ss-<uuid>.jsonl`, exactly as given.
+        let relativePath: String
+        /// The 36-character id that ends the file name (as written, case kept).
+        let threadID: String
+    }
+
+    /// The longest rollout path accepted, in bytes (the app's `CodexRolloutPath.maxBytes`).
+    static let rolloutPathMaxBytes = 128
+
+    /// The shape of `relativePath`, or nil when it is not exactly a rollout path Codex writes:
+    /// `sessions/YYYY/MM/DD/rollout-YYYY-MM-DDThh-mm-ss-<uuid>.jsonl`, ASCII only, at most `rolloutPathMaxBytes` bytes.
+    /// The app's `CodexRolloutPath.parse` (`Sources/NucleicCore/AppStore+Transfer.swift`), rule for rule. Judged on the
+    /// path's BYTES (`HydrangeaPathBytes.components`, a cut at every 0x2F byte, empty pieces kept): Swift's `Character`
+    /// operations take a `/` followed by a combining mark (U+0301), or preceded by a prepended-class code point
+    /// (U+0600), as one cluster with it, so `split(separator: "/")` did not see that separator; the byte whitelist
+    /// leaves no such byte in. Pure; never touches the disk.
+    static func rolloutShape(_ relativePath: String) -> RolloutShape? {
+        let bytes = Array(relativePath.utf8)
+        guard !bytes.isEmpty, bytes.count <= rolloutPathMaxBytes, bytes.allSatisfy(isRolloutPathByte) else { return nil }
+        let pieces = HydrangeaPathBytes.components(bytes)
+        guard pieces.count == 5, pieces[0] == Array("sessions".utf8),
+            pieces[1].count == 4, pieces[2].count == 2, pieces[3].count == 2,
+            (pieces[1] + pieces[2] + pieces[3]).allSatisfy(isASCIIDigit)
+        else { return nil }
+        let name = pieces[4]
+        let prefix = Array("rollout-".utf8)
+        let suffix = Array(".jsonl".utf8)
+        let stampTemplate = Array("dddd-dd-ddTdd-dd-dd".utf8)   // `d`: an ASCII digit; any other byte stands for itself
+        let uuidTemplate = Array("hhhhhhhh-hhhh-hhhh-hhhh-hhhhhhhhhhhh".utf8)   // `h`: an ASCII hex digit, either case
+        let stampEnd = prefix.count + stampTemplate.count
+        let uuidStart = stampEnd + 1
+        let uuidEnd = uuidStart + uuidTemplate.count
+        guard name.count == uuidEnd + suffix.count,
+            Array(name[0..<prefix.count]) == prefix,
+            matches(Array(name[prefix.count..<stampEnd]), stampTemplate, wildcard: UInt8(ascii: "d"), isASCIIDigit),
+            name[stampEnd] == UInt8(ascii: "-"),
+            matches(Array(name[uuidStart..<uuidEnd]), uuidTemplate, wildcard: UInt8(ascii: "h"), isASCIIHexDigit),
+            Array(name[uuidEnd...]) == suffix
+        else { return nil }
+        return RolloutShape(
+            relativePath: String(decoding: bytes, as: UTF8.self),
+            threadID: String(decoding: name[uuidStart..<uuidEnd], as: UTF8.self))
+    }
+
+    /// Whether a rollout's thread id (from its file name) and a session's backend id are the same id, ASCII case folded
+    /// (the app's `CodexRolloutPath.sameThread`).
+    static func sameThread(_ fromFileName: String, _ backendSessionID: String) -> Bool {
+        func folded(_ byte: UInt8) -> UInt8 { byte >= 0x41 && byte <= 0x5A ? byte + 0x20 : byte }
+        let left = fromFileName.utf8.map(folded)
+        return !left.isEmpty && left == backendSessionID.utf8.map(folded)
+    }
+
+    private static func isASCIIDigit(_ byte: UInt8) -> Bool { byte >= 0x30 && byte <= 0x39 }
+
+    private static func isASCIIHexDigit(_ byte: UInt8) -> Bool {
+        isASCIIDigit(byte) || (byte >= 0x61 && byte <= 0x66) || (byte >= 0x41 && byte <= 0x46)
+    }
+
+    /// ASCII letters and digits, `-`, `.` and `/`: nothing else can be in a rollout path.
+    private static func isRolloutPathByte(_ byte: UInt8) -> Bool {
+        isASCIIDigit(byte) || (byte >= 0x61 && byte <= 0x7A) || (byte >= 0x41 && byte <= 0x5A)
+            || byte == UInt8(ascii: "-") || byte == UInt8(ascii: ".") || byte == HydrangeaPathBytes.slash
+    }
+
+    private static func matches(
+        _ bytes: [UInt8], _ template: [UInt8], wildcard: UInt8, _ accepts: (UInt8) -> Bool
+    ) -> Bool {
+        guard bytes.count == template.count else { return false }
+        for (byte, expected) in zip(bytes, template) {
+            if expected == wildcard {
+                guard accepts(byte) else { return false }
+            } else if byte != expected {
+                return false
+            }
+        }
+        return true
     }
 
     /// The per-run step state machine. Pure: the backend feeds it notifications and rollout lines

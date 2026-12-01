@@ -78,7 +78,7 @@ private final class TombstoneRecordingHost: HydrangeaConvergenceHostDelegate, @u
 /// mirror role, and tells the host so a tombstone row stops naming the path; a tree the replica
 /// cannot describe is kept aside and the mirror is removed as before. Over the fake mesh of
 /// `HydrangeaLaneMirrorTests`, the third Mac mirroring `alpha-lead` at `mirror-base/alpha-lead`.
-@Suite(.serialized) struct HydrangeaLaneTombstoneAdoptionTests {
+@Suite(.serialized, .localGitTransport) struct HydrangeaLaneTombstoneAdoptionTests {
     typealias Mesh = HydrangeaLaneMirrorTests.Mesh
     typealias Member = HydrangeaLaneMirrorTests.Member
     typealias Placement = HydrangeaLaneMirrorPlacementTests

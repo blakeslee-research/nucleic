@@ -14,8 +14,8 @@ import Crypto
 /// each directly to the runner's key so the relay and control plane only ever carry ciphertext.
 ///
 /// Reads only; it never writes. The write direction (a runner's refreshed token flowing *back*)
-/// is `credentialUpdate`, landed through `ClaudeLoginKeychain.writeBackIfNewer`, the exact
-/// newest-wins reconciliation the sandbox already uses.
+/// is `credentialUpdate`, landed here through `ClaudeLoginKeychain.shouldWriteBack`'s
+/// newest-wins rule. (A sandbox no longer writes a Claude login back: its container never holds one.)
 ///
 /// `plaintext(for:)` is the one platform-specific point: on macOS the sources are the login
 /// Keychain (`ClaudeLoginKeychain`) and `GitHubCredentialStore`; the `#else` leg lets a Linux
@@ -117,7 +117,7 @@ public struct CredentialProvider: Sendable {
     }
 
     /// Land a credential a runner mirrored back (`HostMsg.credentialUpdate`) — the cloud
-    /// analogue of `syncClaudeLoginBack`. Opens each box with this device's sealing key (AAD =
+    /// counterpart of a runner's own refresh. Opens each box with this device's sealing key (AAD =
     /// the kind) and reconciles it into the local source of truth, newest-wins, never
     /// downgrading or fabricating. A box that fails to open (stale key, tampered) is skipped;
     /// returns the kinds actually written.
@@ -485,17 +485,25 @@ public struct CredentialProvider: Sendable {
         /// The sealing key this device learned for that peer from the peer's own manifest. Nil
         /// when none has been learned — which authorizes nothing.
         public let learnedSealingPublicKey: Data?
+        /// The pin is a guest: no project key is sealed to it, whatever its kind (per-dispatch
+        /// delivery to guest runners is T7). Tenancy plan §7.1.3.
+        public let isGuest: Bool
 
-        public init(deviceID: String, kind: PeerKind, learnedSealingPublicKey: Data?) {
+        public init(
+            deviceID: String, kind: PeerKind, learnedSealingPublicKey: Data?,
+            isGuest: Bool = false
+        ) {
             self.deviceID = deviceID
             self.kind = kind
             self.learnedSealingPublicKey = learnedSealingPublicKey
+            self.isGuest = isGuest
         }
 
         /// Project keys go to headless runners only: exact `.cloud`. Deliberately not
         /// `PeerKind.canOwnSessions`, which groups `.mac` with `.cloud` — a peer Mac is a producer
-        /// in this protocol, never a recipient (slice-4 §3.3).
-        public var mayReceiveProjectKeys: Bool { kind == .cloud }
+        /// in this protocol, never a recipient (slice-4 §3.3). A guest never is, whatever kind it
+        /// declares: guest status overrides kind at every recipient site (tenancy plan §7.1).
+        public var mayReceiveProjectKeys: Bool { !isGuest && kind == .cloud }
 
         /// Whether project keys may be sealed *to this key* for this recipient: an exact `.cloud`
         /// peer, and the requested key byte-for-byte the 32-byte X25519 key this device learned
@@ -523,6 +531,10 @@ public struct CredentialProvider: Sendable {
         answering need: WireCredentialNeed,
         requestedBy recipient: ProjectKeyRecipient?
     ) -> SealedCredentialEnvelope? {
+        // T3 (tenancy plan §7.1.2 table F, G8): a guest is sealed nothing, project keys and provider
+        // logins alike. The other kinds below are answered "exactly as before" for any attributed
+        // requester, so the guest test has to come before the filter, not inside it.
+        if recipient?.isGuest == true { return nil }
         let authorized = need.kinds.filter { kind in
             kind == .hydrangeaProjectKeyBundle
                 ? recipient?.authorizesProjectKeys(sealingTo: need.sealingPublicKey) ?? false

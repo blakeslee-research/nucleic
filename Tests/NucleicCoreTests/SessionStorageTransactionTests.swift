@@ -545,7 +545,18 @@ struct SessionStorageInterruptionTests {
         let archived = try Data(contentsOf: fixture.archive)
         let bystanders = try Bystanders(fixture.root)
         let expected = try #require(try authoritativeKept(fixture.root))
-        let staged = fixture.root.appendingPathComponent(".\(mainID).unpack/\(mainID)/claude-home/bulk.bin")
+        // The extraction is staged in the private work directory beside the root, in a directory
+        // per operation: `<work>/<operation>/unpack/<id>/claude-home/bulk.bin`. Look at the largest
+        // such file across operation directories.
+        let workDirectory = try #require(SessionStorageWorkDirectory.url(forSessionsRoot: fixture.root))
+        @Sendable func stagedSize() -> Int {
+            let operations = (try? FileManager.default.contentsOfDirectory(atPath: workDirectory.path)) ?? []
+            return operations.map { operation in
+                let staged = workDirectory.appendingPathComponent(
+                    "\(operation)/unpack/\(mainID)/claude-home/bulk.bin")
+                return ((try? FileManager.default.attributesOfItem(atPath: staged.path))?[.size] as? Int) ?? 0
+            }.max() ?? 0
+        }
         let killedMidway = Recorder<Bool>()
         let snapshots = Recorder<URL>()
         let hook: Archiver.FaultHook = { point in
@@ -553,7 +564,7 @@ struct SessionStorageInterruptionTests {
             let deadline = Date().addingTimeInterval(10)
             var size = 0
             while Date() < deadline {
-                size = ((try? FileManager.default.attributesOfItem(atPath: staged.path))?[.size] as? Int) ?? 0
+                size = stagedSize()
                 if size > 0 { break }
                 usleep(500)
             }
@@ -568,13 +579,17 @@ struct SessionStorageInterruptionTests {
         #expect(!FileManager.default.fileExists(atPath: fixture.dir.path))
         #expect(try Data(contentsOf: fixture.archive) == archived)
         #expect(entries(fixture.root) == [mainID + ".tar.gz", siblingID, "notes.txt"])
+        // The operation has ended: the work directory (which itself stays) holds no operation
+        // directory, killed extraction included.
+        #expect(entries(workDirectory).isEmpty, "\(entries(workDirectory).sorted())")
         for copy in snapshots.all {
             defer { Archiver.removeCopy(copy.deletingLastPathComponent()) }
             try expectSettled(copy, expected: expected, bystanders: bystanders, "SIGKILLed tar")
         }
-        // And the next attempt succeeds.
+        // And the next attempt succeeds, leaving no operation directory either.
         #expect(withTransaction { Archiver.ensureUnpacked(sessionDir: fixture.dir) })
         #expect(try authoritativeKept(fixture.root) == expected)
+        #expect(entries(workDirectory).isEmpty, "\(entries(workDirectory).sorted())")
     }
 
     private static let enospcRoot = ProcessInfo.processInfo.environment["NUCLEIC_ENOSPC_TEST_DIR"]

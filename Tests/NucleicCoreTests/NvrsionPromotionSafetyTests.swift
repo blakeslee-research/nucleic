@@ -325,14 +325,16 @@ struct NvrsionPromotionSafetyTests {
     @Test func aRootMidMergeRefusesBeforeTouchingAnything() async throws {
         let f = try await fixture(baseFiles: ["f.txt": "base\n"])
         defer { f.repo.cleanup() }
-        try await f.repo.run(["checkout", "-b", "other"])
+        // The user's own git makes the conflicted merge (plain git: the app's profile refuses `commit -a`, and runs a
+        // non-fast-forward merge only on its checked copy of the index).
+        #expect(try await f.repo.plain(["checkout", "-b", "other"]) == 0)
         try f.repo.write("f.txt", "other\n")
-        try await f.repo.run(["commit", "-am", "other"])
-        try await f.repo.run(["checkout", "main"])
+        #expect(try await f.repo.plain(["commit", "-am", "other"]) == 0)
+        #expect(try await f.repo.plain(["checkout", "main"]) == 0)
         try f.repo.write("f.txt", "main\n")
-        try await f.repo.run(["commit", "-am", "main"])
-        let merge = try await f.repo.run(["merge", "other"])
-        #expect(!merge.ok)
+        #expect(try await f.repo.plain(["commit", "-am", "main"]) == 0)
+        let merge = try await f.repo.plain(["merge", "other"])
+        #expect(merge != 0)
         #expect(FileManager.default.fileExists(atPath: (f.commonDir as NSString).appendingPathComponent("MERGE_HEAD")))
         let before = try await tip(f)
         let snap = try await snapshot(f)
@@ -345,14 +347,15 @@ struct NvrsionPromotionSafetyTests {
     @Test func aRootMidRebaseOfBaseRefusesEvenThoughHeadIsDetached() async throws {
         let f = try await fixture(baseFiles: ["f.txt": "base\n"])
         defer { f.repo.cleanup() }
-        try await f.repo.run(["checkout", "-b", "topic"])
+        // The user's own git makes the stopped rebase (plain git, as in the merge test above).
+        #expect(try await f.repo.plain(["checkout", "-b", "topic"]) == 0)
         try f.repo.write("f.txt", "topic\n")
-        try await f.repo.run(["commit", "-am", "topic"])
-        try await f.repo.run(["checkout", "main"])
+        #expect(try await f.repo.plain(["commit", "-am", "topic"]) == 0)
+        #expect(try await f.repo.plain(["checkout", "main"]) == 0)
         try f.repo.write("f.txt", "main\n")
-        try await f.repo.run(["commit", "-am", "main"])
-        let rebase = try await f.repo.run(["rebase", "topic"])
-        #expect(!rebase.ok)
+        #expect(try await f.repo.plain(["commit", "-am", "main"]) == 0)
+        let rebase = try await f.repo.plain(["rebase", "topic"])
+        #expect(rebase != 0)
         // `git worktree list` shows the root as detached: only the rebase state names `main`.
         let listed = try await GitPromotionSafety.worktrees(in: f.repo.root, git: f.repo.git)
         #expect(listed.first(where: { $0.path.hasSuffix("/repo") })?.branch == nil)
@@ -392,42 +395,136 @@ struct NvrsionPromotionSafetyTests {
     }
 
     @Test func aFailedCommitLeavesTheRootAndBaseExactlyAsTheyWere() async throws {
+        // Hooks no longer run for app git (host-git plan, H3), so the commit fails through an
+        // `index.lock` another git holds in the trunk's own git directory: the trunk's per-edit
+        // commit stages through part K0's checked index copy, which refuses with `locked`.
         let f = try await fixture()
         defer { f.repo.cleanup() }
-        let hook = (f.commonDir as NSString).appendingPathComponent("hooks/pre-commit")
-        try FileManager.default.createDirectory(
-            atPath: (hook as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
-        try "#!/bin/sh\necho no >&2\nexit 1\n".write(toFile: hook, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hook)
+        let pointer = try String(
+            contentsOfFile: (f.trunkPath as NSString).appendingPathComponent(".git"), encoding: .utf8)
+        let gitdir = try #require(pointer.split(separator: "\n").first.flatMap { line -> String? in
+            line.hasPrefix("gitdir: ") ? String(line.dropFirst("gitdir: ".count)) : nil
+        })
+        let adminDir = gitdir.hasPrefix("/") ? gitdir : (f.trunkPath as NSString).appendingPathComponent(gitdir)
+        let lock = (adminDir as NSString).appendingPathComponent("index.lock")
+        try "held by another git\n".write(toFile: lock, atomically: false, encoding: .utf8)
         let before = try await tip(f)
+        let trunkBefore = try await tip(f, "refs/heads/\(trunkBranch)")
         let snap = try await snapshot(f)
-        try await expectRefusal(f, await promote(f), mentions: "no", baseBefore: before)
-        try await expectRefusal(f, await promoteSession(f), mentions: "no", baseBefore: before)
+        try f.repo.write("b.txt", "from A, never committed\n", in: f.trunkPath)
+        let capture = HostGitLogCapture()
+        let result = await HostGitNotices.$testCapture.withValue(capture) {
+            await f.trunk.land(trunkPath: f.trunkPath, session: f.a, paths: ["b.txt"], message: "B")
+        }
+        // The held lock is what refused: K0's refusal, not git's own failure or an earlier one.
+        #expect(result == .failed("another git process holds index.lock"))
+        #expect(capture.lines.contains {
+            $0.line.hasPrefix("hostgit.index.refused repo=") && $0.line.hasSuffix(" reason=locked")
+        })
+        #expect(try await tip(f) == before)
+        #expect(try await tip(f, "refs/heads/\(trunkBranch)") == trunkBefore)
         #expect(try await snapshot(f) == snap)
-        #expect(f.repo.read("a.txt") == nil)
+        #expect(try String(contentsOfFile: lock, encoding: .utf8) == "held by another git\n")
+        #expect(f.repo.read("b.txt") == nil)
+    }
+
+    @Test func aFailedPromotionCommitLeavesTheRootAndBaseExactlyAsTheyWere() async throws {
+        // The commit in the promotion's private worktree cannot be failed from outside (its admin
+        // directory does not exist before `begin`, and no hook runs), so the seam fails it as a git
+        // commit that exits 1 would, after the squash merge and before anything is advanced.
+        let f = try await fixture()
+        defer { f.repo.cleanup() }
+        let adminRoot = (f.commonDir as NSString).appendingPathComponent("worktrees")
+        func adminDirectories() -> [String] {
+            ((try? FileManager.default.contentsOfDirectory(atPath: adminRoot)) ?? []).sorted()
+        }
+        let before = try await tip(f)
+        let trunkBefore = try await tip(f, "refs/heads/\(trunkBranch)")
+        let snap = try await snapshot(f)
+        let adminBefore = adminDirectories()
+        let worktreesBefore = try await registeredWorktrees(f)
+
+        let whole = await NvrsionTrunk.$testFailsPromotionCommit.withValue(true) { await promote(f) }
+        let session = await NvrsionTrunk.$testFailsPromotionCommit.withValue(true) { await promoteSession(f) }
+        let toBranch = await NvrsionTrunk.$testFailsPromotionCommit.withValue(true) { await promoteToBranch(f) }
+
+        // Each stopped at the injected failure, not at an earlier refusal.
+        for (label, result) in [("promote", whole), ("promoteSession", session)] {
+            guard case .failed(let why) = result else {
+                Issue.record("\(label): expected .failed, got \(result)"); continue
+            }
+            #expect(why == "injected promotion commit failure", "\(label) failed with: \(why)")
+        }
+        guard case .failed(let branchWhy) = toBranch else {
+            Issue.record("promoteSessionToBranch: expected .failed, got \(toBranch)"); return
+        }
+        #expect(branchWhy == "injected promotion commit failure", "promoteSessionToBranch failed with: \(branchWhy)")
+
+        #expect(try await tip(f) == before)
+        #expect(try await tip(f, "refs/heads/\(trunkBranch)") == trunkBefore)
+        #expect(try await snapshot(f) == snap)
+        // No private worktree, registration or admin directory of a promotion is left, and the
+        // journal holds no unfinished operation.
+        #expect(workspaces(f).isEmpty)
+        #expect(try await registeredWorktrees(f) == worktreesBefore)
+        #expect(adminDirectories() == adminBefore)
+        #expect(try await recoveryRefs(f).isEmpty)
+        #expect(try records(f).filter { $0.phase != .completed }.isEmpty)
+        #expect(try records(f).isEmpty)
+        // With the seam off, the same promotion goes through from the state the failures left.
+        guard case .promoted = await promote(f) else { Issue.record("expected .promoted afterwards"); return }
+        try await expectSettled(f)
     }
 
     // MARK: rerere, existing no-op, trunk resync
 
-    @Test func aRerereReplayedSquashStillShipsItsResolution() async throws {
+    /// Round 6d (delta review 6, R6-2): the runner pins `rerere.enabled=false` on every call, because git records and
+    /// replays conflict resolutions whenever `rr-cache/` exists and writes `preimage`, `postimage` and `thisimage` by name
+    /// below it (through a link an agent could plant there). So a resolution the user's own git recorded is NOT replayed
+    /// by the app's squash (before this round it was, and the promotion shipped it): the conflict is reported as a
+    /// conflict, nothing is published, and nothing below `rr-cache` is written or changed. The user's own git keeps its
+    /// records. The resolution the user made by hand stays on the user's scratch branch; no app path ships it.
+    @Test func aRecordedResolutionIsNotReplayedBySquashAndNothingIsWrittenBelowRrCache() async throws {
         let f = try await fixture(land: false, baseFiles: ["f.txt": "base\n"])
         defer { f.repo.cleanup() }
-        try await f.repo.run(["config", "rerere.enabled", "true"])
-        try await f.repo.run(["config", "rerere.autoUpdate", "true"])
+        // The user's own git sets rerere up and records the resolution (plain git: `commit -a` is refused in the profile,
+        // and the merge is the user's); the landing and the promotion are the app's.
+        #expect(try await f.repo.plain(["config", "rerere.enabled", "true"]) == 0)
+        #expect(try await f.repo.plain(["config", "rerere.autoUpdate", "true"]) == 0)
         try f.repo.write("f.txt", "trunk\n", in: f.trunkPath)
         _ = await f.trunk.land(trunkPath: f.trunkPath, session: f.a, paths: ["f.txt"], message: "trunk edit")
         try f.repo.write("f.txt", "main\n")
-        try await f.repo.run(["commit", "-am", "main edit"])
+        #expect(try await f.repo.plain(["commit", "-am", "main edit"]) == 0)
         // Record a resolution of exactly this conflict on a scratch branch.
-        try await f.repo.run(["checkout", "-b", "scratch"])
-        let merge = try await f.repo.run(["merge", trunkBranch])
-        #expect(!merge.ok)
+        #expect(try await f.repo.plain(["checkout", "-b", "scratch"]) == 0)
+        let merge = try await f.repo.plain(["merge", trunkBranch])
+        #expect(merge != 0)
         try f.repo.write("f.txt", "resolved\n")
-        try await f.repo.run(["add", "f.txt"])
-        try await f.repo.run(["commit", "-m", "resolve"])
-        try await f.repo.run(["checkout", "main"])
-        guard case .promoted(let sha) = await promote(f) else { Issue.record("expected .promoted (rerere replay)"); return }
-        #expect(try await f.repo.run(["show", "\(sha):f.txt"]).stdout == "resolved\n")
+        #expect(try await f.repo.plain(["add", "f.txt"]) == 0)
+        #expect(try await f.repo.plain(["commit", "-m", "resolve"]) == 0)
+        #expect(try await f.repo.plain(["checkout", "main"]) == 0)
+        // Every entry below `rr-cache` with its bytes: the user's own recording must be there, and stay as it is.
+        func rrCache() -> [String] {
+            let root = f.commonDir + "/rr-cache"
+            let names = (try? FileManager.default.subpathsOfDirectory(atPath: root)) ?? []
+            return names.sorted().map { name -> String in
+                let bytes = try? Data(contentsOf: URL(fileURLWithPath: root + "/" + name))
+                return "\(name)=\(bytes.map { "\($0.count):" + $0.base64EncodedString() } ?? "<dir>")"
+            }
+        }
+        let recorded = rrCache()
+        #expect(recorded.contains { $0.contains("/postimage=") }, "the user's git recorded the resolution")
+        let baseBefore = try await tip(f)
+        let result = await promote(f)
+        // Not replayed: the squash conflicts on f.txt, as it would with no recording.
+        guard case .conflicted(let files) = result else {
+            Issue.record("expected .conflicted (rerere is pinned off), got \(result)"); return
+        }
+        #expect(files == ["f.txt"])
+        #expect(try await tip(f) == baseBefore)
+        #expect(try await f.repo.run(["show", "main:f.txt"]).stdout == "main\n")
+        // Nothing was recorded or replayed below `rr-cache`: the same entries with the same bytes.
+        #expect(rrCache() == recorded)
         try await expectSettled(f)
     }
 
@@ -436,12 +533,13 @@ struct NvrsionPromotionSafetyTests {
         defer { f.repo.cleanup() }
         try f.repo.write("f.txt", "trunk\n", in: f.trunkPath)
         _ = await f.trunk.land(trunkPath: f.trunkPath, session: f.a, paths: ["f.txt"], message: "trunk edit")
-        try await f.repo.run(["checkout", "-b", "side"])
+        // The user's own git leaves the trunk mid-merge (plain git, as in the tests above).
+        #expect(try await f.repo.plain(["checkout", "-b", "side"]) == 0)
         try f.repo.write("f.txt", "side\n")
-        try await f.repo.run(["commit", "-am", "side"])
-        try await f.repo.run(["checkout", "main"])
-        let merge = try await f.repo.run(["merge", "side"], in: f.trunkPath)
-        #expect(!merge.ok)
+        #expect(try await f.repo.plain(["commit", "-am", "side"]) == 0)
+        #expect(try await f.repo.plain(["checkout", "main"]) == 0)
+        let merge = try await f.repo.plain(["merge", "side"], in: f.trunkPath)
+        #expect(merge != 0)
         let trunkSnap = try await snapshot(f, in: f.trunkPath)
         guard case .promoted = await promote(f) else { Issue.record("expected .promoted"); return }
         // The trunk's own half-finished merge is not ours to resolve or abort.

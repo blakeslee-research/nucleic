@@ -150,6 +150,8 @@ struct GitSpawnGateTests {
     /// waits — then runs the moment a slot frees.
     @Test func aPinnedGateStopsShortCallsButNotLongOnes() async throws {
         let gate = GitRunner.spawnGate
+        try await SpawnGatePinLock.lock.acquire()  // h3-sdk-linux-1 (H1): see `SpawnGatePinLock`
+        defer { SpawnGatePinLock.lock.release() }
         var held = 0
         defer { for _ in 0..<held { gate.release() } }
         for _ in 0..<GitRunner.maxConcurrentSpawns {
@@ -176,6 +178,8 @@ struct GitSpawnGateTests {
 
     @Test func aCancelledGatedCallThrowsCancellationAndFreesItsPlace() async throws {
         let gate = GitRunner.spawnGate
+        try await SpawnGatePinLock.lock.acquire()  // h3-sdk-linux-1 (H1): see `SpawnGatePinLock`
+        defer { SpawnGatePinLock.lock.release() }
         var held = 0
         defer { for _ in 0..<held { gate.release() } }
         for _ in 0..<GitRunner.maxConcurrentSpawns {

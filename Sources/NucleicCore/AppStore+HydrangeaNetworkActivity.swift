@@ -490,11 +490,29 @@ struct HydrangeaNetworkActivityPollState {
                 state: value.lastError == nil ? .active : .failed)]
         case .pairingWindowChanged(let window): return pairing(window)
         case .inboundPairingRequested(let request):
-            return [.init(kind: .pairing, peerID: request.deviceID, direction: .inbound, summary: "Pairing requested")]
+            // T3 (tenancy plan §7.1.2 table F): the row names what the device declares and asks
+            // for, so a guest-capable ask never reads as a plain pairing. Both are the device's own
+            // claims, shown as claims; unknown grant strings are counted, not echoed.
+            return [.init(kind: .pairing, peerID: request.deviceID, direction: .inbound,
+                summary: Self.pairingRequestSummary(
+                    kind: request.kind, requestedGrants: request.requestedGrants))]
         case .inboundPairingClosed(_, let reason):
             return [.init(kind: .pairing, direction: .inbound, summary: "Pairing \(reason.rawValue)", state: .idle)]
         default: return []
         }
+    }
+
+    /// "Pairing requested (headless, asks mesh.view mesh.dispatch)": the declared kind and the
+    /// rights the device asked for. A plain Mac with no ask keeps the old text.
+    static func pairingRequestSummary(kind: PeerKind, requestedGrants: [DeviceGrant]) -> String {
+        guard kind != .mac || !requestedGrants.isEmpty else { return "Pairing requested" }
+        let known = requestedGrants.filter { DeviceGrant.known.contains($0) }.map(\.rawValue)
+        let unknown = requestedGrants.count - known.count
+        var asks = known.joined(separator: " ")
+        if unknown > 0 { asks += (asks.isEmpty ? "" : " ") + "+\(unknown) unknown" }
+        let text = "Pairing requested (\(kind.displayName)"
+            + (asks.isEmpty ? "" : ", asks \(asks)") + ")"
+        return HydrangeaNetworkActivitySanitizer.summary(text)
     }
 
     /// Flush every coalescer whose window has elapsed.
@@ -661,9 +679,12 @@ extension AppStore {
     private func networkActivityPeer(_ deviceID: String?) -> (label: String?, transport: SyncTransportHint?) {
         guard let deviceID else { return (nil, nil) }
         let peer = meshPeers.first { $0.deviceID == deviceID }
-        let label = peer.flatMap { $0.label.isEmpty ? nil : $0.label }
-            ?? pairedDevices.first { $0.deviceID == deviceID }?.label
-        return (label, peer?.transport)
+        let pin = pairedDevices.first { $0.deviceID == deviceID }
+        let label = peer.flatMap { $0.label.isEmpty ? nil : $0.label } ?? pin?.label
+        // T3 (tenancy plan §7.1.2 table F): a connection row names a guest as one, not as a Mac or
+        // a phone.
+        let named: String? = pin?.isGuest == true ? (label.map { "\($0) (guest)" } ?? "Guest") : label
+        return (named, peer?.transport)
     }
 
     private func emitNetworkActivity(_ notes: [HydrangeaNetworkActivityNote]) {

@@ -4,6 +4,8 @@ import HydrangeaCore
 import HydrangeaProtocol
 #if canImport(Darwin)
 import Darwin
+#elseif canImport(Musl)
+import Musl
 #elseif canImport(Glibc)
 import Glibc
 #endif
@@ -435,6 +437,8 @@ struct HydrangeaLaneSessionDirectories: Sendable {
         }
         #if canImport(Darwin)
         let result = Darwin.rename(source.path, target.path)
+        #elseif canImport(Musl)
+        let result = Musl.rename(source.path, target.path)
         #else
         let result = Glibc.rename(source.path, target.path)
         #endif

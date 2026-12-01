@@ -359,12 +359,32 @@ extension HydrangeaNode {
 
     /// The Mac promotion path (`SyncHostBridge.approveMacPairing`): a member decision only. A
     /// guest answer cannot be honored here (there is no grant to carry), so it fails closed.
+    ///
+    /// `ConnectionHandler.helloWelcome` asks here only when a device it already pins reconnects
+    /// declaring a kind that owns sessions or is `headless` (tenancy plan T3-15: any change of a pin's
+    /// kind to `mac` asks a person). An auto-approving node therefore never answers it: that would
+    /// make a compromised runner, or any paired device, a Mac with nobody asked. It declines, as if
+    /// the person had said no. A first pairing, whatever kind the joiner declares, does not come
+    /// here: it goes through `requestInboundPairing`, where auto-approve with a live code stays automatic.
     func requestInboundMacApproval(
         generationID: UInt64,
         deviceID: String,
         label: String,
         staticPublicKey: Data
     ) async -> MacPairingApprovalOutcome {
+        if configuration.inboundPairingPolicy == .autoApprove,
+           let server = currentCommittedServer(expectedGenerationID: generationID),
+           let pin = await server.store.device(deviceID)
+        {
+            diagnosticsLog.append(
+                subsystem: .server,
+                message: "pairing: promotion of \(deviceID.prefix(8)) declined: pinned as "
+                    + "\(pin.kind.rawValue), reconnects declaring another kind; auto-approve does "
+                    + "not promote a device to a Mac; a person must approve it on a Mac, or the "
+                    + "device must be re-paired",
+                at: serverDependencies.clock.now())
+            return .declined
+        }
         switch await requestInboundPairing(
             generationID: generationID,
             deviceID: deviceID,
@@ -501,10 +521,31 @@ extension HydrangeaNode {
         approved: Bool
     ) async {
         guard let requestID,
-              pendingInboundPairing?.generationID == generationID,
-              pendingInboundPairing?.request.requestID == requestID,
-              pendingInboundPairing?.request.deviceID == deviceID
+              let pending = pendingInboundPairing,
+              pending.generationID == generationID,
+              pending.request.requestID == requestID,
+              pending.request.deviceID == deviceID
         else { return }
+        // T3-2 (kept by T3-7): a phone answers only a joiner that declares `mac` and requests no
+        // grants. `WireMacPairRequest` carries no kind, so a phone would show any other joiner as a
+        // Mac; such an answer is ignored and the request stays pending for the Mac's sheet (G7).
+        let request = pending.request
+        guard request.kind == .mac, request.requestedGrants.isEmpty else {
+            let grants = request.requestedGrants.isEmpty ? "" : " and requests grants"
+            diagnosticsLog.append(
+                subsystem: .server,
+                message: "pairing: phone answer for \(deviceID.prefix(8)) ignored: "
+                    + "joiner declares \(request.kind.rawValue)\(grants)",
+                at: serverDependencies.clock.now())
+            return
+        }
+        diagnosticsLog.append(
+            subsystem: .server,
+            message: approved
+                ? "pairing: \(deviceID.prefix(8)) answered as member "
+                    + "(declared \(request.kind.rawValue))"
+                : "pairing: \(deviceID.prefix(8)) answered: declined",
+            at: serverDependencies.clock.now())
         await resolveInboundPairing(
             approved: approved,
             reason: approved ? .approved : .declined)
@@ -574,7 +615,18 @@ extension HydrangeaNode {
             expectedGenerationID: committed.generationID) != nil
         else { return }
         let changed = devices != pairedDeviceSnapshot
+        // T3 (tenancy plan §7.1.2 table F): every store change (a revoke, a grant edit, both
+        // roster merges, a leave) reaches this funnel, so it is where live connections are
+        // reauthorized. Only when the set of (device, trust, grant revision) moved: the snapshot
+        // also carries `lastSeenAt`, which every hello and address update moves.
+        let authority: ([HydrangeaPairedDevice]) -> Set<String> = { pins in
+            Set(pins.map { pin in
+                "\(pin.deviceID)|\(pin.isGuest ? "guest" : "member")|r\(pin.grant?.revision ?? 0)"
+            })
+        }
+        let authorityChanged = authority(devices) != authority(pairedDeviceSnapshot)
         pairedDeviceSnapshot = devices
+        if authorityChanged { await committed.host.reauthorizeGuests() }
         await publishCurrentServerDiagnostics()
         if changed { eventsContinuation.yield(.pairedDevicesChanged(devices)) }
         await serverDependencies.migrationHook.nodePairedDevicesChanged(devices)

@@ -73,11 +73,10 @@ public actor FilePairedDeviceStore: PairedDeviceStore {
     public func all() async -> [PairedDevice] { Array(devices.values) }
 
     public func upsert(_ device: PairedDevice) async {
-        // A fresh pin (larger `pairedAt`) supersedes an older revocation — the deliberate-re-join
-        // path drops the stale tombstone so this device stops being suppressed and re-gossiped dead.
-        if let ts = deadTombstones[device.deviceID], ts.revokedAt < device.pairedAt {
-            deadTombstones[device.deviceID] = nil
-        }
+        // A fresh pin (larger `pairedAt`) supersedes an older revocation, but the tombstone is kept
+        // and still gossiped (tenancy T3, finding 2), so a member that was offline for the
+        // revocation and the re-pairing still learns of it. The file format is unchanged: a
+        // device and a tombstone for the same ID were always both representable.
         devices[device.deviceID] = device
         await persist()
     }

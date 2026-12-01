@@ -150,7 +150,7 @@ private struct FixedTrunkSummaryIntelligence: IntelligenceProviding {
 // `.isolatedContainerSettings`: these tests construct an AppStore whose spawn gate reads
 // ContainerServiceSettings — pin them to a clean task-local suite with the service overridden off,
 // never the process-global domain.
-@Suite("AppStore — object-graph root", .serialized, .isolatedContainerSettings)
+@Suite("AppStore — object-graph root", .serialized, .isolatedContainerSettings, .hostGitTestTrust)
 struct AppStoreTests {
     private func makeStore(
         repo: GitTestRepo,
@@ -345,6 +345,10 @@ struct AppStoreTests {
         let store = makeStore(repo: repo)
         let project = try #require(await store.addProject(
             name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        // The start arrives on a pinned connection: the phone is a paired member.
+        store.pairedDevices = [PairedDevice(
+            deviceID: "phone-1", label: "iPhone", staticPublicKey: Data(),
+            pairedAt: Date(timeIntervalSince1970: 1), kind: .iphone)]
 
         let started = await store.startChatDirect(
             StartChatRequest(projectID: project.id, message: "Start from the phone"),
@@ -362,6 +366,10 @@ struct AppStoreTests {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
         let store = makeStore(repo: repo)
+        // The start arrives on a pinned connection: the phone is a paired member.
+        store.pairedDevices = [PairedDevice(
+            deviceID: "phone-1", label: "iPhone", staticPublicKey: Data(),
+            pairedAt: Date(timeIntervalSince1970: 1), kind: .iphone)]
 
         let started = await store.startChatDirect(
             StartChatRequest(projectID: ProjectID(rawValue: "gone"), message: "Start from the phone"),
@@ -3624,7 +3632,7 @@ struct AppStoreTests {
         let branch = try #require(store.openSession?.branch)
         try await repo.run(["add", "-A"], in: worktree)
         try await repo.run(["commit", "-m", "agent work"], in: worktree)
-        try await repo.run(["merge", "--no-edit", "--no-ff", branch])  // into main, in the repo root
+        try await repo.plain(["merge", "--no-edit", "--no-ff", branch])  // into main, in the repo root
 
         // The reconcile poll detects the file landed and grants the waiter — no mediated merge ran.
         // Bounded so a regression that stops the poll from releasing fails the test rather than
@@ -3680,7 +3688,7 @@ struct AppStoreTests {
         let doerBranch = try #require(store.openSession?.branch)
         try await repo.run(["add", "-A"], in: worktree)
         try await repo.run(["commit", "-m", "agent work"], in: worktree)
-        try await repo.run(["merge", "--no-edit", "--no-ff", doerBranch])  // into main
+        try await repo.plain(["merge", "--no-edit", "--no-ff", doerBranch])  // into main
 
         // The interceptor reports the agent's merge → the held-but-landed lock releases at once,
         // granting the waiter — the poll never fired.
@@ -4073,7 +4081,7 @@ struct AppStoreTests {
             // no longer a landing, LOCKING §4.4.)
             try await repo.run(["add", "-A"], in: worktree)
             try await repo.run(["commit", "-m", "work \(title)"], in: worktree)
-            try await repo.run(["merge", "--no-edit", "--no-ff", branch])  // into main, in the repo root
+            try await repo.plain(["merge", "--no-edit", "--no-ff", branch])  // into main, in the repo root
             // The driver detects the landing and releases — with an empty queue — then parks idle.
             await waitForAsync { await store.lockQueueSnapshot().files.isEmpty }
             #expect(await store.lockQueueSnapshot().files.isEmpty)
@@ -4196,7 +4204,7 @@ struct AppStoreTests {
         let branchA = try #require(store.openSession?.branch)
         try await repo.run(["add", "-A"], in: worktree)
         try await repo.run(["commit", "-m", "agent edit"], in: worktree)
-        try await repo.run(["merge", "--no-edit", "--no-ff", branchA])  // into main
+        try await repo.plain(["merge", "--no-edit", "--no-ff", branchA])  // into main
         await store.observeGitOp(sessionID: a, argv: ["merge", "main"], exitCode: 0)
         await waitForAsync { await !heldShared() }
         #expect(await !heldShared())  // released once landed
@@ -4866,6 +4874,75 @@ struct AppStoreTests {
         // Its list arrives and omits the session: the candidate goes.
         peer.sessionListReceived = true
         await store.reconcileResuscitationCandidates(in: [peer])
+        #expect(store.resuscitationCandidates?[id] == nil)
+    }
+
+    /// Canary 1042: the production path. The node hands the app `MeshPeer` snapshots, and
+    /// `foldHydrangeaPeerSnapshot` rebuilds presences from them; `sessionListReceived` was
+    /// dropped on that round trip, so every peer read as unlisted and the ledger never changed.
+    /// This goes through the fold with `MeshPeer` values, never hand-built presences.
+    @Test func resuscitationCandidatesFollowNodeSnapshotsThroughTheFold() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = AppStore(
+            database: try GRDBMetadataStore(path: nil),
+            worktrees: GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) }),
+            transcriptsDir: URL(fileURLWithPath: (repo.container as NSString)
+                .appendingPathComponent("transcripts")),
+            now: { Date(timeIntervalSince1970: 1_700_000_000) },
+            backendFactory: { _ in ScriptedBackend { _, _ in } })
+        let id = SessionID(rawValue: "peer-session")
+        let summary = WireSessionSummary(
+            sessionID: id, projectID: "p1", projectName: "demo", backend: .claudeCode,
+            status: .awaitingInput, title: "theirs", branch: "nucleic/theirs", lastSeq: 4,
+            diffStat: nil, updatedAt: Date(timeIntervalSince1970: 1_700_000_050),
+            ownership: SessionOwnership(ownerDeviceID: "dev-B", generation: 1))
+        // The same session, now naming this host (dev-A) as its standby.
+        let namingThisHost = WireSessionSummary(
+            sessionID: id, projectID: "p1", projectName: "demo", backend: .claudeCode,
+            status: .awaitingInput, title: "theirs", branch: "nucleic/theirs", lastSeq: 5,
+            diffStat: nil, updatedAt: Date(timeIntervalSince1970: 1_700_000_060),
+            ownership: SessionOwnership(ownerDeviceID: "dev-B", generation: 1),
+            standbyDeviceID: "dev-A")
+
+        // dev-B's received list carries the session: the candidate is added.
+        await store.foldHydrangeaPeerSnapshot(HydrangeaPeerSnapshot(
+            generationID: 1, sequence: 1,
+            peers: [MeshPeer(
+                deviceID: "dev-B", label: "dev-B", kind: .mac, connected: true,
+                sessions: [summary], canAcknowledgeDispatch: true,
+                sessionListReceived: true)]))
+        #expect(store.meshPeers.first?.sessionListReceived == true)
+        #expect(store.resuscitationCandidates?[id]?.ownerDeviceID == "dev-B")
+        #expect(store.resuscitationCandidates?[id]?.summary.standbyDeviceID == nil)
+
+        // The owner names this host as standby: the stored candidate is updated.
+        await store.foldHydrangeaPeerSnapshot(HydrangeaPeerSnapshot(
+            generationID: 1, sequence: 2,
+            peers: [MeshPeer(
+                deviceID: "dev-B", label: "dev-B", kind: .mac, connected: true,
+                sessions: [namingThisHost], canAcknowledgeDispatch: true,
+                sessionListReceived: true)]))
+        #expect(store.resuscitationCandidates?[id]?.summary.standbyDeviceID == "dev-A")
+        #expect(store.resuscitationCandidates?[id]?.summary.lastSeq == 5)
+
+        // dev-B reconnects: connected, its list not received yet, no rows. Nothing is removed.
+        await store.foldHydrangeaPeerSnapshot(HydrangeaPeerSnapshot(
+            generationID: 1, sequence: 3,
+            peers: [MeshPeer(
+                deviceID: "dev-B", label: "dev-B", kind: .mac, connected: true,
+                sessions: [], canAcknowledgeDispatch: true,
+                sessionListReceived: false)]))
+        #expect(store.meshPeers.first?.sessionListReceived == false)
+        #expect(store.resuscitationCandidates?[id]?.summary.standbyDeviceID == "dev-A")
+
+        // Its received list omits the session: the candidate goes.
+        await store.foldHydrangeaPeerSnapshot(HydrangeaPeerSnapshot(
+            generationID: 1, sequence: 4,
+            peers: [MeshPeer(
+                deviceID: "dev-B", label: "dev-B", kind: .mac, connected: true,
+                sessions: [], canAcknowledgeDispatch: true,
+                sessionListReceived: true)]))
         #expect(store.resuscitationCandidates?[id] == nil)
     }
 

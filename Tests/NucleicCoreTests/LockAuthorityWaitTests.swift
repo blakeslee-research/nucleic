@@ -10,7 +10,7 @@ import Testing
 
 /// The wait on an unreachable lock authority: what it reports, how often, and when the user is
 /// owed a choice. All of it over an injected clock.
-@Suite("Lock authority wait tracker")
+@Suite("Lock authority wait tracker", .hostGitTestTrust)
 struct LockAuthorityWaitTrackerTests {
     private let t0 = Date(timeIntervalSince1970: 1_700_000_000)
 
@@ -97,7 +97,7 @@ struct LockAuthorityWaitTrackerTests {
 /// the real 3 s, so a minute-long outage runs in milliseconds and every assertion is about what the
 /// loop published at that moment.
 @MainActor
-@Suite("Lock authority wait", .serialized, .isolatedContainerSettings)
+@Suite("Lock authority wait", .serialized, .isolatedContainerSettings, .hostGitTestTrust)
 struct LockAuthorityWaitTests {
     private final class TestClock: @unchecked Sendable {
         var now = Date(timeIntervalSince1970: 1_700_000_000)

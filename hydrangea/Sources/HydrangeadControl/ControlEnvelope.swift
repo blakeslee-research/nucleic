@@ -61,6 +61,21 @@ public enum ControlRequest: Sendable, Equatable {
     case clients
     case clientApprove(ControlClientApprove)
     case clientRevoke(ControlClientRevoke)
+    /// The mesh view (node tenancy T4; client right `mesh.view`): the hosts this daemon's node
+    /// dials, as the node sees them. The bodiless form is the whole view; the body form narrows
+    /// and bounds it (`meshPeers` with and without a body share one tag, as `sessions` does).
+    case meshPeers
+    case meshPeersQuery(ControlMeshQuery)
+    /// Every dialed host's projects and sessions, paged, optionally parked until the view changes.
+    case meshSessions
+    case meshSessionsQuery(ControlMeshQuery)
+    /// A page of one remote session's transcript, optionally parked for new events.
+    case meshTranscript(ControlMeshTranscriptRequest)
+    /// The runner cards the mesh publishes, by host.
+    case meshPresence
+    case meshPresenceQuery(ControlMeshQuery)
+    /// One remote session's diff, cut at `maxBytes`.
+    case meshDiff(ControlMeshDiffRequest)
     /// A tag this build does not know (a newer client); the daemon answers `unknownVerb`.
     case unknown(String)
 
@@ -72,6 +87,7 @@ public enum ControlRequest: Sendable, Equatable {
         "sessionInput", "sessionStop",
         "sessionEvents",
         "clients", "clientApprove", "clientRevoke",
+        "meshPeers", "meshSessions", "meshTranscript", "meshPresence", "meshDiff",
     ]
 
     public var tag: String {
@@ -101,6 +117,11 @@ public enum ControlRequest: Sendable, Equatable {
         case .clients: return "clients"
         case .clientApprove: return "clientApprove"
         case .clientRevoke: return "clientRevoke"
+        case .meshPeers, .meshPeersQuery: return "meshPeers"
+        case .meshSessions, .meshSessionsQuery: return "meshSessions"
+        case .meshTranscript: return "meshTranscript"
+        case .meshPresence, .meshPresenceQuery: return "meshPresence"
+        case .meshDiff: return "meshDiff"
         case .unknown(let tag): return tag
         }
     }
@@ -135,6 +156,12 @@ public enum ControlReply: Sendable, Equatable {
     case clients(ControlClients)
     case clientApproved(ControlClientApproved)
     case clientRevoked(ControlClientRevoked)
+    /// The answers to the mesh view requests (node tenancy T4).
+    case meshPeers(ControlMeshPeers)
+    case meshSessions(ControlMeshSessions)
+    case meshTranscript(ControlMeshTranscript)
+    case meshPresence(ControlMeshPresence)
+    case meshDiff(ControlMeshDiff)
     case error(ControlError)
     /// A tag this build does not know (a newer daemon).
     case unknown(String)
@@ -146,6 +173,7 @@ public enum ControlReply: Sendable, Equatable {
         "inputAccepted", "sessionStopped", "error",
         "sessionEvents",
         "clients", "clientApproved", "clientRevoked",
+        "meshPeers", "meshSessions", "meshTranscript", "meshPresence", "meshDiff",
     ]
 
     public var tag: String {
@@ -173,6 +201,11 @@ public enum ControlReply: Sendable, Equatable {
         case .clients: return "clients"
         case .clientApproved: return "clientApproved"
         case .clientRevoked: return "clientRevoked"
+        case .meshPeers: return "meshPeers"
+        case .meshSessions: return "meshSessions"
+        case .meshTranscript: return "meshTranscript"
+        case .meshPresence: return "meshPresence"
+        case .meshDiff: return "meshDiff"
         case .error: return "error"
         case .unknown(let tag): return tag
         }
@@ -219,6 +252,16 @@ extension ControlRequestFrame: Codable {
         case "clients": request = .clients
         case "clientApprove": request = .clientApprove(try body(ControlClientApprove.self))
         case "clientRevoke": request = .clientRevoke(try body(ControlClientRevoke.self))
+        case "meshPeers":
+            request = c.contains(.body) ? .meshPeersQuery(try body(ControlMeshQuery.self)) : .meshPeers
+        case "meshSessions":
+            request =
+                c.contains(.body) ? .meshSessionsQuery(try body(ControlMeshQuery.self)) : .meshSessions
+        case "meshTranscript": request = .meshTranscript(try body(ControlMeshTranscriptRequest.self))
+        case "meshPresence":
+            request =
+                c.contains(.body) ? .meshPresenceQuery(try body(ControlMeshQuery.self)) : .meshPresence
+        case "meshDiff": request = .meshDiff(try body(ControlMeshDiffRequest.self))
         default: request = .unknown(tag)
         }
     }
@@ -244,8 +287,13 @@ extension ControlRequestFrame: Codable {
         case .approvalsQuery(let body): try c.encode(body, forKey: .body)
         case .clientApprove(let body): try c.encode(body, forKey: .body)
         case .clientRevoke(let body): try c.encode(body, forKey: .body)
+        case .meshPeersQuery(let body): try c.encode(body, forKey: .body)
+        case .meshSessionsQuery(let body): try c.encode(body, forKey: .body)
+        case .meshTranscript(let body): try c.encode(body, forKey: .body)
+        case .meshPresenceQuery(let body): try c.encode(body, forKey: .body)
+        case .meshDiff(let body): try c.encode(body, forKey: .body)
         case .ping, .status, .check, .approvals, .pairingOpen, .pairingRequests, .pairedDevices,
-            .sessions, .clients, .unknown:
+            .sessions, .clients, .meshPeers, .meshSessions, .meshPresence, .unknown:
             break
         }
     }
@@ -283,6 +331,11 @@ extension ControlReplyFrame: Codable {
         case "clients": reply = .clients(try body(ControlClients.self))
         case "clientApproved": reply = .clientApproved(try body(ControlClientApproved.self))
         case "clientRevoked": reply = .clientRevoked(try body(ControlClientRevoked.self))
+        case "meshPeers": reply = .meshPeers(try body(ControlMeshPeers.self))
+        case "meshSessions": reply = .meshSessions(try body(ControlMeshSessions.self))
+        case "meshTranscript": reply = .meshTranscript(try body(ControlMeshTranscript.self))
+        case "meshPresence": reply = .meshPresence(try body(ControlMeshPresence.self))
+        case "meshDiff": reply = .meshDiff(try body(ControlMeshDiff.self))
         case "error": reply = .error(try body(ControlError.self))
         default: reply = .unknown(tag)
         }
@@ -313,6 +366,11 @@ extension ControlReplyFrame: Codable {
         case .clients(let body): try c.encode(body, forKey: .body)
         case .clientApproved(let body): try c.encode(body, forKey: .body)
         case .clientRevoked(let body): try c.encode(body, forKey: .body)
+        case .meshPeers(let body): try c.encode(body, forKey: .body)
+        case .meshSessions(let body): try c.encode(body, forKey: .body)
+        case .meshTranscript(let body): try c.encode(body, forKey: .body)
+        case .meshPresence(let body): try c.encode(body, forKey: .body)
+        case .meshDiff(let body): try c.encode(body, forKey: .body)
         case .error(let body): try c.encode(body, forKey: .body)
         case .pong, .done, .inputAccepted, .unknown:
             break

@@ -260,7 +260,7 @@ final class MirrorLaneServices: @unchecked Sendable {
 /// the ledger or the switch goes off, and a relaunch resumes it or collects it. These drive three
 /// lane services (the owner, its elected standby and a third Mac) over a fake mesh on a virtual
 /// clock, and the owner directly with sinks standing for followers.
-@Suite(.serialized) struct HydrangeaLaneMirrorTests {
+@Suite(.serialized, .localGitTransport) struct HydrangeaLaneMirrorTests {
     static let ownerID = "owner-mac-0123456789abcdef"
     /// How the mirror lines name the owner: the first 16 characters of its ID.
     static let ownerLabel = "owner-mac-012345"
@@ -354,7 +354,7 @@ final class MirrorLaneServices: @unchecked Sendable {
                 guard committed, index == 0 else { continue }
                 try await git.checked(["add", "-A"], in: worktree)
                 try await git.checked(
-                    ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "base"],
+                    ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-q", "-m", "base"],
                     in: worktree)
                 for clone in [standbyRepo, mirrorRepo] {
                     try await git.checked(["clone", "-q", worktree, clone], in: container)
@@ -1860,7 +1860,7 @@ final class MirrorLaneServices: @unchecked Sendable {
         try mesh.write("alpha", "next.txt", Data("next\n".utf8))
         _ = try await git.checked(["add", "-A"], in: owner)
         _ = try await git.checked(
-            ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "next"], in: owner)
+            ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-q", "-m", "next"], in: owner)
         let head = try await git.run(["rev-parse", "HEAD"], in: owner, timeout: 30).stdout
             .trimmingCharacters(in: .whitespacesAndNewlines)
         var spins = 0

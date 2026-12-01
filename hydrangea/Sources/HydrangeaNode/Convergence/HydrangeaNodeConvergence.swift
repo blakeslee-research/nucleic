@@ -421,7 +421,11 @@ actor HydrangeaNodeConvergence {
             plan = next
         }
         var memo: HydrangeaPinnedCheckoutObjects?
-        if case .refsOnly(let objects) = plan { memo = objects }
+        if case .refsOnly(let objects) = plan {
+            memo = objects
+            // A refs-only retry leaves no note when its text repeats: count it for the skip line.
+            skippedFollows[key, default: SkippedFollows()].retries += 1
+        }
         let (outcome, objects) = await followHoldingLease(
             pin, project: project, followRoot: followRoot, laneLive: laneLive, memo: memo)
         recordFollow(
@@ -574,11 +578,12 @@ actor HydrangeaNodeConvergence {
             return
         }
         skippedFollows[key] = SkippedFollows(count: 0, loggedAt: now)
+        let retries = skipped.retries
         let next = max(0, Int(retryAt.timeIntervalSince(now).rounded(.up)))
         await environment.log(
             "convergence: apply skipped project=\(project.name)"
                 + " writer=\(pin.sourceDeviceID.prefix(8)) reason=\(reason)"
-                + " skipped=\(skipped.count) nextRetryIn=\(next)s")
+                + " skipped=\(skipped.count) nextRetryIn=\(next)s retries=\(retries)")
     }
 
     /// Test seam: runs `run` in place of `ProjectConvergenceFollower.follow` (nil: the follower).
@@ -631,6 +636,8 @@ actor HydrangeaNodeConvergence {
     private struct SkippedFollows {
         var count = 0
         var loggedAt: Date?
+        /// Refs-only retries run since the last skip line (or since the pin became pending).
+        var retries = 0
     }
 
     /// Logged on change only: a pin with refs pending is retried (see `converge`), and an
@@ -720,7 +727,7 @@ actor HydrangeaNodeConvergence {
     private func scan(_ root: String) async {
         guard let target = targets[root],
             let status = try? await git.run(
-                ["status", "--porcelain", "-uall", "-z"], in: root, timeout: 30),
+                ["status", "--porcelain", "-uall", "-z"], in: root, timeout: 30, outputLimit: 128 << 20),
             status.ok
         else { return }
         var fingerprint = status.stdout

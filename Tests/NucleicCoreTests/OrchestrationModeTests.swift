@@ -245,6 +245,70 @@ struct OrchestrationModeTests {
         #expect(consent.contains("no workers remain running"))
     }
 
+    /// Fable 5.2 follows delegation-inviting text closely, so the supervisor prompt prices a worker
+    /// before anything else about dispatch, asks for few end-to-end tasks, and makes verification
+    /// waves the exception rather than a pattern to "lean on". The never-implement rule stays.
+    @Test func consentPricesWorkersAndMakesVerificationWavesTheException() {
+        let consent = OrchestrationMode.consentPrompt.lowercased()
+        #expect(consent.contains("what a worker costs"))
+        #expect(consent.contains("the number of workers you start is the main cost of this session"))
+        #expect(consent.contains("plan the fewest workers the work allows"))
+        #expect(consent.contains("whole coherent piece of work end to end"))
+        #expect(consent.contains("verify where a mistake would be expensive, not by default"))
+        #expect(consent.contains("give small related items to one worker together"))
+        // The cost paragraph comes before the dispatch instructions it governs.
+        let costAt = consent.range(of: "what a worker costs")?.lowerBound
+        let planAt = consent.range(of: "then submit the plan with `nucleic_delegate_plan`")?.lowerBound
+        #expect(costAt != nil && planAt != nil && costAt! < planAt!)
+        // The old text that invited maximal fan-out and default verification waves is gone.
+        #expect(!consent.contains("most exhaustive"))
+        #expect(!consent.contains("lean on the quality patterns"))
+        #expect(!consent.contains("inspect → design → implement → review"))
+        // Delegation itself is unchanged: the supervisor still never does the work.
+        #expect(consent.contains("delegate all meaningful execution"))
+        #expect(consent.contains("there is no \"too trivial for a worker\" exception"))
+    }
+
+    /// Claude Code's compaction request follows "additional summarization instructions provided
+    /// in the included context" under a `Compact Instructions` heading, and the appended prompt is
+    /// part of that request's system prompt. Compaction can fire mid-run, so the section must keep
+    /// the worker roster and tell the supervisor how to resume without dispatching work again.
+    @Test func consentCarriesCompactInstructionsThatKeepTheWorkerRoster() {
+        let consent = OrchestrationMode.consentPrompt
+        #expect(consent.contains("\n# Compact instructions\n"))
+        let section = consent.components(separatedBy: "# Compact instructions").last ?? ""
+        for kept in ["you are the supervisor", "`worker_id`", "write scope", "the current plan",
+                     "questions you have not answered", "the work still to dispatch"] {
+            #expect(section.contains(kept))
+        }
+        #expect(section.contains("dispatch nothing it lists as running or done"))
+        #expect(section.contains("`nucleic_supervise`"))
+    }
+
+    /// Fable 5.2 prompting: rules at normal volume with their reasons, short headed sections, and a
+    /// final report written for a reader who saw none of the workers' transcripts.
+    @Test func consentIsWrittenAtNormalVolumeWithReasons() {
+        let consent = OrchestrationMode.consentPrompt
+        for shouted in ["SUPERVISOR", "Delegate ALL", "NEVER", "THE SAME", "THIS chat",
+                        "BEFORE you", "REFUSED"] {
+            #expect(!consent.contains(shouted))
+        }
+        // The never-implement rule carries its reasons.
+        #expect(consent.contains("This chat holds the file locks for every worker"))
+        #expect(consent.contains("paid for again on every later turn"))
+        // The synthesis is written for a low-context reader.
+        #expect(consent.contains("# Reporting to the user"))
+        #expect(consent.contains("lead with the outcome"))
+    }
+
+    /// The supervisor treats a worker's own build-and-test as its verification, so the worker is
+    /// asked to run them and say what they showed.
+    @Test func workerBriefingAsksForItsOwnVerificationInTheReply() {
+        let briefing = OrchestrationMode.workerBriefing.lowercased()
+        #expect(briefing.contains("build and test what you changed"))
+        #expect(briefing.contains("say in the reply what you ran and what it showed"))
+    }
+
     /// Re-binding a worker grows a chat that already holds its whole task, so even a same-task
     /// re-bind needs a strong reason; a freshly briefed worker is the default follow-up.
     @Test func consentDiscouragesRebindingWithoutStrongReason() {

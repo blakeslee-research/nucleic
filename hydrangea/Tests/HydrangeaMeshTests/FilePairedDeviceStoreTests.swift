@@ -299,9 +299,10 @@ import HydrangeaProtocol
     }
 
     /// A deliberate re-join (a fresh pin paired *after* the revocation) supersedes a stale
-    /// tombstone: the device comes back and the tombstone is cleared, so it stops being
-    /// re-gossiped dead.
-    @Test func rePairAfterRevokeClearsTombstone() async throws {
+    /// tombstone: the device comes back. The tombstone is kept (tenancy T3, finding 2), so the
+    /// revocation is still gossiped to a member that was offline for it; the newer pin wins over it
+    /// wherever the two meet.
+    @Test func rePairAfterRevokeKeepsTheTombstoneAndTheDevice() async throws {
         let store = InMemoryPairedDeviceStore()
         await store.tombstone(MeshTombstone(deviceID: "c", revokedAt: Date(timeIntervalSince1970: 200)))
         #expect(await store.isTombstoned("c"))
@@ -310,7 +311,39 @@ import HydrangeaProtocol
         revived.pairedAt = Date(timeIntervalSince1970: 300)  // re-paired after the revoke
         await store.upsert(revived)
         #expect(await store.device("c") != nil)
-        #expect(await store.isTombstoned("c") == false)
+        #expect(await store.isTombstoned("c"))
+        #expect(await store.tombstones().first?.revokedAt == Date(timeIntervalSince1970: 200))
+        // The same revocation arriving again (gossiped back) leaves the newer pin alone.
+        await store.tombstone(MeshTombstone(deviceID: "c", revokedAt: Date(timeIntervalSince1970: 200)))
+        #expect(await store.device("c") != nil)
+    }
+
+    /// The file store keeps the tombstone beside the re-paired device, and both survive a reopen in
+    /// the existing on-disk shape (a device and a tombstone for one ID were always both
+    /// representable, so a build that predates this reads the file unchanged).
+    @Test func fileStoreKeepsTheTombstoneOfARePairedDeviceAcrossAReopen() async throws {
+        let url = tempURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let store = FilePairedDeviceStore(url: url)
+        await store.upsert(device("mac-b"))
+        await store.tombstone(MeshTombstone(
+            deviceID: "mac-b", revokedAt: Date(timeIntervalSince1970: 1_700_001_000)))
+        var revived = device("mac-b")
+        revived.pairedAt = Date(timeIntervalSince1970: 1_700_002_000)
+        await store.upsert(revived)
+
+        let reopened = FilePairedDeviceStore(url: url)
+        #expect(await reopened.device("mac-b")?.pairedAt == Date(timeIntervalSince1970: 1_700_002_000))
+        #expect(await reopened.isTombstoned("mac-b"))
+        let document = try #require(try FilePairedDeviceStore.readDocument(from: url))
+        #expect(document.devices.map(\.deviceID) == ["mac-b"])
+        #expect(document.tombstones.map(\.deviceID) == ["mac-b"])
+        // A later revocation still removes the re-paired device.
+        await reopened.tombstone(MeshTombstone(
+            deviceID: "mac-b", revokedAt: Date(timeIntervalSince1970: 1_700_003_000)))
+        #expect(await reopened.device("mac-b") == nil)
+        #expect(await reopened.tombstones().first?.revokedAt
+            == Date(timeIntervalSince1970: 1_700_003_000))
     }
 
     /// A *stale* tombstone (revoked before a live device was re-paired) must not kill that device.

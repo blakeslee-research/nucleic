@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 import HydrangeaCore
+import HydrangeaRuntime
 import HydrangeaTestSupport
 
 @testable import NucleicCore
@@ -234,6 +235,11 @@ struct SessionControllerTests {
                 at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try Data(relativePath.utf8).write(to: url)
         }
+        // The settings files are seeded through the home scrub (E1, table EH2/EH3), which drops a
+        // file that is not a JSON object: these two are real documents, with nothing to scrub.
+        for name in ["settings.json", "settings.local.json"] {
+            try Data(#"{"model":"opus"}"#.utf8).write(to: claude.appendingPathComponent(name))
+        }
         return hostHome
     }
 
@@ -276,7 +282,7 @@ struct SessionControllerTests {
     @Test func claudeHomeSeedRefillsMissingEntriesWithoutOverwriting() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("nucleic-claude-reseed-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: root) }
+        defer { removeScratchRoot(root) }
         let hostHome = try makeHostClaudeHome(in: root)
         let sessionDir = root.appendingPathComponent("11111111-2222-3333-4444-555555555555", isDirectory: true)
         let claudeHome = sessionDir.appendingPathComponent("claude-home", isDirectory: true)
@@ -311,6 +317,520 @@ struct SessionControllerTests {
                            encoding: .utf8) == "resume")
         #expect(FileManager.default.fileExists(
             atPath: claudeHome.appendingPathComponent("plugins/installed_plugins.json").path))
+    }
+
+    // MARK: Companion item E1, table EH2 to EH4: the settings files are seeded scrubbed
+
+    @Test("EH2: seedClaudeHomeTemplate seeds the settings files already scrubbed; no copy in the home holds a key, and the host files are untouched")
+    func claudeHomeSeedScrubsTheSettingsFiles() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nucleic-claude-seed-scrub-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let hostHome = try makeHostClaudeHome(in: root)
+        let hostClaude = hostHome.appendingPathComponent(".claude", isDirectory: true)
+        let apiKey = "SENT-key-\(UUID().uuidString)"
+        let endpoint = "SENT-endpoint-\(UUID().uuidString)"
+        let settings: [String: Any] = [
+            "model": "opus", "apiKeyHelper": "echo \(apiKey)",
+            "env": ["ANTHROPIC_API_KEY": apiKey, "KEEP_ME": "1"],
+        ]
+        let local: [String: Any] = ["env": ["ANTHROPIC_BASE_URL": endpoint, "ANTHROPIC_CUSTOM_HEADERS": endpoint]]
+        try JSONSerialization.data(withJSONObject: settings)
+            .write(to: hostClaude.appendingPathComponent("settings.json"))
+        try JSONSerialization.data(withJSONObject: local)
+            .write(to: hostClaude.appendingPathComponent("settings.local.json"))
+        let hostBytes = try Data(contentsOf: hostClaude.appendingPathComponent("settings.json"))
+        let claudeHome = root.appendingPathComponent("claude-home", isDirectory: true)
+        try FileManager.default.createDirectory(at: claudeHome, withIntermediateDirectories: true)
+
+        SessionController.seedClaudeHomeTemplate(
+            into: claudeHome.path, external: [], hostHome: hostHome.path, loginProxied: true)
+
+        let seeded = try #require(try JSONSerialization.jsonObject(
+            with: Data(contentsOf: claudeHome.appendingPathComponent("settings.json"))) as? [String: Any])
+        #expect(seeded["apiKeyHelper"] == nil)
+        #expect(seeded["model"] as? String == "opus")
+        #expect((seeded["env"] as? [String: Any])?["ANTHROPIC_API_KEY"] == nil)
+        #expect((seeded["env"] as? [String: Any])?["KEEP_ME"] as? String == "1")
+        let seededLocal = try #require(try JSONSerialization.jsonObject(
+            with: Data(contentsOf: claudeHome.appendingPathComponent("settings.local.json"))) as? [String: Any])
+        #expect((seededLocal["env"] as? [String: Any])?.isEmpty == true)
+        var leaked = false
+        for name in ["settings.json", "settings.local.json"] {
+            let data = try Data(contentsOf: claudeHome.appendingPathComponent(name))
+            if data.range(of: Data(apiKey.utf8)) != nil || data.range(of: Data(endpoint.utf8)) != nil {
+                leaked = true
+            }
+        }
+        #expect(!leaked)
+        #expect(try Data(contentsOf: hostClaude.appendingPathComponent("settings.json")) == hostBytes)
+        // The rest of the allowlist is still copied as before.
+        #expect(FileManager.default.fileExists(atPath: claudeHome.appendingPathComponent("CLAUDE.md").path))
+    }
+
+    @Test("EH3: a host settings file that is not a JSON object is not seeded, and the rest of the allowlist still is")
+    func claudeHomeSeedDropsAnUnparseableSettingsFile() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nucleic-claude-seed-junk-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let hostHome = try makeHostClaudeHome(in: root)
+        try Data("not json".utf8).write(
+            to: hostHome.appendingPathComponent(".claude/settings.json"))
+        let claudeHome = root.appendingPathComponent("claude-home", isDirectory: true)
+        try FileManager.default.createDirectory(at: claudeHome, withIntermediateDirectories: true)
+
+        SessionController.seedClaudeHomeTemplate(
+            into: claudeHome.path, external: [], hostHome: hostHome.path, loginProxied: true)
+
+        #expect(!FileManager.default.fileExists(atPath: claudeHome.appendingPathComponent("settings.json").path))
+        #expect(FileManager.default.fileExists(atPath: claudeHome.appendingPathComponent("settings.local.json").path))
+        #expect(FileManager.default.fileExists(atPath: claudeHome.appendingPathComponent("CLAUDE.md").path))
+    }
+
+    #if !os(Windows)
+    @Test("EH4: a host settings file that is a symlink (dotfiles) is seeded as a regular scrubbed file; the link's target is untouched")
+    func claudeHomeSeedReadsThroughTheHostsOwnLink() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nucleic-claude-seed-link-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let hostHome = try makeHostClaudeHome(in: root)
+        let key = "SENT-key-\(UUID().uuidString)"
+        let dotfiles = root.appendingPathComponent("dotfiles", isDirectory: true)
+        try FileManager.default.createDirectory(at: dotfiles, withIntermediateDirectories: true)
+        let target = dotfiles.appendingPathComponent("settings.json")
+        try JSONSerialization.data(withJSONObject: ["env": ["ANTHROPIC_API_KEY": key], "model": "opus"])
+            .write(to: target)
+        let targetBytes = try Data(contentsOf: target)
+        let hostSettings = hostHome.appendingPathComponent(".claude/settings.json")
+        try FileManager.default.removeItem(at: hostSettings)
+        try FileManager.default.createSymbolicLink(atPath: hostSettings.path, withDestinationPath: target.path)
+        let claudeHome = root.appendingPathComponent("claude-home", isDirectory: true)
+        try FileManager.default.createDirectory(at: claudeHome, withIntermediateDirectories: true)
+
+        SessionController.seedClaudeHomeTemplate(
+            into: claudeHome.path, external: [], hostHome: hostHome.path, loginProxied: true)
+
+        let seededURL = claudeHome.appendingPathComponent("settings.json")
+        let type = try FileManager.default.attributesOfItem(atPath: seededURL.path)[.type] as? FileAttributeType
+        #expect(type == .typeRegular)
+        let data = try Data(contentsOf: seededURL)
+        #expect(data.range(of: Data(key.utf8)) == nil)
+        #expect(try Data(contentsOf: target) == targetBytes)
+    }
+    #endif
+
+    @Test("Lever off: seedClaudeHomeTemplate copies the settings files exactly as before E1, keys, helper and endpoint included")
+    func claudeHomeSeedLeverOffCopiesTheSettingsAsTheyAre() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nucleic-claude-seed-lever-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let hostHome = try makeHostClaudeHome(in: root)
+        let hostClaude = hostHome.appendingPathComponent(".claude", isDirectory: true)
+        let raw = Data(#"{ "apiKeyHelper": "echo", "env": { "ANTHROPIC_BASE_URL": "https://corp.example" } }"#.utf8)
+        for name in ["settings.json", "settings.local.json"] {
+            try raw.write(to: hostClaude.appendingPathComponent(name))
+        }
+        let claudeHome = root.appendingPathComponent("claude-home", isDirectory: true)
+        try FileManager.default.createDirectory(at: claudeHome, withIntermediateDirectories: true)
+
+        let removed = SessionController.seedClaudeHomeTemplate(
+            into: claudeHome.path, external: [], hostHome: hostHome.path, loginProxied: false)
+
+        #expect(removed.isEmpty)
+        for name in ["settings.json", "settings.local.json"] {
+            #expect(try Data(contentsOf: claudeHome.appendingPathComponent(name)) == raw)
+        }
+    }
+
+    @Test("Proxied: seedClaudeHomeTemplate returns the names it removed from the seeded settings, for the session notice")
+    func claudeHomeSeedReturnsTheRemovedNames() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nucleic-claude-seed-names-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let hostHome = try makeHostClaudeHome(in: root)
+        let hostClaude = hostHome.appendingPathComponent(".claude", isDirectory: true)
+        try JSONSerialization.data(withJSONObject: [
+            "apiKeyHelper": "echo", "env": ["ANTHROPIC_BASE_URL": "https://corp.example", "KEEP": "1"],
+        ]).write(to: hostClaude.appendingPathComponent("settings.json"))
+        let claudeHome = root.appendingPathComponent("claude-home", isDirectory: true)
+        try FileManager.default.createDirectory(at: claudeHome, withIntermediateDirectories: true)
+
+        let removed = SessionController.seedClaudeHomeTemplate(
+            into: claudeHome.path, external: [], hostHome: hostHome.path, loginProxied: true)
+
+        #expect(removed == ["ANTHROPIC_BASE_URL", "apiKeyHelper"])
+        let text = try #require(ClaudeSessionHomeScrub.noticeText(removing: removed))
+        #expect(text.contains("ANTHROPIC_BASE_URL, apiKeyHelper"))
+    }
+
+    @Test("Lever off: ensureClaudeConfigFile seeds the config as before E1 (projects dropped, primaryApiKey kept)")
+    func ensureClaudeConfigFileLeverOff() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nucleic-config-lever-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let hostHome = root.appendingPathComponent("host", isDirectory: true)
+        let home = root.appendingPathComponent("home", isDirectory: true)
+        for directory in [hostHome, home] {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        let key = "SENT-primary-\(UUID().uuidString)"
+        try JSONSerialization.data(withJSONObject: [
+            "primaryApiKey": key, "projects": ["/x": ["history": ["p"]]], "numStartups": 2,
+        ]).write(to: hostHome.appendingPathComponent(".claude.json"))
+
+        SessionController.ensureClaudeConfigFile(
+            into: home.path, hostHome: hostHome.path, loginProxied: false)
+
+        let seeded = try #require(try JSONSerialization.jsonObject(
+            with: Data(contentsOf: home.appendingPathComponent(".claude.json"))) as? [String: Any])
+        #expect(seeded["projects"] == nil)
+        #expect(seeded["primaryApiKey"] as? String == key)
+        #expect(seeded["numStartups"] as? Int == 2)
+    }
+
+    // MARK: Companion item E1: the order of turn setup (fix 3)
+
+    /// `containerSpec` is private and runs the container machinery, so the order of its calls is
+    /// pinned on its source: the hook passthrough (which reads and rewrites the two settings files,
+    /// links and all) comes before the scrub, and the scrub comes after `ensureClaudeConfigFile` and
+    /// the seeding, so it is the last host-side step that touches those files before the CLI starts.
+    @Test("Turn setup order: seeding, ensureClaudeConfigFile, the hook passthrough, then the scrub")
+    func turnSetupScrubsAfterTheHookPassthrough() throws {
+        var source = URL(fileURLWithPath: #filePath)
+        for _ in 0..<3 { source.deleteLastPathComponent() }
+        let file = source.appendingPathComponent("Sources/NucleicCore/SessionController.swift")
+        let text = try String(contentsOf: file, encoding: .utf8)
+        func index(of needle: String) throws -> String.Index {
+            try #require(text.range(of: needle)?.lowerBound, "missing: \(needle)")
+        }
+        let seeding = try index(of: "homeScrubbedNames = Self.seedClaudeHomeTemplate(")
+        let config = try index(of: "Self.ensureClaudeConfigFile(")
+        let passthrough = try index(of: "AgentHookPassthrough.stripUserHooks(")
+        let scrub = try index(of: "ClaudeSessionHomeScrub.scrubHome(\n                    verifiedHome")
+        let check = try index(of: "ClaudeSessionHomeScrub.verifiedHome(")
+        #expect(check < seeding)
+        #expect(seeding < config)
+        #expect(config < passthrough)
+        #expect(passthrough < scrub)
+        // And there is exactly one scrub call in turn setup.
+        #expect(text.components(separatedBy: "ClaudeSessionHomeScrub.scrubHome(").count == 2)
+    }
+
+    /// The identity re-check (W1) runs directly before each host-side step that acts under the
+    /// home. `containerSpec` is private and synchronous, so the placement is pinned on its source:
+    /// each call is immediately preceded by its own `refuseChangedHome(before:)`, and the calls that
+    /// do several things (the config seed, the hook passthrough) are handed a confirm closure that
+    /// re-checks and refuses the turn. The full sequence of re-check sites is pinned in order.
+    @Test("Turn setup re-checks the home directly before each host-side call, in a pinned order; the config seed and the hook passthrough are handed a confirm; a refusal is read in one place")
+    func turnSetupRechecksTheHomeBeforeEachStep() throws {
+        var source = URL(fileURLWithPath: #filePath)
+        for _ in 0..<3 { source.deleteLastPathComponent() }
+        let file = source.appendingPathComponent("Sources/NucleicCore/SessionController.swift")
+        let text = try String(contentsOf: file, encoding: .utf8)
+        let lines = text.components(separatedBy: "\n")
+        func trimmed(_ index: Int) -> String { lines[index].trimmingCharacters(in: .whitespaces) }
+        func indexes(containing needle: String) -> [Int] {
+            lines.indices.filter { !trimmed($0).hasPrefix("//") && lines[$0].contains(needle) }
+        }
+        func recheck(_ step: String) -> String { "if refuseChangedHome(before: \(step)) { return nil }" }
+
+        // The call right after its re-check, nothing between them: the SSH config, the Codex and
+        // Grok login removals and copies (S-a).
+        for (step, call) in [
+            (".sshConfig", "CloudflaredSSH.writeUserSSHConfig("),
+            (".agentLogin", "AgentHomeLogin.removeLogin(.codex, inHome: writableHost, sessionTag: session.id.short)"),
+            (".agentLogin", "AgentHomeLogin.removeLogin(.grok, inHome: writableHost, sessionTag: session.id.short)"),
+        ] {
+            let calls = indexes(containing: call)
+            #expect(calls.count == 1, "expected exactly one: \(call)")
+            for index in calls {
+                #expect(index > 0 && trimmed(index - 1) == recheck(step),
+                        "\(call) is not directly preceded by its re-check")
+            }
+        }
+        // The Codex and Grok copies are multi-line calls: their first line is the one to look above.
+        for firstLine in ["AgentHomeLogin.pushCodexLogin(", "AgentHomeLogin.pushGrokLogin("] {
+            let copies = lines.indices.filter { trimmed($0) == firstLine }
+            #expect(copies.count == 1, "expected exactly one: \(firstLine)")
+            for index in copies {
+                #expect(index > 0 && trimmed(index - 1) == recheck(".agentLogin"),
+                        "\(firstLine) is not directly preceded by its re-check")
+            }
+        }
+        // The Git credential provisioning is the argument of `env.merge(`, which follows the re-check.
+        let provisioning = indexes(containing: "GitHubCredentialProvisioner.provision(")
+        #expect(provisioning.count == 1)
+        for index in provisioning {
+            #expect(index > 1 && trimmed(index - 1) == "env.merge("
+                    && trimmed(index - 2) == recheck(".gitCredentials"))
+        }
+        // Each ACP directory is re-checked at the top of its iteration.
+        let acpLoops = indexes(containing: "for dir in agent.containerHomeDirs {")
+        #expect(acpLoops.count == 1)
+        for index in acpLoops {
+            #expect(index + 1 < lines.count && trimmed(index + 1) == recheck(".agentSeeding"))
+        }
+
+        // The config seed and the hook passthrough are handed a confirm that re-checks with their
+        // step, and their result is read (a false answer refuses the turn).
+        for (call, step, count) in [
+            ("Self.ensureClaudeConfigFile(", ".configSeed", 1),
+            ("AgentHookPassthrough.stripUserHooks(", ".hookPassthrough", 2),
+        ] {
+            let calls = indexes(containing: call)
+            #expect(calls.count == count, "expected \(count) of: \(call)")
+            for index in calls {
+                let window = lines[index...min(index + 4, lines.count - 1)].joined(separator: "\n")
+                #expect(window.contains("confirm: { !refuseChangedHome(before: \(step)) }"),
+                        "\(call) is not handed its confirm")
+                #expect(window.contains("{ return nil }"), "\(call) result is not read")
+            }
+        }
+
+        // Every re-check site of turn setup, in source order, with the step it guards.
+        let steps: [String] = lines.indices.compactMap { index in
+            guard !trimmed(index).hasPrefix("//"),
+                  let range = lines[index].range(of: "refuseChangedHome(before: .")
+            else { return nil }
+            let rest = lines[index][range.upperBound...]
+            return rest.firstIndex(of: ")").map { String(rest[..<$0]) }
+        }
+        #expect(steps == [
+            "seeding", "configSeed", "agentLogin", "agentLogin", "agentLogin", "agentLogin",
+            "agentSeeding", "hookPassthrough", "hookPassthrough", "sshConfig", "gitCredentials",
+        ])
+
+        // The seeding's re-check follows the check that verified the home.
+        let recheckSeeding = try #require(indexes(containing: recheck(".seeding")).first)
+        let seeding = try #require(indexes(containing: "homeScrubbedNames = Self.seedClaudeHomeTemplate(").first)
+        let verified = try #require(indexes(containing: "ClaudeSessionHomeScrub.verifiedHome(").first)
+        #expect(verified < recheckSeeding)
+        #expect(recheckSeeding < seeding)
+
+        // The scrub: the call is `try`, inside a do whose catch refuses the turn.
+        let scrub = try #require(indexes(containing: "try ClaudeSessionHomeScrub.scrubHome(").first)
+        #expect(lines[(scrub - 3)...(scrub + 8)].contains { $0.contains("sessionHomeRefusalForTurn = SessionHomeRefusal(") })
+        // The SSH config and the Git credentials are written after the scrub.
+        let sshRecheck = try #require(indexes(containing: recheck(".sshConfig")).first)
+        #expect(scrub < sshRecheck)
+
+        // One place decides `.refused` from the stored refusal.
+        #expect(indexes(containing: "sessionHomeRefusalForTurn != nil").count == 1)
+    }
+
+    #if !os(Windows)
+    @Test("Turn setup order, behaviour: a settings link to the host's file is skipped by the passthrough (never read through) and the scrub that follows replaces it with a scrubbed copy")
+    func theScrubFollowingThePassthroughRemovesWhatItCarriedIn() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nucleic-order-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let hostHome = root.appendingPathComponent("host", isDirectory: true)
+        let hostClaude = hostHome.appendingPathComponent(".claude", isDirectory: true)
+        let sessionDirectory = root.appendingPathComponent("sessions/s1", isDirectory: true)
+        let home = sessionDirectory.appendingPathComponent("claude-home", isDirectory: true)
+        for directory in [hostClaude, home] {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        let verified = try ClaudeSessionHomeScrub.verifiedHome(
+            transcriptPath: sessionDirectory.appendingPathComponent("transcript.jsonl").path,
+            sessionTag: "abcd1234", log: HydrangeaDiscardingLogSink()
+        ).get()
+        let key = "SENT-host-\(UUID().uuidString)"
+        let hostSettings = hostClaude.appendingPathComponent("settings.json")
+        try JSONSerialization.data(withJSONObject: [
+            "model": "opus", "hooks": ["Stop": []],
+            "env": ["ANTHROPIC_API_KEY": key], "apiKeyHelper": "echo",
+        ]).write(to: hostSettings)
+        // The swap: the home's settings name is a link to the host's own file.
+        let link = home.appendingPathComponent("settings.json")
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: hostSettings.path)
+
+        // The passthrough step, then the scrub, in the order turn setup now runs them.
+        AgentHookPassthrough.stripUserHooks(fromSessionHome: home.path, agent: .claude)
+        try ClaudeSessionHomeScrub.scrubHome(
+            verified, sessionTag: "abcd1234", hostHome: hostHome.path,
+            log: HydrangeaDiscardingLogSink())
+
+        let data = try Data(contentsOf: link)
+        #expect(data.range(of: Data(key.utf8)) == nil)
+        let object = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(object["apiKeyHelper"] == nil)
+        // The passthrough no longer reads through a link (S-b): it skipped the planted link, the
+        // host's own file was untouched, and the scrub replaced the link by a scrubbed copy, which
+        // still carries `hooks` this turn; the next turn's passthrough strips them from the
+        // now regular file.
+        #expect(object["hooks"] != nil)
+        #expect(object["model"] as? String == "opus")
+        let type = try FileManager.default.attributesOfItem(atPath: link.path)[.type] as? FileAttributeType
+        #expect(type == .typeRegular)
+        AgentHookPassthrough.stripUserHooks(fromSessionHome: home.path, agent: .claude)
+        let next = try #require(
+            try JSONSerialization.jsonObject(with: Data(contentsOf: link)) as? [String: Any])
+        #expect(next["hooks"] == nil && next["model"] as? String == "opus")
+        #expect(try Data(contentsOf: hostSettings).range(of: Data(key.utf8)) != nil)
+    }
+    #endif
+
+    // MARK: Companion item E1: a refused session home is never a host run
+
+    /// What the refused-home tests run on: a controller for a Nucleic Control project (a shared
+    /// container, so the home is checked) whose `claude-home` is a regular file (a link at that
+    /// name is replaced by a fresh directory and the turn goes on, so it is not a refusal; a file
+    /// is).
+    private struct RefusedHomeRig {
+        let controller: SessionController
+        let transcript: URL
+        let planted: Data
+        let cleanup: @Sendable () -> Void
+        var home: URL {
+            transcript.deletingLastPathComponent().appendingPathComponent("claude-home")
+        }
+
+        /// The planted file is still there, byte for byte, and nothing replaced it.
+        func untouched() throws -> Bool {
+            (try? Data(contentsOf: home)) == planted
+        }
+    }
+
+    private func refusedHomeRig(
+        backend: any AgentBackend, backendSessionID: String?, conversational: Bool = false
+    ) throws -> RefusedHomeRig {
+        // The container service on (on a host that has one): the refusal precedes the seeding, so
+        // nothing of the developer's real `~/.claude` is read.
+        ContainerServiceSettings.defaults.removeObject(
+            forKey: ContainerServiceSettings.serviceDisabledForTestingKey)
+        let dir = (NSTemporaryDirectory() as NSString)
+            .appendingPathComponent("nucleic-refused-\(UUID().uuidString)")
+        let url = URL(fileURLWithPath: (dir as NSString).appendingPathComponent("transcript.jsonl"))
+        let project = controlledProject()
+        let sessionID = SessionID.generate()
+        let writer = try TranscriptWriter(
+            url: url,
+            header: SessionHeader(
+                sessionID: sessionID, backend: .claudeCode, worktree: "/tmp", createdAt: fixedNow))
+        let session = Session(
+            id: sessionID, projectID: project.id, backend: .claudeCode,
+            backendSessionID: backendSessionID, title: "refused home", status: .idle,
+            transcriptPath: url.path, createdAt: fixedNow, updatedAt: fixedNow)
+        let controller = SessionController(
+            session: session, backend: backend, transcript: writer, project: project,
+            conversational: conversational, now: { fixedNow })
+        let planted = Data("SENT-planted-\(UUID().uuidString)".utf8)
+        try planted.write(to: URL(fileURLWithPath: (dir as NSString).appendingPathComponent("claude-home")))
+        return RefusedHomeRig(
+            controller: controller, transcript: url, planted: planted,
+            cleanup: { try? FileManager.default.removeItem(atPath: dir) })
+    }
+
+    private func transcriptErrors(_ url: URL) -> [String] {
+        ((try? TranscriptReader(url: url).read().events) ?? []).compactMap { event in
+            if case .error(let error) = event.kind { error.message } else { nil }
+        }
+    }
+
+    /// Waits (bounded) for the refusal's error event to reach the transcript.
+    private func awaitRefusalError(_ url: URL) async -> Bool {
+        for _ in 0..<1_000 {
+            if transcriptErrors(url).contains(where: { $0.contains("home is not a directory of this user") }) {
+                return true
+            }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        return false
+    }
+
+    #if !os(Linux) && !os(Windows)
+    @Test("A refused session home: start never reaches the backend, and the turn ends with the refusal")
+    func startAfterARefusedHomeNeverReachesTheBackend() async throws {
+        let backend = ScriptedBackend { e, _ in simpleTurn(e) }
+        let rig = try refusedHomeRig(backend: backend, backendSessionID: nil)
+        defer { rig.cleanup() }
+        await rig.controller.start(prompt: AgentInput(text: "hi"))
+        #expect(await awaitRefusalError(rig.transcript))
+        #expect(backend.lastRun == nil)
+        #expect(backend.lastResume == nil)
+        #expect(try rig.untouched())
+    }
+
+    @Test("A refused session home: resume never reaches the backend, and the turn ends with the refusal")
+    func resumeAfterARefusedHomeNeverReachesTheBackend() async throws {
+        let backend = ScriptedBackend { e, _ in simpleTurn(e) }
+        let rig = try refusedHomeRig(backend: backend, backendSessionID: "native-1")
+        defer { rig.cleanup() }
+        await rig.controller.resume()
+        #expect(await awaitRefusalError(rig.transcript))
+        #expect(backend.lastRun == nil)
+        #expect(backend.lastResume == nil)
+        #expect(try rig.untouched())
+    }
+
+    @Test("A refused session home: a conversational turn, fresh or resumed, never reaches the backend",
+          arguments: [nil, "native-1"] as [String?])
+    func aConversationalTurnAfterARefusedHomeNeverReachesTheBackend(
+        backendSessionID: String?
+    ) async throws {
+        let backend = ScriptedBackend { e, _ in simpleTurn(e) }
+        let rig = try refusedHomeRig(
+            backend: backend, backendSessionID: backendSessionID, conversational: true)
+        defer { rig.cleanup() }
+        try await rig.controller.sendInput(AgentInput(text: "hi"))
+        #expect(await awaitRefusalError(rig.transcript))
+        #expect(backend.lastRun == nil)
+        #expect(backend.lastResume == nil)
+        #expect(try rig.untouched())
+    }
+
+    @Test("A refused session home: a step handoff is refused before the backend, like a refused checkpoint")
+    func aHandoffAfterARefusedHomeNeverReachesTheBackend() async throws {
+        let backend = ScriptedBackend { e, _ in simpleTurn(e) }
+        // Conversational, as the sessions a handoff moves are: a refused continuation leaves the
+        // session waiting for the user.
+        let rig = try refusedHomeRig(
+            backend: backend, backendSessionID: "native-1", conversational: true)
+        defer { rig.cleanup() }
+        let refusal = try #require(
+            await rig.controller.resumeAfterHandoff(at: StepRecordingBackend.checkpoint))
+        #expect(SessionController.refusesCheckpoint(refusal))
+        let text = String(describing: refusal)
+        #expect(text.contains("home is not a directory of this user"))
+        let tag = await rig.controller.snapshot.session.id.short
+        #expect(text.contains(tag))
+        #expect(!text.contains("Claude folder"))
+        #expect(!text.contains(rig.home.path))
+        #expect(backend.lastRun == nil)
+        #expect(backend.lastResume == nil)
+        await waitForStatus(rig.controller, .awaitingInput)
+        #expect(await rig.controller.snapshot.session.status == .awaitingInput)
+        // Not an errored turn: the session waits for the user.
+        #expect(transcriptErrors(rig.transcript).isEmpty)
+        #expect(try rig.untouched())
+    }
+
+    @Test("A refused session home: a prewarm yields no spec, so no claude starts on the host")
+    func aPrewarmAfterARefusedHomeYieldsNoSpec() async throws {
+        let backend = ScriptedBackend { e, _ in simpleTurn(e) }
+        let rig = try refusedHomeRig(backend: backend, backendSessionID: "native-1")
+        defer { rig.cleanup() }
+        let spec = await rig.controller.preparedPrewarmRunSpec()
+        #expect(spec == nil)
+        #expect(backend.lastRun == nil)
+        #expect(backend.lastResume == nil)
+        #expect(try rig.untouched())
+    }
+    #endif
+
+    @Test("A host session, one that has no container, still prewarms and runs on the host")
+    func aHostSessionStillPrewarmsAndRunsOnTheHost() async throws {
+        let backend = ScriptedBackend { e, _ in simpleTurn(e) }
+        let (controller, _, cleanup) = try makeController(
+            backend: backend, project: uncontrolledProject())
+        defer { cleanup() }
+        let spec = try #require(await controller.preparedPrewarmRunSpec())
+        #expect(spec.container == nil)
+        // `start` hands the run to the backend before it returns.
+        await controller.start(prompt: AgentInput(text: "hi"))
+        let run = try #require(backend.lastRun)
+        #expect(run.container == nil)
     }
 
     private func handoverTarget() -> ContextSwitchTarget {
@@ -2418,6 +2938,260 @@ struct ClaudeConfigSeedTests {
             #expect(seed["hasCompletedOnboarding"] as? Bool == true)
         }
     }
+
+    // MARK: Companion item E1, table EH5 and the never-follow-a-link rule
+
+    @Test("EH5: the seed drops primaryApiKey with projects and keeps mcpServers (E1-Q4)")
+    func dropsThePrimaryApiKeyButKeepsMcpServers() throws {
+        let key = "SENT-primary-\(UUID().uuidString)"
+        let host = try JSONSerialization.data(withJSONObject: [
+            "primaryApiKey": key,
+            "mcpServers": ["tool": ["command": "run"]],
+            "hasCompletedOnboarding": true,
+            "projects": ["/x": ["history": ["prompt"]]],
+        ])
+        let seed = try object(
+            SessionController.claudeConfigSeed(fromHostConfig: host, loginProxied: true))
+        #expect(seed["primaryApiKey"] == nil)
+        #expect(seed["customApiKeyResponses"] == nil)
+        #expect(seed["projects"] == nil)
+        #expect((seed["mcpServers"] as? [String: Any])?["tool"] != nil)
+        #expect(seed["hasCompletedOnboarding"] as? Bool == true)
+    }
+
+    @Test("EH5, lever off: the seed is what it was before E1 (projects dropped, primaryApiKey and the rest kept)")
+    func leverOffTheConfigSeedKeepsTheKeys() throws {
+        let key = "SENT-primary-\(UUID().uuidString)"
+        let host = try JSONSerialization.data(withJSONObject: [
+            "primaryApiKey": key, "customApiKeyResponses": ["approved": ["x"]],
+            "mcpServers": ["tool": ["command": "run"]],
+            "projects": ["/x": ["history": ["prompt"]]],
+        ])
+        let seed = try object(
+            SessionController.claudeConfigSeed(fromHostConfig: host, loginProxied: false))
+        #expect(seed["projects"] == nil)
+        #expect(seed["primaryApiKey"] as? String == key)
+        #expect(seed["customApiKeyResponses"] != nil)
+        #expect(seed["mcpServers"] != nil)
+    }
+
+    /// A temp host home (with a `~/.claude.json`) and a session home next to it, plus a place for
+    /// files a container might point a link at.
+    private struct ConfigRig {
+        let root: URL
+        let hostHome: URL
+        let home: URL
+        let elsewhere: URL
+        let hostKey = "SENT-host-config-\(UUID().uuidString)"
+
+        init() throws {
+            let fm = FileManager.default
+            root = fm.temporaryDirectory.appendingPathComponent(
+                "nucleic-config-seed-\(UUID().uuidString)", isDirectory: true)
+            hostHome = root.appendingPathComponent("host", isDirectory: true)
+            home = root.appendingPathComponent("home", isDirectory: true)
+            elsewhere = root.appendingPathComponent("elsewhere", isDirectory: true)
+            for directory in [hostHome, home, elsewhere] {
+                try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+            }
+            let document: [String: Any] = [
+                "hasCompletedOnboarding": true, "numStartups": 3, "primaryApiKey": hostKey,
+                "projects": ["/x": ["history": ["prompt"]]],
+            ]
+            try JSONSerialization.data(withJSONObject: document)
+                .write(to: hostHome.appendingPathComponent(".claude.json"))
+        }
+
+        var dest: URL { home.appendingPathComponent(".claude.json") }
+        func cleanup() { try? FileManager.default.removeItem(at: root) }
+        func ensure(loginProxied: Bool = true) {
+            SessionController.ensureClaudeConfigFile(
+                into: home.path, hostHome: hostHome.path, loginProxied: loginProxied)
+        }
+        var isRegularFile: Bool {
+            (try? FileManager.default.attributesOfItem(atPath: dest.path))?[.type]
+                as? FileAttributeType == .typeRegular
+        }
+        var permissions: Int? {
+            ((try? FileManager.default.attributesOfItem(atPath: dest.path))?[.posixPermissions]
+                as? NSNumber)?.intValue
+        }
+    }
+
+    @Test("ensureClaudeConfigFile, dest absent: the seed is written as a 0600 regular file, without projects or primaryApiKey")
+    func ensureConfigWritesTheSeedWhenAbsent() throws {
+        let rig = try ConfigRig()
+        defer { rig.cleanup() }
+
+        rig.ensure()
+
+        #expect(rig.isRegularFile)
+        #expect(rig.permissions == 0o600)
+        let seeded = try object(Data(contentsOf: rig.dest))
+        #expect(seeded["hasCompletedOnboarding"] as? Bool == true)
+        #expect(seeded["numStartups"] as? Int == 3)
+        #expect(seeded["projects"] == nil)
+        #expect(seeded["primaryApiKey"] == nil)
+        let leaked = (try Data(contentsOf: rig.dest)).range(of: Data(rig.hostKey.utf8)) != nil
+        #expect(!leaked)
+    }
+
+    @Test("ensureClaudeConfigFile, dest a regular file: left exactly as it is (today's behaviour)")
+    func ensureConfigLeavesARegularFile() throws {
+        let rig = try ConfigRig()
+        defer { rig.cleanup() }
+        let existing = Data(#"{"sessionState":1}"#.utf8)
+        try existing.write(to: rig.dest)
+
+        rig.ensure()
+
+        #expect(try Data(contentsOf: rig.dest) == existing)
+    }
+
+    #if !os(Windows)
+    @Test("ensureClaudeConfigFile, dest a live symlink: replaced by a regular seed file; the link's target is neither read nor written")
+    func ensureConfigReplacesALiveLinkWithoutWritingThroughIt() throws {
+        let rig = try ConfigRig()
+        defer { rig.cleanup() }
+        let target = rig.elsewhere.appendingPathComponent("victim.txt")
+        let victim = Data("SENT-victim-\(UUID().uuidString)".utf8)
+        try victim.write(to: target)
+        try FileManager.default.createSymbolicLink(atPath: rig.dest.path, withDestinationPath: target.path)
+
+        rig.ensure()
+
+        #expect(rig.isRegularFile)
+        #expect(rig.permissions == 0o600)
+        #expect(try Data(contentsOf: target) == victim)
+        #expect((try object(Data(contentsOf: rig.dest)))["hasCompletedOnboarding"] as? Bool == true)
+    }
+
+    @Test("ensureClaudeConfigFile, dest a dangling symlink: replaced by a regular seed file; nothing is created at the link's target")
+    func ensureConfigReplacesADanglingLinkWithoutCreatingItsTarget() throws {
+        let rig = try ConfigRig()
+        defer { rig.cleanup() }
+        let target = rig.elsewhere.appendingPathComponent("not-created.json")
+        try FileManager.default.createSymbolicLink(atPath: rig.dest.path, withDestinationPath: target.path)
+
+        rig.ensure()
+
+        #expect(rig.isRegularFile)
+        #expect(!FileManager.default.fileExists(atPath: target.path))
+    }
+
+    @Test("ensureClaudeConfigFile, dest a directory: removed, then the seed is written as a regular file")
+    func ensureConfigReplacesANonRegularEntry() throws {
+        let rig = try ConfigRig()
+        defer { rig.cleanup() }
+        try FileManager.default.createDirectory(
+            at: rig.dest.appendingPathComponent("inner", isDirectory: true),
+            withIntermediateDirectories: true)
+
+        rig.ensure()
+
+        #expect(rig.isRegularFile)
+        #expect((try object(Data(contentsOf: rig.dest)))["numStartups"] as? Int == 3)
+    }
+
+    /// A confirm closure that answers true except at its `failing`-th call (1-based; nil: never
+    /// fails), counting its calls.
+    private final class ConfirmCounter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var calls = 0
+        private let failing: Int?
+        init(failing: Int?) { self.failing = failing }
+        func confirm() -> Bool {
+            lock.withLock {
+                calls += 1
+                return calls != failing
+            }
+        }
+        var count: Int { lock.withLock { calls } }
+    }
+
+    private func plantConfig(_ shape: String, in rig: ConfigRig, victim: URL) throws {
+        switch shape {
+        case "directory":
+            try FileManager.default.createDirectory(
+                at: rig.dest.appendingPathComponent("inner", isDirectory: true),
+                withIntermediateDirectories: true)
+        case "link":
+            try FileManager.default.createSymbolicLink(
+                atPath: rig.dest.path, withDestinationPath: victim.path)
+        default:
+            break
+        }
+    }
+
+    @Test("ensureClaudeConfigFile: with a confirm that fails at any one of its checks (before the lstat, before the removal, before the write) nothing after that check happens: no write, no removal before the removal's check",
+          .timeLimit(.minutes(1)))
+    func ensureConfigStopsAtAFailedConfirm() throws {
+        // The checks of a run that is never refused: before the lstat, [before the removal of a
+        // special entry,] before the write.
+        for (shape, checks) in [("absent", 2), ("link", 2), ("directory", 3)] {
+            let counted = try ConfigRig()
+            defer { counted.cleanup() }
+            let countedVictim = counted.elsewhere.appendingPathComponent("victim.txt")
+            try Data("SENT-victim-\(UUID().uuidString)".utf8).write(to: countedVictim)
+            try plantConfig(shape, in: counted, victim: countedVictim)
+            let counter = ConfirmCounter(failing: nil)
+            #expect(SessionController.ensureClaudeConfigFile(
+                into: counted.home.path, hostHome: counted.hostHome.path, loginProxied: true,
+                confirm: counter.confirm))
+            #expect(counter.count == checks, "\(shape)")
+            #expect(counted.isRegularFile)
+
+            for failing in 1...checks {
+                let rig = try ConfigRig()
+                defer { rig.cleanup() }
+                let victim = rig.elsewhere.appendingPathComponent("victim.txt")
+                let victimBytes = Data("SENT-victim-\(UUID().uuidString)".utf8)
+                try victimBytes.write(to: victim)
+                try plantConfig(shape, in: rig, victim: victim)
+                let stopper = ConfirmCounter(failing: failing)
+
+                let completed = SessionController.ensureClaudeConfigFile(
+                    into: rig.home.path, hostHome: rig.hostHome.path, loginProxied: true,
+                    confirm: stopper.confirm)
+
+                #expect(!completed, "\(shape) failing at \(failing)")
+                // No check ran after the failing one, and nothing was written.
+                #expect(stopper.count == failing, "\(shape) failing at \(failing)")
+                #expect(!rig.isRegularFile, "\(shape) failing at \(failing)")
+                #expect(try Data(contentsOf: victim) == victimBytes)
+                let kind = ClaudeSessionHomeScrub.entryKind(atPath: rig.dest.path)
+                switch shape {
+                case "absent":
+                    #expect(kind == .absent)
+                case "link":
+                    #expect(kind == .symlink)
+                default:
+                    // The directory goes only after its own check (the second); the write's check
+                    // (the third) comes after the removal.
+                    let expected: ClaudeSessionHomeScrub.EntryKind = failing == 3 ? .absent : .other
+                    #expect(kind == expected, "failing at \(failing)")
+                }
+            }
+        }
+    }
+
+    @Test("ensureClaudeConfigFile, dest a regular file: nothing is confirmed, read or written")
+    func ensureConfigConfirmsNothingForARegularFile() throws {
+        let rig = try ConfigRig()
+        defer { rig.cleanup() }
+        let existing = Data(#"{"sessionState":1}"#.utf8)
+        try existing.write(to: rig.dest)
+        let counter = ConfirmCounter(failing: 1)
+
+        let completed = SessionController.ensureClaudeConfigFile(
+            into: rig.home.path, hostHome: rig.hostHome.path, loginProxied: true,
+            confirm: counter.confirm)
+
+        #expect(completed)
+        #expect(counter.count == 0)
+        #expect(try Data(contentsOf: rig.dest) == existing)
+    }
+    #endif
 }
 
 @Suite("ContainerServiceSettings — control auth mode", .isolatedContainerSettings)

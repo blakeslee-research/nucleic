@@ -130,14 +130,24 @@ public protocol PairedDeviceStore: Sendable {
 
     // Mesh "join" — group-wide revocation. A tombstone records that a device was removed so it
     // can't be re-gossiped back in by a member that hasn't heard yet. See `MeshRosterPush`.
+    //
+    // A tombstone and a live pin for the same device may coexist (tenancy T3, finding 2): `upsert`
+    // keeps the tombstone when a device is re-paired after its revocation, so the revocation is
+    // still gossiped and reaches a member that was offline for both. The newer pin wins wherever
+    // the two meet, by time: `tombstone(_:)` ignores a death older than the live pin, and
+    // `MeshRosterMerge` passes an entry paired (or, for a guest, granted) after it. Nothing may
+    // read "a tombstone exists" as "this device is dead" without that comparison.
     /// Every revocation this store knows, for gossiping onward.
     func tombstones() async -> [MeshTombstone]
     /// Record a revocation. Keep-newer by `revokedAt`, and drop the live record for that device —
     /// *unless* a live record for it was paired *after* the revocation (a deliberate re-join),
-    /// in which case the tombstone is stale and ignored. Pairs with `upsert`'s tombstone-clearing.
+    /// in which case the tombstone is stale and ignored.
     func tombstone(_ t: MeshTombstone) async
-    /// Drop a tombstone (pruning after its TTL, or an explicit clear).
+    /// Drop a tombstone (an explicit clear, such as a store reset). Nothing prunes tombstones by
+    /// age or count.
     func removeTombstone(_ id: String) async
+    /// Whether a revocation is recorded for `id`. Since a re-paired device keeps its tombstone,
+    /// this does not mean the device is dead: compare the tombstone's `revokedAt` with the pin.
     func isTombstoned(_ id: String) async -> Bool
 }
 
@@ -166,10 +176,10 @@ public actor InMemoryPairedDeviceStore: PairedDeviceStore {
 
     public func upsert(_ device: PairedDevice) async {
         // A fresh pin (larger `pairedAt`) supersedes an older revocation — the deliberate-re-join
-        // path. Drop the stale tombstone so this device stops being suppressed and re-gossiped dead.
-        if let ts = deadTombstones[device.deviceID], ts.revokedAt < device.pairedAt {
-            deadTombstones[device.deviceID] = nil
-        }
+        // path — but the tombstone is kept and still gossiped (tenancy T3, finding 2): a member
+        // that was offline for the revocation and the re-pairing learns of it, drops what it held
+        // from before it (a revoked guest's old grant, say), and takes the newer pin from the
+        // next roster. The newer pin wins over it by time everywhere (see the protocol's note).
         devices[device.deviceID] = device
     }
 

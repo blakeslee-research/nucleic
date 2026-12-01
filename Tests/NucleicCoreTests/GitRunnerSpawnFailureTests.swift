@@ -18,6 +18,7 @@ import Testing
 /// test process it would starve every other suite — the very cascade this guards against.
 @Suite("GitRunner pipe-creation failure is loud, typed, and launches nothing")
 struct GitRunnerSpawnFailureTests {
+    init() { TestProcessGuards.install() }  // round 6f (int-5a item l): the isolated data root and git settings
     /// A factory that succeeds `succeedingFirst` times, then fails with `errno` on every call,
     /// recording how many pipes it was asked for and which it handed out.
     private final class FlakyPipes: @unchecked Sendable {

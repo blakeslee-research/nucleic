@@ -12,7 +12,7 @@ import HydrangeaTestSupport
 /// `SessionTransferImporter` behind a real `SyncHost`, proving the production reply-routing
 /// (SyncClient.Event → TransferReply through PeerClient) works end-to-end, not just the
 /// in-memory loopback of `SessionTransferTests`.
-@Suite struct PeerTransferChannelTests {
+@Suite(.localGitTransport) struct PeerTransferChannelTests {
     let now = Date(timeIntervalSince1970: 1_700_000_000)
 
     /// A bridge that advertises the transfer capability and forwards transfer verbs to an importer.

@@ -181,14 +181,27 @@ struct SettingsView: View {
                         }
                     }
                     Button {
+                        store.clearEndedPairingAttempt()
                         showScanner = true
                     } label: {
                         Label("Join a Hydrangea mesh", systemImage: "circle.dotted.and.circle")
                     }
                     Button {
+                        store.clearEndedPairingAttempt()
                         showManualPair = true
                     } label: {
                         Label("Enter code manually", systemImage: "keyboard")
+                    }
+                    // One status row for a pairing attempt that reached its Mac (a phone that is
+                    // already paired adding another): waiting on the Mac's user, or why it ended.
+                    switch store.pairingAttempt {
+                    case .awaitingAnswer(let macName):
+                        PairingWaitingRow(hostName: macName) { store.cancelPairingAttempt() }
+                    case .ended(let message):
+                        Label(message, systemImage: "exclamationmark.triangle.fill")
+                            .font(.footnote).foregroundStyle(.red)
+                    case nil:
+                        EmptyView()
                     }
                     if store.isPaired {
                         Button(role: .destructive) { store.unpair() } label: {
@@ -201,6 +214,9 @@ struct SettingsView: View {
             }
             .navigationTitle("Settings")
             .compactTabBarInset()
+            // An ended pairing attempt's message is read once: leaving Settings clears it, so it
+            // is not still there the next time (the same on starting another attempt, above).
+            .onDisappear { store.clearEndedPairingAttempt() }
             .sheet(isPresented: $showScanner) {
                 PairingScannerView { payload in
                     showScanner = false
@@ -302,36 +318,86 @@ struct PairingIntroView: View {
     /// `.unpaired` state (the intro copy already covers that).
     @ViewBuilder
     private var pairingStatus: some View {
-        switch store.connectivity {
-        case .connecting, .reconnecting:
-            // A first tailnet pairing with no auth key detours through a browser login
-            // that can take minutes — and this intro is the ONLY screen an unpaired phone
-            // has (no Settings tab yet), so the way back to the login page must live here.
-            if let loginURL = store.tailnetLoginURL {
-                VStack(spacing: 6) {
-                    Label("Approve this iPhone in your browser to join your tailnet.",
-                          systemImage: "person.crop.circle.badge.checkmark")
+        if case .awaitingAnswer(let macName) = store.pairingAttempt {
+            // The Mac was reached and is waiting for its user — not "connecting" any more.
+            PairingWaitingRow(hostName: macName) { store.cancelPairingAttempt() }
+        } else {
+            switch store.connectivity {
+            case .connecting, .reconnecting:
+                // A first tailnet pairing with no auth key detours through a browser login
+                // that can take minutes — and this intro is the ONLY screen an unpaired phone
+                // has (no Settings tab yet), so the way back to the login page must live here.
+                if let loginURL = store.tailnetLoginURL {
+                    VStack(spacing: 6) {
+                        Label("Approve this iPhone in your browser to join your tailnet.",
+                              systemImage: "person.crop.circle.badge.checkmark")
+                            .font(.footnote).foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center).padding(.horizontal, 32)
+                        Link("Open the Tailscale login page", destination: loginURL)
+                            .font(.footnote.weight(.medium))
+                    }
+                } else {
+                    Label("Connecting to your Mac…", systemImage: "arrow.triangle.2.circlepath")
                         .font(.footnote).foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center).padding(.horizontal, 32)
-                    Link("Open the Tailscale login page", destination: loginURL)
-                        .font(.footnote.weight(.medium))
                 }
-            } else {
-                Label("Connecting to your Mac…", systemImage: "arrow.triangle.2.circlepath")
-                    .font(.footnote).foregroundStyle(.secondary)
+            case .hostOffline:
+                Label("Can't reach your Mac. Make sure it's on the same Wi‑Fi and remote access is on.",
+                      systemImage: "wifi.exclamationmark")
+                    .font(.footnote).foregroundStyle(.orange)
+                    .multilineTextAlignment(.center).padding(.horizontal, 32)
+            case .failed(let message):
+                Label(message, systemImage: "exclamationmark.triangle.fill")
+                    .font(.footnote).foregroundStyle(.red)
+                    .multilineTextAlignment(.center).padding(.horizontal, 32)
+            case .connected, .unpaired:
+                EmptyView()
             }
-        case .hostOffline:
-            Label("Can't reach your Mac. Make sure it's on the same Wi‑Fi and remote access is on.",
-                  systemImage: "wifi.exclamationmark")
-                .font(.footnote).foregroundStyle(.orange)
-                .multilineTextAlignment(.center).padding(.horizontal, 32)
-        case .failed(let message):
-            Label(message, systemImage: "exclamationmark.triangle.fill")
-                .font(.footnote).foregroundStyle(.red)
-                .multilineTextAlignment(.center).padding(.horizontal, 32)
-        case .connected, .unpaired:
-            EmptyView()
         }
+    }
+}
+
+/// The state shown while a Mac's user is answering this iPhone's pairing request (T3 tenancy: a new
+/// device is confirmed on the Mac). Shared by the pairing intro and Settings; Cancel gives up.
+struct PairingWaitingRow: View {
+    @EnvironmentObject var store: RemoteStore
+    let hostName: String
+    let onCancel: () -> Void
+
+    /// This device's own key fingerprint in the form the Mac's pairing sheet shows: upper case, in
+    /// groups of four, so the two screens can be compared by eye.
+    private var groupedFingerprint: String {
+        let characters = Array(store.deviceFingerprint.uppercased())
+        return stride(from: 0, to: characters.count, by: 4).map { start in
+            String(characters[start..<min(start + 4, characters.count)])
+        }.joined(separator: " ")
+    }
+
+    var body: some View {
+        VStack(spacing: 8) {
+            ProgressView()
+            Text("Waiting for \(hostName) to confirm this iPhone")
+                .font(.footnote.weight(.medium))
+                .multilineTextAlignment(.center)
+            Text("Answer on your Mac, and keep this screen open.")
+                .font(.footnote).foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            // The Mac asks its user to compare this with what it shows for this iPhone.
+            VStack(spacing: 2) {
+                Text("This iPhone's key fingerprint")
+                    .font(.caption).foregroundStyle(.secondary)
+                Text(groupedFingerprint)
+                    .font(.system(.footnote, design: .monospaced))
+                    .textSelection(.enabled)
+                Text("Check that your Mac shows the same one before you allow it.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+            .accessibilityElement(children: .combine)
+            Button("Cancel", role: .cancel) { onCancel() }
+                .buttonStyle(.bordered)
+        }
+        .padding(.horizontal, 32)
+        .frame(maxWidth: .infinity)
     }
 }
 
@@ -445,8 +511,9 @@ struct AddDeviceView: View {
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
             }
-            // A Mac joining via this code needs the user's OK — the accepting Mac forwarded its
-            // confirm here so it can be approved from the phone (an iPhone/iPad joins hands-free).
+            // A Mac joining via this code that asks for no rights can be approved from here too:
+            // the accepting Mac forwards that one question to the phone. Every other new device,
+            // an iPhone or iPad included, is answered only on the Mac that made the code.
             .confirmationDialog(
                 "Let “\(store.pendingMacPairRequest?.label ?? "another Mac")” join?",
                 isPresented: Binding(
@@ -488,7 +555,9 @@ struct AddDeviceView: View {
             Text("Scan to join")
         } footer: {
             Text("On a new iPhone or iPad, open Nucleic Remote ▸ Join a Hydrangea mesh and scan this. "
-                 + "It joins the whole group — every Mac and device here.")
+                 + "The Mac that made this code then asks whether to add it, as a member or a "
+                 + "guest, so keep that Mac within reach. A member joins the whole group — every "
+                 + "Mac and device here.")
         }
 
         Section {
@@ -507,8 +576,9 @@ struct AddDeviceView: View {
             Text("Or send a code")
         } footer: {
             Text("Paste into “Join mesh…” on another Mac, or “Enter code manually” on an iPhone or "
-                 + "iPad. A Mac joining asks you to approve it right here; an iPhone or iPad joins "
-                 + "on its own.")
+                 + "iPad. Whatever joins, an iPhone or iPad included, is confirmed on the Mac that "
+                 + "made this code: it asks whether to add the device, so keep that Mac within "
+                 + "reach. A Mac joining can also be approved right here.")
         }
     }
 

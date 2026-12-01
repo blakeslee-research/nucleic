@@ -364,6 +364,32 @@ public struct CredentialKind: RawRepresentable, Sendable, Codable, Equatable, Ha
         CredentialKind(rawValue: "hydrangea-project-key-bundle")
 }
 
+/// The vault entry family (credential vault plan §3.3, §6.1.4 W1): `vault-entry/<lowercase uuid>`, one kind per entry.
+extension CredentialKind {
+    public static let vaultEntryPrefix = "vault-entry/"
+
+    /// `vault-entry/` + `id.uuidString.lowercased()`.
+    public static func vaultEntry(_ id: UUID) -> CredentialKind {
+        CredentialKind(rawValue: vaultEntryPrefix + id.uuidString.lowercased())
+    }
+
+    /// `rawValue.hasPrefix(vaultEntryPrefix)`. True for a malformed suffix too, so a malformed vault kind is routed to the
+    /// vault (and refused there, row S2) and filtered by the transport like any other vault kind, never handed to an app
+    /// delegate or sent to a peer without `canHoldVaultEntries`.
+    public var isVaultEntry: Bool { rawValue.hasPrefix(Self.vaultEntryPrefix) }
+
+    /// The id when the suffix is exactly a lowercase canonical UUID (36 characters; `UUID(uuidString:)` succeeds and its
+    /// `uuidString.lowercased()` equals the suffix). nil otherwise, including for every kind that is not a vault kind.
+    public var vaultEntryID: UUID? {
+        guard isVaultEntry else { return nil }
+        let suffix = String(rawValue.dropFirst(Self.vaultEntryPrefix.count))
+        guard suffix.utf8.count == 36, let id = UUID(uuidString: suffix),
+            id.uuidString.lowercased() == suffix
+        else { return nil }
+        return id
+    }
+}
+
 public enum HydrangeaProjectKeyBundleValidationError: Error, Sendable, Equatable {
     case unsupportedVersion(Int)
     case emptyProducerDeviceID
@@ -770,6 +796,19 @@ public struct CredentialManifest: Sendable, Codable, Equatable {
         self.tombstones = try c.decodeIfPresent([CredentialTombstone].self, forKey: .tombstones) ?? []
         self.landedProjectKeyRevisions = try c.decodeIfPresent(
             [String: UInt64].self, forKey: .landedProjectKeyRevisions)
+    }
+}
+
+extension CredentialManifest {
+    /// The manifest without `vault-entry/` descriptors, leases and tombstones; every other field unchanged. What a device
+    /// sends a peer that did not advertise `canHoldVaultEntries`, and what the node hands the app's credential delegate.
+    package func removingVaultEntryKinds() -> CredentialManifest {
+        CredentialManifest(
+            records: records.filter { !$0.kind.isVaultEntry },
+            leases: leases.filter { !$0.kind.isVaultEntry },
+            sealingPublicKey: sealingPublicKey,
+            tombstones: tombstones.filter { !$0.kind.isVaultEntry },
+            landedProjectKeyRevisions: landedProjectKeyRevisions)
     }
 }
 

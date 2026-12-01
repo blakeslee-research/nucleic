@@ -24,7 +24,7 @@ final class HydrangeaNodeStartLaps: @unchecked Sendable {
     /// Every lap a start that reaches the end of the committed-client start can print, in order.
     /// The tests pin the line against it, and the 1034 soak's reader finds the legend here.
     static let keys: [String] = [
-        "monitor", "convergence", "lanes", "workspaceLeases",
+        "monitor", "convergence", "lanes", "workspaceLeases", "vault", "vaultFill",
         // `reconcile.prereqs` is the 1034 soak's 23.7 s lap; the laps before it say which await
         // held it, and it is printed as their sum (see `prerequisiteKeys`).
         "reconcile.persistenceGate", "reconcile.failureHandler", "reconcile.transferEngine",

@@ -1045,33 +1045,247 @@ final class NodeTestPeerClientRuntime: HydrangeaPeerClientRuntime, @unchecked Se
         on deviceID: String,
         sinceSeq: UInt64?
     ) async -> AsyncStream<PeerClient.RemoteSessionUpdate> {
-        _ = sessionID
-        _ = deviceID
-        _ = sinceSeq
-        return AsyncStream { $0.finish() }
+        let key = RemoteSessionKey(deviceID: deviceID, sessionID: sessionID)
+        let (stream, continuation) = AsyncStream<PeerClient.RemoteSessionUpdate>.makeStream()
+        let scripted = lock.nodeTestWithLock { () -> Bool in
+            remoteSessionOpenLog.append(RemoteSessionOpen(key: key, sinceSeq: sinceSeq))
+            guard scriptsRemoteSessions else { return false }
+            // As `PeerClient`: a second open of the same key finishes the first.
+            remoteSessionStreams[key]?.finish()
+            remoteSessionStreams[key] = continuation
+            return true
+        }
+        if !scripted { continuation.finish() }
+        return stream
     }
 
-    func closeRemoteSession() async {}
+    func closeRemoteSession() async {
+        let open = lock.nodeTestWithLock { () -> [AsyncStream<PeerClient.RemoteSessionUpdate>.Continuation] in
+            closeAllRemoteSessionsCount += 1
+            defer { remoteSessionStreams.removeAll() }
+            return Array(remoteSessionStreams.values)
+        }
+        for continuation in open { continuation.finish() }
+    }
+
+    // MARK: Tenancy T4 view-layer scripting (opt-in; the defaults above are unchanged unless a test asks)
+
+    struct RemoteSessionKey: Hashable, Sendable {
+        let deviceID: String
+        let sessionID: SessionID
+    }
+
+    struct RemoteSessionOpen: Sendable, Equatable {
+        let key: RemoteSessionKey
+        let sinceSeq: UInt64?
+    }
+
+    /// From now on `openRemoteSession` returns a live stream per (device, session) that a test feeds with
+    /// `yieldRemoteSession`, instead of a finished one.
+    func scriptRemoteSessions() {
+        lock.nodeTestWithLock { scriptsRemoteSessions = true }
+    }
+
+    /// Yields one update on the open scripted stream for (device, session); false when none is open.
+    @discardableResult
+    func yieldRemoteSession(
+        _ update: PeerClient.RemoteSessionUpdate, session sessionID: SessionID, on deviceID: String
+    ) -> Bool {
+        let continuation = lock.nodeTestWithLock {
+            remoteSessionStreams[RemoteSessionKey(deviceID: deviceID, sessionID: sessionID)]
+        }
+        guard let continuation else { return false }
+        continuation.yield(update)
+        return true
+    }
+
+    /// As `PeerClient` on a dropped connection: yields `.disconnected` to every open scripted stream on the device and
+    /// finishes them.
+    func disconnectRemoteSessions(on deviceID: String) {
+        let open = lock.nodeTestWithLock { () -> [AsyncStream<PeerClient.RemoteSessionUpdate>.Continuation] in
+            let keys = remoteSessionStreams.keys.filter { $0.deviceID == deviceID }
+            defer { for key in keys { remoteSessionStreams[key] = nil } }
+            return keys.compactMap { remoteSessionStreams[$0] }
+        }
+        for continuation in open {
+            continuation.yield(.disconnected)
+            continuation.finish()
+        }
+    }
+
+    /// Whether a scripted stream for (device, session) is open now.
+    func remoteSessionIsOpen(_ sessionID: SessionID, on deviceID: String) -> Bool {
+        lock.nodeTestWithLock {
+            remoteSessionStreams[RemoteSessionKey(deviceID: deviceID, sessionID: sessionID)] != nil
+        }
+    }
+
+    /// Every `openRemoteSession` call, in order.
+    var remoteSessionOpens: [RemoteSessionOpen] {
+        lock.nodeTestWithLock { remoteSessionOpenLog }
+    }
+
+    /// Every `closeRemoteSession(_:on:)` call, in order.
+    var remoteSessionCloses: [RemoteSessionKey] {
+        lock.nodeTestWithLock { remoteSessionCloseLog }
+    }
+
+    /// How many times `closeRemoteSession()` (every open remote session at once) was called.
+    var closeAllRemoteSessionsCalls: Int {
+        lock.nodeTestWithLock { closeAllRemoteSessionsCount }
+    }
+
+    func closeRemoteSession(_ sessionID: SessionID, on deviceID: String) async {
+        let key = RemoteSessionKey(deviceID: deviceID, sessionID: sessionID)
+        let continuation = lock.nodeTestWithLock { () -> AsyncStream<PeerClient.RemoteSessionUpdate>.Continuation? in
+            remoteSessionCloseLog.append(key)
+            return remoteSessionStreams.removeValue(forKey: key)
+        }
+        continuation?.finish()
+        // Recorded and unsubscribed first; a held close then does not return until `releaseRemoteSessionCloses()`.
+        await waitWhileHeld(.closes)
+    }
+
+    /// Yields `events` on the open scripted stream as one batch whose sequence numbers may skip, as the serving Mac
+    /// does when it withholds a guest's events while the guest's project keys are stale and never replays them.
+    @discardableResult
+    func yieldRemoteSessionEvents(
+        _ events: [AgentEvent], session sessionID: SessionID, on deviceID: String
+    ) -> Bool {
+        yieldRemoteSession(.events(events), session: sessionID, on: deviceID)
+    }
+
+    /// From now on `closeRemoteSession(_:on:)` records and unsubscribes at once but returns only after
+    /// `releaseRemoteSessionCloses()`, so a test can act while the caller's close is in progress.
+    func holdRemoteSessionCloses() {
+        lock.nodeTestWithLock { holdsCloses = true }
+    }
+
+    func releaseRemoteSessionCloses() {
+        release(.closes)
+    }
+
+    /// From now on `fetchTranscript` records the call and then returns only after `releaseTranscriptFetches()`.
+    func holdTranscriptFetches() {
+        lock.nodeTestWithLock { holdsFetches = true }
+    }
+
+    func releaseTranscriptFetches() {
+        release(.fetches)
+    }
+
+    private enum HeldCall { case closes, fetches }
+
+    private func waitWhileHeld(_ call: HeldCall) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let resumeNow = lock.nodeTestWithLock { () -> Bool in
+                switch call {
+                case .closes:
+                    guard holdsCloses else { return true }
+                    heldCloses.append(continuation)
+                case .fetches:
+                    guard holdsFetches else { return true }
+                    heldFetches.append(continuation)
+                }
+                return false
+            }
+            if resumeNow { continuation.resume() }
+        }
+    }
+
+    private func release(_ call: HeldCall) {
+        let waiting = lock.nodeTestWithLock { () -> [CheckedContinuation<Void, Never>] in
+            switch call {
+            case .closes:
+                holdsCloses = false
+                defer { heldCloses = [] }
+                return heldCloses
+            case .fetches:
+                holdsFetches = false
+                defer { heldFetches = [] }
+                return heldFetches
+            }
+        }
+        for continuation in waiting { continuation.resume() }
+    }
+
+    /// Answers every later `fetchTranscript` with these updates for (session, afterSeq, device) instead of the
+    /// harness default (`.disconnected` at once). nil restores the default.
+    func scriptTranscriptFetch(
+        _ answer: (@Sendable (SessionID, UInt64, String) -> [PeerClient.TranscriptFetchUpdate])?
+    ) {
+        lock.nodeTestWithLock { transcriptFetchScript = answer }
+    }
+
+    /// Every `fetchTranscript` call as (session, afterSeq, device), in order.
+    var transcriptFetches: [(sessionID: SessionID, afterSeq: UInt64, deviceID: String)] {
+        lock.nodeTestWithLock { transcriptFetchLog }
+    }
+
+    /// What every later `fetchDiff` answers (the default is `.notConnected`).
+    func setFetchDiffResult(_ result: PeerDiffResult) {
+        lock.nodeTestWithLock { fetchDiffResult = result }
+    }
+
+    /// Every `fetchDiff` call as (session, device, timeout), in order.
+    var diffFetches: [(sessionID: SessionID, deviceID: String, timeout: Duration)] {
+        lock.nodeTestWithLock { diffFetchLog }
+    }
+
+    func fetchDiff(
+        _ sessionID: SessionID, on deviceID: String, timeout: Duration
+    ) async -> PeerDiffResult {
+        lock.nodeTestWithLock {
+            diffFetchLog.append((sessionID, deviceID, timeout))
+            return fetchDiffResult
+        }
+    }
+
+    private var scriptsRemoteSessions = false
+    private var remoteSessionStreams:
+        [RemoteSessionKey: AsyncStream<PeerClient.RemoteSessionUpdate>.Continuation] = [:]
+    private var remoteSessionOpenLog: [RemoteSessionOpen] = []
+    private var remoteSessionCloseLog: [RemoteSessionKey] = []
+    private var closeAllRemoteSessionsCount = 0
+    private var transcriptFetchScript:
+        (@Sendable (SessionID, UInt64, String) -> [PeerClient.TranscriptFetchUpdate])?
+    private var transcriptFetchLog: [(sessionID: SessionID, afterSeq: UInt64, deviceID: String)] = []
+    private var fetchDiffResult: PeerDiffResult = .notConnected
+    private var diffFetchLog: [(sessionID: SessionID, deviceID: String, timeout: Duration)] = []
+    private var holdsCloses = false
+    private var heldCloses: [CheckedContinuation<Void, Never>] = []
+    private var holdsFetches = false
+    private var heldFetches: [CheckedContinuation<Void, Never>] = []
+
     func sendRemoteInput(
         _ input: AgentInput,
         to sessionID: SessionID,
         on deviceID: String
-    ) async {
+    ) async -> SyncClient.SendResult {
         _ = input
         _ = sessionID
         _ = deviceID
+        return lock.nodeTestWithLock { sendResultOverride } ?? .sent
     }
     func respondRemoteApproval(
         _ id: ApprovalID,
         _ decision: Decision,
         on deviceID: String
-    ) async {
+    ) async -> SyncClient.SendResult {
         _ = id
         _ = decision
         _ = deviceID
+        return lock.nodeTestWithLock { sendResultOverride } ?? .sent
     }
 
-    func sendCommand(_ message: ClientMsg, to deviceID: String) async -> Bool {
+    /// Makes both send calls answer `result` (nil: back to the harness default — `.sent` for an
+    /// approval answer, and for a command whatever `setSendSucceeds` says).
+    func setSendResult(_ result: SyncClient.SendResult?) {
+        lock.nodeTestWithLock { sendResultOverride = result }
+    }
+    private var sendResultOverride: SyncClient.SendResult?
+
+    func sendCommand(_ message: ClientMsg, to deviceID: String) async -> SyncClient.SendResult {
         let counts = await waiterCounts()
         let kind: NodeTestSentCommand.Kind
         switch message {
@@ -1088,7 +1302,7 @@ final class NodeTestPeerClientRuntime: HydrangeaPeerClientRuntime, @unchecked Se
             if case .startChat(let request) = message { sentStartChats.append(request) }
         }
         await sendSignal.record()
-        return sendShouldSucceed()
+        return lock.nodeTestWithLock { sendResultOverride } ?? (sendShouldSucceed() ? .sent : .noSession)
     }
 
     func fetchTranscript(
@@ -1096,11 +1310,15 @@ final class NodeTestPeerClientRuntime: HydrangeaPeerClientRuntime, @unchecked Se
         afterSeq: UInt64,
         from deviceID: String
     ) async -> AsyncStream<PeerClient.TranscriptFetchUpdate> {
-        _ = sessionID
-        _ = afterSeq
-        _ = deviceID
+        let script = lock.nodeTestWithLock {
+            () -> (@Sendable (SessionID, UInt64, String) -> [PeerClient.TranscriptFetchUpdate])? in
+            transcriptFetchLog.append((sessionID, afterSeq, deviceID))
+            return transcriptFetchScript
+        }
+        await waitWhileHeld(.fetches)
+        let updates = script?(sessionID, afterSeq, deviceID) ?? [.disconnected]
         return AsyncStream { continuation in
-            continuation.yield(.disconnected)
+            for update in updates { continuation.yield(update) }
             continuation.finish()
         }
     }

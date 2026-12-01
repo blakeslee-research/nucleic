@@ -839,7 +839,8 @@ private struct SandboxSettingsTab: View {
                              + "needs your explicit approval for each one. Turn this off to remove "
                              + "the escape hatch entirely: the tool is never offered and the agent is "
                              + "never told it exists, regardless of a project's \"Allow host build/run\" "
-                             + "setting.")
+                             + "setting."
+                             + HostWriteTexts.hostExecSettingsCopyNote)
                             .font(.caption).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }

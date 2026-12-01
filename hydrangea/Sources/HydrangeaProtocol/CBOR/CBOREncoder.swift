@@ -34,12 +34,22 @@ public struct CBOREncoder: Sendable {
         self.options = options
     }
 
+    /// Throws `EncodingError.invalidValue` for a value whose arrays and maps nest deeper than
+    /// `CBORDecoder` accepts (`CBORValue.maximumNestingDepth`, the top-level item being depth 1):
+    /// the receiver would refuse the frame, and a secure channel skips a frame it cannot decode,
+    /// so the message would vanish without either side knowing. The sender gets the error instead.
     public func encode<T: Encodable>(_ value: T) throws -> Data {
         // Through `encodeChild` so a top-level leaf takes the same path as a nested one.
         let root = try encodeChild(
             value, codingPath: [],
-            context: EncodeContext(wireDialect: wireDialect, options: options))
-        return Data(root.resolve().serialized())
+            context: EncodeContext(wireDialect: wireDialect, options: options), depth: 1)
+        let resolved: CBORValue
+        do {
+            resolved = try root.resolve(depth: 1)
+        } catch is CBORNestingTooDeep {
+            throw CBORNestingTooDeep.error(value, codingPath: [])
+        }
+        return Data(resolved.serialized())
     }
 }
 
@@ -53,12 +63,31 @@ private enum Node {
     case array(RefArray)
     case map(RefMap)
 
-    func resolve() -> CBORValue {
+    /// The built value, refusing an array or map deeper than the decoder accepts. `depth` is this
+    /// node's own nesting depth, counted the parser's way: the top-level item is 1, and only arrays
+    /// and maps are limited (a leaf one level below the deepest allowed collection is fine).
+    func resolve(depth: Int) throws -> CBORValue {
         switch self {
-        case .value(let v): return v
-        case .array(let a): return .array(a.items.map { $0.resolve() })
-        case .map(let m): return .map(m.order.map { (.text($0), m.items[$0]!.resolve()) })
+        case .value(let v):
+            return v
+        case .array(let a):
+            guard depth <= CBORValue.maximumNestingDepth else { throw CBORNestingTooDeep() }
+            return .array(try a.items.map { try $0.resolve(depth: depth + 1) })
+        case .map(let m):
+            guard depth <= CBORValue.maximumNestingDepth else { throw CBORNestingTooDeep() }
+            return .map(try m.order.map { (.text($0), try m.items[$0]!.resolve(depth: depth + 1)) })
         }
+    }
+}
+
+/// Nesting past `CBORValue.maximumNestingDepth`, the decoder's limit, reported to the caller of
+/// `CBOREncoder.encode` as an `EncodingError`.
+private struct CBORNestingTooDeep: Error {
+    static func error(_ value: Any, codingPath: [CodingKey]) -> EncodingError {
+        EncodingError.invalidValue(value, .init(
+            codingPath: codingPath,
+            debugDescription: "arrays and maps nest deeper than \(CBORValue.maximumNestingDepth) levels, "
+                + "which CBORDecoder refuses"))
     }
 }
 
@@ -71,22 +100,25 @@ private struct EncodeContext {
 private final class _CBOREncoder: Encoder {
     var codingPath: [CodingKey]
     let context: EncodeContext
+    /// The nesting depth of the item this encoder builds (the top-level item is 1).
+    let depth: Int
     var userInfo: [CodingUserInfoKey: Any] { [.hydrangeaWireDialect: context.wireDialect] }
     var root: Node?
 
-    init(codingPath: [CodingKey], context: EncodeContext) {
+    init(codingPath: [CodingKey], context: EncodeContext, depth: Int) {
         self.codingPath = codingPath
         self.context = context
+        self.depth = depth
     }
 
-    func finalValue() -> CBORValue { (root ?? .value(.null)).resolve() }
+    func finalValue() throws -> CBORValue { try (root ?? .value(.null)).resolve(depth: depth) }
 
     func container<Key: CodingKey>(keyedBy type: Key.Type) -> KeyedEncodingContainer<Key> {
         let map: RefMap
         if case .map(let existing) = root { map = existing }
         else { map = RefMap(); root = .map(map) }
         return KeyedEncodingContainer(CBORKeyedContainer<Key>(
-            codingPath: codingPath, map: map, context: context))
+            codingPath: codingPath, map: map, context: context, depth: depth))
     }
 
     func unkeyedContainer() -> UnkeyedEncodingContainer {
@@ -94,23 +126,30 @@ private final class _CBOREncoder: Encoder {
         if case .array(let existing) = root { arr = existing }
         else { arr = RefArray(); root = .array(arr) }
         return CBORUnkeyedContainer(
-            codingPath: codingPath, array: arr, context: context)
+            codingPath: codingPath, array: arr, context: context, depth: depth)
     }
 
     func singleValueContainer() -> SingleValueEncodingContainer {
         CBORSingleValueContainer(
             codingPath: codingPath,
             sink: { [weak self] node in self?.root = node },
-            context: context)
+            context: context, depth: depth)
     }
 }
 
-// Encode a nested Encodable into a fresh sub-encoder and return its built node.
+// Encode a nested Encodable into a fresh sub-encoder and return its built node. `depth` is the
+// nesting depth of the item it becomes. A child at `maximumNestingDepth + 2` exists only below a
+// collection that is already too deep, so it is refused here, which bounds the recursion on a
+// value nested without limit; the exact rule is applied in `Node.resolve(depth:)`, which also
+// sees containers made with `nestedContainer` and `nestedUnkeyedContainer`.
 private func encodeChild(
-    _ value: Encodable, codingPath: [CodingKey], context: EncodeContext
+    _ value: Encodable, codingPath: [CodingKey], context: EncodeContext, depth: Int
 ) throws -> Node {
     if let json = boxPrimitive(value, options: context.options) { return .value(json) }
-    let sub = _CBOREncoder(codingPath: codingPath, context: context)
+    guard depth <= CBORValue.maximumNestingDepth + 1 else {
+        throw CBORNestingTooDeep.error(value, codingPath: codingPath)
+    }
+    let sub = _CBOREncoder(codingPath: codingPath, context: context, depth: depth)
     try value.encode(to: sub)
     return sub.root ?? .value(.null)
 }
@@ -149,6 +188,8 @@ private struct CBORKeyedContainer<Key: CodingKey>: KeyedEncodingContainerProtoco
     var codingPath: [CodingKey]
     let map: RefMap
     let context: EncodeContext
+    /// The map's own depth; its values are one deeper.
+    let depth: Int
 
     private func store(_ node: Node, _ key: Key) {
         if map.items[key.stringValue] == nil { map.order.append(key.stringValue) }
@@ -173,7 +214,7 @@ private struct CBORKeyedContainer<Key: CodingKey>: KeyedEncodingContainerProtoco
 
     mutating func encode<T: Encodable>(_ value: T, forKey key: Key) throws {
         store(try encodeChild(
-            value, codingPath: codingPath + [key], context: context), key)
+            value, codingPath: codingPath + [key], context: context, depth: depth + 1), key)
     }
 
     mutating func nestedContainer<NestedKey: CodingKey>(
@@ -183,21 +224,21 @@ private struct CBORKeyedContainer<Key: CodingKey>: KeyedEncodingContainerProtoco
         store(.map(child), key)
         return KeyedEncodingContainer(
             CBORKeyedContainer<NestedKey>(
-                codingPath: codingPath + [key], map: child, context: context))
+                codingPath: codingPath + [key], map: child, context: context, depth: depth + 1))
     }
 
     mutating func nestedUnkeyedContainer(forKey key: Key) -> UnkeyedEncodingContainer {
         let child = RefArray()
         store(.array(child), key)
         return CBORUnkeyedContainer(
-            codingPath: codingPath + [key], array: child, context: context)
+            codingPath: codingPath + [key], array: child, context: context, depth: depth + 1)
     }
 
     mutating func superEncoder() -> Encoder {
-        _CBOREncoder(codingPath: codingPath, context: context)
+        _CBOREncoder(codingPath: codingPath, context: context, depth: depth + 1)
     }
     mutating func superEncoder(forKey key: Key) -> Encoder {
-        _CBOREncoder(codingPath: codingPath + [key], context: context)
+        _CBOREncoder(codingPath: codingPath + [key], context: context, depth: depth + 1)
     }
 }
 
@@ -207,6 +248,8 @@ private struct CBORUnkeyedContainer: UnkeyedEncodingContainer {
     var codingPath: [CodingKey]
     let array: RefArray
     let context: EncodeContext
+    /// The array's own depth; its elements are one deeper.
+    let depth: Int
     var count: Int { array.items.count }
 
     mutating func encodeNil() throws { array.items.append(.value(.null)) }
@@ -227,7 +270,7 @@ private struct CBORUnkeyedContainer: UnkeyedEncodingContainer {
 
     mutating func encode<T: Encodable>(_ value: T) throws {
         array.items.append(try encodeChild(
-            value, codingPath: codingPath, context: context))
+            value, codingPath: codingPath, context: context, depth: depth + 1))
     }
 
     mutating func nestedContainer<NestedKey: CodingKey>(
@@ -237,18 +280,18 @@ private struct CBORUnkeyedContainer: UnkeyedEncodingContainer {
         array.items.append(.map(child))
         return KeyedEncodingContainer(
             CBORKeyedContainer<NestedKey>(
-                codingPath: codingPath, map: child, context: context))
+                codingPath: codingPath, map: child, context: context, depth: depth + 1))
     }
 
     mutating func nestedUnkeyedContainer() -> UnkeyedEncodingContainer {
         let child = RefArray()
         array.items.append(.array(child))
         return CBORUnkeyedContainer(
-            codingPath: codingPath, array: child, context: context)
+            codingPath: codingPath, array: child, context: context, depth: depth + 1)
     }
 
     mutating func superEncoder() -> Encoder {
-        _CBOREncoder(codingPath: codingPath, context: context)
+        _CBOREncoder(codingPath: codingPath, context: context, depth: depth + 1)
     }
 }
 
@@ -258,6 +301,8 @@ private struct CBORSingleValueContainer: SingleValueEncodingContainer {
     var codingPath: [CodingKey]
     let sink: (Node) -> Void
     let context: EncodeContext
+    /// The depth of the item this container replaces: a single value is that item, not a child.
+    let depth: Int
 
     mutating func encodeNil() throws { sink(.value(.null)) }
     mutating func encode(_ value: Bool) throws { sink(.value(.bool(value))) }
@@ -276,6 +321,6 @@ private struct CBORSingleValueContainer: SingleValueEncodingContainer {
     mutating func encode(_ value: UInt64) throws { sink(.value(.unsigned(value))) }
 
     mutating func encode<T: Encodable>(_ value: T) throws {
-        sink(try encodeChild(value, codingPath: codingPath, context: context))
+        sink(try encodeChild(value, codingPath: codingPath, context: context, depth: depth))
     }
 }

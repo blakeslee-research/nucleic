@@ -1,5 +1,7 @@
 import Foundation
 import HydrangeaProtocol
+// os.Logger on Darwin; the stderr shim (HydrangeaCore's PortableLogging) elsewhere.
+import HydrangeaCore
 #if canImport(os)
 import os
 #endif
@@ -132,11 +134,16 @@ extension AppStore {
     func claudeRefreshHolder() async -> String {
         var connected = Set(meshPeers.filter(\.connected).map(\.deviceID))
         if let syncHost { connected.formUnion(await syncHost.connectedDeviceIDs()) }
+        // T3 (tenancy plan §7.1.2 table F): a guest that declares `mac` is never elected. It is left
+        // out of the paired Macs and, belt and braces, out of the holders as well, so a manifest
+        // it advertised cannot make it a candidate.
+        let guestIDs = Set(pairedDevices.filter(\.isGuest).map(\.deviceID))
         return Self.electRefresher(
             me: syncHostID ?? syncHostName,
             connected: connected,
-            pairedMacs: Set(pairedDevices.filter { $0.kind == .mac }.map(\.deviceID)),
-            holders: credentialManifestAdvertisers(of: .claudeOAuth))
+            pairedMacs: Set(
+                pairedDevices.filter { $0.kind == .mac && !$0.isGuest }.map(\.deviceID)),
+            holders: credentialManifestAdvertisers(of: .claudeOAuth).subtracting(guestIDs))
     }
 
     /// The election rule on its own: this device and every connected paired Mac that holds the
@@ -276,7 +283,9 @@ extension AppStore {
         let connected = Set(meshPeers.filter(\.connected).map(\.deviceID))
         // No unpair hook lives in this file; the sweep forgets devices that are no longer paired.
         ManagedGitDiagnosticsLedger.shared.prune(keeping: Set(pairedDevices.map(\.deviceID)))
-        return pairedDevices.filter { $0.kind.canOwnSessions }.map { device in
+        // T3 (tenancy plan §7.1.2 table F): a guest is sent no bundle, so it has no row, whatever
+        // kind it declares.
+        return pairedDevices.filter { $0.kind.canOwnSessions && !$0.isGuest }.map { device in
             let seal = ManagedGitDiagnosticsLedger.shared.lastSeal(for: device.deviceID)
             return ManagedGitPeerStatus(
                 deviceID: device.deviceID, label: device.label,

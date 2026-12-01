@@ -643,6 +643,17 @@ public struct HydrangeadConfiguration: Codable, Sendable, Equatable {
         {
             throw HydrangeadConfigurationError.invalid("node.serviceName", name)
         }
+        // Tenancy rule T3-15: a pin becomes a Mac only when a person says so. A daemon that is a Mac
+        // and also auto-approves would hand every device it auto-approved to every Mac as a member
+        // Mac, so the two settings are refused together. Either one alone is fine.
+        if PeerKind(rawValue: node.kind) == .mac, node.inboundPairingPolicy == .autoApprove {
+            throw HydrangeadConfigurationError.invalid(
+                "node.inboundPairingPolicy",
+                "autoApprove (not allowed with node.kind 'mac': a Mac that approves pairings by "
+                    + "itself would make every device it approved a member of every Mac; change "
+                    + "node.inboundPairingPolicy to 'requireApproval' to keep kind mac, or change "
+                    + "node.kind to 'cloud' or 'headless' to keep auto-approve)")
+        }
         guard git.hostCapLimit >= 1 else {
             throw HydrangeadConfigurationError.invalid("git.hostCapLimit", String(git.hostCapLimit))
         }

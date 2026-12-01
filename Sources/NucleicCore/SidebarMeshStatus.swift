@@ -191,8 +191,10 @@ extension AppStore {
     static func pairedMacs(
         from devices: [PairedDevice], excluding localHostID: String
     ) -> [SidebarMeshStatus.PairedMac] {
+        // T3 (tenancy plan §7.1.2 table F): a guest is never one of the user's Macs, whatever kind
+        // it declares, so the sidebar neither waits for it nor shows it as "offline".
         devices
-            .filter { $0.kind == .mac && $0.deviceID != localHostID }
+            .filter { $0.kind == .mac && !$0.isGuest && $0.deviceID != localHostID }
             .map { SidebarMeshStatus.PairedMac(id: $0.deviceID, label: $0.label) }
             .sorted { $0.id < $1.id }
     }

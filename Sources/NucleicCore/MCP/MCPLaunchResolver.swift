@@ -44,7 +44,7 @@ public actor MCPLaunchResolver: MCPLaunchResolving {
         secrets: any MCPSecretResolving,
         home: URL = FileManager.default.homeDirectoryForCurrentUser,
         cacheTTL: TimeInterval = 2,
-        fileReader: @escaping FileReader = { try? Data(contentsOf: $0) },
+        fileReader: @escaping FileReader = { MCPConfigImporter.defaultFileReader($0) },
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.registry = registry

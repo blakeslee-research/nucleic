@@ -5,6 +5,7 @@ import Testing
 
 @Suite("Git credential policy")
 struct GitCredentialPolicyTests {
+    init() { TestProcessGuards.install() }  // round 6f (int-5a item l): the isolated data root and git settings
 
     // MARK: - Subcommand extraction
 

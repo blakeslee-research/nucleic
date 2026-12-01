@@ -12,7 +12,7 @@ import HydrangeaTestSupport
 @MainActor
 @Suite(
     "AppStore HydrangeaNode lifecycle", .serialized, .isolatedContainerSettings,
-    .serializedHydrangeaNodeOverride)
+    .serializedHydrangeaNodeOverride, .hostGitTestTrust)
 struct AppStoreHydrangeaNodeLifecycleTests {
     @Test func uiPairingActionApprovesCancelsAndRejectsStaleRequestIDs() async throws {
         let runtime = AppHydrangeaNodeRuntime(lanSucceeds: true)
@@ -176,7 +176,8 @@ struct AppStoreHydrangeaNodeLifecycleTests {
             requestID: UUID(),
             deviceID: "departed-host",
             label: "Departed Mac",
-            staticPublicKey: Data(repeating: 0x44, count: 32))
+            staticPublicKey: Data(repeating: 0x44, count: 32),
+            kind: .mac)
         fixture.store.macPairApprovalState = .awaiting(request)
         fixture.store.pendingMacPairRequest = request
 

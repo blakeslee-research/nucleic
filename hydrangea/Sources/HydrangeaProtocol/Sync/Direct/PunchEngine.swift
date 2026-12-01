@@ -24,8 +24,16 @@ public enum PunchWire {
         Data((0..<tokenLength).map { _ in UInt8.random(in: .min ... .max) })
     }
 
+    /// The datagram for `token`, or an empty `Data` when the token is not `tokenLength` bytes. The token is the peer's,
+    /// chosen by it inside Noise, so a wrong length is refused, never trapped on; an empty datagram is one `decode`
+    /// (here and in every deployed build) refuses. The package itself goes through `datagram(_:token:)`, which says so.
     public static func encode(_ kind: Kind, token: Data) -> Data {
-        precondition(token.count == tokenLength, "punch token must be \(tokenLength) bytes")
+        datagram(kind, token: token) ?? Data()
+    }
+
+    /// The datagram for `token`, or nil when the token is not exactly `tokenLength` bytes.
+    package static func datagram(_ kind: Kind, token: Data) -> Data? {
+        guard token.count == tokenLength else { return nil }
         var out = Data(capacity: datagramLength)
         out.append(magic)
         out.append(kind.rawValue)
@@ -79,13 +87,24 @@ public struct PunchSession: Sendable {
     private var validatedEndpoints = Set<UDPEndpoint>()
     private var inboundEndpoints = Set<UDPEndpoint>()
 
+    /// The most remote candidates probed. A legitimate offer holds one reflexive address plus one per up interface
+    /// address (global IPv6 and non-loopback IPv4): a handful, and on a machine with many virtual interfaces (VPNs,
+    /// container bridges) still well under this. The list is the peer's, so it is bounded: each candidate is probed every
+    /// cadence tick for the whole budget. Truncated after de-duplication, keeping the offer's priority order (v6 →
+    /// reflexive → local), the same on both sides since host and client both punch through this type.
+    package static let maximumRemoteCandidates = 32
+
     public init(localToken: Data, remoteToken: Data, remoteCandidates: [DirectCandidate]) {
         self.localToken = localToken
         self.remoteToken = remoteToken
         // Preserve the offer's probing order (v6 → reflexive → local) but dedup: several
         // candidates can share an endpoint when interfaces overlap.
         var seen = Set<UDPEndpoint>()
-        self.remoteCandidates = remoteCandidates.map(\.endpoint).filter { seen.insert($0).inserted }
+        var unique: [UDPEndpoint] = []
+        for candidate in remoteCandidates where unique.count < Self.maximumRemoteCandidates {
+            if seen.insert(candidate.endpoint).inserted { unique.append(candidate.endpoint) }
+        }
+        self.remoteCandidates = unique
     }
 
     /// Every dialable endpoint proven by a full round trip so far, in discovery order.
@@ -96,9 +115,9 @@ public struct PunchSession: Sendable {
         case .tick:
             // Keep probing even after validation: the peer may still be waiting on its own
             // round trip, and our probes keep the NAT bindings warm until the QUIC handoff.
-            return remoteCandidates.map {
-                .send(PunchWire.encode(.punch, token: remoteToken), to: $0)
-            }
+            // A remote token of the wrong length encodes to nothing: the session stays inert rather than trap.
+            guard let probe = PunchWire.datagram(.punch, token: remoteToken) else { return [] }
+            return remoteCandidates.map { .send(probe, to: $0) }
 
         case .datagram(let data, let from):
             guard let decoded = PunchWire.decode(data), decoded.token == localToken else {
@@ -108,9 +127,10 @@ public struct PunchSession: Sendable {
             case .punch:
                 // Ack to the observed source: that address traversed the NAT, the
                 // advertised candidate it corresponds to may not exist from our vantage.
-                var outputs: [Output] = [
-                    .send(PunchWire.encode(.ack, token: remoteToken), to: from),
-                ]
+                var outputs: [Output] = []
+                if let ack = PunchWire.datagram(.ack, token: remoteToken) {
+                    outputs.append(.send(ack, to: from))
+                }
                 if inboundEndpoints.insert(from).inserted {
                     outputs.append(.inboundValidated(from))
                 }

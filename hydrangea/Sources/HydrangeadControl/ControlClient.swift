@@ -2,6 +2,8 @@ import Foundation
 import HydrangeaProtocol
 #if canImport(Glibc)
 import Glibc
+#elseif canImport(Musl)
+import Musl
 #elseif canImport(Darwin)
 import Darwin
 #endif
@@ -388,6 +390,8 @@ public final class ControlStreamSocket: @unchecked Sendable {
     public static func dial(path: String) throws -> ControlStreamSocket {
         #if canImport(Glibc)
         let fd = Glibc.socket(AF_UNIX, Int32(SOCK_STREAM.rawValue), 0)
+        #elseif canImport(Musl)
+        let fd = Musl.socket(AF_UNIX, SOCK_STREAM, 0)
         #else
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         #endif
@@ -408,6 +412,8 @@ public final class ControlStreamSocket: @unchecked Sendable {
             pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 #if canImport(Glibc)
                 Glibc.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+                #elseif canImport(Musl)
+                Musl.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
                 #else
                 Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
                 #endif
@@ -431,6 +437,8 @@ public final class ControlStreamSocket: @unchecked Sendable {
                 while offset < raw.count {
                     #if canImport(Glibc)
                     let written = Glibc.send(fd, base + offset, raw.count - offset, Int32(MSG_NOSIGNAL))
+                    #elseif canImport(Musl)
+                    let written = Musl.send(fd, base + offset, raw.count - offset, Int32(MSG_NOSIGNAL))
                     #else
                     let written = Darwin.send(fd, base + offset, raw.count - offset, 0)
                     #endif
@@ -451,6 +459,8 @@ public final class ControlStreamSocket: @unchecked Sendable {
             let count = buffer.withUnsafeMutableBytes { raw in
                 #if canImport(Glibc)
                 Glibc.read(fd, raw.baseAddress, raw.count)
+                #elseif canImport(Musl)
+                Musl.read(fd, raw.baseAddress, raw.count)
                 #else
                 Darwin.read(fd, raw.baseAddress, raw.count)
                 #endif
@@ -468,6 +478,8 @@ public final class ControlStreamSocket: @unchecked Sendable {
         if first {
             #if canImport(Glibc)
             _ = Glibc.shutdown(fd, Int32(SHUT_RDWR))
+            #elseif canImport(Musl)
+            _ = Musl.shutdown(fd, Int32(SHUT_RDWR))
             #else
             _ = Darwin.shutdown(fd, SHUT_RDWR)
             #endif
@@ -491,8 +503,58 @@ public final class ControlStreamSocket: @unchecked Sendable {
     private static func closeFD(_ fd: Int32) -> Int32 {
         #if canImport(Glibc)
         Glibc.close(fd)
+        #elseif canImport(Musl)
+        Musl.close(fd)
         #else
         Darwin.close(fd)
         #endif
+    }
+}
+
+// MARK: - Mesh view (node tenancy T4)
+
+extension HydrangeadControlClient {
+    /// The hosts the daemon's node dials. Needs the client right `mesh.view` (else
+    /// `clientNotApproved`); check `welcome.verbs` for `meshPeers` first. `query` narrows by
+    /// `hosts` and bounds the answer by `maxBytes`; without one the whole view is read.
+    public func meshPeers(_ query: ControlMeshQuery? = nil) async throws -> ControlMeshPeers {
+        try await expect(query.map(ControlRequest.meshPeersQuery) ?? ControlRequest.meshPeers) {
+            if case .meshPeers(let v) = $0 { return v } else { return nil }
+        }
+    }
+
+    /// Every dialed host's projects and sessions, one page at a time (`nextPage` of a truncated
+    /// answer goes in the next query's `page`). With `after` (an earlier answer's cursor) and
+    /// `waitSeconds` the read parks until the view changed or the wait ran out; a parked read past
+    /// the daemon's long-poll caps throws `busy`.
+    public func meshSessions(_ query: ControlMeshQuery? = nil) async throws -> ControlMeshSessions {
+        try await expect(query.map(ControlRequest.meshSessionsQuery) ?? ControlRequest.meshSessions) {
+            if case .meshSessions(let v) = $0 { return v } else { return nil }
+        }
+    }
+
+    /// A page of one remote session's transcript. `after: nil` reads the tail; pass the answer's
+    /// `next` to read on, with `waitSeconds` to follow it live. A session the node may not see, or
+    /// does not know, throws `unknownSession`; a host that is not connected, `nodeUnavailable`.
+    public func meshTranscript(_ request: ControlMeshTranscriptRequest) async throws
+        -> ControlMeshTranscript
+    {
+        try await expect(.meshTranscript(request)) {
+            if case .meshTranscript(let v) = $0 { return v } else { return nil }
+        }
+    }
+
+    /// The runner cards the mesh publishes, by host.
+    public func meshPresence(_ query: ControlMeshQuery? = nil) async throws -> ControlMeshPresence {
+        try await expect(query.map(ControlRequest.meshPresenceQuery) ?? ControlRequest.meshPresence) {
+            if case .meshPresence(let v) = $0 { return v } else { return nil }
+        }
+    }
+
+    /// One remote session's diff, its patch cut at `maxBytes`.
+    public func meshDiff(_ request: ControlMeshDiffRequest) async throws -> ControlMeshDiff {
+        try await expect(.meshDiff(request)) {
+            if case .meshDiff(let v) = $0 { return v } else { return nil }
+        }
     }
 }

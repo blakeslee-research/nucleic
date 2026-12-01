@@ -52,36 +52,46 @@ public actor HydrangeaNodeClientLease {
             generationID: generationID)
     }
 
+    /// Send user input to a session on a peer Mac. `.noSession` also covers a released lease or a
+    /// retired node generation; see `PeerClient.sendRemoteInput` for the other results.
+    @discardableResult
     public func sendRemoteInput(
         _ input: AgentInput,
         to sessionID: SessionID,
         on deviceID: String
-    ) async {
+    ) async -> SyncClient.SendResult {
         await node?.sendRemoteInput(
             input,
             to: sessionID,
             on: deviceID,
-            generationID: generationID)
+            generationID: generationID) ?? .noSession
     }
 
+    /// Answer an approval on a peer Mac. `.noSession` also covers a released lease or a retired
+    /// node generation; see `PeerClient.respondRemoteApproval` for the other results.
+    @discardableResult
     public func respondRemoteApproval(
         _ id: ApprovalID,
         _ decision: Decision,
         on deviceID: String
-    ) async {
+    ) async -> SyncClient.SendResult {
         await node?.respondRemoteApproval(
             id,
             decision,
             on: deviceID,
-            generationID: generationID)
+            generationID: generationID) ?? .noSession
     }
 
+    /// Send a control verb to a peer Mac. `.noSession` also covers a released lease or a retired
+    /// node generation; see `PeerClient.sendCommand` for the other results.
     @discardableResult
-    public func sendCommand(_ message: ClientMsg, to deviceID: String) async -> Bool {
+    public func sendCommand(
+        _ message: ClientMsg, to deviceID: String
+    ) async -> SyncClient.SendResult {
         await node?.sendCommand(
             message,
             to: deviceID,
-            generationID: generationID) ?? false
+            generationID: generationID) ?? .noSession
     }
 
     /// Start a chat on the peer that owns the project, and wait for the created session's id.
@@ -242,11 +252,11 @@ extension HydrangeaNode {
         to sessionID: SessionID,
         on deviceID: String,
         generationID: UInt64
-    ) async {
+    ) async -> SyncClient.SendResult {
         guard let client = currentCommittedClient(expectedGenerationID: generationID) else {
-            return
+            return .noSession
         }
-        await client.runtime.sendRemoteInput(input, to: sessionID, on: deviceID)
+        return await client.runtime.sendRemoteInput(input, to: sessionID, on: deviceID)
     }
 
     func respondRemoteApproval(
@@ -254,24 +264,24 @@ extension HydrangeaNode {
         _ decision: Decision,
         on deviceID: String,
         generationID: UInt64
-    ) async {
+    ) async -> SyncClient.SendResult {
         guard let client = currentCommittedClient(expectedGenerationID: generationID) else {
-            return
+            return .noSession
         }
-        await client.runtime.respondRemoteApproval(id, decision, on: deviceID)
+        return await client.runtime.respondRemoteApproval(id, decision, on: deviceID)
     }
 
     func sendCommand(
         _ message: ClientMsg,
         to deviceID: String,
         generationID: UInt64
-    ) async -> Bool {
+    ) async -> SyncClient.SendResult {
         guard let client = currentCommittedClient(expectedGenerationID: generationID) else {
-            return false
+            return .noSession
         }
         let result = await client.runtime.sendCommand(message, to: deviceID)
         guard currentCommittedClient(expectedGenerationID: generationID) != nil else {
-            return false
+            return .noSession
         }
         return result
     }
@@ -390,6 +400,17 @@ extension HydrangeaNode {
         guard let client = currentCommittedClient(expectedGenerationID: generationID) else {
             return
         }
-        await client.runtime.pushCredentialRevocation(tombstones)
+        // Credential vault plan §6.1 (W4, the thirteenth path): a vault deletion originates only
+        // through the replicator, never from the embedder, so every `vault-entry/` kind (a
+        // malformed one included) is dropped here before the send.
+        let outgoing = tombstones.filter { !$0.kind.isVaultEntry }
+        if outgoing.count != tombstones.count {
+            diagnosticsLog.append(
+                subsystem: .client,
+                message: "vault: dropped \(tombstones.count - outgoing.count) tombstone(s) from the embedder",
+                at: serverDependencies.clock.now())
+        }
+        guard !outgoing.isEmpty else { return }
+        await client.runtime.pushCredentialRevocation(outgoing)
     }
 }

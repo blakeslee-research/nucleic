@@ -111,8 +111,10 @@ extension AppStore {
         var hostIDs: Set<String> = []
         for (hostID, presence) in runnerPresenceByHost where hostID != castOriginID {
             guard presence.kind.canOwnSessions,
+                  // T3 (tenancy plan §7.1.2 table F): a guest pin is never a key recipient,
+                  // whatever kind it declares. Per-dispatch delivery to guest runners is T7.
                   pairedDevices.contains(where: {
-                      $0.deviceID == hostID && $0.kind == presence.kind
+                      $0.deviceID == hostID && $0.kind == presence.kind && !$0.isGuest
                   }),
                   learnedCredentialSealingKey(for: hostID)?.count == 32
             else { continue }

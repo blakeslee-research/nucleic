@@ -1,7 +1,11 @@
 import Foundation
 import GRDB
 import HydrangeaProtocol
+// os.Logger on Darwin; the stderr shim (HydrangeaCore's PortableLogging) elsewhere.
+import HydrangeaCore
+#if canImport(os)
 import os
+#endif
 import HydrangeaContinuity
 
 /// Mesh-cast persistence (`CastPersisting`) over the `cast_event` table (v27). Every method is
@@ -54,6 +58,131 @@ extension GRDBMetadataStore: CastPersisting {
             for cast in casts where cast.originHostID == origin && cast.channel == channel {
                 try Self.insert(cast, into: db, orIgnore: true)
             }
+        }
+    }
+
+    /// A STATE channel's catch-up reset for one (origin, channel), merged per key into what is
+    /// stored rather than replacing it, in one write transaction (so a live cast `ingestCasts`
+    /// stores meanwhile is never deleted by it). The stored row of a key is the highest cast this
+    /// device has seen for it, tombstones included (compaction keeps the newest row per key, a
+    /// tombstone like any other):
+    ///  - a stored key the batch has no row for is removed only when `absenceRemoves` (the
+    ///    origin's own complete answer, `HydrangeaNode.resetAbsenceRemoves`: its snapshot lists
+    ///    every key it holds) and its row is at or below `tipSeq`; one above the tip came after
+    ///    the snapshot and stays. A mirror's reset, or one chunk of a chunked answer, can lack a
+    ///    key for an innocent reason (a missed cast, a later chunk), so there it is left as it is;
+    ///  - a batch row is kept only above the stored row for its key: an equal seq is the same cast
+    ///    (ignored), a lower one is deleted again by the key's compaction, so a removal seen at a
+    ///    higher seq is not undone by an older card.
+    /// A removed key keeps its row, marked a tombstone in place (`deleted = 1`, same identity):
+    /// a mirror's older row for it is then compacted away and an equal one ignored, as for any
+    /// stored tombstone. A row carries nothing bound to its origin, so the tombstone is a valid row:
+    /// this device serves it onward in its catch-up, a holder of the real cast at that seq ignores
+    /// it (primary key), and any other drops the key, which is what the origin's snapshot says.
+    /// Exception: when the batch has a row of ANOTHER key at the same seq (a re-created origin
+    /// store reusing its sequence), the stored row is deleted, so the origin's row can take the
+    /// primary key. Stored rows without a key are deleted, not marked (only a foreign writer makes
+    /// them).
+    /// Known limit: the tombstone sits at the removed row's own seq, not at the tip (the tip's
+    /// key belongs to the origin's row), so a mirror's row for that key above it and at or below
+    /// the tip (the origin cast the key again, then lost it) is stored again; the node keeps the
+    /// host removed (its record is a tombstone at the tip).
+    /// Batch rows without a key, or of another origin or channel, are ignored. Returns, in seq
+    /// order, the batch rows that were inserted and are still stored, and the rows marked a
+    /// tombstone here: what is new to this device.
+    /// Internal: the app's reset path (`AppStore.mergePeerStateReset`), not `CastPersisting`.
+    func mergeStateCastReset(
+        origin: String, channel: String, rows: [WireCast], tipSeq: UInt64, absenceRemoves: Bool
+    ) async throws -> [WireCast] {
+        try await writer.write { db in
+            let rows = rows
+                .filter { $0.originHostID == origin && $0.channel == channel && $0.key != nil }
+                .sorted { $0.castSeq < $1.castSeq }
+            let rowKeys = Set(rows.compactMap(\.key))
+            let rowSeqs = Set(rows.map(\.castSeq))
+            var marked: [WireCast] = []
+            var held: [Row] = []
+            if absenceRemoves {
+                held = try Row.fetchAll(db, sql: """
+                    SELECT key, MAX(cast_seq) AS seq FROM cast_event
+                    WHERE origin_host_id = ? AND channel = ? GROUP BY key
+                    """, arguments: [origin, channel])
+            }
+            for row in held {
+                let key: String? = row["key"]
+                let seq: UInt64 = row["seq"]
+                guard seq <= tipSeq else { continue }
+                if let key {
+                    guard !rowKeys.contains(key) else { continue }
+                    if rowSeqs.contains(seq) {
+                        try db.execute(sql: """
+                            DELETE FROM cast_event
+                            WHERE origin_host_id = ? AND channel = ? AND key = ?
+                            """, arguments: [origin, channel, key])
+                        continue
+                    }
+                    try db.execute(sql: """
+                        UPDATE cast_event SET deleted = 1
+                        WHERE origin_host_id = ? AND channel = ? AND key = ? AND cast_seq = ?
+                          AND deleted = 0
+                        """, arguments: [origin, channel, key, seq])
+                    guard db.changesCount > 0 else { continue }
+                    if let tombstone = try Row.fetchOne(db, sql: """
+                        SELECT * FROM cast_event
+                        WHERE origin_host_id = ? AND channel = ? AND cast_seq = ?
+                        """, arguments: [origin, channel, seq]).map(Self.cast(from:)) {
+                        marked.append(tombstone)
+                    }
+                } else {
+                    try db.execute(sql: """
+                        DELETE FROM cast_event
+                        WHERE origin_host_id = ? AND channel = ? AND key IS NULL
+                        """, arguments: [origin, channel])
+                }
+            }
+            var inserted: [WireCast] = []
+            for cast in rows {
+                try Self.insert(cast, into: db, orIgnore: true)
+                guard db.changesCount > 0 else { continue }
+                try Self.compactAndSweep(
+                    db, origin: origin, channel: channel, mode: cast.mode, key: cast.key)
+                inserted.append(cast)
+            }
+            let kept = try inserted.filter { cast in
+                try UInt64.fetchOne(db, sql: """
+                    SELECT MAX(cast_seq) FROM cast_event
+                    WHERE origin_host_id = ? AND channel = ? AND key = ?
+                    """, arguments: [origin, channel, cast.key]) == cast.castSeq
+            }
+            return (marked + kept).sorted { $0.castSeq < $1.castSeq }
+        }
+    }
+
+    /// Each of `keys`' newest stored cast sequence for (origin, channel); a key with no row is
+    /// absent. One indexed read (`idx_cast_state_key`) of just those keys, never the origin's whole
+    /// snapshot: `AppStore.composerTypingRowsKept` asks it for every typing batch.
+    func newestStateCastSeqs(
+        origin: String, channel: String, keys: Set<String>
+    ) async throws -> [String: UInt64] {
+        guard !keys.isEmpty else { return [:] }
+        let sortedKeys = keys.sorted()
+        return try await writer.read { db in
+            var newest: [String: UInt64] = [:]
+            // Well under SQLite's bound-parameter limit per statement.
+            for start in stride(from: 0, to: sortedKeys.count, by: 500) {
+                let chunk = Array(sortedKeys[start..<min(start + 500, sortedKeys.count)])
+                let marks = Array(repeating: "?", count: chunk.count).joined(separator: ", ")
+                let rows = try Row.fetchAll(db, sql: """
+                    SELECT key, MAX(cast_seq) AS seq FROM cast_event
+                    WHERE origin_host_id = ? AND channel = ? AND key IN (\(marks))
+                    GROUP BY key
+                    """, arguments: StatementArguments([origin, channel] + chunk))
+                for row in rows {
+                    guard let key: String = row["key"] else { continue }
+                    newest[key] = row["seq"]
+                }
+            }
+            return newest
         }
     }
 

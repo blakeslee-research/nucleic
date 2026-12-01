@@ -98,6 +98,7 @@ extension AppStore {
         Self.noteSessionStorageIntegrity(
             "Session storage integrity scan: \(candidates.count) chats checked, "
                 + "\(result.quarantined.count) quarantined (\(result.newFindings.count) new), "
+                + "\(result.rootMissing.count) under a missing root, "
                 + "\(result.listingsComputed) archive listings read, \(result.cacheHits) cached, "
                 + "\(result.reconciled) reconciled")
         integrityScanFinished = true
@@ -183,8 +184,13 @@ enum SessionStorageQuarantineIndex {
     static func add(_ record: SessionStorageQuarantineRecord, sessionsRoot root: URL) throws {
         let fm = FileManager.default
         let dir = directory(sessionsRoot: root)
+        // Never (re)create the sessions root itself: a root moved away by a Chat Storage move must
+        // stay absent, or "Move Back" finds its old place occupied by `.quarantine/` alone.
+        guard SessionStorageIntegrityScanner.rootExists(root) else {
+            throw CocoaError(.fileNoSuchFile, userInfo: [NSFilePathErrorKey: root.path])
+        }
         if !fm.fileExists(atPath: dir.path) {
-            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: false)
             try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
         }
         let url = recordURL(sessionID: record.sessionID, sessionsRoot: root)
@@ -241,6 +247,17 @@ enum SessionStorageIntegrityScanner {
         var cacheHits = 0
         /// Sessions the launch reconcile changed or would change.
         var reconciled = 0
+        /// Candidates whose sessions root does not exist (moved away, or an unmounted drive):
+        /// reported as missing, never quarantined, and nothing is written under that root.
+        var rootMissing: [String] = []
+    }
+
+    /// Whether `root` exists as a directory (a link to one counts, as the work-directory code
+    /// allows). The scan writes nothing under a root for which this is false.
+    static func rootExists(_ root: URL) -> Bool {
+        var isDirectory: ObjCBool = false
+        return FileManager.default.fileExists(atPath: root.path, isDirectory: &isDirectory)
+            && isDirectory.boolValue
     }
 
     /// The cached archive listings, `sessions/.integrity-scan-v1.json`: per session id, the
@@ -299,6 +316,7 @@ enum SessionStorageIntegrityScanner {
         result.newFindings = scanned.newFindings
         result.listingsComputed = scanned.listingsComputed
         result.cacheHits = scanned.cacheHits
+        result.rootMissing = scanned.rootMissing
         for root in roots {
             result.quarantined.formUnion(SessionStorageQuarantineIndex.load(sessionsRoot: root).keys)
         }
@@ -312,6 +330,12 @@ enum SessionStorageIntegrityScanner {
         let byRoot = Dictionary(grouping: candidates) { $0.sessionDir.deletingLastPathComponent().path }
         for (rootPath, group) in byRoot.sorted(by: { $0.key < $1.key }) {
             let root = URL(fileURLWithPath: rootPath, isDirectory: true)
+            // A missing root holds neither records nor a cache to write: writing either would
+            // re-create the root (and block "Move Back" onto it). Report its chats, touch nothing.
+            guard rootExists(root) else {
+                result.rootMissing.append(contentsOf: group.map(\.id).sorted())
+                continue
+            }
             let cacheURL = root.appendingPathComponent(cacheName, isDirectory: false)
             let previous = (try? Data(contentsOf: cacheURL))
                 .flatMap { try? JSONDecoder().decode(Cache.self, from: $0) }

@@ -13,7 +13,7 @@ import HydrangeaNode
 /// chat from those shards and its transcript mirror through the real AppStore destination half,
 /// then claims it. A comes back and steps down: exactly one owner throughout.
 @MainActor
-@Suite("Resuscitation loopback", .serialized, .isolatedContainerSettings)
+@Suite("Resuscitation loopback", .serialized, .isolatedContainerSettings, .localGitTransport)
 struct ResuscitationLoopbackTests {
     private let key = try! HydrangeaCrypto.ProjectKey(bytes: Data((0..<32).map { UInt8($0) }))
 

@@ -3,7 +3,7 @@ import Testing
 
 @testable import NucleicCore
 
-@Suite("ProjectCloner — URL/path math + real clone")
+@Suite("ProjectCloner — URL/path math + real clone", .localGitTransport)
 struct ProjectClonerTests {
 
     // MARK: - repoFolderName (pure)

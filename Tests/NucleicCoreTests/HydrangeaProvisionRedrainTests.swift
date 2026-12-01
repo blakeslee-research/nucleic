@@ -265,6 +265,12 @@ struct HydrangeaProvisionRedrainTests {
 
         // MARK: Leg 4 — the identical bundle closes/reopens admission without redraining.
 
+        // A drain re-run left over from the legs above (requested again during a drain, or
+        // waiting behind a dispatch operation) passes its parked check, since the record is
+        // parked, and would log `.drained` inside the replay window: let B's scheduling go idle.
+        await hydrangeaWaitOrFail(
+            outstanding: { "B still has a drain running or a re-run pending before the replay" },
+            until: { await dispatchDrainIsIdle(bNode) })
         let beforeReplay = await recorder.events()
         await b.store.receiveCredentialProvision(envelope, from: dispatcherDeviceID)
         // Landing must close synchronously before it can await or know the sealed record is a
@@ -444,6 +450,13 @@ struct HydrangeaProvisionRedrainTests {
         peer.canMaterializeProjects = true
         return peer
     }
+}
+
+/// Whether `node` has no drain task running and no re-run pending (`dispatchDrainRequestedAgain`,
+/// `dispatchDrainAwaitsOperation`): the wait before Leg 4's replay window. One read of the node's
+/// `dispatchDrainIsIdle`, so a re-run cannot start and finish between separate reads.
+private func dispatchDrainIsIdle(_ node: HydrangeaNode) async -> Bool {
+    await node.dispatchDrainIsIdle
 }
 
 /// Everything the node published or asked for, in one ordered sequence.

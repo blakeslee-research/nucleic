@@ -223,6 +223,15 @@ protocol HydrangeaPeerClientRuntime: Sendable {
     func setReceivedGrantHandler(_ handler: (@Sendable (GuestGrant, String) async -> Void)?) async
     func pushRoster(_ push: MeshRosterPush) async
     func pushCredentialRevocation(_ tombstones: [CredentialTombstone]) async
+    /// Track V wave V2: sends `.credentialProvision` carrying vault records to one connected host
+    /// (`PeerClient.pushCredentialProvision`). Defaulted to false (nothing sent) for doubles.
+    func pushCredentialProvision(_ envelope: SealedCredentialEnvelope, to deviceID: String) async -> Bool
+    /// Track V wave V2: whether the host's live Welcome advertised `canHoldVaultEntries`
+    /// (`PeerClient.peerAdvertisesVaultEntries`). Defaulted to false (fail closed) for doubles.
+    func peerAdvertisesVaultEntries(_ deviceID: String) async -> Bool
+    /// Track V wave V3: whether the host's live Welcome advertised `canHostVaultExecutors`
+    /// (`PeerClient.peerHostsVaultExecutors`). Defaulted to false (fail closed) for doubles.
+    func peerHostsVaultExecutors(_ deviceID: String) async -> Bool
     func networkPathChanged() async
 
     func openRemoteSession(
@@ -231,6 +240,14 @@ protocol HydrangeaPeerClientRuntime: Sendable {
         sinceSeq: UInt64?
     ) async -> AsyncStream<PeerClient.RemoteSessionUpdate>
     func closeRemoteSession() async
+    /// Tenancy T4: unsubscribes one open remote session and leaves every other one alone
+    /// (`PeerClient.closeRemoteSession(_:on:)`). Defaulted to a no-op for runtime doubles.
+    func closeRemoteSession(_ sessionID: SessionID, on deviceID: String) async
+    /// Tenancy T4: the host's diff for one session (`PeerClient.fetchDiff`). Defaulted to
+    /// `.notConnected` for runtime doubles.
+    func fetchDiff(
+        _ sessionID: SessionID, on deviceID: String, timeout: Duration
+    ) async -> PeerDiffResult
     func openLiveView(
         namespace: String,
         sessionID: SessionID?,
@@ -243,13 +260,13 @@ protocol HydrangeaPeerClientRuntime: Sendable {
         _ input: AgentInput,
         to sessionID: SessionID,
         on deviceID: String
-    ) async
+    ) async -> SyncClient.SendResult
     func respondRemoteApproval(
         _ id: ApprovalID,
         _ decision: Decision,
         on deviceID: String
-    ) async
-    func sendCommand(_ message: ClientMsg, to deviceID: String) async -> Bool
+    ) async -> SyncClient.SendResult
+    func sendCommand(_ message: ClientMsg, to deviceID: String) async -> SyncClient.SendResult
     func fetchTranscript(
         _ sessionID: SessionID,
         afterSeq: UInt64,
@@ -353,6 +370,16 @@ extension HydrangeaPeerClientRuntime {
     func peerSharesState(_ deviceID: String) async -> Bool? { nil }
 }
 
+// Track V wave V2: fail closed for runtime doubles; nothing vault is pushed to a host, and no host
+// is taken to hold vault entries.
+extension HydrangeaPeerClientRuntime {
+    func pushCredentialProvision(_ envelope: SealedCredentialEnvelope, to deviceID: String) async -> Bool {
+        false
+    }
+    func peerAdvertisesVaultEntries(_ deviceID: String) async -> Bool { false }
+    func peerHostsVaultExecutors(_ deviceID: String) async -> Bool { false }
+}
+
 extension HydrangeaPeerClientRuntime {
     func setAuthenticatedCredentialSealHandler(
         _ handler: @escaping @Sendable (
@@ -386,6 +413,16 @@ extension HydrangeaPeerClientRuntime {
     ) async throws -> LiveView {
         throw WireError(code: .unsupported, message: "live views unavailable")
     }
+}
+
+// Tenancy T4: a runtime double that does not script the view layer's calls closes nothing and
+// answers every diff `.notConnected`.
+extension HydrangeaPeerClientRuntime {
+    func closeRemoteSession(_ sessionID: SessionID, on deviceID: String) async {}
+
+    func fetchDiff(
+        _ sessionID: SessionID, on deviceID: String, timeout: Duration
+    ) async -> PeerDiffResult { .notConnected }
 }
 
 private struct HydrangeaLivePeerClientRuntime: HydrangeaPeerClientRuntime {
@@ -474,6 +511,15 @@ private struct HydrangeaLivePeerClientRuntime: HydrangeaPeerClientRuntime {
     func pushCredentialRevocation(_ tombstones: [CredentialTombstone]) async {
         await client.pushCredentialRevocation(tombstones)
     }
+    func pushCredentialProvision(_ envelope: SealedCredentialEnvelope, to deviceID: String) async -> Bool {
+        await client.pushCredentialProvision(envelope, to: deviceID)
+    }
+    func peerAdvertisesVaultEntries(_ deviceID: String) async -> Bool {
+        await client.peerAdvertisesVaultEntries(deviceID)
+    }
+    func peerHostsVaultExecutors(_ deviceID: String) async -> Bool {
+        await client.peerHostsVaultExecutors(deviceID)
+    }
     func networkPathChanged() async { await client.networkPathChanged() }
 
     func openRemoteSession(
@@ -484,6 +530,9 @@ private struct HydrangeaLivePeerClientRuntime: HydrangeaPeerClientRuntime {
         await client.openRemoteSession(sessionID, on: deviceID, sinceSeq: sinceSeq)
     }
     func closeRemoteSession() async { await client.closeRemoteSession() }
+    func closeRemoteSession(_ sessionID: SessionID, on deviceID: String) async {
+        await client.closeRemoteSession(sessionID, on: deviceID)
+    }
     func openLiveView(
         namespace: String,
         sessionID: SessionID?,
@@ -500,13 +549,17 @@ private struct HydrangeaLivePeerClientRuntime: HydrangeaPeerClientRuntime {
         _ input: AgentInput,
         to sessionID: SessionID,
         on deviceID: String
-    ) async { await client.sendRemoteInput(input, to: sessionID, on: deviceID) }
+    ) async -> SyncClient.SendResult {
+        await client.sendRemoteInput(input, to: sessionID, on: deviceID)
+    }
     func respondRemoteApproval(
         _ id: ApprovalID,
         _ decision: Decision,
         on deviceID: String
-    ) async { await client.respondRemoteApproval(id, decision, on: deviceID) }
-    func sendCommand(_ message: ClientMsg, to deviceID: String) async -> Bool {
+    ) async -> SyncClient.SendResult {
+        await client.respondRemoteApproval(id, decision, on: deviceID)
+    }
+    func sendCommand(_ message: ClientMsg, to deviceID: String) async -> SyncClient.SendResult {
         await client.sendCommand(message, to: deviceID)
     }
     func setLaneFrameHandler(_ handler: (@Sendable (LaneFrame, String) async -> Void)?) async {
@@ -533,6 +586,11 @@ private struct HydrangeaLivePeerClientRuntime: HydrangeaPeerClientRuntime {
         from deviceID: String
     ) async -> AsyncStream<PeerClient.TranscriptFetchUpdate> {
         await client.fetchTranscript(sessionID, afterSeq: afterSeq, from: deviceID)
+    }
+    func fetchDiff(
+        _ sessionID: SessionID, on deviceID: String, timeout: Duration
+    ) async -> PeerDiffResult {
+        await client.fetchDiff(sessionID, on: deviceID, timeout: timeout)
     }
     func canTransfer(to deviceID: String) async -> Bool {
         await client.canTransfer(to: deviceID)

@@ -103,7 +103,8 @@ public enum HydrangeaAnchorRefError: Error, Sendable, Equatable {
 /// actually persisted.
 ///
 /// Every git op here is read-only against *user-visible* state: the session's real index is
-/// only read (`write-tree`), the worktree tree is built through a throwaway `GIT_INDEX_FILE`,
+/// only read (`write-tree` runs on a validated copy of it, never on the index itself), the
+/// worktree tree is built through a throwaway `GIT_INDEX_FILE`,
 /// and the anchor commits live under hidden `refs/nucleic/hydrangea/*` refs that porcelain never
 /// shows. The §16 producer test pins this (porcelain + HEAD + index checksum unchanged).
 public actor HydrangeaSnapshotter {
@@ -236,8 +237,9 @@ public actor HydrangeaSnapshotter {
         let crypto = HydrangeaCrypto(projectKey: key)
 
         // 1. Dirty check — cheap, always first.
+        // h3-sdk-fix-10 (R9-5): one line per changed path; 256 MiB (≈ 4 million paths)
         let porcelain = try await git.checked(
-            ["status", "--porcelain", "--no-renames"], in: wt)
+            ["status", "--porcelain", "--no-renames"], in: wt, outputLimit: 256 << 20)
 
         let streamKey = HydrangeaStreamKey(
             projectUUID: projectUUID, stream: .worktreeSnapshot, sessionID: context.sessionID)
@@ -479,14 +481,17 @@ public actor HydrangeaSnapshotter {
 
     // MARK: - Two-tree capture (shared by the session and root-checkout streams)
 
-    /// The pair of trees one capture records: what is staged (built from the repository's REAL
-    /// index, read-only) and what is on disk (built through a scratch index, so the real one is
-    /// never written). Both streams record exactly this pair; they differ only in *which* scratch
-    /// index the working-file tree goes through and in what an unmerged real index means.
+    /// The pair of trees one capture records: what is staged (built from a validated copy of the
+    /// repository's REAL index, which is only read) and what is on disk (built through a scratch
+    /// index, so the real one is never written). Both streams record exactly this pair; they differ
+    /// only in *which* scratch index the working-file tree goes through and in what an unmerged
+    /// (or an unavailable: empty or missing beside a non-empty HEAD) real index means.
     struct TwoTreeSnapshot: Sendable, Equatable {
-        /// The staged tree, or nil when the real index is unmerged and the policy tolerates it.
+        /// The staged tree, or nil when the real index is unmerged or unavailable and the policy
+        /// tolerates it.
         let indexTree: String?
-        /// True only in that tolerated case — restore then leaves everything unstaged.
+        /// True only in that tolerated case — restore then stages every change: the index equals
+        /// the working-files tree.
         let indexUnavailable: Bool
         /// The working-files tree, built through the policy's scratch index.
         let worktreeTree: String
@@ -497,7 +502,9 @@ public actor HydrangeaSnapshotter {
     enum TwoTreeIndexPolicy: Sendable, Equatable {
         /// The persistent per-session scratch index, reused tick after tick for its stat cache,
         /// and the deliberate single-tree fallback: an unmerged real index still captures working
-        /// files, and restore leaves them all unstaged. This is the session stream's long-standing
+        /// files, and restore stages every change: the index equals the working-files tree. (The
+        /// index round records an empty or missing index beside a non-empty HEAD the same way.)
+        /// This is the session stream's long-standing
         /// behavior and is preserved verbatim.
         case persistentSession
         /// A throwaway index created for this one observation and deleted with its `.lock` on
@@ -538,23 +545,54 @@ public actor HydrangeaSnapshotter {
     /// an existing persistent index is converged by `add -A` regardless of what it held, so the
     /// seed only matters on the first tick (and on every fresh-validation observation, which is
     /// always a first tick by construction).
+    ///
+    /// The index round: the staged tree comes from ``stagedTreeFromCopy(worktree:seedTip:)``, `write-tree` on a copy of
+    /// the real index whose bytes were checked first; the real index is only read, never written or locked. A real
+    /// index that cannot be read whole and intact throws (nothing is recorded). A MISSING real index beside a non-empty
+    /// HEAD tree, and an empty staged tree beside a non-empty HEAD tree and a non-empty working-files tree
+    /// (``HydrangeaStagedTree/standsForUnavailableIndex(staged:worktree:headTree:)``), are "index unavailable" for the
+    /// session (`indexTree` nil, `indexUnavailable` true, exactly as an unmerged index) and a refusal for the root
+    /// policies (an ordinary `GitError`), never an empty staged state. A missing index on an empty HEAD tree is the empty
+    /// tree, git's own meaning of it.
     private func buildTwoTreeSnapshot(
         worktree wt: String, seedTip: String, policy: TwoTreeIndexPolicy
     ) async throws -> TwoTreeSnapshot {
-        // Index tree from the REAL index (read-only; may refresh its cache-tree).
+        try Self.requireOwnGitEntry(wt)   // review SF5: no capture of the repository above `wt`
+        #if DEBUG
+        let keepsEmptyStagedTree = Self.testKeepsEmptyStagedTree
+        #else
+        let keepsEmptyStagedTree = false
+        #endif
+        // Index tree from a checked COPY of the real index (the real one is only read).
         var indexUnavailable = false
         var indexTree: String?
-        let wtResult = try await git.run(["write-tree"], in: wt)
-        if wtResult.ok {
-            indexTree = wtResult.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        } else if wtResult.stderr.contains("unmerged") {
+        switch try await stagedTreeFromCopy(worktree: wt, seedTip: seedTip) {
+        case .tree(let tree):
+            indexTree = tree
+        case .unmerged:
             guard policy == .persistentSession else {
                 throw HydrangeaProjectCaptureError.ineligible(.unmergedIndex)
             }
-            indexUnavailable = true  // capture working files anyway; restore leaves all unstaged
-        } else {
-            throw GitError.commandFailed(
-                command: "git write-tree", status: wtResult.status, stderr: wtResult.stderr)
+            indexUnavailable = true  // capture working files anyway; restore stages every change
+        case .missingIndex:
+            // No index file on three reads: never handed to `write-tree` (git would print the empty tree and CREATE
+            // an empty index at that path). Beside a non-empty HEAD tree it is "unavailable", never "empty".
+            let headTree = try await git.checked(
+                ["rev-parse", "--verify", "--end-of-options", "\(seedTip)^{tree}"], in: wt)
+            if !HydrangeaStagedTree.isEmptyTree(headTree), !keepsEmptyStagedTree {
+                guard policy == .persistentSession else {
+                    throw GitError.commandFailed(
+                        command: "git write-tree", status: 0,
+                        stderr: "hydrangea: the index is missing beside a non-empty HEAD\n")
+                }
+                indexUnavailable = true
+            } else {
+                guard let empty = HydrangeaStagedTree.emptyTree(forObjectIDHexLength: seedTip.utf8.count) else {
+                    throw GitError.commandFailed(
+                        command: "git write-tree", status: 128, stderr: "hydrangea: unknown object format\n")
+                }
+                indexTree = empty
+            }
         }
 
         // Worktree tree via a scratch index — never touch the real index. The session's scratch
@@ -568,18 +606,19 @@ public actor HydrangeaSnapshotter {
         // converges the index to the worktree's current contents (including deletions) no matter
         // what state the index starts in, so the seed is only needed once, when the file doesn't
         // exist yet. A `.freshValidation` observation deliberately pays that full re-hash.
-        let persistentScratch = try await scratchIndexPath(worktree: wt)
-        // Suffixed off the persistent path rather than named separately: it is already inside this
-        // worktree's own git dir (so `git worktree remove` reclaims a leaked one), and no two
-        // observations can collide. The root probe's suffix is fixed rather than a UUID, which is
-        // exactly what makes it persistent and therefore stat-cached.
+        //
+        // H3 (review MF1): every scratch index lives in the package's own folder
+        // (`HostGitSDKProfile.scratchIndexPath`), never under the repository, whose git directory the agent
+        // writes. One file per git directory and purpose: the session's and the root probe's persist (their
+        // stat cache), a fresh validation gets a unique name. Review SF5: the `.git` entry must be at the
+        // working directory itself; git's walk upward never picks a capture's repository.
         let scratchIndex: String
         switch policy {
-        case .persistentSession: scratchIndex = persistentScratch
-        case .persistentRootProbe: scratchIndex = persistentScratch + "-root-probe"
+        case .persistentSession: scratchIndex = try await scratchIndexPath(worktree: wt)
+        case .persistentRootProbe: scratchIndex = try await scratchIndexPath(worktree: wt, purpose: "root-probe")
         case .freshValidation:
             freshValidationTreeBuilds += 1
-            scratchIndex = persistentScratch + "-" + UUID().uuidString
+            scratchIndex = try await scratchIndexPath(worktree: wt, purpose: "validation")
         }
         defer {
             if policy == .freshValidation {
@@ -597,9 +636,116 @@ public actor HydrangeaSnapshotter {
         }
         try await GeneratedOutputGuard.stageAll(in: wt, git: git, env: scratchEnv)
         let worktreeTree = try await git.checked(["write-tree"], in: wt, env: scratchEnv)
+
+        // The index round (D-IDX-3, D-IDX-4): an index that exists, passed the checks and holds no entry, beside a
+        // non-empty HEAD tree and a non-empty working-files tree, is the shape an emptied index leaves: "unavailable"
+        // for the session, a refusal for the root policies. An empty index beside an empty work tree, or on an empty
+        // HEAD tree, is recorded as it is.
+        if let staged = indexTree, HydrangeaStagedTree.isEmptyTree(staged), !keepsEmptyStagedTree {
+            let headTree = try await git.checked(
+                ["rev-parse", "--verify", "--end-of-options", "\(seedTip)^{tree}"], in: wt)
+            if HydrangeaStagedTree.standsForUnavailableIndex(
+                staged: staged, worktree: worktreeTree, headTree: headTree)
+            {
+                guard policy == .persistentSession else {
+                    throw GitError.commandFailed(
+                        command: "git write-tree", status: 0,
+                        stderr: "hydrangea: the index is empty beside a non-empty HEAD and work tree\n")
+                }
+                indexTree = nil
+                indexUnavailable = true
+            }
+        }
         return TwoTreeSnapshot(
             indexTree: indexTree, indexUnavailable: indexUnavailable, worktreeTree: worktreeTree)
     }
+
+    /// What ``stagedTreeFromCopy(worktree:seedTip:)`` found in the real index.
+    private enum StagedSource {
+        /// `write-tree` of the checked copy.
+        case tree(String)
+        /// The index holds unmerged entries (the policy decides, as before the index round).
+        case unmerged
+        /// No index file on all three reads (nothing was copied, `write-tree` did not run).
+        case missingIndex
+    }
+
+    /// The staged tree from a checked copy of `wt`'s real index (the index round, D-IDX-1 and D-IDX-2). The real index
+    /// `<git directory>/index` is only read, through one descriptor, by ``HydrangeaStagedTree/readIndex(atPath:hashLength:)``
+    /// (no lock, no write); exactly the bytes that passed its checks are written to a NEW file in the package's own
+    /// folder (`HostGitSDKProfile.scratchIndexPath`, purpose `staged`, a fresh name per capture: two captures of chats
+    /// sharing one worktree can interleave) and `write-tree` runs with `GIT_INDEX_FILE` naming that file, which exists
+    /// and holds those bytes when git opens it. The copy and its `.lock` are removed on every exit. No extra process: the
+    /// git directory comes from the runner's own in-process resolver, the object format from the length of the seed
+    /// tip, a full object id git printed for this repository (40 hex digits SHA-1, 64 SHA-256).
+    ///
+    /// Throws when the real index cannot be read whole and intact (a torn, changing, damaged, oversized or non-regular
+    /// file), and when `write-tree` fails or prints anything on its standard error, exit 0 included (git does not check an
+    /// index's trailing hash and reports most damage that way). The call's environment is
+    /// ``stagedWriteTreeEnvironment(copy:)``: the copy and every git trace variable off, so an inherited `GIT_TRACE=1` cannot
+    /// make an honest capture throw.
+    private func stagedTreeFromCopy(worktree wt: String, seedTip: String) async throws -> StagedSource {
+        guard case .success(let found?) = HostGitHardening.location(cwd: wt, args: ["write-tree"]) else {
+            throw HostGitSDKRefusal.profileUnavailable
+        }
+        let realIndex = found.gitDirectory + "/index"
+        let hashLength = seedTip.utf8.count == 40 ? 20 : seedTip.utf8.count == 64 ? 32 : 0
+        guard hashLength != 0 else {
+            throw GitError.commandFailed(
+                command: "git write-tree", status: 128, stderr: "hydrangea: unknown object format\n")
+        }
+        guard case .bytes(let bytes) = try await HydrangeaStagedTree.readIndex(
+            atPath: realIndex, hashLength: hashLength)
+        else { return .missingIndex }
+        guard let copy = HostGitSDKProfile.scratchIndexPath(gitDirectory: found.gitDirectory, purpose: "staged") else {
+            throw HostGitSDKRefusal.profileUnavailable
+        }
+        defer {
+            try? FileManager.default.removeItem(atPath: copy)
+            try? FileManager.default.removeItem(atPath: copy + ".lock")
+        }
+        try HydrangeaStagedTree.writeCopy(bytes, to: copy)
+        #if DEBUG
+        if let hook = Self.testAfterStagedCopy { await hook(realIndex, copy) }
+        #endif
+        let result = try await git.run(["write-tree"], in: wt, env: Self.stagedWriteTreeEnvironment(copy: copy))
+        let stderr = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        if result.ok, stderr.isEmpty {
+            return .tree(result.stdout.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        if !result.ok, result.stderr.contains("unmerged") { return .unmerged }
+        throw GitError.commandFailed(command: "git write-tree", status: result.status, stderr: result.stderr)
+    }
+
+    /// The git trace switches (`GIT_TRACE*`, `GIT_TRACE2*`): each prints trace lines on standard error with exit 0.
+    private static let gitTraceSwitches = [
+        "GIT_TRACE", "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF", "GIT_TRACE_PERFORMANCE", "GIT_TRACE_SETUP",
+        "GIT_TRACE_PACK_ACCESS", "GIT_TRACE_PACKET", "GIT_TRACE_REFS", "GIT_TRACE_SHALLOW", "GIT_TRACE_FSMONITOR",
+        "GIT_TRACE_CURL",
+    ]
+
+    /// The environment of the one `write-tree` call on the copy at `copy`: `GIT_INDEX_FILE` naming the copy, and every
+    /// trace switch of ``gitTraceSwitches`` set to `"0"` (off). The call's rule is "exit 0 and an empty standard error"
+    /// (git prints trace lines on standard error with exit 0 for a process that inherited a trace variable, and every
+    /// capture would then throw), so no trace variable may reach it. The runner merges the caller's values over the
+    /// inherited ones for a located, profiled call and locks none of these keys there (`HostGitHardening.prepare`:
+    /// inherited, then the locked keys, then the caller's, then the locked keys again; `trace2Disabled` is locked only
+    /// for an inert or an unlocated call), so these values win. Internal so the tests can read it.
+    static func stagedWriteTreeEnvironment(copy: String) -> [String: String] {
+        var environment = ["GIT_INDEX_FILE": copy]
+        for name in gitTraceSwitches { environment[name] = "0" }
+        return environment
+    }
+
+    #if DEBUG
+    /// Tests only (the index round): runs after the staged copy is written and before `write-tree` reads it, with the
+    /// real index's path and the copy's. Task-local.
+    @TaskLocal static var testAfterStagedCopy: (@Sendable (_ realIndex: String, _ copy: String) async -> Void)? = nil
+
+    /// Tests only (the index round): records an empty or missing index as the empty staged tree, as an app older than
+    /// the index round did, so a test can make such a snapshot and restore it. Task-local.
+    @TaskLocal static var testKeepsEmptyStagedTree: Bool = false
+    #endif
 
     // MARK: - Root checkout (nil-session worktreeSnapshot)
 
@@ -710,11 +856,16 @@ public actor HydrangeaSnapshotter {
 
         // Barrier step 1, the half git answers. `"true"`/`"false"` here are git's own output
         // values, not Hydrangea vocabulary.
-        let insideResult = try await git.run(["rev-parse", "--is-inside-work-tree"], in: rootPath)
+        // h3-sdk-int-4 (assigned correction two), h3-sdk-fix-7: the reads without the profile are bounded by the
+        // runner's cap for reads without the profile (`HostGitHardening.unprofiledReadTimeout`); a timeout throws
+        // `HostGitSDKRefusal.readTimedOut` (not "not a worktree").
+        let insideResult = try await git.run(
+            ["rev-parse", "--is-inside-work-tree"], in: rootPath, timeout: HostGitHardening.unprofiledReadTimeout)
         guard insideResult.ok,
             insideResult.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "true"
         else { throw HydrangeaProjectCaptureError.ineligible(.notGitWorktree) }
-        let bare = try await git.checked(["rev-parse", "--is-bare-repository"], in: rootPath)
+        let bare = try await git.checked(
+            ["rev-parse", "--is-bare-repository"], in: rootPath, timeout: HostGitHardening.unprofiledReadTimeout)
         guard bare == "false" else {
             throw HydrangeaProjectCaptureError.ineligible(.bareRepository)
         }
@@ -901,7 +1052,8 @@ public actor HydrangeaSnapshotter {
         let porcelainDigest: String
         /// The staged tree. Never nil: an unmerged real index is refused before this is built.
         let indexTree: String
-        /// Digest of the real index file's bytes, taken after `write-tree` completed.
+        /// Digest of the real index file's bytes, taken after `write-tree` (on the validated copy)
+        /// completed.
         let indexFileDigest: String
         /// The working-files tree, built through a fresh throwaway index.
         let worktreeTree: String
@@ -945,10 +1097,11 @@ public actor HydrangeaSnapshotter {
             throw HydrangeaProjectCaptureError.ineligible(.unmergedIndex)
         }
 
-        // Steps 5 and 6. Porcelain bytes first (it may refresh the real index), then both trees,
-        // then the real index file's digest — which is what "after `write-tree` has completed"
-        // requires. The scratch work in between cannot touch the real index: it runs entirely
-        // under `GIT_INDEX_FILE`.
+        // Steps 5 and 6. Porcelain bytes first (`GIT_OPTIONAL_LOCKS=0`: it no longer refreshes the
+        // real index), then both trees, then the real index file's digest — which is what "after
+        // `write-tree` has completed" requires. Nothing in between touches the real index: the
+        // staged tree's `write-tree` runs on a validated copy, the scratch work entirely under
+        // `GIT_INDEX_FILE`.
         let porcelainDigest = try await rootPorcelainDigest(rootPath: rootPath)
         let trees = try await buildTwoTreeSnapshot(
             worktree: rootPath, seedTip: seedTip ?? tipSHA, policy: policy)
@@ -956,7 +1109,8 @@ public actor HydrangeaSnapshotter {
             throw HydrangeaProjectCaptureError.ineligible(.unmergedIndex)
         }
         let indexPath = try await git.checked(
-            ["rev-parse", "--path-format=absolute", "--git-path", "index"], in: rootPath)
+            ["rev-parse", "--path-format=absolute", "--git-path", "index"], in: rootPath,
+            timeout: HostGitHardening.unprofiledReadTimeout)
         let indexBytes = (try? Data(contentsOf: URL(fileURLWithPath: indexPath))) ?? Data()
 
         return RootObservation(
@@ -971,9 +1125,12 @@ public actor HydrangeaSnapshotter {
         let file = FileManager.default.temporaryDirectory
             .appendingPathComponent("hydrangea-root-status-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: file) }
+        // h3-sdk-fix-9 (S8-1): the listing is read back whole below, so it is limited to what memory may hold for it:
+        // 256 MiB, about 2.5 million paths at a hundred bytes a line (an untracked `? <path>` line is shorter, a changed
+        // `1 XY …` line about 110 bytes plus the path). Past it the runner refuses and the observation fails (thrown).
         let result = try await git.runRedirected(
             ["status", "--porcelain=v2", "--no-renames", "--untracked-files=all"],
-            in: rootPath, stdoutFile: file)
+            in: rootPath, stdoutFile: file, outputLimit: 256 << 20)
         guard result.ok else {
             throw GitError.commandFailed(
                 command: "git status --porcelain=v2 --no-renames --untracked-files=all",
@@ -1685,7 +1842,8 @@ public actor HydrangeaSnapshotter {
         }
         guard !complete else { return nil }
         let common = try await git.run(
-            ["rev-parse", "--path-format=absolute", "--git-common-dir"], in: repoPath)
+            ["rev-parse", "--path-format=absolute", "--git-common-dir"], in: repoPath,
+            timeout: HostGitHardening.unprofiledReadTimeout)
         guard common.ok else {
             throw GitError.commandFailed(
                 command: "git rev-parse", status: common.status, stderr: common.stderr)
@@ -2481,6 +2639,12 @@ public actor HydrangeaSnapshotter {
         }
     }
 
+    /// The largest native transcript snapshotted: 8 GiB, the limit the transfer and lane code
+    /// (`TransferTranscriptFile.byteLimit`, `LaneNativeTail.nativeByteLimit`) use for the same files.
+    private static let nativeTranscriptByteLimit: UInt64 = 8 << 30
+    /// Sessions whose over-limit native transcript has been logged, so it is logged once each.
+    private var oversizedNativeLogged: Set<String> = []
+
     private func snapshotNativeTranscriptWithActivity(
         context: SessionContext, fileURL: URL, backendSessionID: String
     ) async throws -> String? {
@@ -2495,8 +2659,24 @@ public actor HydrangeaSnapshotter {
             key: chainKey, writerDeviceID: context.ownerDeviceID,
             generation: context.ownerGeneration)
 
-        guard let data = try? Data(contentsOf: fileURL) else { return nil }
-        let size = UInt64(data.count)
+        // The agent's container can write this file's directory: read it without following a
+        // link at its name and without blocking on a FIFO (a link to a user file would ship that
+        // file's bytes to peers). The file is opened ONCE and its size taken from that descriptor;
+        // only the unshipped part is read below, in shard-sized windows, so memory is bounded by
+        // one window and a transcript of any size keeps being snapshotted. An unopenable entry
+        // (missing, a link, a FIFO) ships nothing this time.
+        guard let handle = try? TranscriptFileOpen.openExisting(fileURL, .read) else { return nil }
+        defer { try? handle.close() }
+        guard let size = try? handle.seekToEnd() else { return nil }
+        // A sparse file of any size costs the agent nothing, but reading it costs the host: an
+        // over-limit file is skipped like an unreadable one.
+        guard size <= Self.nativeTranscriptByteLimit else {
+            if oversizedNativeLogged.insert(context.sessionID).inserted {
+                transcriptLog.notice(
+                    "Native transcript snapshot skipped: size \(size, privacy: .public) bytes exceeds the limit (session \(context.sessionID, privacy: .public))")
+            }
+            return nil
+        }
         // The next segment starts where the previous one ended: its offset + plaintext length
         // (recovered from ciphertext sizes — each shard carries a 28-byte nonce+tag envelope).
         let lastOffset = previous.map { prev in
@@ -2508,10 +2688,40 @@ public actor HydrangeaSnapshotter {
         let rebase = size < lastOffset
         if !rebase && size == lastOffset { return nil }
         let segmentStart = rebase ? 0 : lastOffset
-        let segment = data.suffix(from: Int(segmentStart))
 
-        let shards = try await HydrangeaPayload.shard(
-            Data(segment), projectUUID: projectUUID, crypto: crypto, store: store)
+        // The whole unshipped tail `[segmentStart, size)` goes out in this one pass (this rides
+        // the worktree cadence, which backs off on an idle chat: a partial advance would leave
+        // the remainder waiting on a backed-off tick), but one window at a time: the same loop as
+        // `HydrangeaPayload.shard(fileURL:...)`, so the boundaries are the ones `shard(_:)` finds,
+        // over positioned reads of the one open descriptor.
+        let windowCapacity = HydrangeaPayload.maxShardPlaintextBytes
+        var shards: [HydrangeaManifest.ShardRef] = []
+        var window = Data()
+        var readAt = segmentStart
+        var exhausted = false
+        while true {
+            try Task.checkCancellation()
+            if !exhausted, window.count < windowCapacity {
+                let wanted = Int(min(UInt64(windowCapacity - window.count), size - readAt))
+                let more = try TranscriptFileOpen.readWindow(
+                    of: handle, at: readAt, atMost: wanted)
+                window.append(more)
+                readAt += UInt64(more.count)
+                // A short read is a file that shrank: ship what was there.
+                if more.count < wanted || readAt >= size { exhausted = true }
+            }
+            if window.isEmpty { break }
+            let cut = window.withUnsafeBytes { HydrangeaChunker.boundary(in: $0) }
+            let sealed = try crypto.seal(Data(window.prefix(cut)))
+            try await store.putShard(
+                ciphertext: sealed.ciphertext, expectedID: sealed.id, projectUUID: projectUUID)
+            shards.append(.init(id: sealed.id, byteCount: UInt64(sealed.ciphertext.count)))
+            window = Data(window.dropFirst(cut))
+        }
+        // A grown file that shrank under the read: nothing to ship this pass (the next one sees
+        // the shrink and rebases). A rebase onto an empty file still ships, with no shards, as
+        // the whole-file read did.
+        if shards.isEmpty, !rebase { return nil }
         let manifest = HydrangeaManifest(
             project: context.project, stream: .nativeTranscript, sessionID: context.sessionID,
             ownerDeviceID: context.ownerDeviceID, ownerGeneration: context.ownerGeneration,
@@ -2543,15 +2753,13 @@ public actor HydrangeaSnapshotter {
         // re-creating the refs about to be deleted here.
         retireEpoch[sessionID, default: 0] &+= 1
         try? await deleteAnchorRefs(sessionID: sessionID, repoPath: repoPath)
-        guard let gitDir = try? await absoluteGitDirectory(worktree: repoPath) else { return }
-        let legacy = (gitDir as NSString).appendingPathComponent("nucleic-carbon-index")
-        if newScratchIndexNameActivated {
-            let current = (gitDir as NSString).appendingPathComponent("nucleic-hydrangea-index")
-            for path in [legacy, legacy + ".lock", current, current + ".lock"] {
-                try? FileManager.default.removeItem(atPath: path)
-            }
-        } else {
-            try? FileManager.default.removeItem(atPath: legacy)
+        // H3 (review MF1): the session's scratch index is the package's file for this git directory;
+        // nothing under the git directory is read or removed by name any more.
+        guard let gitDir = try? await absoluteGitDirectory(worktree: repoPath),
+            let scratch = HostGitSDKProfile.scratchIndexPath(gitDirectory: gitDir, purpose: "snapshot")
+        else { return }
+        for path in [scratch, scratch + ".lock"] {
+            try? FileManager.default.removeItem(atPath: path)
         }
     }
 
@@ -2577,17 +2785,37 @@ public actor HydrangeaSnapshotter {
         return true
     }
 
-    /// Where the persistent scratch index for `worktree` lives: inside that worktree's own git
-    /// dir (`.git/worktrees/<name>/` for a linked worktree), so it is per-session, invisible to
-    /// porcelain (the §16 producer invariant), and reclaimed by `git worktree remove`. Losing
-    /// the file is harmless — the next tick re-seeds and pays one full re-hash.
-    func scratchIndexPath(worktree: String) async throws -> String {
+    /// Where the scratch index of `purpose` for `worktree` lives (H3, review MF1): in the package's
+    /// own folder, one file per git directory and purpose (`HostGitSDKProfile.scratchIndexPath`),
+    /// never under the repository, whose git directory an agent writes. It is per-session for a
+    /// linked worktree (its git directory is its own) and invisible to porcelain (the §16 producer
+    /// invariant). Losing the file is harmless: the next tick re-seeds and pays one full re-hash.
+    /// A scratch index an earlier version left in the git directory (`nucleic-carbon-index`,
+    /// `nucleic-hydrangea-index`) is never read, written or removed again: it was only a stat cache.
+    ///
+    /// Review SF5 first: the working directory must hold the `.git` entry itself (a directory or a
+    /// pointer file, never a link). Without it git would walk upward and capture the repository
+    /// above (a session worktree whose `.git` was deleted would record the main checkout); a missing
+    /// entry is the "no repository" outcome (`.notGitWorktree`).
+    func scratchIndexPath(worktree: String, purpose: String = "snapshot") async throws -> String {
+        try Self.requireOwnGitEntry(worktree)
         let gitDir = try await absoluteGitDirectory(worktree: worktree)
-        let legacy = (gitDir as NSString).appendingPathComponent("nucleic-carbon-index")
-        guard newScratchIndexNameActivated else { return legacy }
-        try? FileManager.default.removeItem(atPath: legacy)
-        try? FileManager.default.removeItem(atPath: legacy + ".lock")
-        return (gitDir as NSString).appendingPathComponent("nucleic-hydrangea-index")
+        guard let path = HostGitSDKProfile.scratchIndexPath(gitDirectory: gitDir, purpose: purpose) else {
+            throw HostGitSDKRefusal.profileUnavailable
+        }
+        return path
+    }
+
+    /// Review SF5: `<worktree>/.git` is a directory or a regular file, by `lstat`.
+    private static func requireOwnGitEntry(_ worktree: String) throws {
+        var info = stat()
+        guard lstat((worktree as NSString).appendingPathComponent(".git"), &info) == 0 else {
+            throw HydrangeaProjectCaptureError.ineligible(.notGitWorktree)
+        }
+        let kind = UInt32(info.st_mode) & UInt32(S_IFMT)
+        guard kind == UInt32(S_IFDIR) || kind == UInt32(S_IFREG) else {
+            throw HydrangeaProjectCaptureError.ineligible(.notGitWorktree)
+        }
     }
 
     /// Internal resolver for the first future anchor-ref reader. Carbon remains authoritative
@@ -2786,7 +3014,8 @@ public actor HydrangeaSnapshotter {
     }
 
     private func absoluteGitDirectory(worktree: String) async throws -> String {
-        try await git.checked(["rev-parse", "--absolute-git-dir"], in: worktree)
+        try await git.checked(
+            ["rev-parse", "--absolute-git-dir"], in: worktree, timeout: HostGitHardening.unprofiledReadTimeout)
     }
 
     // MARK: - Bounded object-list plumbing (project-history producer)
@@ -3172,10 +3401,22 @@ public enum GeneratedOutputGuard {
 
     /// Stage everything in `cwd` into the index `env` selects, as `git add -A` would, except
     /// untracked generated output. Returns the repo-relative paths it left unstaged.
+    ///
+    /// H3 (review MF2): a whole-tree `add` starts `git status` inside every populated submodule with a
+    /// stat-dirty file, with the submodule's own config (its clean filter runs on the host), and no pin
+    /// stops it. So every gitlink of the index the `add` uses is excluded by a literal pathspec, listed
+    /// from that same index first (`ls-files -s`, which starts no child). That listing and the `add` see
+    /// the same entries only when no agent can write the index: the index `env` names
+    /// (`GIT_INDEX_FILE`, absolute) must lie outside the repository (the package's scratch index, the
+    /// app's checked copy); the repository's own index, or one inside the work tree or the git
+    /// directories, is refused (`HostGitSDKRefusal.profileUnavailable`, as staging that is unavailable).
+    /// A gitlink that moved is therefore not staged by this `add`; an entry already in the index stays
+    /// as it is. Above `excludeBytesLimit` of exclude pathspecs the call is refused, never split.
     @discardableResult
     public static func stageAll(
         in cwd: String, git: GitRunner, env: [String: String] = [:]
     ) async throws -> [String] {
+        try requireIndexOutsideRepository(cwd: cwd, env: env)
         // `--directory` reports a directory with nothing tracked beneath it as one entry, so
         // everything below an entry is untracked and excluding it can't skip a tracked change.
         let untracked = try await git.checked(
@@ -3194,13 +3435,72 @@ public enum GeneratedOutputGuard {
             let ignoredDirectories = Set(ignored.split(separator: "\0").map(String.init))
             skipped.removeAll { ignoredDirectories.contains($0 + "/") }
         }
-        guard !skipped.isEmpty else {
+        let excluded = skipped + (try await gitlinkPaths(in: cwd, git: git, env: env))
+        guard !excluded.isEmpty else {
             try await git.checked(["add", "-A"], in: cwd, env: env)
             return []
         }
-        try await git.checked(
-            ["add", "-A", "--", "."] + skipped.map { ":(exclude,literal)\($0)" }, in: cwd, env: env)
+        let excludes = excluded.map { ":(exclude,literal)\($0)" }
+        guard excludes.reduce(0, { $0 + $1.utf8.count + 1 }) <= excludeBytesLimit else {
+            throw HostGitSDKRefusal.profileUnavailable
+        }
+        try await git.checked(["add", "-A", "--", "."] + excludes, in: cwd, env: env)
         return skipped
+    }
+
+    /// The exclude pathspecs one `add` may carry: well under `ARG_MAX` (1 MiB on macOS, the
+    /// environment and the pins counted in it). One `add` cannot be split without letting a later part
+    /// stage what an earlier part excluded, so above it the staging is refused.
+    static let excludeBytesLimit = 256 * 1024
+
+    /// Review MF2: the paths of the index's gitlinks (mode 160000), from `ls-files -z -s` on the index
+    /// `env` names (the listing reads the index only and starts no child; traced with git 2.47.3).
+    private static func gitlinkPaths(
+        in cwd: String, git: GitRunner, env: [String: String]
+    ) async throws -> [String] {
+        let listing = try await git.run(["ls-files", "-z", "-s"], in: cwd, env: env, outputLimit: 256 << 20)
+        guard listing.ok else {
+            throw GitError.commandFailed(
+                command: "git ls-files -s", status: listing.status, stderr: listing.stderr)
+        }
+        var paths: [String] = []
+        var seen = Set<String>()
+        for record in listing.stdout.split(separator: "\0", omittingEmptySubsequences: true) {
+            // `<mode> <object> <stage>\t<path>`
+            guard record.hasPrefix("160000 "), let tab = record.firstIndex(of: "\t") else { continue }
+            let path = String(record[record.index(after: tab)...])
+            if !path.isEmpty, seen.insert(path).inserted { paths.append(path) }
+        }
+        return paths
+    }
+
+    /// Review MF2: the index `env` names must be absolute and lie outside the repository of `cwd`
+    /// (its work tree, git directory and common directory, as named and resolved), and must not be a
+    /// link; the repository's own index (no `GIT_INDEX_FILE`) is refused.
+    private static func requireIndexOutsideRepository(cwd: String, env: [String: String]) throws {
+        guard let index = env["GIT_INDEX_FILE"], index.hasPrefix("/") else {
+            throw HostGitSDKRefusal.profileUnavailable
+        }
+        let lexical = HostGitHardening.standardized(index)
+        guard case .success(let found?) = HostGitHardening.location(cwd: cwd, args: ["add"]) else {
+            throw HostGitSDKRefusal.profileUnavailable
+        }
+        let parent = (lexical as NSString).deletingLastPathComponent
+        var forms = [lexical]
+        if let resolved = HostGitHardening.canonicalPath(parent) {
+            forms.append((resolved as NSString).appendingPathComponent((lexical as NSString).lastPathComponent))
+        }
+        var roots = [found.gitDirectory, found.commonDirectory]
+        if let workTree = found.workTree { roots.append(workTree) }
+        for root in roots + roots.compactMap({ HostGitHardening.canonicalPath($0) }) {
+            for form in forms where form == root || root == "/" || form.hasPrefix(root + "/") {
+                throw HostGitSDKRefusal.profileUnavailable
+            }
+        }
+        var info = stat()
+        if lstat(lexical, &info) == 0, UInt32(info.st_mode) & UInt32(S_IFMT) != UInt32(S_IFREG) {
+            throw HostGitSDKRefusal.profileUnavailable
+        }
     }
 
     /// `path` itself when it is generated output, else whatever generated output lies within

@@ -402,6 +402,20 @@ extension HydrangeaNode {
         _ request: LaneFollowRequest, from peer: SyncLanePeer,
         sink: @escaping @Sendable (LaneFrame) async -> Bool
     ) async {
+        // T3 (tenancy plan §3.5 item 6, §7.1.2 table F): a guest is never served a lane or a
+        // mirror, for any subject and whatever kind it declares; `HydrangeaNodeLanes.resolve` gives
+        // `.projectRoot` no scope floor, so the refusal sits here, before the service is asked.
+        if let pin = await committedPin(peer.deviceID), pin.isGuest {
+            logGuestRefused(
+                deviceID: peer.deviceID, verb: "laneFollow",
+                reason: "lanes are not served to guests")
+            if !request.stop {
+                _ = await sink(LaneFrame(
+                    subject: request.subject, epoch: 0, frameSeq: 0,
+                    end: LaneEnd(reason: .notDesignated)))
+            }
+            return
+        }
         guard let service = ensureLaneService() else {
             if !request.stop {
                 _ = await sink(LaneFrame(
@@ -593,7 +607,9 @@ extension HydrangeaNode {
         // Follower: a peer is asked for one only when its last Welcome advertised
         // `canServeLaneMirrors`.
         environment.mirrorPeerEligible = { [weak self] sessionID, projectUUID, peer in
-            guard let inputs = await self?.standbyElectionInputs(),
+            // T3: never a guest pin, whatever its card declares (a mirror is Mac-only, §3.5).
+            guard let self, await self.committedPin(peer)?.isGuest != true,
+                let inputs = await self.standbyElectionInputs(),
                 let card = inputs.peers.first(where: { $0.deviceID == peer })?.presence,
                 card.kind == .mac,
                 card.decryptableProjectKeyGenerations.contains(where: { $0.projectUUID == projectUUID })

@@ -310,7 +310,7 @@ final class FakeClientConnection: HydrangeadClientConnection, @unchecked Sendabl
         let back = try await Self.connect(configuration, peers, as: Self.guest, name: "com.example.guest")
         defer { back.close() }
         #expect(back.welcome.client?.state == .approved)
-        #expect(back.welcome.client?.rights == [.sessionsOwn, .meshView, .meshDispatch])
+        #expect(back.welcome.client?.rights == [.sessionsOwn, .meshDispatch])
     }
 
     @Test("an approval is offered to its session's client and to operators, and the first answer wins")
@@ -560,7 +560,12 @@ final class FakeClientConnection: HydrangeadClientConnection, @unchecked Sendabl
         defer { Task { await daemon.stop() } }
         let client = try await Self.connect(configuration, peers, as: Self.me, name: "org.example.operator")
         defer { client.close() }
-        #expect(client.welcome.verbs.suffix(3) == ["clients", "clientApprove", "clientRevoke"])
+        #expect(
+            client.welcome.verbs.suffix(8)
+                == [
+                    "clients", "clientApprove", "clientRevoke", "meshPeers", "meshSessions",
+                    "meshTranscript", "meshPresence", "meshDiff",
+                ])
         let replies: [ControlReplyFrame] = [
             ControlReplyFrame(id: 0, reply: .welcome(client.welcome)),
             ControlReplyFrame(id: 1, reply: .clients(ControlClients(clients: try await client.clients()))),

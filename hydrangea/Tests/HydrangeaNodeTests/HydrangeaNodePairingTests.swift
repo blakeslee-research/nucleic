@@ -349,3 +349,133 @@ struct HydrangeaFleetGateSummaryTests {
             wireObservation: observation)
     }
 }
+
+// MARK: - T3: the phone path, the user's answer and leaving the mesh (tenancy plan §7.1, T-B)
+
+@Suite("HydrangeaNode T3 pairing answers and leave", .serialized)
+struct HydrangeaNodeGuestPairingTests {
+    /// Starts a pending ask on the node through the committed server's real adapter, as
+    /// `ConnectionHandler.helloWelcome` does for a first pairing, and returns it once the host's
+    /// delegate holds it.
+    private static func pendingAsk(
+        runtime: NodeTestRuntime, node: HydrangeaNode, deviceID: String, kind: PeerKind,
+        requestedGrants: [DeviceGrant] = []
+    ) async throws -> (Task<InboundPairingDecision, Never>, HydrangeaInboundPairingRequest) {
+        _ = try await node.openPairingWindow()
+        let before = await runtime.delegate.requests().count
+        let bridge = runtime.bridge(generation: 1)
+        let device = nodeTestDevice(id: deviceID)
+        let ask = Task {
+            await bridge.decideInboundPairing(InboundPairingAsk(
+                deviceID: deviceID, label: deviceID, staticPublicKey: device.staticPublicKey,
+                kind: kind, requestedGrants: requestedGrants))
+        }
+        #expect(await nodeTestEventually { await runtime.delegate.requests().count > before })
+        let request = try #require(await runtime.delegate.requests().last)
+        return (ask, request)
+    }
+
+    @Test("A phone's answer to a headless, iphone or grant-requesting joiner is ignored (G7)")
+    func phoneAnswerToNonMacJoinerIsIgnored() async throws {
+        let runtime = NodeTestRuntime()
+        let node = runtime.makeNode(enabled: [.lan])
+        await node.start()
+        let bridge = runtime.bridge(generation: 1)
+
+        let joiners: [(String, PeerKind, [DeviceGrant])] = [
+            ("headless-joiner-01", .headless, []),
+            ("grantmac-joiner-01", .mac, [.meshView]),
+            ("iphone-joiner-0001", .iphone, []),
+        ]
+        for (id, kind, grants) in joiners {
+            let (ask, request) = try await Self.pendingAsk(
+                runtime: runtime, node: node, deviceID: id, kind: kind, requestedGrants: grants)
+            // The phone path: `ClientMsg.respondMacPair` reaches the adapter with the joiner's ID.
+            await bridge.respondToMacPairing(
+                deviceID: id, requestID: request.requestID, approve: true)
+            // Still pending: only the Mac's own answer resolves it.
+            #expect(await node.pendingInboundPairing?.request.requestID == request.requestID)
+            let suffix = grants.isEmpty ? "" : " and requests grants"
+            #expect(await node.diagnostics.logSnapshot().map(\.message).contains(
+                "pairing: phone answer for \(id.prefix(8)) ignored: "
+                    + "joiner declares \(kind.rawValue)\(suffix)"))
+            await node.respondToInboundPairing(HydrangeaInboundPairingResponse(
+                requestID: request.requestID, approved: false))
+            #expect(await ask.value == .declined)
+            #expect(await node.diagnostics.logSnapshot().map(\.message).contains(
+                "pairing: \(id.prefix(8)) answered: declined"))
+        }
+        await node.stop()
+    }
+
+    @Test("A phone's answer to a plain mac joiner resolves it as a member")
+    func phoneAnswerToPlainMacJoinerApproves() async throws {
+        let runtime = NodeTestRuntime()
+        let node = runtime.makeNode(enabled: [.lan])
+        await node.start()
+        let (ask, request) = try await Self.pendingAsk(
+            runtime: runtime, node: node, deviceID: "plainmac-joiner-01", kind: .mac)
+        await runtime.bridge(generation: 1).respondToMacPairing(
+            deviceID: "plainmac-joiner-01", requestID: request.requestID, approve: true)
+        #expect(await ask.value == .member)
+        #expect(await node.pendingInboundPairing == nil)
+        await node.stop()
+    }
+
+    @Test("The Mac's own answer logs G6 with the declared kind and the rights")
+    func macAnswerLogsWhatWasDeclared() async throws {
+        let runtime = NodeTestRuntime()
+        let node = runtime.makeNode(enabled: [.lan])
+        await node.start()
+        let (ask, request) = try await Self.pendingAsk(
+            runtime: runtime, node: node, deviceID: "guestdmn-joiner-01", kind: .headless,
+            requestedGrants: [.meshView])
+        await node.respondToInboundPairing(HydrangeaInboundPairingResponse(
+            requestID: request.requestID, approved: true, trust: .guest,
+            guestTerms: GuestGrantTerms(grants: [.meshView], projects: ["project.r1", "project.r2"])))
+        guard case .guest(let grant) = await ask.value else {
+            Issue.record("expected a guest decision")
+            await node.stop()
+            return
+        }
+        #expect(grant.revision == 1)
+        #expect(await node.diagnostics.logSnapshot().map(\.message).contains(
+            "pairing: guestdmn answered as guest (declared headless; mesh.view; projects 2)"))
+        await node.stop()
+    }
+
+    @Test("leaveMesh tombstones Macs and guests, keeps phones and member headless pins (G16)")
+    func leaveMeshTombstonesGuestsToo() async throws {
+        let runtime = NodeTestRuntime()
+        let node = runtime.makeNode(enabled: [.lan])
+        await node.start()
+        let granter = DeviceIdentity()
+        let mac = nodeTestDevice(id: "a-member-mac-0001")
+        let headlessGuest = try SDKGuestFixture.guestPin(
+            id: "b-guest-headless-1", kind: .headless, grants: [.meshView], granter: granter)
+        let macGuest = try SDKGuestFixture.guestPin(
+            id: "c-guest-mac-00001", kind: .mac, grants: [.meshDispatch], granter: granter)
+        var memberHeadless = nodeTestDevice(id: "d-member-headless")
+        memberHeadless.kind = .headless
+        var phone = nodeTestDevice(id: "e-phone-000000001")
+        phone.kind = .iphone
+        phone.capabilities = .none
+        let store = runtime.store(generation: 1)
+        for pin in [mac, headlessGuest, macGuest, memberHeadless, phone] { await store.upsert(pin) }
+
+        let left = await node.leaveMesh()
+
+        #expect(left == [mac.deviceID, headlessGuest.deviceID, macGuest.deviceID])
+        for gone in [mac, headlessGuest, macGuest] {
+            #expect(await store.isTombstoned(gone.deviceID))
+            #expect(await store.device(gone.deviceID) == nil)
+        }
+        #expect(await store.device(memberHeadless.deviceID) != nil)
+        #expect(await store.device(phone.deviceID) != nil)
+        #expect(Set(await node.pairedDevices().map(\.deviceID))
+            == [memberHeadless.deviceID, phone.deviceID])
+        #expect(await node.diagnostics.logSnapshot().map(\.message).contains(
+            "mesh: leaving the mesh tombstoned 2 guest(s)"))
+        await node.stop()
+    }
+}

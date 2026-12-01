@@ -108,7 +108,51 @@ enum ControlFixtureVectors {
                     clientID: "c-3f2a9b1c0d4e", rights: [.sessionsOwn, .meshView, .meshDispatch],
                     teamID: "ABCDE12345"))),
         .init(id: 22, request: .clientRevoke(ControlClientRevoke(clientID: "c-3f2a9b1c0d4e"))),
+        // Node tenancy T4: the mesh view. A request vector carries the query form where there is
+        // one (the bodiless `meshPeers`, `meshSessions` and `meshPresence` have no vector of their
+        // own, as T1's bodiless `sessions` form has none beyond `request/sessions`).
+        .init(
+            id: 23,
+            request: .meshPeersQuery(ControlMeshQuery(hosts: ["host-a", "host-b"], maxBytes: 65_536))),
+        .init(
+            id: 24,
+            request: .meshSessionsQuery(
+                ControlMeshQuery(
+                    hosts: ["host-a"], project: "example.org/acme/widgets", after: meshCursor,
+                    waitSeconds: 25, limit: 50, maxBytes: 131_072, page: "opaque-page-token"))),
+        .init(
+            id: 25,
+            request: .meshTranscript(
+                ControlMeshTranscriptRequest(
+                    host: "host-a", sessionID: session, after: 12, limit: 100, maxBytes: 65_536,
+                    waitSeconds: 25))),
+        .init(
+            id: 26,
+            request: .meshPresenceQuery(ControlMeshQuery(hosts: ["host-a"], maxBytes: 32_768))),
+        .init(
+            id: 27,
+            request: .meshDiff(
+                ControlMeshDiffRequest(host: "host-a", sessionID: session, maxBytes: 65_536))),
     ]
+
+    // Node tenancy T4: the mesh view's bodies.
+    static let meshCursor = ControlMeshCursor(epoch: 7_001, generation: 3, sequence: 42)
+
+    static let meshSummary = SessionSummary(
+        sessionID: session, projectID: "P-1", projectName: "widgets", backend: .claudeCode,
+        status: .running, title: "Fix the flaky test", branch: "nucleic/fix-flaky", lastSeq: 14,
+        diffStat: DiffStat(filesChanged: 2, added: 10, removed: 3), pendingApprovalCount: 1,
+        updatedAt: at)
+
+    static let meshProject = WireProject(
+        id: ProjectID(rawValue: "P-1"), name: "widgets", defaultBranch: "main", sessionCount: 1,
+        activeCount: 1, repoKey: "example.org/acme/widgets")
+
+    static let meshDiffBody = WireSessionDiff(
+        sessionID: session, stat: DiffStat(filesChanged: 1, added: 2, removed: 1),
+        files: [WireFileDiff(path: "Sources/a.swift", oldPath: nil, status: "modified", added: 2, removed: 1)],
+        patch: "--- a/Sources/a.swift\n+++ b/Sources/a.swift\n@@ -1 +1,2 @@\n-old\n+new\n+more\n",
+        truncated: true)
 
     static let replies: [ControlReplyFrame] = [
         .init(
@@ -223,5 +267,60 @@ enum ControlFixtureVectors {
             id: 22,
             reply: .clientRevoked(
                 ControlClientRevoked(revoked: true, closedConnections: 2, releasedLeases: 1))),
+        .init(
+            id: 23,
+            reply: .meshPeers(
+                ControlMeshPeers(
+                    cursor: meshCursor,
+                    hosts: [
+                        ControlMeshHost(
+                            deviceID: "host-a", label: "build-01", kind: .mac, connected: true,
+                            transport: "lan", grantedScope: .control, sessionListReceived: true,
+                            servesTranscripts: true),
+                        ControlMeshHost(
+                            deviceID: "host-b", label: "lab-02", kind: .cloud, connected: false,
+                            dialFailure: "connection refused", sessionListReceived: false,
+                            servesTranscripts: false),
+                    ],
+                    truncated: true))),
+        .init(
+            id: 24,
+            reply: .meshSessions(
+                ControlMeshSessions(
+                    cursor: meshCursor,
+                    hosts: [
+                        ControlMeshHostSessions(
+                            deviceID: "host-a", projects: [meshProject], sessions: [meshSummary])
+                    ],
+                    nextPage: "opaque-page-token", truncated: true))),
+        .init(
+            id: 25,
+            reply: .meshTranscript(
+                ControlMeshTranscript(
+                    host: "host-a", sessionID: session,
+                    events: [
+                        AgentEvent(
+                            sessionID: session, seq: 13, at: at, backend: .claudeCode, nativeType: nil,
+                            kind: .assistantText(
+                                TextChunk(messageID: "m-1", text: "pong", isPartial: false))),
+                        AgentEvent(
+                            sessionID: session, seq: 14, at: at, backend: .claudeCode, nativeType: nil,
+                            kind: .runFinished(RunFinished(outcome: .completed))),
+                    ],
+                    next: 14, missed: true, ended: "disconnected"))),
+        .init(
+            id: 26,
+            reply: .meshPresence(
+                ControlMeshPresence(
+                    cards: [
+                        ControlMeshPresenceCard(
+                            hostID: "host-a",
+                            presence: RunnerPresence(
+                                hostName: "build-01", kind: .mac, canRunAgents: true,
+                                acceptsMeshDispatch: true, activeSessionCount: 1, maxConcurrent: 4,
+                                backends: [.claudeCode], projects: [], updatedAt: at))
+                    ],
+                    truncated: true))),
+        .init(id: 27, reply: .meshDiff(ControlMeshDiff(host: "host-a", diff: meshDiffBody))),
     ]
 }

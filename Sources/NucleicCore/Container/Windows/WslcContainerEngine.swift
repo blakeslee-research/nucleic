@@ -119,7 +119,12 @@ public actor WslcContainerEngine: SandboxEngine {
                 "name": .string(spec.name),
                 "image": .string(spec.image),
                 "volumes": .array(volumes),
-                "env": .object(env.mapValues { .string($0) }),
+                // The create call's configuration is PID 1's environment and WSL's container
+                // record, which outlive the turn: no provider credential goes into it (companion
+                // item E1, E1-D16). The same variables still reach each exec through `exec`'s own
+                // environment.
+                "env": .object(
+                    NucleicCredentialPort.withoutCredentialVariables(env).mapValues { .string($0) }),
                 "initArgv": .array([.string("/usr/sbin/hydrangeaos-init")]),
             ]))
         }

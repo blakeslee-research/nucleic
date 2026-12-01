@@ -67,7 +67,9 @@ public enum TranscriptTailRepair {
 
     @discardableResult
     public static func repair(url: URL, now: Date = Date()) throws -> Report {
-        let handle = try FileHandle(forUpdating: url)
+        // Opened without following a link at the name; a link or special file throws here and
+        // nothing is read, appended or truncated through it.
+        let handle = try TranscriptFileOpen.openExisting(url, .update)
         defer { try? handle.close() }
         let size = Int(try handle.seekToEnd())
         guard size > 0 else { return Report(action: .none, tailOffset: 0, tailLength: 0) }
@@ -156,18 +158,23 @@ public enum TranscriptTailRepair {
     }
 
     /// Create (never over an existing file), write, fsync file, fsync directory. On any failure
-    /// the partial copy is removed and the error rethrown before the transcript is touched.
+    /// the partial copy is removed and the error rethrown before the transcript is touched. The
+    /// removal unlinks the entry at the (predictable) name only when it is a regular file or a
+    /// link; a directory or FIFO swapped in there meanwhile is left alone, never recursed into.
     private static func writeQuarantine(_ bytes: Data, to url: URL) throws {
-        let fm = FileManager.default
         let name = url.lastPathComponent
-        guard !fm.fileExists(atPath: url.path),
-              fm.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
-        else { throw RepairError(operation: "create \(name)", code: 0) }
+        // O_CREAT|O_EXCL|O_NOFOLLOW: the name holds nothing, else this fails (a link or file
+        // planted at the predictable name is never written through, never opened).
+        let file: FileHandle
+        do {
+            file = try TranscriptFileOpen.createExclusive(url, mode: 0o600)
+        } catch {
+            throw RepairError(operation: "create \(name)", code: 0)
+        }
         var created = true
         defer {
-            if created { try? fm.removeItem(at: url) }
+            if created { TranscriptFileOpen.removeFileOrLinkEntry(url) }
         }
-        let file = try FileHandle(forWritingTo: url)
         do {
             try faultHook?(.afterQuarantineCreate)
             try file.write(contentsOf: bytes)
@@ -187,12 +194,13 @@ public enum TranscriptTailRepair {
         #if os(Windows)
         // NTFS persists the directory entry with the file's metadata; there is no directory fsync.
         #else
-        let fd = open(dir.path, O_RDONLY)
-        guard fd >= 0 else { throw RepairError(operation: "open directory", code: errno) }
-        defer { _ = close(fd) }
-        // A filesystem that cannot fsync a directory (EINVAL/ENOTSUP) still has the file fsynced.
-        if fsync(fd) != 0, errno != EINVAL, errno != ENOTSUP {
-            throw RepairError(operation: "fsync directory", code: errno)
+        // Directory-only, no-follow, non-blocking (a FIFO swapped in at the path fails the open
+        // instead of hanging it). A filesystem that cannot fsync a directory (EINVAL/ENOTSUP)
+        // still has the file fsynced.
+        do {
+            try TranscriptFileOpen.syncDirectory(dir)
+        } catch let failure as TranscriptFileOpen.DirectorySyncFailure {
+            throw RepairError(operation: failure.operation, code: failure.code)
         }
         #endif
     }

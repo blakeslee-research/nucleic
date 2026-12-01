@@ -174,6 +174,12 @@ struct HydrangeaDispatchConstructionTests {
         fixture.store.setMeshPeersForTesting([PeerClient.PeerPresence(
             deviceID: requester, label: "Requesting Mac", connected: true,
             canStartChatDirect: true)])
+        // The start arrives on a pinned connection: the requester is a member Mac in the store
+        // the server consults (the server runs, so that store is what the sender rule reads).
+        let pairedStore = try #require(fixture.store.syncPairedStore)
+        await pairedStore.upsert(PairedDevice(
+            deviceID: requester, label: "Requesting Mac", staticPublicKey: Data(),
+            pairedAt: Date(timeIntervalSince1970: 1), kind: .mac))
         client.autoAnswerProjectCreated { requestID in
             WireProjectCreated(
                 requestID: requestID, projectID: ProjectID(rawValue: "requester-project"),

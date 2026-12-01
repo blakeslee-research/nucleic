@@ -50,6 +50,23 @@ public enum InboundPairingDecision: Sendable, Equatable {
     case busy
 }
 
+/// One local project a guest grant can name (tenancy plan §7.1; owner decision t).
+public struct GuestProjectKey: Sendable, Equatable, Hashable {
+    /// `SharedProjectIdentity.key`: `project.<rootCommitSHA>`, else `project.remote:<normalizedRemote>`; the string a
+    /// `GuestGrant.projects` entry holds.
+    public let key: String
+    /// The host's `SessionSummary.projectID` for sessions in this project.
+    public let projectID: String
+    /// The project's display name, for the picker.
+    public let name: String
+
+    public init(key: String, projectID: String, name: String) {
+        self.key = key
+        self.projectID = projectID
+        self.name = name
+    }
+}
+
 public struct SyncAppMessage: Sendable, Equatable {
     public let namespace: String
     public let body: JSONValue
@@ -311,6 +328,10 @@ public protocol SyncHostBridge: Sendable {
     /// `.declined` or `.busy`, so a bridge that predates guests never issues one; a bridge that
     /// can sign grants overrides it to offer member or guest.
     func decideInboundPairing(_ ask: InboundPairingAsk) async -> InboundPairingDecision
+
+    /// The host's projects a guest grant can name. A project with no repo identity is left out, so a project-scoped guest never sees
+    /// it. The default returns none, so a host that does not implement it serves a project-scoped guest nothing.
+    func guestProjectKeys() async -> [GuestProjectKey]
 
     /// The mesh peer table or presence just changed (a device paired, connected, disconnected,
     /// or refreshed its addresses). A hook for the host app to refresh its published peer
@@ -679,6 +700,7 @@ extension SyncHostBridge {
         case .busy: return .busy
         }
     }
+    public func guestProjectKeys() async -> [GuestProjectKey] { [] }
     public func meshPeersChanged() async {}
     public func meshRoster() async -> MeshRosterPush { MeshRosterPush() }
     public func mergeMeshRoster(_ push: MeshRosterPush, from deviceID: String) async {}

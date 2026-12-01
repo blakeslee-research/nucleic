@@ -27,7 +27,7 @@ struct LaneCapturerDegradedTests {
         try repo.write("b.txt", "bravo")
         try repo.write("dir/c.txt", "charlie")
         try await repo.git.checked(["add", "-A"], in: repo.root)
-        try await repo.git.checked(["commit", "-q", "-m", "files"], in: repo.root)
+        try await repo.git.checked(["commit", "--allow-empty", "-q", "-m", "files"], in: repo.root)
         try repo.write("untracked.txt", "uniform")
         return repo
     }

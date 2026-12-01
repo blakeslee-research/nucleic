@@ -11,7 +11,7 @@ import HydrangeaProtocol
 /// B5 wave 3 in the node: git-worktree lanes, the transcript and native file on the stream, the
 /// mirror exclusion, coverage at a finished reset, promotion and its abort, the root-lane
 /// follower and key generations, over the lane fake mesh on virtual time.
-@Suite(.serialized) struct HydrangeaNodeLanesWave3Tests {
+@Suite(.serialized, .localGitTransport) struct HydrangeaNodeLanesWave3Tests {
     private typealias Mesh = LaneTestMesh
 
     private func git(_ args: [String], in path: String) async throws -> String {
@@ -29,7 +29,7 @@ import HydrangeaProtocol
     private func commit(_ path: String, _ message: String) async throws {
         _ = try await GitRunner().checked(["add", "-A"], in: path)
         _ = try await GitRunner().checked(
-            ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", message], in: path)
+            ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-q", "-m", message], in: path)
     }
 
     /// Waits, on real time and bounded, until the standby has finished attaching a worktree (its

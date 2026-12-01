@@ -480,11 +480,40 @@ public protocol ProjectKeyStoreAuthorityPersistence: Sendable {
     ) async throws
 }
 
+/// Round 6h (review Z, Z6g-16; H3-D165): what `SessionMetadataStore.setProjectLocation` did with a project's row.
+public enum ProjectLocationUpdate: Sendable, Equatable {
+    /// The row named one of the expected (old) places and now names the new one.
+    case changed
+    /// There is no row for the project (it was removed).
+    case rowMissing
+    /// The row names this place, none of the expected ones: it was left as it is.
+    case rowElsewhere(String)
+}
+
 public protocol SessionMetadataStore:
     HydrangeaTransferPersistence, ProjectKeyStoreAuthorityPersistence,
     HydrangeaResuscitationCandidatePersistence, Sendable
 {
     func saveProject(_ project: Project) async throws
+    /// H3 round 6d (delta review 9 F5): stores `sandbox` as the project's sandbox value only when the row still has none,
+    /// touching no other column; true when a row changed. Defaulted (read, then a whole-row save) for test doubles.
+    func storeProjectSandboxIfUnset(id: ProjectID, sandbox: ProjectSandbox) async throws -> Bool
+    /// H3 round 6e (review C-3): saves the whole row like `saveProject`, except that a nil sandbox value never replaces
+    /// one the row already holds (a stored sandbox value is never removed by a save of a user's edit). Returns the project
+    /// as stored. Defaulted (read, then a whole-row save; not atomic) for test doubles.
+    func saveProjectKeepingSandbox(_ project: Project) async throws -> Project
+    /// Round 6g (review RD, RD6f-5; H3-D144): writes only the project's `rootPath` and `worktreeBase` (nil writes none),
+    /// whatever else the row holds now. A move sets its new location again with it when a whole-row save that raced the
+    /// move put the old one back.
+    /// Round 6h (review Z, Z6g-16; H3-D165): only where the row still names one of `expectedRoots` (the old place, by
+    /// bytes), and the worktree base only where it is still `previousWorktreeBase` (by bytes; nil matches only none); a row
+    /// that names a third place, or a base changed meanwhile, is never overwritten. `.changed` when the row was written,
+    /// `.rowMissing` when there is no row, `.rowElsewhere(<its root>)` when it names another place now (which may be
+    /// `rootPath` itself). Defaulted (read, compare, then a whole-row save; NOT atomic) for test doubles only: the one
+    /// production store, `GRDBMetadataStore`, implements it as one conditional `UPDATE`.
+    func setProjectLocation(
+        id: ProjectID, expectedRoots: [String], rootPath: String, worktreeBase: String?, previousWorktreeBase: String?
+    ) async throws -> ProjectLocationUpdate
     func loadProjects() async throws -> [Project]
     func deleteProject(id: ProjectID) async throws
 
@@ -508,6 +537,21 @@ public protocol SessionMetadataStore:
     /// loaders skip and keep as stored (A2 P10), which the store surfaces as not installed.
     /// Defaulted to none, for a store that never keeps such a row.
     func loadUnavailableBackendSessions() async throws -> [GRDBMetadataStore.UnavailableBackendSession]
+    /// Rewrite the transcript paths of rows stranded by a Chat Storage move, each as a
+    /// compare-and-set against the values it was planned from, all in one transaction; a row
+    /// changed by anyone in between is left alone. Returns how many rows changed. Defaulted to a
+    /// no-op (0) for a store that keeps no transcript paths.
+    func rebaseSessionTranscriptPaths(
+        _ rebases: [SessionTranscriptPathRepair.Rebase]
+    ) async throws -> Int
+    /// The rows the launch path repair has to look at: a non-empty stored transcript path that
+    /// does not lie under `sessionsRoot` (byte-exact prefix ranges, for the root's spelling and
+    /// its Darwin `/private` spelling), not a "Moved to" tombstone, and naming a backend this build
+    /// knows. Only the planner's columns, no `Session` decode: the ordinary launch gets no rows.
+    /// Defaulted to none, for a store that keeps no transcript paths.
+    func loadSessionTranscriptPathRepairCandidates(
+        outside sessionsRoot: URL
+    ) async throws -> [SessionTranscriptPathRepair.Row]
     func deleteSession(id: SessionID) async throws
     /// Delete a session row and, in the same transaction, record that its Hydrangea streams are
     /// still to be retired — so a crash, quit or skipped retire between the two can't leave the
@@ -699,10 +743,68 @@ public protocol SessionMetadataStore:
 }
 
 extension SessionMetadataStore {
+    /// H3 round 6d: a store without a conditional column update reads the row and saves it whole when its sandbox value
+    /// is still nil (not atomic; `GRDBMetadataStore` implements it as one conditional `UPDATE`).
+    public func storeProjectSandboxIfUnset(id: ProjectID, sandbox: ProjectSandbox) async throws -> Bool {
+        guard var project = try await loadProjects().first(where: { $0.id == id }), project.sandbox == nil else {
+            return false
+        }
+        project.sandbox = sandbox
+        try await saveProject(project)
+        return true
+    }
+
+    /// H3 round 6e: a store without a transaction of its own reads the row, keeps its sandbox value when `project` has
+    /// none, and saves the row whole (not atomic; `GRDBMetadataStore` does it in one write transaction).
+    public func saveProjectKeepingSandbox(_ project: Project) async throws -> Project {
+        var stored = project
+        if stored.sandbox == nil,
+           let existing = try await loadProjects().first(where: { $0.id == project.id })?.sandbox
+        {
+            stored.sandbox = existing
+        }
+        try await saveProject(stored)
+        return stored
+    }
+
+    /// Round 6g: a store without a column update of its own reads the row, sets the two location fields and saves the
+    /// row whole (not atomic; `GRDBMetadataStore` writes the two columns in one `UPDATE`).
+    /// Round 6h (Z6g-16): the same outcomes as the GRDB statement, by load, compare (by bytes) and a whole-row save. NOT
+    /// atomic: for test doubles only (`GRDBMetadataStore`, the only conformer in the app, implements the requirement).
+    public func setProjectLocation(
+        id: ProjectID, expectedRoots: [String], rootPath: String, worktreeBase: String?, previousWorktreeBase: String?
+    ) async throws -> ProjectLocationUpdate {
+        guard var project = try await loadProjects().first(where: { $0.id == id }) else { return .rowMissing }
+        guard expectedRoots.contains(where: { HostPathBytes.same($0, project.rootPath) }) else {
+            return .rowElsewhere(project.rootPath)
+        }
+        project.rootPath = rootPath
+        // As SQL's `IS`: nil equals only nil.
+        if HostPathBytes.same(project.worktreeBase, previousWorktreeBase) {
+            project.worktreeBase = worktreeBase
+        }
+        try await saveProject(project)
+        return .changed
+    }
+
     /// A store that never keeps a row naming an unknown backend id has none to report.
     public func loadUnavailableBackendSessions() async throws
         -> [GRDBMetadataStore.UnavailableBackendSession]
     {
+        []
+    }
+
+    /// A store that keeps no transcript paths has nothing to rebase.
+    public func rebaseSessionTranscriptPaths(
+        _ rebases: [SessionTranscriptPathRepair.Rebase]
+    ) async throws -> Int {
+        0
+    }
+
+    /// A store that keeps no transcript paths has no row to repair.
+    public func loadSessionTranscriptPathRepairCandidates(
+        outside sessionsRoot: URL
+    ) async throws -> [SessionTranscriptPathRepair.Row] {
         []
     }
 }

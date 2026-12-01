@@ -14,8 +14,10 @@ public enum TransferHash {
     }
 
     /// Stream a file through SHA-256 without loading it whole (transcripts/bundles can be large).
+    /// The file is opened as a transcript is (no link followed at its name, no blocking on a FIFO,
+    /// regular files only).
     public static func sha256Hex(ofFileAt url: URL) throws -> String {
-        let handle = try FileHandle(forReadingFrom: url)
+        let handle = try TransferTranscriptFile.openForReading(url)
         defer { try? handle.close() }
         var hasher = SHA256()
         while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty {

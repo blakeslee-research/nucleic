@@ -1250,8 +1250,30 @@ public actor HydrangeaPersistenceCoordinator {
             .sorted { $0.kind.rawValue < $1.kind.rawValue }
     }
 
+    /// Record credential deletions; returns the ones that changed the table.
+    ///
+    /// The embedder's entry point (reachable through the public `HydrangeaNode.persistenceCoordinator`). Credential vault
+    /// plan §6.1 (W4): a vault deletion originates only through the node's replicator, never from the embedder, so every
+    /// `vault-entry/` kind (a malformed one included) is dropped here first, as `SyncHost.broadcastCredentialRevocation`
+    /// drops it before the fan-out.
     @discardableResult
     public func recordCredentialTombstones(
+        _ incoming: [CredentialTombstone]
+    ) async throws -> [CredentialTombstone] {
+        let ordinary = incoming.filter { !$0.kind.isVaultEntry }
+        if ordinary.count != incoming.count {
+            writeServerLifecycleLog(
+                .notice,
+                "vault: dropped \(incoming.count - ordinary.count) tombstone(s) from the embedder")
+        }
+        guard !ordinary.isEmpty else { return [] }
+        return try await recordCredentialTombstonesKeepingVaultKinds(ordinary)
+    }
+
+    /// `recordCredentialTombstones` without the embedder filter: for the node, whose vault tombstones (the replicator's
+    /// own deletions and those it honoured from peers) have been through the replicator's checks before they land here.
+    @discardableResult
+    package func recordCredentialTombstonesKeepingVaultKinds(
         _ incoming: [CredentialTombstone]
     ) async throws -> [CredentialTombstone] {
         var table = Dictionary(uniqueKeysWithValues:

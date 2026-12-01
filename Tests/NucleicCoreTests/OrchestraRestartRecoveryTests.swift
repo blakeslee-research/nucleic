@@ -25,7 +25,7 @@ private actor RecoveryGate {
 /// them back to the supervisor agent, which is the only party that can act on them. The user
 /// deliberately cannot: a worker chat has no composer and no controls.
 @MainActor
-@Suite("Orchestra restart recovery", .serialized, .isolatedContainerSettings)
+@Suite("Orchestra restart recovery", .serialized, .isolatedContainerSettings, .hostGitTestTrust)
 struct OrchestraRestartRecoveryTests {
     private let now: @Sendable () -> Date = { Date(timeIntervalSince1970: 1_700_000_000) }
 

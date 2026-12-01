@@ -16,6 +16,9 @@ extension BuildRunCommand.Kind {
 /// Used in two places: the project header (`compact == false`, bordered buttons over the
 /// project root) and the open session's toolbar (`compact == true`, toolbar-styled buttons
 /// over the session's worktree).
+///
+/// Round 6i (part K, K-3; H3-D-K3): in a folder an agent can write (`BuildRunCaution`), a click does not start the command
+/// at once: a confirmation (M56-M58) comes first, decided at every click. The remote Build verb is not this view's.
 struct BuildRunControls: View {
     let project: Project
     /// Where to detect manifests and run commands. Defaults to the project root; a session
@@ -25,10 +28,31 @@ struct BuildRunControls: View {
     /// surrounding toolbar's look.
     var compact = false
 
+    /// Round 6j (H3-D201, K2-1 / T6i-3): what one click decided about: the command and the folder of THAT click. The
+    /// confirmation is asked about this pair, and the console runs this pair, whatever the toolbar shows by then.
+    struct Pending: Identifiable {
+        let id = UUID()
+        let command: BuildRunCommand
+        let cwd: String
+    }
+
     @State private var commands: [BuildRunCommand] = []
-    @State private var running: BuildRunCommand?
+    @State private var running: Pending?
+    @State private var confirming: Pending?
 
     private var cwd: String { workingDirectory ?? project.rootPath }
+
+    /// A click: starts `command` at once, or asks first when the folder is one an agent can write. Both branches capture
+    /// the folder of the click.
+    private func start(_ command: BuildRunCommand) {
+        let clicked = cwd
+        let pending = Pending(command: command, cwd: clicked)
+        if BuildRunCaution.needsConfirmation(workingDirectory: clicked) {
+            confirming = pending
+        } else {
+            running = pending
+        }
+    }
 
     var body: some View {
         Group {
@@ -39,8 +63,24 @@ struct BuildRunControls: View {
             let path = cwd
             commands = await Task.detached { BuildRunDetector.detect(in: path) }.value
         }
-        .sheet(item: $running) { command in
-            BuildRunConsoleView(command: command, cwd: cwd, origin: "buildrun:\(project.id)")
+        .sheet(item: $running) { pending in
+            // Round 6j (K2-1): the folder of the click, not whatever `cwd` reads when the sheet is built.
+            BuildRunConsoleView(command: pending.command, cwd: pending.cwd, origin: "buildrun:\(project.id)")
+        }
+        // Round 6i (K-3): the warning before Build / Run in a folder an agent can write. Texts are HostWriteTexts' (M56-M58).
+        // Round 6j (H3-D201): Cancel is the Return default (as in the round's other dialogs); the dialog is about the
+        // captured command and folder, and its message shows the command that runs (`command.command`, K2-2), not a label.
+        .confirmationDialog(
+            confirming.map { HostWriteTexts.buildRunWarningTitle(kind: $0.command.kind) } ?? "",
+            isPresented: Binding(get: { confirming != nil }, set: { if !$0 { confirming = nil } }),
+            titleVisibility: .visible,
+            presenting: confirming
+        ) { pending in
+            Button(HostWriteTexts.buildRunConfirmLabel(kind: pending.command.kind)) { running = pending }
+            Button("Cancel", role: .cancel) {}
+                .keyboardShortcut(.defaultAction)
+        } message: { pending in
+            Text(HostWriteTexts.buildRunWarningText(commandLabel: pending.command.command))
         }
     }
 
@@ -49,7 +89,7 @@ struct BuildRunControls: View {
         let items = commands.filter { $0.kind == kind }
         if items.count == 1 {
             applyStyle(
-                Button { running = items[0] } label: {
+                Button { start(items[0]) } label: {
                     Label(kind.title, systemImage: kind.systemImage)
                 }
                 .help(items[0].label))
@@ -57,7 +97,7 @@ struct BuildRunControls: View {
             applyStyle(
                 Menu {
                     ForEach(items) { command in
-                        Button(command.label) { running = command }
+                        Button(command.label) { start(command) }
                     }
                 } label: {
                     Label(kind.title, systemImage: kind.systemImage)

@@ -7,7 +7,7 @@ import HydrangeaCore
 
 /// B5 root lanes: phase 1's applied marker moves with the lane, so a replay after the lane
 /// detaches neither backs lane-applied files up as local work nor replays an older pin over them.
-@Suite("Root lane applied marker", .serialized)
+@Suite("Root lane applied marker", .serialized, .localGitTransport)
 struct RootLaneMarkerTests {
     private let writer = "origin-device"
 

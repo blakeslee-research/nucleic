@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 import HydrangeaProtocol
+import HydrangeaTestSupport
 
 @testable import HydrangeaMesh
 
@@ -117,5 +118,142 @@ import HydrangeaProtocol
             push, for: try guestRecipient([.meshRunner]), recipientHoldsGuests: true)
         #expect(seen.members.map(\.deviceID) == [mac.deviceID, cloud.deviceID])
         #expect(seen.tombstones.isEmpty)
+    }
+
+    // MARK: T3, owner decision s: the filter is keyed on `canEnforceGuests`
+
+    /// A recipient that holds guests (`canHoldGuests`, a 1042 Mac) but does not advertise `canEnforceGuests` gets no
+    /// guest (G5); one that enforces gets the push unchanged.
+    @Test func outboundWithholdsGuestsFromARecipientThatDoesNotEnforce() throws {
+        let mac = member(.mac, "A")
+        let guest = try guestMember(.headless, "G")
+        let push = MeshRosterPush(members: [mac, guest], tombstones: [tombstone])
+        let recipientID = DeviceIdentity().hostID
+
+        let withheld = MeshRosterFilter.outbound(
+            push, to: recipientID, recipient: memberRecipient, recipientEnforcesGuests: false)
+        #expect(withheld.members.map(\.deviceID) == [mac.deviceID])
+        #expect(withheld.tombstones == [tombstone])
+        #expect(MeshLifecycleLogLines.shared.lines(containing:
+            "mesh: roster to \(recipientID.prefix(8)) withheld 1 guest member(s): "
+                + "peer lacks canEnforceGuests").count == 1)
+
+        #expect(MeshRosterFilter.outbound(
+            push, to: recipientID, recipient: memberRecipient, recipientEnforcesGuests: true) == push)
+    }
+
+    private static func isRoster(_ event: SyncClient.Event) -> Bool {
+        if case .meshRoster = event { return true } else { return false }
+    }
+
+    /// A T3 host pushing to a client: the roster after the `Welcome` names the guest only to a client whose `Hello`
+    /// advertised `canEnforceGuests`; a client with `canHoldGuests` alone gets none (G5).
+    @Test func hostWithholdsGuestsFromAClientWithoutTheBit() async throws {
+        let macEntry = member(.mac, "A")
+        let guest = try guestMember(.headless, "G")
+        let bridge = FakeSyncBridge(capabilities: WireCapabilities(
+            canModifyToolInput: true, allowAlwaysScopes: [], canSyncRoster: true,
+            canHoldGuests: true, canEnforceGuests: true))
+        await bridge.setRosterToServe(MeshRosterPush(members: [macEntry, guest]))
+        let hostIdentity = DeviceIdentity()
+        let store = InMemoryPairedDeviceStore()
+        let host = SyncHost(identity: hostIdentity, bridge: bridge, store: store)
+        let listener = ManualListener()
+        try await host.start(listener: listener)
+
+        func rosterSeen(enforces: Bool) async throws -> (deviceID: String, roster: MeshRosterPush?) {
+            let device = DeviceIdentity()
+            await store.upsert(PairedDevice(
+                deviceID: device.hostID, label: "Mac", staticPublicKey: device.staticPublicKey,
+                scope: .control, pairedAt: Date(timeIntervalSince1970: 1_000), kind: .mac,
+                capabilities: .hostAndAgents))
+            let (clientChannel, serverChannel) = MemoryChannel.pair()
+            listener.push(serverChannel)
+            let client = SyncClient(
+                channel: clientChannel, identity: device,
+                hostStaticKey: hostIdentity.staticPublicKey, mode: .reconnect,
+                deviceID: device.hostID, deviceLabel: "Mac", deviceKind: PeerKind.mac.rawValue,
+                clientCaps: WireClientCapabilities(
+                    mesh: 1, canHost: true, canRunAgents: true, canSyncRoster: true,
+                    canHoldGuests: true, canEnforceGuests: enforces))
+            let recorder = EventRecorder()
+            await recorder.consume(client.start())
+            let event = await recorder.waitFor { MeshRosterFilterTests.isRoster($0) }
+            await client.disconnect()
+            guard case .meshRoster(let roster) = event else { return (device.hostID, nil) }
+            return (device.hostID, roster)
+        }
+
+        let old = try await rosterSeen(enforces: false)
+        #expect(old.roster?.members.map(\.deviceID) == [macEntry.deviceID])
+        #expect(MeshLifecycleLogLines.shared.lines(containing:
+            "mesh: roster to \(old.deviceID.prefix(8)) withheld 1 guest member(s): "
+                + "peer lacks canEnforceGuests").count == 1)
+
+        let current = try await rosterSeen(enforces: true)
+        #expect(current.roster?.members.map(\.deviceID) == [macEntry.deviceID, guest.deviceID])
+        await host.stop()
+    }
+
+    /// The reverse: a T3 node dialing a host whose `Welcome` lacks `canEnforceGuests` (a 1042 Mac) pushes it a roster
+    /// with no guest (G5); a host that advertises the bit receives the guest.
+    @Test func dialerWithholdsGuestsFromAHostWithoutTheBit() async throws {
+        func receivedRoster(hostEnforces: Bool) async throws -> (hostID: String, roster: MeshRosterPush?) {
+            let bridge = FakeSyncBridge(capabilities: WireCapabilities(
+                canModifyToolInput: true, allowAlwaysScopes: [], canSyncRoster: true,
+                canHoldGuests: true, canEnforceGuests: hostEnforces))
+            let hostIdentity = DeviceIdentity()
+            let hostStore = InMemoryPairedDeviceStore()
+            let host = SyncHost(identity: hostIdentity, bridge: bridge, store: hostStore)
+            let listener = ManualListener()
+            try await host.start(listener: listener)
+
+            let me = DeviceIdentity()
+            await hostStore.upsert(PairedDevice(
+                deviceID: me.hostID, label: "Dialer", staticPublicKey: me.staticPublicKey,
+                scope: .control, pairedAt: Date(timeIntervalSince1970: 1_000), kind: .mac,
+                capabilities: .hostAndAgents))
+            let guestIdentity = DeviceIdentity()
+            let grant = try GuestGrant.issue(
+                to: guestIdentity.hostID,
+                terms: GuestGrantTerms(grants: [.meshView], projects: ["all"]),
+                revision: 1, grantedAtMilliseconds: 1_000, by: me)
+            let myStore = InMemoryPairedDeviceStore(seed: [
+                PairedDevice(
+                    deviceID: hostIdentity.hostID, label: "Host",
+                    staticPublicKey: hostIdentity.staticPublicKey, scope: .control,
+                    pairedAt: Date(timeIntervalSince1970: 1_000), kind: .mac,
+                    capabilities: .hostAndAgents, addresses: PeerAddresses(lanHint: "host.local:41000")),
+                PairedDevice(
+                    deviceID: guestIdentity.hostID, label: "Agent",
+                    staticPublicKey: guestIdentity.staticPublicKey, scope: .view,
+                    pairedAt: Date(timeIntervalSince1970: 1_000), kind: .headless,
+                    trust: .guest, grant: grant),
+            ])
+            let dialer = LoopbackPeerDialer()
+            dialer.route(host: "host.local", to: listener)
+            let client = PeerClient(
+                identity: me, store: myStore, dialer: dialer,
+                config: PeerClient.Config(
+                    deviceID: me.hostID, deviceLabel: "Dialer",
+                    maxReconnectDelay: .milliseconds(50), idleRecheckDelay: .milliseconds(50),
+                    directEnabled: false))
+            _ = await client.start()
+            let rosters = await poll { await bridge.receivedRosters.map { $0.push } }
+            await client.stop()
+            await host.stop()
+            return (hostIdentity.hostID, rosters.first)
+        }
+
+        let old = try await receivedRoster(hostEnforces: false)
+        let oldMembers = old.roster?.members.map(\.kind) ?? []
+        #expect(!oldMembers.isEmpty)
+        #expect(old.roster?.members.contains { DeviceTrust.resolved($0.trust).isGuest } == false)
+        #expect(MeshLifecycleLogLines.shared.lines(containing:
+            "mesh: roster to \(old.hostID.prefix(8)) withheld 1 guest member(s): "
+                + "peer lacks canEnforceGuests").count == 1)
+
+        let current = try await receivedRoster(hostEnforces: true)
+        #expect(current.roster?.members.contains { DeviceTrust.resolved($0.trust).isGuest } == true)
     }
 }

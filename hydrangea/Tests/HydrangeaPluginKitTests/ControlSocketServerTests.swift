@@ -530,4 +530,316 @@ import HydrangeaTestSupport
     let livingReply = String(decoding: receiveHTTPResponse(client), as: UTF8.self)
     #expect(livingReply.contains("living-ok"))
   }
+
+  // MARK: - Admission resolver
+
+  /// A request whose header names are sent mixed-case, to show the resolver sees them lower-cased.
+  private func sendRaw(_ fd: Int32, path: String = "/test", headers: [(String, String)]) throws {
+    var text = "POST \(path) HTTP/1.1\r\nHost: localhost\r\n"
+    for (name, value) in headers { text += "\(name): \(value)\r\n" }
+    text += "Content-Length: 0\r\n\r\n"
+    try sendAll(fd, Data(text.utf8))
+  }
+
+  /// A listener answering "ok" (after `gate`, when given, counting each start in `started`).
+  private func resolvedServer(
+    policy: ControlSocketLimitPolicy = .approval,
+    label: String = ControlSocketServer.defaultLabel,
+    telemetry: ControlSocketTelemetry = ControlSocketTelemetry(log: nil),
+    gate: Gate? = nil,
+    started: Count? = nil,
+    resolver: @escaping ControlSocketAdmissionResolver
+  ) -> ControlSocketServer {
+    ControlSocketServer(
+      policy: policy, telemetry: telemetry, label: label,
+      handler: { request, writer in
+        _ = try? await request.body.collect()
+        if let started { await started.increment() }
+        if let gate, request.path == "/gated" { await gate.wait() }
+        try? await writer.writeHead(
+          status: 200, reason: "OK",
+          headers: [("Content-Length", "2"), ("Connection", "keep-alive")])
+        try? await writer.writeBody(Data("ok".utf8))
+        await writer.finish(close: request.requestsConnectionClose)
+      },
+      admissionResolver: resolver)
+  }
+
+  /// Keys on the `x-lease` header (lower-cased by the handler); refuses a request without one.
+  private static let leaseResolver: ControlSocketAdmissionResolver = { _, _, headers in
+    if let lease = headers["x-lease"] { return .key(lease) }
+    return .refuse(status: 403, reason: .unauthenticated, detail: "absent")
+  }
+
+  @Test func resolverKeysSeparateAdmissionOnOneListener() async throws {
+    let service = resolvedServer(resolver: Self.leaseResolver)
+    let port = try await service.startTCP(host: "127.0.0.1")
+    defer { service.stop() }
+    var clients: [Int32] = []
+    defer { clients.forEach(controlTestClose) }
+
+    // Every request carries the same bearer; only the lease key tells the sessions apart.
+    for lease in ["lease-a", "lease-b"] {
+      for _ in 0..<8 {
+        let fd = try connect(port: port)
+        clients.append(fd)
+        try sendRaw(
+          fd, headers: [("Authorization", "Bearer shared-bearer"), ("X-Lease", lease)])
+      }
+    }
+    #expect(await eventually { service.debugConnectionCount(token: "lease-a") == 8 })
+    #expect(await eventually { service.debugConnectionCount(token: "lease-b") == 8 })
+    #expect(service.debugConnectionCount(token: "shared-bearer") == 0)
+
+    let ninthA = try connect(port: port)
+    clients.append(ninthA)
+    try sendRaw(
+      ninthA, headers: [("Authorization", "Bearer shared-bearer"), ("X-Lease", "lease-a")])
+    let refused = String(decoding: receive(ninthA), as: UTF8.self)
+    #expect(refused.hasPrefix("HTTP/1.1 429 Too Many Requests"))
+    #expect(refused.contains("Retry-After: 1"))
+
+    // A third key still has its own budget.
+    let firstC = try connect(port: port)
+    clients.append(firstC)
+    try sendRaw(firstC, headers: [("X-Lease", "lease-c")])
+    let admitted = String(decoding: receiveHTTPResponse(firstC), as: UTF8.self)
+    #expect(admitted.hasPrefix("HTTP/1.1 200 OK"))
+    #expect(service.debugConnectionCount(token: "lease-a") == 8)
+    #expect(service.debugConnectionCount(token: "lease-b") == 8)
+  }
+
+  @Test func resolverRefusalGets403WithLocalBodyAndNoKeyInLogLine() async throws {
+    let label = "test-listener-unauthenticated"
+    let bearerSecret = "sk-ant-oat-SECRET-bearer-do-not-leak"
+    let leaseSecret = "lease-SECRET-value-do-not-leak"
+    let started = Count()
+    let telemetry = ControlSocketTelemetry(log: nil)
+    let service = resolvedServer(
+      label: label, telemetry: telemetry, started: started,
+      resolver: { _, _, headers in
+        // Only an exact, known value is a key; this one is not, so the request is refused.
+        if headers["x-lease"] == "known-lease" { return .key("known-lease") }
+        return .refuse(status: 403, reason: .unauthenticated, detail: "unknown")
+      })
+    #expect(ControlSocketLocalRejections.shared.lastRejection(label: label) == nil)
+    let port = try await service.startTCP(host: "127.0.0.1")
+    defer { service.stop() }
+    let client = try connect(port: port)
+    defer { controlTestClose(client) }
+
+    try sendRaw(
+      client,
+      headers: [("Authorization", "Bearer \(bearerSecret)"), ("X-Lease", leaseSecret)])
+    let reply = String(decoding: receiveHTTPResponse(client), as: UTF8.self)
+    #expect(reply.hasPrefix("HTTP/1.1 403 Forbidden"))
+    #expect(reply.contains("Connection: close"))
+    #expect(reply.lowercased().contains("content-type: application/json"))
+    #expect(!reply.lowercased().contains("retry-after"))
+    #expect(!reply.contains(bearerSecret))
+    #expect(!reply.contains(leaseSecret))
+
+    let parts = reply.components(separatedBy: "\r\n\r\n")
+    #expect(parts.count == 2)
+    let body = Data((parts.last ?? "").utf8)
+    #expect(reply.contains("Content-Length: \(body.count)"))
+    let object = try JSONSerialization.jsonObject(with: body) as? [String: Any]
+    let error = object?["error"] as? [String: Any]
+    #expect(object?["type"] as? String == "error")
+    #expect(error?["type"] as? String == "permission_error")
+    #expect(
+      error?["message"] as? String
+        == "Local refusal: no valid proxy lease key for this container on \(label) "
+        + "(not the model provider)")
+    #expect(peerClosed(client))
+
+    // The handler never ran, and telemetry carries the reason and the resolver's word, never a
+    // header value. An unauthenticated refusal is not a capacity limit, so it does not set the
+    // local-limit flag (see unauthenticatedRefusalDoesNotMarkTheLocalLimitFlag).
+    #expect(await started.value == 0)
+    #expect(ControlSocketLocalRejections.shared.lastRejection(label: label) == nil)
+    let snapshot = telemetry.snapshot()
+    #expect(snapshot.rejections[.unauthenticated] == 1)
+    let event = try #require(snapshot.recent.first { $0.rejection == .unauthenticated })
+    #expect(event.kind == .admissionRejection)
+    #expect(event.phase == .admission)
+    #expect(event.detail == "status_403_key_unknown")
+    for line in snapshot.recent.map(\.line) + [snapshot.line] {
+      #expect(!line.contains(bearerSecret))
+      #expect(!line.contains(leaseSecret))
+    }
+
+    // The log line the refusal emits, as the handler builds it.
+    let line = ControlSocketLocalLimit.logLine(
+      status: 403, rejection: .unauthenticated,
+      limit: ControlSocketLocalLimit.limit(for: .unauthenticated, policy: .approval),
+      label: label, connections: 1, policy: .approval, keyDetail: "unknown")
+    #expect(
+      line == "control socket request refused with 403 by \(label) (unauthenticated, key unknown): "
+        + "1 connections open, service limit 128")
+    // A detail that is not a short word is cut down, so header content cannot ride in on it.
+    let hostile = ControlSocketLocalLimit.logLine(
+      status: 403, rejection: .unauthenticated, limit: 0, label: label, connections: 1,
+      policy: .approval, keyDetail: "Bearer abc.def ghi\r\nX: y")
+    #expect(!hostile.contains(" ghi"))
+    #expect(!hostile.contains("\r"))
+    #expect(!hostile.contains("."))
+  }
+
+  @Test func unauthenticatedRefusalDoesNotMarkTheLocalLimitFlag() async throws {
+    let label = "test-listener-403-no-flag"
+    let service = resolvedServer(label: label, resolver: Self.leaseResolver)
+    #expect(ControlSocketLocalRejections.shared.lastRejection(label: label) == nil)
+    let port = try await service.startTCP(host: "127.0.0.1")
+    defer { service.stop() }
+    var clients: [Int32] = []
+    defer { clients.forEach(controlTestClose) }
+
+    // A 403 for the missing key: refused, and the flag stays clear.
+    let refusedClient = try connect(port: port)
+    clients.append(refusedClient)
+    try sendRaw(refusedClient, headers: [])
+    let refused = String(decoding: receiveHTTPResponse(refusedClient), as: UTF8.self)
+    #expect(refused.hasPrefix("HTTP/1.1 403 Forbidden"))
+    #expect(ControlSocketLocalRejections.shared.lastRejection(label: label) == nil)
+    #expect(!ControlSocketLocalRejections.shared.hasRecentRejection(label: label, within: 60))
+
+    // A real capacity refusal on the same listener still sets it.
+    for _ in 0..<8 {
+      let fd = try connect(port: port)
+      clients.append(fd)
+      try sendRaw(fd, headers: [("X-Lease", "capped")])
+    }
+    #expect(await eventually { service.debugConnectionCount(token: "capped") == 8 })
+    let ninth = try connect(port: port)
+    clients.append(ninth)
+    try sendRaw(ninth, headers: [("X-Lease", "capped")])
+    #expect(
+      String(decoding: receive(ninth), as: UTF8.self).hasPrefix("HTTP/1.1 429 Too Many Requests"))
+    #expect(ControlSocketLocalRejections.shared.hasRecentRejection(label: label, within: 60))
+  }
+
+  @Test func exemptDecisionBypassesKeyCaps() async throws {
+    let gate = Gate()
+    let started = Count()
+    let service = resolvedServer(
+      gate: gate, started: started,
+      resolver: { _, path, headers in
+        if path == "/gated" { return .exempt }
+        if let lease = headers["x-lease"] { return .key(lease) }
+        return .refuse(status: 403, reason: .unauthenticated, detail: "absent")
+      })
+    let port = try await service.startTCP(host: "127.0.0.1")
+    defer { service.stop() }
+    var clients: [Int32] = []
+    defer { clients.forEach(controlTestClose) }
+    defer { Task { await gate.release() } }
+
+    // 20 held requests: above both the per-key connection cap (8) and handler cap (16).
+    for _ in 0..<20 {
+      let fd = try connect(port: port)
+      clients.append(fd)
+      try sendRaw(fd, path: "/gated", headers: [])
+    }
+    #expect(await eventually { await started.value == 20 })
+    #expect(service.debugConnectionCount == 20)
+    #expect(service.debugConnectionCount(token: "") == 0)
+
+    await gate.release()
+    for fd in clients {
+      let reply = String(decoding: receiveHTTPResponse(fd), as: UTF8.self)
+      #expect(reply.hasPrefix("HTTP/1.1 200 OK"))
+    }
+
+    // The same listener still caps a keyed request.
+    var keyed: [Int32] = []
+    defer { keyed.forEach(controlTestClose) }
+    for _ in 0..<8 {
+      let fd = try connect(port: port)
+      keyed.append(fd)
+      try sendRaw(fd, headers: [("X-Lease", "capped")])
+    }
+    #expect(await eventually { service.debugConnectionCount(token: "capped") == 8 })
+    let ninth = try connect(port: port)
+    keyed.append(ninth)
+    try sendRaw(ninth, headers: [("X-Lease", "capped")])
+    #expect(
+      String(decoding: receive(ninth), as: UTF8.self).hasPrefix("HTTP/1.1 429 Too Many Requests"))
+  }
+
+  @Test func defaultResolverKeepsBearerAdmissionForApprovalPolicy() async throws {
+    let service = ControlSocketServer(
+      policy: .approval, label: "test-listener-nil-resolver",
+      handler: { request, writer in
+        _ = try? await request.body.collect()
+        try? await writer.writeHead(
+          status: 200, reason: "OK",
+          headers: [("Content-Length", "2"), ("Connection", "keep-alive")])
+        try? await writer.writeBody(Data("ok".utf8))
+        await writer.finish(close: request.requestsConnectionClose)
+      },
+      admissionResolver: nil)
+    let port = try await service.startTCP(host: "127.0.0.1")
+    defer { service.stop() }
+    var clients: [Int32] = []
+    defer { clients.forEach(controlTestClose) }
+
+    for _ in 0..<8 {
+      let fd = try connect(port: port)
+      clients.append(fd)
+      try sendRequest(fd, token: "same")
+    }
+    #expect(await eventually { service.debugConnectionCount(token: "same") == 8 })
+
+    let ninth = try connect(port: port)
+    clients.append(ninth)
+    try sendRequest(ninth, token: "same")
+    let reply = String(decoding: receive(ninth), as: UTF8.self)
+    #expect(reply.hasPrefix("HTTP/1.1 429 Too Many Requests"))
+    #expect(reply.contains("Retry-After: 1"))
+  }
+
+  @Test func processWideHandlerCapIsPerResolvedKeyAcrossListeners() async throws {
+    var policy = ControlSocketLimitPolicy.approval
+    policy.tokenHandlers = 12
+    let shared = "lease-\(UUID().uuidString)"
+    let gate = Gate()
+    let started = Count()
+    let resolver: ControlSocketAdmissionResolver = { _, _, _ in .key(shared) }
+    let first = resolvedServer(
+      policy: policy, label: "test-listener-wide-a", gate: gate, started: started,
+      resolver: resolver)
+    let second = resolvedServer(
+      policy: policy, label: "test-listener-wide-b", gate: gate, started: started,
+      resolver: resolver)
+    let firstPort = try await first.startTCP(host: "127.0.0.1")
+    let secondPort = try await second.startTCP(host: "127.0.0.1")
+    defer {
+      first.stop()
+      second.stop()
+    }
+    var clients: [Int32] = []
+    defer { clients.forEach(controlTestClose) }
+    defer { Task { await gate.release() } }
+
+    // Six held handlers on each listener: neither is near 12 alone, together they are at it.
+    for port in [firstPort, secondPort] {
+      for _ in 0..<6 {
+        let fd = try connect(port: port)
+        clients.append(fd)
+        try sendRaw(fd, path: "/gated", headers: [("Authorization", "Bearer unrelated-\(port)")])
+      }
+    }
+    #expect(await eventually { await started.value == 12 })
+    #expect(first.debugConnectionCount(token: shared) == 6)
+    #expect(second.debugConnectionCount(token: shared) == 6)
+
+    let extra = try connect(port: firstPort)
+    clients.append(extra)
+    try sendRaw(extra, path: "/gated", headers: [("Authorization", "Bearer unrelated-extra")])
+    let reply = String(decoding: receive(extra), as: UTF8.self)
+    #expect(reply.hasPrefix("HTTP/1.1 429 Too Many Requests"))
+    #expect(reply.contains("Retry-After: 1"))
+    #expect(await started.value == 12)
+  }
 }

@@ -77,6 +77,8 @@ public enum ControlSocketRejectionReason: String, Sendable, CaseIterable {
   case tokenHandlerLimit = "token-handler-limit"
   case globalHandlerLimit = "global-handler-limit"
   case requestTooLarge = "request-too-large"
+  /// The listener's admission resolver found no valid key on the request.
+  case unauthenticated = "unauthenticated"
 }
 
 /// A failure sorted by `ControlSocketTelemetry.attribute`.
@@ -597,7 +599,7 @@ public final class ControlSocketTelemetry: @unchecked Sendable {
       func elapsed() -> Double {
         Double(DispatchTime.now().uptimeNanoseconds &- started) / 1_000_000
       }
-      #if canImport(Glibc) || canImport(Musl)
+      #if canImport(Glibc)
         let fd = socket(AF_UNIX, Int32(SOCK_STREAM.rawValue), 0)
       #else
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)

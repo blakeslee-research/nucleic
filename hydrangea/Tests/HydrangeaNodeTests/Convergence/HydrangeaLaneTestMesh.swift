@@ -289,10 +289,17 @@ struct LaneTestMesh {
         if committed {
             try await git.checked(["add", "-A"], in: worktree)
             try await git.checked(
-                ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "base"],
+                ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-q", "-m", "base"],
                 in: worktree)
             let clone = (container as NSString).appendingPathComponent("standby-repo")
+            // A local clone needs `file` (H3 seam T4, H3-D112): allowed for this one call only.
+            #if DEBUG
+            try await HostGitHardening.$testLocalTransport.withValue(true) {
+                _ = try await git.checked(["clone", "-q", worktree, clone], in: container)
+            }
+            #else
             try await git.checked(["clone", "-q", worktree, clone], in: container)
+            #endif
             // The standby's checkout sits on its own branch, as a materialized copy would.
             try await git.checked(["checkout", "-q", "-b", "standby-main"], in: clone)
             standbyRepo = clone
@@ -403,6 +410,17 @@ struct LaneTestMesh {
                 await owner.servedStats(Self.subject)?.framesSent ?? 0)
             if sample == last { stable += 1 } else { stable = 0 }
             last = sample
+        }
+    }
+
+    /// h3-sdk-int-4: `settle()`, then `condition` polled every 5 ms for at most 2 s; returns either way, so the caller's
+    /// own assertion reports a condition that never held. For a fence the standby applies after the frames stop moving
+    /// (its first fence on a staged lane builds that worktree's profile: tens of ms after `settle()`'s 20-ms quiet window).
+    func settle(until condition: () async -> Bool) async {
+        await settle()
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !(await condition()), ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(5))
         }
     }
 

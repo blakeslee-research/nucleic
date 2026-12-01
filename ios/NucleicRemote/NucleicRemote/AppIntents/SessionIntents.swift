@@ -57,7 +57,14 @@ struct SendFollowUpIntent: AppIntent {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .result(dialog: "That message was empty.") }
         guard await store.awaitLiveConnection() else { throw IntentError.macUnreachable }
-        store.sendInput(trimmed, to: SessionID(rawValue: session.id))
+        let sessionID = SessionID(rawValue: session.id)
+        // Nil means the input is held for replay (it counts as sent); otherwise say so only when
+        // it really went out.
+        if let result = await store.deliverInput(trimmed, to: sessionID),
+           let reason = store.unsentReason(result, subject: .command, session: sessionID)
+        {
+            throw IntentError.notSent(reason)
+        }
         return .result(dialog: "Sent to \(session.title).")
     }
 

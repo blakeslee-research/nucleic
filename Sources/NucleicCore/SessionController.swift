@@ -175,6 +175,19 @@ public actor SessionController {
     /// Actor reentrancy means a second message can arrive during that await; it joins the ordinary
     /// pending queue instead of starting a second process with stale credentials.
     private var preparingTurn = false
+    /// Round 6j (A6i-1, H3-D194): set by `holdInputUntilStart()` for a chat created without its first turn whose first
+    /// turn must be a given prompt (the carried prompt of "Restart in ‹Project›"); while set, conversational input is
+    /// queued as during a running turn. `start(prompt:)` clears it, so that prompt is the first turn and the queue follows.
+    private var holdingInputUntilStart = false
+    /// Set by `containerSpec` when this turn's session home failed the directory check
+    /// (`ClaudeSessionHomeScrub.verifiedHome`) or a re-check before a host-side step: the turn is
+    /// refused, not run on the host. Read in one place, `preparedContainerSpec`, which decides
+    /// `.refused` from it and resets it before each `containerSpec` call.
+    private var sessionHomeRefusalForTurn: SessionHomeRefusal?
+    /// The fixed notice for a settings key the scrub removed that switches the endpoint or the
+    /// credential source, handed from `containerSpec` (synchronous) to `preparedContainerSpec`,
+    /// which adds it to the transcript.
+    private var sessionHomeNoticeForTurn: String?
     /// Holds the controller quiescent across an old backend's asynchronous shutdown and the
     /// session-field rewrite. AppStore stashes composer sends during this interval; direct sends
     /// are rejected rather than leaking into `pendingQueue` and reaching the wrong harness.
@@ -703,12 +716,256 @@ public actor SessionController {
 
     /// The project directories a session VM shares at their host paths, beside the worktree: the
     /// root (whose `.git` the worktree's git metadata lives in) and the worktree base, as a
-    /// per-session container mounts them. Empty without a project, which shares the worktree alone.
+    /// per-session container mounts them. Empty without a project, whose VM calls are then refused (no share; delta
+    /// review 9 S5-1).
     private var vmShareRoots: [String] {
+        Self.vmShareRoots(for: project)
+    }
+
+    /// The project directories a session VM shares beside the worktree, for `project` (empty without one); the first is
+    /// the canonical project root (hydrangea/docs/HYDRANGEA_HOST_GIT_HARDENING_PLAN.md, section 3.8).
+    static func vmShareRoots(for project: Project?) -> [String] {
         guard let project else { return [] }
         let canon = GitWorktreeManager.canonical
-        return [canon(project.rootPath), canon(project.resolvedWorktreeBase)]
+        // The worktree base does not exist before the first chat; it is spelled as it will be once it exists (and as the
+        // root, its existing parent, is spelled), not as `canonical` leaves a path below a missing folder.
+        return [canon(project.rootPath), canonicalAllowingMissing(project.resolvedWorktreeBase)]
     }
+
+    /// `GitWorktreeManager.canonical` for a path that may not exist yet: its deepest existing ancestor is resolved by
+    /// `canonical` and the missing rest is appended, so the answer does not change when the folder is created. (For a
+    /// path that does not exist, `canonical` keeps `/private` and a link's own spelling from the first missing component
+    /// on, while it resolves the same path once it exists.) A path with a `..` component, or with no existing ancestor,
+    /// is left to `canonical`.
+    private static func canonicalAllowingMissing(_ path: String) -> String {
+        let canon = GitWorktreeManager.canonical
+        // Round 6d (review 10): cut and compared by bytes (`HostPathBytes`), never by `Character` or `NSString`.
+        guard path.utf8.first == 0x2F,
+            !HostPathBytes.components(path, omittingEmpty: true).contains(where: { HostPathBytes.same($0, "..") })
+        else { return canon(path) }
+        var head = path
+        var missing: [String] = []
+        while !HostPathBytes.same(head, "/"), !FileManager.default.fileExists(atPath: head) {
+            let name = HostPathBytes.lastComponent(head)
+            guard !name.isEmpty, let parent = HostPathBytes.parent(head), !HostPathBytes.same(parent, head) else {
+                return canon(path)
+            }
+            missing.append(name)
+            head = parent
+        }
+        let resolved = canon(head)
+        guard !missing.isEmpty else { return resolved }
+        return (resolved == "/" ? "" : resolved) + "/" + missing.reversed().joined(separator: "/")
+    }
+
+    /// What a session VM shares and where it starts, for `project`, the run's `worktree` and the chat's own container
+    /// spec (`parent`): see ``vmSessionShares(worktree:parent:recordedProjectRoot:trust:)``, which this calls with the
+    /// project's recorded root as the run carries it (`vmShareRoots(for:).first`, the value a run's tools are given).
+    /// No project is a refusal.
+    static func vmSessionShares(
+        for project: Project?, worktree: String, parent: ContainerSpec?, trust: HostGitTrustSnapshot
+    ) -> (mounts: [ContainerSpec.Mount], workdir: String, refusal: ScratchContainerMounts.Refusal?) {
+        vmSessionShares(
+            worktree: worktree, parent: parent, recordedProjectRoot: vmShareRoots(for: project).first, trust: trust)
+    }
+
+    /// The host directories a session VM shares and its working directory, decided at the point where the shares are
+    /// handed to the VM engine, on every VM tool call (H3, hydrangea/docs/HYDRANGEA_HOST_GIT_HARDENING_PLAN.md, 3.8;
+    /// .orchestra-notes/h3-g-fix-4.md).
+    ///
+    /// The VM uses the scratch container's rule: its shares are selected from the mounts of the chat's own container
+    /// (`parent`, the run's container spec) by ``ScratchContainerMounts/select(worktree:parent:recordedProjectRoot:trust:)``
+    /// itself (the parent's mounts that cover the worktree or `<root>/.git`, a nested candidate dropped, the worktree
+    /// covered, step 4's refusal of a root nested in another agent-writable root, the worktree's git pointer), then
+    /// each selected share and the worktree are checked as unmoved directories
+    /// (``ScratchContainerMounts/verifyAtMountTime(_:worktree:)``). So a project nested in the control base gets the
+    /// control base the chat's container already mounts, never its own folder alone, and a machine never gets a host
+    /// folder the chat's container does not mount. The worktree is checked in the trust snapshot's bounded-walk
+    /// spelling (`HostGitLocationResolver.linkFreePath`: links followed only above every agent-writable root; a link
+    /// below one refuses), never fully resolved. The working directory is the canonical worktree, which must lie inside
+    /// a selected share in `select`'s own coverage spelling (``ScratchContainerMounts/covers(_:_:trust:)``).
+    ///
+    /// No recorded project root (no project), no parent spec (a run with no container of its own on this Mac), or any
+    /// failed step is a refusal, with no share and no working directory, so a caller cannot start a machine by
+    /// ignoring it.
+    static func vmSessionShares(
+        worktree: String, parent: ContainerSpec?, recordedProjectRoot: String?, trust: HostGitTrustSnapshot
+    ) -> (mounts: [ContainerSpec.Mount], workdir: String, refusal: ScratchContainerMounts.Refusal?) {
+        func refused(_ refusal: ScratchContainerMounts.Refusal)
+            -> (mounts: [ContainerSpec.Mount], workdir: String, refusal: ScratchContainerMounts.Refusal?)
+        {
+            ([], "", refusal)
+        }
+        // No project: nothing a VM may share (finding S2). The scratch rule's step 2 would select by the worktree alone.
+        guard let recordedProjectRoot, !recordedProjectRoot.isEmpty, !worktree.isEmpty else {
+            return refused(.worktreeNotCovered)
+        }
+        let selected: [ContainerSpec.Mount]
+        switch ScratchContainerMounts.select(
+            worktree: worktree, parent: parent, recordedProjectRoot: recordedProjectRoot, trust: trust)
+        {
+        case .failure(let refusal): return refused(refusal)
+        case .success(let mounts): selected = mounts
+        }
+        // `select` has already refused a worktree the walk refuses (not covered); a swap after it reads as moved.
+        guard let walkedWorktree = HostGitLocationResolver.linkFreePath(worktree, trust: trust) else {
+            return refused(.worktreeMoved)
+        }
+        // Round 6d (delta review 9 T5): the check reads the snapshot this call was given, not the process's a second time.
+        if let refusal = ScratchContainerMounts.verifyAtMountTime(selected, worktree: walkedWorktree, trust: trust) {
+            return refused(refusal)
+        }
+        // Round 6d: the working directory is spelled inside the share that holds it, as that share spells it (the
+        // parent's project mounts are now `realpath`'s spelling, `canonical` strips macOS's `/private`), so the guest
+        // finds it; it must lie inside a selected share in `select`'s own coverage spelling.
+        guard let workdir = selected.lazy.compactMap({
+            ScratchContainerMounts.path(walkedWorktree, spelledInside: $0.host, trust: trust)
+        }).first else {
+            return refused(.worktreeNotCovered)
+        }
+        return (selected, workdir, nil)
+    }
+
+    /// The host folders a chat's container mounts from the project's records, as checked (H3 round 6d, delta review 9
+    /// F1). `root` is nil for the shared Control container (it mounts the control base instead); `base` is nil there when
+    /// the worktree base lies under the control base (decided in the control cache's one spelling, as before).
+    ///
+    /// Round 6e (review C-1): `base` is also nil for a per-session container whose worktree base lies INSIDE the project
+    /// root (the default `<root>/.nucleic/worktrees`): the root's mount already holds it, so it is not mounted
+    /// separately. The engine then never opens a path below a folder the project's agents can write (it used to open
+    /// the base by its path seconds to minutes after the check, and its in-place restart re-opens the stored mount list
+    /// with no check at all, so a link planted there at leisure was followed). The base is still checked (a link at
+    /// `.nucleic` or `worktrees` refuses the turn, as in round 6d): `checkedBase` is what the check found.
+    struct ProjectMounts: Sendable, Equatable {
+        let root: String?
+        let base: String?
+        /// The base as checked, mounted or not (nil for the shared layout's base under the control base).
+        var checkedBase: String? = nil
+    }
+
+    /// The project's mount sources, each reached from its anchor without a link below it
+    /// (`ScratchContainerMounts.checkedMountSource`): the root from itself (as the user registered it: a link above it is
+    /// the user's own), the worktree base from the root when it lies inside the root (the default
+    /// `<root>/.nucleic/worktrees`, where an agent of the project can replace a folder with a link), else from itself (a
+    /// base configured outside the project). Nil (the turn is refused) when any source fails; never a smaller set.
+    /// Round 6e: a per-session base inside the root is checked but not returned as a mount (`ProjectMounts.base` nil).
+    /// Pure apart from `lstat`s and the walk's `readlink`s; called by `containerSpec` with the snapshot it has just merged
+    /// the project into.
+    static func checkedProjectMounts(
+        _ project: Project, shared: Bool, trust: HostGitTrustSnapshot
+    ) -> ProjectMounts? {
+        let recordedBase = project.resolvedWorktreeBase
+        guard let lexicalRoot = HostPathBytes.lexical(project.rootPath),
+            let lexicalBase = HostPathBytes.lexical(recordedBase)
+        else { return nil }
+        let baseInsideRoot = HostPathBytes.isInside(lexicalBase, root: lexicalRoot)
+        let baseAnchor = baseInsideRoot ? project.rootPath : recordedBase
+        if shared {
+            let underControlBase = ProjectControlCache.evaluate(
+                path: recordedBase, controlBase: ProjectCloner.controlBase,
+                resolve: ProjectControlCache.defaultResolver)
+            if underControlBase { return ProjectMounts(root: nil, base: nil) }
+            guard let base = ScratchContainerMounts.checkedMountSource(recordedBase, anchor: baseAnchor, trust: trust)
+            else { return nil }
+            return ProjectMounts(root: nil, base: base, checkedBase: base)
+        }
+        guard let root = ScratchContainerMounts.checkedMountSource(
+                project.rootPath, anchor: project.rootPath, trust: trust),
+            let base = ScratchContainerMounts.checkedMountSource(recordedBase, anchor: baseAnchor, trust: trust)
+        else { return nil }
+        // Round 6e (C-1): inside the root, the base travels with the root's mount (the same folder at the same path in
+        // the container: the root's mount gives `<guest root>/.nucleic/worktrees`, which is where the separate mount was
+        // placed too).
+        return ProjectMounts(root: root, base: baseInsideRoot ? nil : base, checkedBase: base)
+    }
+
+    /// The mounts of a chat's container (H3 round 6e, review C-1 and C-15): the project's checked sources
+    /// (`checkedProjectMounts`), the shared Control container's control base and sessions folder, the session's own
+    /// writable home and the read-only plugin tree, in the order `containerSpec` has always mounted them. Pure: it
+    /// builds the list from its arguments and touches nothing; `containerSpec` calls it, and tests call it directly
+    /// (with the container service off, `containerSpec` itself returns before it).
+    ///
+    /// Host and container paths: each project mount's SOURCE is the checked string, byte for byte (round 6d); its place
+    /// inside the container is `guestPath(of:)` of that string, which is the spelling the rest of the app compares an
+    /// agent's paths with (`GitWorktreeManager.canonical`: on macOS without the `/private` that `realpath` puts before
+    /// `/var`, `/tmp` and `/etc`; review C-12). The other mounts keep host path = container path, as before.
+    static func chatContainerMounts(
+        projectMounts: ProjectMounts, shared: Bool, controlBase: String, sessionsDir: String, sessionHome: String,
+        plugins: String?, sharesPlugins: Bool
+    ) -> [ContainerSpec.Mount]? {
+        var mounts: [ContainerSpec.Mount] = []
+        if shared {
+            mounts.append(.init(host: controlBase, container: controlBase, readOnly: false))
+            mounts.append(.init(host: sessionsDir, container: sessionsDir, readOnly: false))
+            if let base = projectMounts.base {
+                mounts.append(.init(host: base, container: guestPath(of: base), readOnly: false))
+            }
+            if let plugins {
+                mounts.append(.init(host: plugins, container: plugins, readOnly: true))
+            }
+            return mounts
+        }
+        // A per-session spec always mounts the root; the base only when configured outside it.
+        guard let root = projectMounts.root else { return nil }
+        mounts.append(.init(host: root, container: guestPath(of: root), readOnly: false))
+        if let base = projectMounts.base {
+            mounts.append(.init(host: base, container: guestPath(of: base), readOnly: false))
+        }
+        mounts.append(.init(host: sessionHome, container: sessionHome, readOnly: false))
+        if sharesPlugins, let plugins {
+            mounts.append(.init(host: plugins, container: plugins, readOnly: true))
+        }
+        return mounts
+    }
+
+    /// Where a checked project folder is placed inside a chat's container (round 6e, C-12): `GitWorktreeManager.canonical`
+    /// of the checked string, the spelling the store's lock and edit tracking, the kernel gate's session roots and the
+    /// native-transcript locator compare an agent's paths with (as every container path was before round 6d). Only a
+    /// name inside the guest: what is mounted is the checked source.
+    static func guestPath(of checked: String) -> String {
+        let canonical = GitWorktreeManager.canonical(checked)
+        return canonical.isEmpty ? checked : canonical
+    }
+
+    /// A chat container's working directory (round 6e, C-1 and C-12): the worktree mapped through the read-write mount
+    /// that holds it, spelled as that mount is placed inside the container. When `GitWorktreeManager.canonical(worktree)`
+    /// lies inside that mount's guest path (whole components, by bytes) it is used as it is, so the working directory is
+    /// byte-equal to what the store and the transcript locator compute; otherwise the mount's guest path plus the
+    /// worktree's walked tail below its source. A worktree no mount covers keeps the canonical spelling (it adds no
+    /// mount, as before).
+    static func chatContainerWorkdir(
+        worktree: String, mounts: [ContainerSpec.Mount], trust: HostGitTrustSnapshot
+    ) -> String {
+        let canonical = GitWorktreeManager.canonical(worktree)
+        for mount in mounts where !mount.readOnly {
+            guard let tail = ScratchContainerMounts.tail(of: worktree, below: mount.host, trust: trust) else { continue }
+            if let lexicalCanonical = HostPathBytes.lexical(canonical), let guest = HostPathBytes.lexical(mount.container),
+               HostPathBytes.components(of: lexicalCanonical, below: guest) == tail
+            {
+                return lexicalCanonical
+            }
+            return tail.reduce(mount.container) { HostPathBytes.same($0, "/") ? "/" + $1 : $0 + "/" + $1 }
+        }
+        return canonical
+    }
+
+    /// Records the refusal of this turn (M29, chat-start), writes one log line and posts the notice (the banner names
+    /// the project and links this chat). `preparedContainerSpec` reports it as `.refused`; `refusedTurnStream` ends the
+    /// turn with it, so the chat shows the text as the turn's error.
+    private func refuseLinkedFolder(_ project: Project) {
+        linkedFolderRefusalForTurn = .linkedFolder(.chatStart)
+        let common = HostPathBytes.lexical(project.rootPath).map { HostPathBytes.same($0, "/") ? "/.git" : $0 + "/.git" }
+        let hash = HostGitNotices.repositoryHash(commonDirectory: common ?? project.rootPath)
+        HostGitNotices.log(
+            "hostgit.location.refused repo=\(hash) verb=chat-start reason=linked-folder", dedupeKey: nil)
+        HostGitNotices.post(HostGitNotice(
+            kind: .linkedFolder, commonDirectory: common, workTree: worktreePath.isEmpty ? nil : worktreePath,
+            redactedKeys: [], verb: "start", detail: HostGitLinkedFolderStep.chatStart.rawValue))
+    }
+
+    /// H3 round 6d: the refusal `containerSpec` stored when a project folder it was about to mount is reached through a
+    /// link below its anchor; reset before each `containerSpec` call, spent by `refusedTurnStream`.
+    private var linkedFolderRefusalForTurn: HostGitRefusal?
 
     /// Whether this session's `claude` runs inside a container (the same gate `containerSpec()`
     /// uses, minus the side effects of building the spec). When false the agent runs on the host
@@ -1443,15 +1700,72 @@ public actor SessionController {
         let installGitInterceptor = project.isNucleicControlled
 
         // Per-session writable claude-home (sibling of the session's transcript), seeded
-        // host-side: fill in the user's ~/.claude config allowlist, and refresh the
-        // login credentials every turn. On macOS the Claude Code login (OAuth) lives in the
-        // Keychain, not a file, so it must be exported as `.credentials.json` (the file claude
-        // reads on Linux) or the containerized claude reports "Not logged in". Never touches
-        // the host's real ~/.claude.
+        // host-side: fill in the user's ~/.claude config allowlist, then scrub it of every
+        // Anthropic credential and endpoint. No login is ever written into it: the containerized
+        // claude authenticates through the host's token proxy with a public stand-in, and the
+        // scrub removes a `.credentials.json` a container planted, without reading it. Never
+        // touches the host's real ~/.claude.
         let sessionDir = (session.transcriptPath as NSString).deletingLastPathComponent
-        let writableHost = claudeHomePath()
-        try? FileManager.default.createDirectory(
-            atPath: writableHost, withIntermediateDirectories: true)
+        // The home is checked before anything host-side uses it: the session directory and
+        // `claude-home` must be real directories of this user (not links: in a shared control
+        // container another session can replace either name), created when absent; a link at
+        // `claude-home` itself is unlinked and replaced by a fresh directory. The check records
+        // both directories' identities, and every host-side step below that reads, writes or
+        // removes under the home re-checks them directly before it (`refuseChangedHome`): per
+        // operation inside the scrub, in `ensureClaudeConfigFile`, in the hook passthrough and in
+        // the SSH config step, and one re-check directly before each of the other calls (the
+        // Codex and Grok login removal and copy, each ACP directory, the Git credential
+        // provisioning); for the template and agent-home seeding's copy loops it is one re-check
+        // before the loop. On a
+        // failed check or re-check the turn is refused (never run on the host: `nil` here means a
+        // host run, so the stored refusal tells `start`/`resume`), and nothing further is touched.
+        // The window that remains is documented on `ClaudeSessionHomeScrub.verifiedHome`. This runs
+        // for every backend that gets a container spec (Claude, Codex, Grok, the ACP wrapper agents
+        // that support container runs).
+        sessionHomeRefusalForTurn = nil
+        sessionHomeNoticeForTurn = nil
+        linkedFolderRefusalForTurn = nil
+        // H3 round 6d (delta review 9 F1): the folders this container mounts from the project's records are decided
+        // HERE, before anything host-side runs, in one synchronous stretch with nothing awaited in between:
+        // (1) the project's roots are merged into the trust snapshot first (`HostGitTrust.merge(projects:by: self)`,
+        //     this controller's own entry in the union, held weakly), so no mount is made for a folder the snapshot does
+        //     not hold, even when no project-list change has published since an agent changed the folders;
+        // (2) every mount source at or below the project root or the worktree base must be reached from its anchor (the
+        //     root as registered; a worktree base configured outside the project is its own anchor) without passing a
+        //     link (`ScratchContainerMounts.checkedMountSource`), and the spec mounts exactly the checked string;
+        // (3) otherwise the turn is refused (`HostGitRefusal.linkedFolder(.chatStart)`), never run with fewer or other
+        //     mounts, and never on the host.
+        HostGitTrust.merge(projects: [project], by: self)
+        let mountTrust = HostGitTrust.current
+        guard let projectMounts = Self.checkedProjectMounts(project, shared: shared, trust: mountTrust) else {
+            refuseLinkedFolder(project)
+            return nil
+        }
+        let verifiedHome: ClaudeSessionHomeScrub.VerifiedHome
+        switch ClaudeSessionHomeScrub.verifiedHome(
+            transcriptPath: session.transcriptPath, sessionTag: session.id.short)
+        {
+        case .success(let home): verifiedHome = home
+        case .failure(let reason):
+            sessionHomeRefusalForTurn = SessionHomeRefusal(reason: reason, sessionTag: session.id.short)
+            return nil
+        }
+        let writableHost = verifiedHome.path
+        /// Re-checks the home directly before a host-side step; true (and the turn refused, the
+        /// one log line written) when it is no longer the verified one.
+        func refuseChangedHome(before step: ClaudeSessionHomeScrub.Step) -> Bool {
+            guard !ClaudeSessionHomeScrub.confirmed(
+                verifiedHome, step: step, sessionTag: session.id.short)
+            else { return false }
+            sessionHomeRefusalForTurn = SessionHomeRefusal(
+                reason: .changed, sessionTag: session.id.short)
+            return true
+        }
+        // The lever (`claudeContainerLoginProxied`): the credential and endpoint scrub of the
+        // settings files and the config seed applies only while the login is proxied; the removal
+        // of a login file does not depend on it.
+        let loginProxied = ContainerServiceSettings.claudeContainerLoginProxied
+        var homeScrubbedNames: [String] = []
         // Per-agent auth seeding into the per-session writable home (the agent runs non-root and
         // owns this dir; its `$HOME` is set to it below). Claude: copy ~/.claude + export the
         // Keychain login into the dir itself (claude uses CLAUDE_CONFIG_DIR). Codex/Grok store auth
@@ -1464,16 +1778,25 @@ public actor SessionController {
         let xaiAPIKey: String? = Self.grokControlUsesAPIKey ? XAIControlAPIKeyStore.load() : nil
         let translationTarget = TranslationTarget.forSKU(session.model)
         let external = ExternalAgentIntegrationSettings.enabledIntegrations(for: session.model)
+        // The first host-side step under the home follows, for every backend: re-check directly
+        // before it (the steps after it re-check again, each directly before its own effects).
+        // The seeding is a loop of copies into names that are missing: one re-check covers it, and
+        // a swap inside it only fills in missing names with the user's own files, as before E1.
+        if refuseChangedHome(before: .seeding) { return nil }
         switch session.backend {
         case .claudeCode:
             // Every turn, fill-missing only: tops up a home rehydrated from a slimmed archive.
-            Self.seedClaudeHomeTemplate(into: writableHost, external: external)
-            if translationTarget == nil {
-                Self.exportLoginCredentials(into: writableHost)
-            }
-            Self.ensureClaudeConfigFile(into: writableHost)
+            homeScrubbedNames = Self.seedClaudeHomeTemplate(
+                into: writableHost, external: external, loginProxied: loginProxied)
+            // The config seed builds its payload first (nothing under the home is touched), then
+            // confirms directly before looking at the name, before a removal and before the write.
+            if !Self.ensureClaudeConfigFile(
+                into: writableHost, loginProxied: loginProxied,
+                confirm: { !refuseChangedHome(before: .configSeed) })
+            { return nil }
+            // The scrub itself runs below, after the hook passthrough: it must be the last
+            // host-side step that touches these files before the CLI starts.
         case .codex, .codexExec:
-            let containerAuth = (writableHost as NSString).appendingPathComponent(".codex/auth.json")
             // Native sessions are per-chat state and the runtime paths below are large,
             // regenerable caches/binaries. Seeding any of them copies unrelated host threads or
             // hundreds of MB of plugin runtime into every fresh sandbox home.
@@ -1487,20 +1810,40 @@ public actor SessionController {
                 // login, and drop any `auth.json` a prior OAuth turn left behind — else `codex` would
                 // prefer the (rotating, revocable) ChatGPT token over the static key.
                 skipped.insert("auth.json")
+                // The container can make `.codex` a link or a special file at any time: a name
+                // that is not a real directory is unlinked (never followed) so the seeding makes
+                // a fresh one.
+                AgentHomeLogin.prepareDirectory(
+                    .codex, inHome: writableHost, sessionTag: session.id.short)
                 Self.seedAgentHome(
                     hostDir: ".codex", skipping: skipped, refillingMissing: refill, into: writableHost)
-                try? FileManager.default.removeItem(atPath: containerAuth)
+                // After the re-check, `removeLogin` checks `.codex` once more (by `lstat`, by path)
+                // and unlinks `auth.json` itself (a regular file or a link). A link already at
+                // `.codex` or `auth.json` is handled; a swap of `.codex` between that check and
+                // the unlink is NOT: the unlink can then remove the login file in the swap's
+                // target, the user's own `~/.codex`. See the header of `AgentHomeLogin`.
+                if refuseChangedHome(before: .agentLogin) { return nil }
+                AgentHomeLogin.removeLogin(.codex, inHome: writableHost, sessionTag: session.id.short)
             } else {
+                AgentHomeLogin.prepareDirectory(
+                    .codex, inHome: writableHost, sessionTag: session.id.short)
                 Self.seedAgentHome(
                     hostDir: ".codex", skipping: skipped, refillingMissing: refill, into: writableHost)
                 // Push the freshest host login into the container before it runs — the host may have
                 // rotated the refresh token since this session was first seeded; the post-turn
                 // `syncCodexLoginBack()` writes any in-container rotation back. (LOGIN SYNC.)
                 let hostAuth = (NSHomeDirectory() as NSString).appendingPathComponent(".codex/auth.json")
-                CodexAuthFile.copyIfNewer(from: hostAuth, to: containerAuth)
+                // After the re-check, `pushCodexLogin` checks `.codex` once more (by `lstat`, by
+                // path), reads the home's login without following a link and replaces the entry
+                // (not written through a link at `auth.json`). A swap of `.codex` between the
+                // check and the write is NOT covered: the login can then be installed in the
+                // swap's target, which can be the user's own `~/.grok`. See the header of
+                // `AgentHomeLogin`.
+                if refuseChangedHome(before: .agentLogin) { return nil }
+                AgentHomeLogin.pushCodexLogin(
+                    from: hostAuth, inHome: writableHost, sessionTag: session.id.short)
             }
         case .grok:
-            let containerGrokAuth = (writableHost as NSString).appendingPathComponent(".grok/auth.json")
             var skipped: Set<String> = ["sessions", "logs"]
             if external.contains(.skills) == false { skipped.insert("skills") }
             if external.contains(.plugins) == false { skipped.insert("plugins") }
@@ -1510,15 +1853,32 @@ public actor SessionController {
                 // token** → `XAI_API_KEY`, so an `auth.json` left by a prior OAuth turn would
                 // silently outrank the key the user just configured — it has to go.
                 skipped.insert("auth.json")
+                AgentHomeLogin.prepareDirectory(
+                    .grok, inHome: writableHost, sessionTag: session.id.short)
                 Self.seedAgentHome(hostDir: ".grok", skipping: skipped, into: writableHost)
-                try? FileManager.default.removeItem(atPath: containerGrokAuth)
+                // After the re-check, `removeLogin` checks `.grok` once more (by `lstat`, by path)
+                // and unlinks `auth.json` itself (a regular file or a link). A link already at
+                // `.grok` or `auth.json` is handled; a swap of `.grok` between that check and the
+                // unlink is NOT: the unlink can then remove the login file in the swap's target,
+                // the user's own `~/.grok`. See the header of `AgentHomeLogin`.
+                if refuseChangedHome(before: .agentLogin) { return nil }
+                AgentHomeLogin.removeLogin(.grok, inHome: writableHost, sessionTag: session.id.short)
             } else {
+                AgentHomeLogin.prepareDirectory(
+                    .grok, inHome: writableHost, sessionTag: session.id.short)
                 Self.seedAgentHome(hostDir: ".grok", skipping: skipped, into: writableHost)
                 // Push the freshest host login in before the turn — `grok` rotates its access
                 // token in place, and `syncGrokLoginBack()` carries any in-container rotation
                 // back afterwards. (LOGIN SYNC.)
-                GrokAuthFile.copyIfNewer(
-                    from: GrokAuthFile.hostAuthFileURL.path, to: containerGrokAuth)
+                // After the re-check, `pushGrokLogin` checks `.grok` once more (by `lstat`, by
+                // path); the home side is read without following a link and replaced by entry
+                // (`writeToSessionHome`). A swap of `.grok` between the check and the write is NOT
+                // covered: the login can then be merged or installed in the swap's target, which
+                // can be the user's own `~/.codex`. See the header of `AgentHomeLogin`.
+                if refuseChangedHome(before: .agentLogin) { return nil }
+                AgentHomeLogin.pushGrokLogin(
+                    from: GrokAuthFile.hostAuthFileURL.path, inHome: writableHost,
+                    sessionTag: session.id.short)
             }
         case .opencode, .openclaw, .hermes, .cursorAgent, .acp:
             // ACP wrapper agents store auth as plain files under `$HOME`. Seed
@@ -1526,6 +1886,7 @@ public actor SessionController {
             // Host-only in v1, so this path is exercised only if containers are enabled for them.
             if let agent = ACPAgent.forBackend(session.backend) {
                 for dir in agent.containerHomeDirs {
+                    if refuseChangedHome(before: .agentSeeding) { return nil }
                     var skipped: Set<String> = []
                     if external.contains(.skills) == false { skipped.insert("skills") }
                     if external.contains(.plugins) == false { skipped.insert("plugins") }
@@ -1539,12 +1900,37 @@ public actor SessionController {
         if installGitInterceptor && AgentHookPassthrough.isEnabled {
             switch session.backend {
             case .claudeCode:
-                AgentHookPassthrough.stripUserHooks(fromSessionHome: writableHost, agent: .claude)
+                // The passthrough confirms directly before each file's read and each write.
+                if !AgentHookPassthrough.stripUserHooks(
+                    fromSessionHome: writableHost, agent: .claude,
+                    confirm: { !refuseChangedHome(before: .hookPassthrough) })
+                { return nil }
             case .codex, .codexExec:
-                AgentHookPassthrough.stripUserHooks(fromSessionHome: writableHost, agent: .codex)
+                if !AgentHookPassthrough.stripUserHooks(
+                    fromSessionHome: writableHost, agent: .codex,
+                    confirm: { !refuseChangedHome(before: .hookPassthrough) })
+                { return nil }
             default:
                 break
             }
+        }
+        // Claude: scrub the home, last of the host-side steps that touch these files. The hook
+        // passthrough above reads and rewrites the two settings files (a regular file only: a link
+        // or special file there is skipped, never read through), and scrubbing after it removes
+        // whatever it carried in. Translated sessions too: the seeded files are the same
+        // whatever the model.
+        if session.backend == .claudeCode {
+            // The scrub re-checks the home before each of its own reads, writes, creations and
+            // removals; a failed re-check has already written its one line.
+            do {
+                homeScrubbedNames += try ClaudeSessionHomeScrub.scrubHome(
+                    verifiedHome, sessionTag: session.id.short, removingKeys: loginProxied)
+            } catch {
+                sessionHomeRefusalForTurn = SessionHomeRefusal(
+                    reason: .changed, sessionTag: session.id.short)
+                return nil
+            }
+            sessionHomeNoticeForTurn = ClaudeSessionHomeScrub.noticeText(removing: homeScrubbedNames)
         }
 
         let stagingPath = "/nucleic/host-claude"
@@ -1578,15 +1964,21 @@ public actor SessionController {
             try? FileManager.default.createDirectory(
                 atPath: controlBase, withIntermediateDirectories: true)
             let sessionsDir = canon((sessionDir as NSString).deletingLastPathComponent)
-            mounts.append(.init(host: controlBase, container: controlBase, readOnly: false))
-            mounts.append(.init(host: sessionsDir, container: sessionsDir, readOnly: false))
-            // A control project normally keeps its worktrees under the control base (covered by
-            // the mount above). But a custom worktreeBase override can point outside it — mount
-            // that too, or the session's workdir would be missing inside the container.
-            let worktreeBase = canon(project.resolvedWorktreeBase)
-            if worktreeBase != controlBase && !worktreeBase.hasPrefix(controlBase + "/") {
-                mounts.append(.init(host: worktreeBase, container: worktreeBase, readOnly: false))
+            // The control base and the sessions dir; a control project normally keeps its worktrees under the control
+            // base (covered by that mount). But a custom worktreeBase override can point outside it — that is mounted
+            // too, or the session's workdir would be missing inside the container. H3 round 6d (F1): that base is the
+            // source `checkedProjectMounts` checked (reached from its anchor without a link below it), mounted as
+            // checked; nil when it lies under the control base (decided there, in the control cache's one spelling, as
+            // before). Round 6e (C-1, C-15): the list is built by `chatContainerMounts` (pure, tested), with the
+            // plugin tree (read-only, whenever it exists: see below).
+            guard let built = Self.chatContainerMounts(
+                projectMounts: projectMounts, shared: true, controlBase: controlBase, sessionsDir: sessionsDir,
+                sessionHome: writableHost, plugins: hostPlugins, sharesPlugins: sharesClaudePlugins)
+            else {
+                refuseLinkedFolder(project)
+                return nil
             }
+            mounts = built
             // The sessions dir is mounted at its identical path, so the writable claude-home is
             // visible inside the container at the very same path. Point claude at THIS session's
             // private claude-home via CLAUDE_CONFIG_DIR — that governs its settings, credentials,
@@ -1598,10 +1990,7 @@ public actor SessionController {
             // The shared box outlives any one session (and serves every model), and mounts only
             // apply at creation — so the plugin tree is mounted whenever it exists, independent of
             // this session's integration settings; `CLAUDE_CODE_PLUGIN_SEED_DIR` below is what
-            // gates whether a session actually uses it.
-            if let hostPlugins {
-                mounts.append(.init(host: hostPlugins, container: hostPlugins, readOnly: true))
-            }
+            // gates whether a session actually uses it. (Round 6e: appended by `chatContainerMounts` above.)
             // Control container auth (the host OAuth login, or Control's stored Anthropic key in
             // API-key mode) comes from the credential port's shared-container env.
             // Pick the shared container by backend: with backend-splitting on, each agent family
@@ -1616,20 +2005,24 @@ public actor SessionController {
             cpus = ContainerServiceSettings.controlContainerCPUs
             memoryGiB = ContainerServiceSettings.controlContainerMemoryGiB
         } else {
-            let rootPath = canon(project.rootPath)
-            let worktreeBase = canon(project.resolvedWorktreeBase)
+            // H3 round 6d (F1): the root (and a base configured outside it) as `checkedProjectMounts` checked them,
+            // byte for byte. Round 6e (review C-1): a base inside the root is NOT mounted separately (the root's mount
+            // holds it), so no mount source lies below a folder this project's agents can write; the list is built by
+            // `chatContainerMounts` (pure, tested; C-15). A per-session spec always mounts the root: no root refuses.
             // Mount the writable claude-home at its identical host path (NOT under `/root`): the
             // agent runs non-root, and `/root` is mode 0700 — a claude-home under it would be
             // unreachable. At the host path it's owned by (and traversable for) the host uid the
             // agent runs as. Point both CLAUDE_CONFIG_DIR and HOME there.
-            writablePath = writableHost
-            mounts.append(.init(host: rootPath, container: rootPath, readOnly: false))
-            mounts.append(.init(host: worktreeBase, container: worktreeBase, readOnly: false))
-            mounts.append(.init(host: writableHost, container: writableHost, readOnly: false))
-            env["CLAUDE_CONFIG_DIR"] = writablePath
-            if sharesClaudePlugins, let hostPlugins {
-                mounts.append(.init(host: hostPlugins, container: hostPlugins, readOnly: true))
+            guard let built = Self.chatContainerMounts(
+                projectMounts: projectMounts, shared: false, controlBase: "", sessionsDir: "",
+                sessionHome: writableHost, plugins: hostPlugins, sharesPlugins: sharesClaudePlugins)
+            else {
+                refuseLinkedFolder(project)
+                return nil
             }
+            writablePath = writableHost
+            mounts = built
+            env["CLAUDE_CONFIG_DIR"] = writablePath
             name = ContainerManager.containerName(for: session.id)
             image = sandbox.resolvedImage
             cpus = ContainerServiceSettings.sessionContainerCPUs
@@ -1684,7 +2077,12 @@ public actor SessionController {
         // ssh and reads `~/.ssh/config` like anything else. A nil stanza rewrites the file WITHOUT the
         // block, so unticking the checkbox takes the route back out on the next turn.
         let cloudflaredStanza = cloudflaredSSHHost.map(CloudflaredSSH.configStanza(host:))
+        // Both of these write under the home after the scrub, for every backend: each is
+        // re-checked directly before it, and `writeUserSSHConfig` looks at `.ssh` and
+        // `.ssh/config` with `lstat` and never follows a link there.
+        if refuseChangedHome(before: .sshConfig) { return nil }
         CloudflaredSSH.writeUserSSHConfig(stanza: cloudflaredStanza, homeDir: writableHost)
+        if refuseChangedHome(before: .gitCredentials) { return nil }
         env.merge(
             GitHubCredentialProvisioner.provision(
                 .current(), hostHomeDir: writableHost, containerHomeDir: writablePath,
@@ -1711,11 +2109,17 @@ public actor SessionController {
             proxyEnabled: ContainerServiceSettings.claudeTokenProxyEnabled)
             ? ApprovalServerRegistry.proxySocketPath(for: name) : nil
 
+        // H3 round 6d: the working directory lies inside the mount that holds it. Round 6e (C-1, C-12): mapped through
+        // that mount to its place inside the container (`chatContainerWorkdir`: the root's mount for a chat's worktree
+        // in the default layout, which is now the only mount holding it), spelled as the store and the transcript
+        // locator spell it. A worktree no mount covers keeps the old spelling: it adds no mount.
+        let workdir = Self.chatContainerWorkdir(worktree: worktreePath, mounts: mounts, trust: mountTrust)
+
         return ContainerSpec(
             name: name,
             image: image,
             mounts: mounts,
-            workdir: canon(worktreePath),
+            workdir: workdir,
             env: env,
             idleTimeout: TimeInterval(sandbox.idleTimeoutSeconds),
             agentHomeStaging: stagingPath,
@@ -1740,17 +2144,46 @@ public actor SessionController {
     /// a translated SKU gets the placeholder key. Host runs are unchanged. A signed-out or
     /// unavailable login merges nothing, so Claude emits its own authentication diagnostic, which
     /// the transcript turns into Nucleic's native Log in row.
-    private func preparedContainerSpec() async -> ContainerSpec? {
-        let spec = containerSpec(cloudflaredSSHHost: await cloudflaredSSHHost())
-        guard let spec else { return nil }
+    private func preparedContainerSpec() async -> PreparedContainer {
+        // H2-G0: a data root a newer build advanced starts no container and no host run.
+        if let refusal = readOnlyDataRootRefusal() {
+            readOnlyRefusalForTurn = refusal
+            return .refused
+        }
+        let cloudflaredHost = await cloudflaredSSHHost()
+        // `containerSpec` reports a refused session home through the flag, and nothing awaits
+        // between its return and the read below, so the flag is this call's own answer.
+        sessionHomeRefusalForTurn = nil
+        linkedFolderRefusalForTurn = nil
+        let spec = containerSpec(cloudflaredSSHHost: cloudflaredHost)
+        // H3 round 6d: a project folder reached through a link is refused the same way (never a host run).
+        if sessionHomeRefusalForTurn != nil || linkedFolderRefusalForTurn != nil { return .refused }
+        // A settings key that switches the endpoint or the credential source was removed from this
+        // session's copy: say so in the session (fixed text, names from the closed list), not only
+        // in the system log.
+        if let notice = sessionHomeNoticeForTurn {
+            sessionHomeNoticeForTurn = nil
+            await note(notice, icon: "info.circle")
+        }
+        guard let spec else { return .host }
         let credentials = NucleicCredentialPort(sources: .init(claude: claudeCredentialBroker))
         guard
             let environment = try? await credentials.agentEnvironment(
                 for: session.backend, placement: .container(spec), model: session.model,
                 sharedContainer: project?.usesSharedControlContainer ?? false),
             !environment.isEmpty
-        else { return spec }
-        return spec.mergingEnvironment(environment)
+        else { return .container(spec) }
+        return .container(spec.mergingEnvironment(environment))
+    }
+
+    /// The placement a turn's preparation decided. A refused session home is its own case, never
+    /// the `nil` that means "no container, run on the host": the worktree's project-level settings
+    /// are under a container's control, so a host `claude` there is what the refusal exists to
+    /// prevent. Every caller handles `.refused` before it can build a spec or start anything.
+    private enum PreparedContainer: Sendable {
+        case host
+        case container(ContainerSpec)
+        case refused
     }
 
     /// Resolve user MCP configuration for this turn and, when the run is sandboxed, verify that
@@ -1854,6 +2287,15 @@ public actor SessionController {
         return preflight.spec
     }
 
+    /// The environment the MCP preflight probe runs with: the session container's own without any
+    /// credential variable (companion item E1). The probe execs as the agent's uid on every turn
+    /// after the cache lapses, so a lingering process could read `/proc/<pid>/environ` while it
+    /// runs; `command -v` needs none of the keys. Whatever the login-proxied predicate says. Pure,
+    /// for tests.
+    static func probeEnvironment(for container: ContainerSpec) -> [String: String] {
+        NucleicCredentialPort.withoutCredentialVariables(container.env)
+    }
+
     private static func probeContainerCommand(
         _ command: String,
         containerName: String,
@@ -1870,7 +2312,7 @@ public actor SessionController {
             let handle = try await manager.exec(
                 name: containerName,
                 workdir: container.workdir,
-                env: container.env,
+                env: Self.probeEnvironment(for: container),
                 argv: [
                     "/bin/sh", "-c", "command -v \"$1\" >/dev/null 2>&1",
                     "mcp-preflight", command,
@@ -1906,21 +2348,71 @@ public actor SessionController {
     }
 
     /// The per-session writable claude-home (sibling of the transcript), canonicalized to the same
-    /// path the container mounts it at. Broker preparation uses this location as short-lived staging
-    /// for the full OAuth credential and removes it before the user-controlled process starts.
+    /// path the container mounts it at. No Claude login is staged here: the broker keeps the credential
+    /// in the host's memory and the container's proxy supplies it (the home's own `.credentials.json`
+    /// is deleted unread by `ClaudeSessionHomeScrub`).
+    ///
+    /// Only the app-owned sessions root is canonicalized; the session's directory and `claude-home`
+    /// are appended as plain components, so a link planted at either name is never resolved here.
+    /// This is the path only: whether those two names are real directories of this user is
+    /// `ClaudeSessionHomeScrub.verifiedHome`, which `containerSpec` runs (and refuses the turn on)
+    /// before any host-side step uses the home.
     private func claudeHomePath() -> String {
-        let sessionDir = (session.transcriptPath as NSString).deletingLastPathComponent
-        return GitWorktreeManager.canonical(
-            (sessionDir as NSString).appendingPathComponent("claude-home"))
+        ClaudeSessionHomeScrub.homePath(transcriptPath: session.transcriptPath)
     }
 
-    /// Legacy crash-recovery fallback for homes created before the broker owned refresh. New brokered
-    /// turns remove `.credentials.json` before launch, so this is normally a no-op; preserving it lets
-    /// Nucleic adopt a newer credential left by an older app build.
-    private func syncClaudeLoginBack() {
-        guard session.backend == .claudeCode, isSandboxed else { return }
-        let path = (claudeHomePath() as NSString).appendingPathComponent(".credentials.json")
-        ClaudeLoginKeychain.writeBackIfNewer(fromContainerFile: path)
+    /// Why a turn whose session home failed the directory check (or a re-check before a host-side
+    /// step) is not started. Fixed text: the session's short id and the reason from the closed
+    /// `ClaudeSessionHomeScrub.HomeRefusal` set; no path. The check runs for every backend that gets
+    /// a container spec, so the text does not name Claude.
+    private struct SessionHomeRefusal: Error, CustomStringConvertible {
+        let reason: ClaudeSessionHomeScrub.HomeRefusal
+        let sessionTag: String
+
+        var description: String {
+            "Session \(sessionTag): its private home folder cannot be used (\(reason.rawValue)), "
+                + "so the turn was not started."
+        }
+    }
+
+    /// The stream a refused turn runs: it fails at once with the refusal `containerSpec` stored,
+    /// and `consume` turns that into the error event and a finished, errored run. A read-only
+    /// data root's refusal (H2-G0) comes first and is spent here.
+    private func refusedTurnStream() -> AsyncThrowingStream<AgentEvent, Error> {
+        if let readOnly = readOnlyRefusalForTurn {
+            readOnlyRefusalForTurn = nil
+            let refusal = ReadOnlyTurnRefusal(refusal: readOnly)
+            return AsyncThrowingStream { $0.finish(throwing: refusal) }
+        }
+        // H3 round 6d: the linked-folder refusal (M29) is the turn's error with its own text.
+        if let linked = linkedFolderRefusalForTurn {
+            linkedFolderRefusalForTurn = nil
+            return AsyncThrowingStream { $0.finish(throwing: linked) }
+        }
+        let refusal = sessionHomeRefusalForTurn
+            ?? SessionHomeRefusal(reason: .home, sessionTag: session.id.short)
+        return AsyncThrowingStream { $0.finish(throwing: refusal) }
+    }
+
+    /// H2-G0: a newer build advanced the data root that holds this session's storage. Uses the
+    /// verdict `AppStore.init` registered for the registered sessions root (else the marker of the
+    /// transcript's grandparent, read once per process), so it costs a lock and a lookup per turn.
+    private func readOnlyDataRootRefusal() -> DataRootReadOnlyError? {
+        let directory = URL(fileURLWithPath: session.transcriptPath).deletingLastPathComponent()
+        guard case .readOnly(let version, let build) =
+            DataRootFormatVersion.verdict(forSessionDirectory: directory) else { return nil }
+        return DataRootReadOnlyError(foundVersion: version, writtenBy: build)
+    }
+
+    /// The read-only refusal `prepareTurn` or `preparedContainerSpec()` stored for this turn;
+    /// `refusedTurnStream()` prefers it to a home refusal and clears it.
+    private var readOnlyRefusalForTurn: DataRootReadOnlyError?
+
+    /// A read-only refusal as a refused turn's error: `consume` records `"\(error)"`, so this
+    /// carries `DataRootReadOnlyError`'s own text, the one a refused send shows.
+    private struct ReadOnlyTurnRefusal: Error, CustomStringConvertible {
+        let refusal: DataRootReadOnlyError
+        var description: String { refusal.errorDescription ?? "" }
     }
 
     /// Whether Nucleic Control's Codex sessions authenticate with a stored OpenAI API key instead of
@@ -1934,15 +2426,17 @@ public actor SessionController {
     /// `~/.codex/auth.json` when it's newer — the containerized `codex` refreshes and *rotates* the
     /// shared ChatGPT refresh token as its access token expires; without this the rotated token stays
     /// trapped in the container copy while the host keeps a now-revoked one, so the next refresh on
-    /// either side fails ("your refresh token was revoked"). The Codex counterpart to
-    /// ``syncClaudeLoginBack()``; gated to sandboxed Codex OAuth sessions (host runs use `~/.codex`
+    /// either side fails ("your refresh token was revoked"). Claude has no such
+    /// step (its login never enters the container); gated to sandboxed Codex OAuth sessions (host runs use `~/.codex`
     /// directly, and API-key mode has no refresh lineage to reconcile). See ``CodexAuthFile``.
     private func syncCodexLoginBack() {
         guard session.backend == .codex || session.backend == .codexExec,
             isSandboxed, !Self.codexControlUsesAPIKey else { return }
-        let container = (claudeHomePath() as NSString).appendingPathComponent(".codex/auth.json")
         let host = (NSHomeDirectory() as NSString).appendingPathComponent(".codex/auth.json")
-        CodexAuthFile.copyIfNewer(from: container, to: host)
+        // `.codex` must be a real directory and `auth.json` a regular file (by `lstat`, else
+        // nothing is adopted), and the read itself follows no link and cannot block.
+        AgentHomeLogin.adoptCodexLogin(
+            fromHome: claudeHomePath(), into: host, sessionTag: session.id.short)
     }
 
     /// Whether Nucleic Control's Grok sessions authenticate with a stored xAI API key instead of the
@@ -1960,8 +2454,11 @@ public actor SessionController {
     /// directly, and API-key mode has no login to reconcile). See ``GrokAuthFile``.
     private func syncGrokLoginBack() {
         guard session.backend == .grok, isSandboxed, !Self.grokControlUsesAPIKey else { return }
-        let container = (claudeHomePath() as NSString).appendingPathComponent(".grok/auth.json")
-        GrokAuthFile.copyIfNewer(from: container, to: GrokAuthFile.hostAuthFileURL.path)
+        // `.grok` must be a real directory and `auth.json` a regular file (by `lstat`, else
+        // nothing is adopted), and the read itself follows no link and cannot block.
+        AgentHomeLogin.adoptGrokLogin(
+            fromHome: claudeHomePath(), into: GrokAuthFile.hostAuthFileURL.path,
+            sessionTag: session.id.short)
     }
 
     /// Seed a per-session agent home for Codex/Grok: copy the host's `~/<dirName>` (`.codex` /
@@ -1992,7 +2489,19 @@ public actor SessionController {
         guard fm.fileExists(atPath: source),
             let entries = try? fm.contentsOfDirectory(atPath: source)
         else { return }
-        if fm.fileExists(atPath: dest) {
+        // What is at `dest` is judged by `lstat`, never by following it: the container can make the
+        // name a link. A real directory is topped up as before; an absent name is made by `mkdir`
+        // (which never follows a link at the name; a missing home above it is made as a path, as
+        // before); a link or any other kind is left alone (turn setup unlinks it before seeding).
+        //
+        // WHAT THIS LEAVES OPEN (old, needs a race; recorded, not fixed here). After the `mkdir`
+        // the steps below resolve `dest` by path again, so a swap of `dest` (or, in the shared
+        // container, of the home above it) for a link into the user's tree makes the host (a) set
+        // a directory of the user's to owner-only, because `restrictToOwner` changes the mode by
+        // path and that follows a link, and (b) copy the user's `.codex` or `.grok` entries into
+        // the swapped target, the login included in sign-in mode (the copy never overwrites).
+        let destKind = ClaudeSessionHomeScrub.entryKind(atPath: dest)
+        if destKind == .other && AgentHomeLogin.isRealDirectory(atPath: dest) {
             for entry in entries where refill.contains(entry)
                 && (try? fm.attributesOfItem(atPath: (dest as NSString).appendingPathComponent(entry))) == nil
             {
@@ -2001,6 +2510,8 @@ public actor SessionController {
             }
             return
         }
+        guard destKind == .absent else { return }
+        if mkdir(dest, 0o755) != 0 && errno != ENOENT { return }
         try? fm.createDirectory(atPath: dest, withIntermediateDirectories: true)
         for entry in entries {
             copySeedEntry(
@@ -2067,24 +2578,40 @@ public actor SessionController {
     /// The payload trees they reference by absolute host path (`plugins/cache`,
     /// `plugins/marketplaces`) are bind-mounted read-only at that same path by the container
     /// spec, and also offered as `CLAUDE_CODE_PLUGIN_SEED_DIR`.
+    @discardableResult
     static func seedClaudeHomeTemplate(
         into claudeHome: String,
         external: Set<ExternalAgentIntegration>,
-        hostHome: String = NSHomeDirectory()
-    ) {
+        hostHome: String = NSHomeDirectory(),
+        loginProxied: Bool = ContainerServiceSettings.claudeContainerLoginProxied
+    ) -> [String] {
         let fm = FileManager.default
         let source = (hostHome as NSString).appendingPathComponent(".claude")
         var entries = claudeHomeSeedEntries
         if external.contains(.skills) { entries.append("skills") }
+        var removedNames: [String] = []
         for entry in entries {
-            copySeedEntryIfMissing(
-                (source as NSString).appendingPathComponent(entry),
-                to: (claudeHome as NSString).appendingPathComponent(entry))
+            let from = (source as NSString).appendingPathComponent(entry)
+            let to = (claudeHome as NSString).appendingPathComponent(entry)
+            // The settings files carry the user's Anthropic keys, key helper and endpoint. While
+            // the login is proxied they are seeded already scrubbed and re-serialised (companion
+            // item E1, table EH2), never copied as they are. With the lever off (`loginProxied`
+            // false) they are copied exactly as before E1. The names removed are returned, so the
+            // caller can tell the user when one switched the endpoint.
+            if loginProxied, ClaudeSessionHomeScrub.settingsFiles.contains(entry) {
+                if case .scrubbed(let names) = ClaudeSessionHomeScrub.seedSettingsFile(from: from, to: to) {
+                    removedNames.append(contentsOf: names)
+                }
+            } else {
+                copySeedEntryIfMissing(from, to: to)
+            }
         }
-        guard external.contains(.plugins) else { return }
+        guard external.contains(.plugins) else { return removedNames }
         let pluginsSource = (source as NSString).appendingPathComponent("plugins")
         let pluginsDest = (claudeHome as NSString).appendingPathComponent("plugins")
-        guard let pluginEntries = try? fm.contentsOfDirectory(atPath: pluginsSource) else { return }
+        guard let pluginEntries = try? fm.contentsOfDirectory(atPath: pluginsSource) else {
+            return removedNames
+        }
         try? fm.createDirectory(atPath: pluginsDest, withIntermediateDirectories: true)
         for entry in pluginEntries {
             let from = (pluginsSource as NSString).appendingPathComponent(entry)
@@ -2093,6 +2620,7 @@ public actor SessionController {
             else { continue }
             copySeedEntryIfMissing(from, to: (pluginsDest as NSString).appendingPathComponent(entry))
         }
+        return removedNames
     }
 
     /// Copy `source` to `destination` unless something (even a dangling symlink) already
@@ -2127,21 +2655,65 @@ public actor SessionController {
     /// projects' prompt history into the sandbox — claude recreates it). Written only when
     /// absent, so it never clobbers the config claude maintains across turns, and self-heals a
     /// home created before this seed existed. Best-effort, host-side, 0600 (carries account info).
-    private static func ensureClaudeConfigFile(into claudeHome: String) {
+    ///
+    /// The home is writable by the container, so the name may be anything it made it, and the
+    /// check and the write never follow a link: absent → the seed is written; a regular file →
+    /// left as it is; a symlink (live or dangling) → replaced by a regular seed file, the link's
+    /// target neither read nor written; any other non-regular entry (directory, FIFO, socket) →
+    /// removed, then the seed is written. The write is a temporary file in the same directory
+    /// renamed over the name (`SecretFile.write`, owner-only).
+    ///
+    /// **Order.** The payload is built first: the host's own config (which can be megabytes) is
+    /// read and parsed, and nothing under the session home is touched meanwhile (an existing
+    /// regular file is recognised by `lstat` alone and returns before anything is read). Then
+    /// `confirm` is called directly before the `lstat` of the name, directly before a removal
+    /// (when the name is a special entry), and directly before the write. A confirm that answers
+    /// false stops the function with no further effect and it returns false (the caller refuses
+    /// the turn); the default (nil) never stops. A swap within a single system call after a
+    /// confirm remains.
+    @discardableResult
+    static func ensureClaudeConfigFile(
+        into claudeHome: String, hostHome: String = NSHomeDirectory(),
+        loginProxied: Bool = ContainerServiceSettings.claudeContainerLoginProxied,
+        confirm: (() -> Bool)? = nil
+    ) -> Bool {
         let dest = (claudeHome as NSString).appendingPathComponent(".claude.json")
-        guard !FileManager.default.fileExists(atPath: dest) else { return }
-        let source = (NSHomeDirectory() as NSString).appendingPathComponent(".claude.json")
-        let payload = claudeConfigSeed(fromHostConfig: try? Data(contentsOf: URL(fileURLWithPath: source)))
-        guard (try? payload.write(to: URL(fileURLWithPath: dest))) != nil else { return }
-        try? SecretFile.restrictToOwner(path: dest, isDirectory: false)
+        // A settled home: nothing to read, nothing to change.
+        if ClaudeSessionHomeScrub.entryKind(atPath: dest) == .regularFile { return true }
+        let source = (hostHome as NSString).appendingPathComponent(".claude.json")
+        let payload = claudeConfigSeed(
+            fromHostConfig: try? Data(contentsOf: URL(fileURLWithPath: source)),
+            loginProxied: loginProxied)
+        guard confirm?() ?? true else { return false }
+        switch ClaudeSessionHomeScrub.entryKind(atPath: dest) {
+        case .regularFile:
+            return true
+        case .absent, .symlink:
+            break
+        case .other:
+            guard confirm?() ?? true else { return false }
+            try? FileManager.default.removeItem(atPath: dest)
+        }
+        guard confirm?() ?? true else { return false }
+        _ = try? SecretFile.write(payload, to: URL(fileURLWithPath: dest))
+        return true
     }
 
     /// The seed contents for a sandbox `.claude.json`, derived from the host's config `data`:
     /// the host config minus its per-cwd `projects` map, or a minimal valid config (onboarding
     /// marked complete) when there's no readable/parseable host file. Pure + testable.
-    static func claudeConfigSeed(fromHostConfig data: Data?) -> Data {
+    static func claudeConfigSeed(
+        fromHostConfig data: Data?,
+        loginProxied: Bool = ContainerServiceSettings.claudeContainerLoginProxied
+    ) -> Data {
         if let data, var object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
             object.removeValue(forKey: "projects")
+            // And, while the login is proxied (the lever is on), the keys the host config may carry
+            // for API-key auth (table EH5); `mcpServers` stays. With the lever off the seed is what
+            // it was before E1.
+            if loginProxied {
+                for key in ClaudeSessionHomeScrub.removedConfigKeys { object.removeValue(forKey: key) }
+            }
             if let trimmed = try? JSONSerialization.data(withJSONObject: object) { return trimmed }
         }
         return Data(#"{"hasCompletedOnboarding":true}"#.utf8)
@@ -2155,11 +2727,6 @@ public actor SessionController {
     public static func isBlankAPIKey(_ value: String?) -> Bool {
         guard let value else { return false }
         return value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    /// Reconcile and export the canonical Claude login into this session's writable home.
-    private static func exportLoginCredentials(into claudeHome: String) {
-        ClaudeLoginKeychain.reconcileAndExport(into: claudeHome)
     }
 
     /// Nucleic's owned Claude credential. The store may silently adopt a legacy Claude item when
@@ -2205,22 +2772,55 @@ public actor SessionController {
     /// preparation steps honour cancellation (GRDB reads throw `CancellationError`, the digest
     /// timeout returns nil), so a cancelled caller used to start the turn silently degraded: no user
     /// MCP servers ("MCP configuration could not be resolved: CancellationError()"), no briefing.
-    private func prepareTurn(restartingAfterAutoship: Bool) async -> TurnPreparation {
+    private func prepareTurn(restartingAfterAutoship: Bool) async -> TurnPreparationOutcome {
         await Task {
+            // H2-G0: on a read-only data root not even the parent merge (a Git write) runs.
+            if let refusal = readOnlyDataRootRefusal() {
+                readOnlyRefusalForTurn = refusal
+                return .refused
+            }
             await syncParentBeforeRestart(ifLastTurnAutoshipped: restartingAfterAutoship)
-            let container = await preparedContainerSpec()
+            let placement = await preparedContainerSpec()
+            // A refused session home ends the preparation: no MCP resolution, no briefing, and no
+            // `TurnPreparation` for a caller to turn into a host run.
+            let container: ContainerSpec?
+            switch placement {
+            case .refused: return .refused
+            case .host: container = nil
+            case .container(let spec): container = spec
+            }
             let mcp = await preparedMCPLaunchSpec(container: container)
             // The same async seam the container spec uses: the knowledge digest is read once per
             // turn, here, and threaded into the (synchronous) briefing assembly by the caller.
             let knowledgeBriefing = await knowledgeBriefingText()
-            return TurnPreparation(container: container, mcp: mcp, knowledgeBriefing: knowledgeBriefing)
+            return .ready(
+                TurnPreparation(container: container, mcp: mcp, knowledgeBriefing: knowledgeBriefing))
         }.value
+    }
+
+    /// What a turn's preparation produced: everything the turn needs, or a refusal (the session
+    /// home failed its directory check), after which the turn is not started on any placement.
+    private enum TurnPreparationOutcome: Sendable {
+        case ready(TurnPreparation)
+        case refused
     }
 
     /// B6 preparation only: no parent merge, status change, user message or backend run.
     /// The standby uses a private transcript copy so diagnostics cannot write the mirror.
-    func preparedPrewarmRunSpec() async -> RunSpec {
-        let container = await preparedContainerSpec()
+    /// Nil after a refused session home: no standby is prepared, so no `claude` starts (a nil
+    /// `container` in the spec would mean a host run).
+    func preparedPrewarmRunSpec() async -> RunSpec? {
+        let container: ContainerSpec?
+        switch await preparedContainerSpec() {
+        case .refused:
+            // H2-G0: no turn follows a prewarm, so nothing would spend the read-only refusal
+            // and it must not label a later one.
+            readOnlyRefusalForTurn = nil
+            linkedFolderRefusalForTurn = nil
+            return nil
+        case .host: container = nil
+        case .container(let spec): container = spec
+        }
         let mcp = await preparedMCPLaunchSpec(container: container)
         let briefing = await knowledgeBriefingText()
         return RunSpec(
@@ -2247,6 +2847,10 @@ public actor SessionController {
 
     /// Begin a fresh run. Idempotent: a second call while running is a no-op.
     public func start(prompt: AgentInput) async {
+        // Round 6j (H3-D194): the held prompt starts now; queued input follows it. Round 6k (H3-D223; k-hold-release: this
+        // line): released by every start, also one that returns at the guard below: a turn that is running delivers the
+        // queue at its end, and an engine switch leaves the chat to take input again.
+        holdingInputUntilStart = false
         guard runTask == nil, !preparingTurn, !switchingEngine else { return }
         let restartingAfterAutoship = session.lastEventWasAutoship
         preparingTurn = true
@@ -2267,9 +2871,7 @@ public actor SessionController {
             fanoutFinished = false
             await ingest(synthetic(.userText(userChunk)))
         }
-        let prepared = await prepareTurn(restartingAfterAutoship: restartingAfterAutoship)
-        let (container, mcp, knowledgeBriefing) =
-            (prepared.container, prepared.mcp, prepared.knowledgeBriefing)
+        let outcome = await prepareTurn(restartingAfterAutoship: restartingAfterAutoship)
         preparingTurn = false
         guard runTask == nil, !session.status.isTerminal else {
             // Abandoning the turn after reopening the fan-out above: with no run to feed them,
@@ -2278,6 +2880,14 @@ public actor SessionController {
             if runTask == nil { finishSubscribers() }
             return
         }
+        // A refused session home never starts the backend (on any placement): the turn ends with
+        // the refusal as its error.
+        guard case .ready(let prepared) = outcome else {
+            consume(refusedTurnStream(), injectingUserChunk: nil)
+            return
+        }
+        let (container, mcp, knowledgeBriefing) =
+            (prepared.container, prepared.mcp, prepared.knowledgeBriefing)
         let run = RunSpec(
             sessionID: session.id,
             worktree: worktreePath,
@@ -2326,11 +2936,16 @@ public actor SessionController {
         session.status = .running
         session.lastTurnDisposition = nil  // new turn — the prior turn's disposition is stale
         session.updatedAt = now()
-        let prepared = await prepareTurn(restartingAfterAutoship: restartingAfterAutoship)
-        let (container, mcp, knowledgeBriefing) =
-            (prepared.container, prepared.mcp, prepared.knowledgeBriefing)
+        let outcome = await prepareTurn(restartingAfterAutoship: restartingAfterAutoship)
         preparingTurn = false
         guard runTask == nil, !session.status.isTerminal else { return }
+        // A refused session home never starts the backend (on any placement).
+        guard case .ready(let prepared) = outcome else {
+            consume(refusedTurnStream(), injectingUserChunk: nil)
+            return
+        }
+        let (container, mcp, knowledgeBriefing) =
+            (prepared.container, prepared.mcp, prepared.knowledgeBriefing)
         let spec = ResumeSpec(
             sessionID: session.id,
             backendSessionID: backendSessionID,
@@ -2417,6 +3032,8 @@ public actor SessionController {
         _ input: AgentInput, display: QueuedMessage? = nil, echoToTranscript: Bool = true
     ) async throws {
         guard !switchingEngine else { throw EngineSwitchError.engineSwitchInProgress }
+        // H2-G0: a read-only data root takes no input, queued or handed to a running backend.
+        if let refusal = readOnlyDataRootRefusal() { throw refusal }
         // `ingest(.userText)` clears the latest-autoship marker, so snapshot it before echoing the
         // follow-up. The next run uses this to refresh a distinct session branch from its parent.
         let restartingAfterAutoship = session.lastEventWasAutoship
@@ -2433,7 +3050,9 @@ public actor SessionController {
             // one turn). The queued text is deliberately NOT injected into the transcript yet —
             // it's held in `pendingQueue` and injected only when it actually sends, so a queued
             // message never interleaves with the in-flight turn's streaming output.
-            if runTask != nil || preparingTurn {
+            // Round 6j (A6i-1, H3-D194): also while the chat holds its input for a first turn not yet started
+            // (`holdInputUntilStart()`): the queue drains after that turn, as after any turn (`finishRun`).
+            if runTask != nil || preparingTurn || holdingInputUntilStart {
                 let item = display ?? QueuedMessage(text: input.plainText ?? "")
                 pendingQueue.append((input: input, display: item, silent: !echoToTranscript))
                 refreshQueuedState()
@@ -2458,6 +3077,16 @@ public actor SessionController {
             session.updatedAt = now()
         }
     }
+
+    /// Round 6j (A6i-1, H3-D194; switch of the decision: its one call in `AppStore.restartInCorrectProject`): from now
+    /// until `start(prompt:)`, conversational input is queued (`sendInput`), never started as a turn of its own, so the
+    /// prompt `start` is given is this chat's first turn and the queued input follows it. Idempotent.
+    func holdInputUntilStart() {
+        holdingInputUntilStart = true
+    }
+
+    /// Round 6j (H3-D194): whether `holdInputUntilStart()` is in force (for the tests and the carry's DEBUG check).
+    var isHoldingInputUntilStart: Bool { holdingInputUntilStart }
 
     /// Recompute the session's queued indicators from `pendingQueue`: the per-message list the
     /// composer renders, and the newline-joined text summary kept for the wire summary / iOS
@@ -2524,11 +3153,17 @@ public actor SessionController {
         await LockWaitRecoveryMonitor.shared.register(self, sessionID: session.id)
         session.status = .running
         session.updatedAt = now()
-        let prepared = await prepareTurn(restartingAfterAutoship: restartingAfterAutoship)
-        let (container, mcp, knowledgeBriefing) =
-            (prepared.container, prepared.mcp, prepared.knowledgeBriefing)
+        let outcome = await prepareTurn(restartingAfterAutoship: restartingAfterAutoship)
         preparingTurn = false
         guard runTask == nil, !session.status.isTerminal else { return }
+        // A refused session home never starts the backend (on any placement), and leaves a waiting
+        // handover brief unspent.
+        guard case .ready(let prepared) = outcome else {
+            consume(refusedTurnStream(), injectingUserChunk: nil)
+            return
+        }
+        let (container, mcp, knowledgeBriefing) =
+            (prepared.container, prepared.mcp, prepared.knowledgeBriefing)
         // An accepted Context Switch left a handover brief waiting rather than spending a turn on
         // it. This is the one choke point every turn passes through — an immediate send and
         // `finishRun`'s queue flush both land here — so the brief rides the next turn whichever way
@@ -3728,7 +4363,7 @@ public actor SessionController {
         guard !preparingTurn, !switchingEngine else { throw StepHandoffError.turnStarting }
         guard runTask != nil, !currentRunFinished else {
             await runTask?.value
-            await snapshotWorktreeForHandoff()
+            try await snapshotWorktreeForHandoff()  // a refused snapshot commit stops the handoff
             return nil
         }
         guard pendingQueue.isEmpty else { throw StepHandoffError.followUpQueued }
@@ -3740,7 +4375,7 @@ public actor SessionController {
             // The turn ended before a boundary: it settles as an ordinary one.
             pausedForHandoff = false
             await runTask?.value
-            await snapshotWorktreeForHandoff()
+            try await snapshotWorktreeForHandoff()  // a refused snapshot commit stops the handoff
             return nil
         } catch {
             pausedForHandoff = false
@@ -3750,12 +4385,21 @@ public actor SessionController {
         // complete before the transfer copies it, then commit what the steps so far wrote (the
         // lease's quiesce commit ran while the turn was still going).
         await runTask?.value
-        let head = await snapshotWorktreeForHandoff()
+        // H3 6e (review B6): a refused snapshot (an unfinished merge, cherry-pick, revert or rebase in this worktree)
+        // stops the handoff: the paused turn continues here and the refusal is thrown to the move.
+        let head: String?
+        var snapshotRefusal: (any Error)?
+        do {
+            head = try await snapshotWorktreeForHandoff()
+        } catch {
+            head = nil
+            snapshotRefusal = error
+        }
         let approvals = paused.pendingApprovals.isEmpty
             ? pendingApprovals.values.sorted { $0.createdAt < $1.createdAt }
                 .map { AgentStepCheckpoint.PendingApproval($0) }
             : paused.pendingApprovals
-        return AgentStepCheckpoint(
+        let checkpoint = AgentStepCheckpoint(
             version: paused.version, sessionID: paused.sessionID, backend: paused.backend,
             turn: .init(
                 turnIndex: paused.turn.turnIndex ?? userTurnCount,
@@ -3767,15 +4411,47 @@ public actor SessionController {
                 headCommit: paused.worktree.headCommit ?? head,
                 uncommittedDigest: paused.worktree.uncommittedDigest),
             resume: paused.resume, createdAt: paused.createdAt)
+        if let snapshotRefusal {
+            _ = await resumeAfterHandoff(at: checkpoint)
+            throw snapshotRefusal
+        }
+        return checkpoint
     }
 
     /// Commit the worktree as the transfer's quiesce does (best effort, commit only, never
     /// merged upward), and return `HEAD` afterwards.
+    ///
+    /// H3 6e (review B6): a commit refused because a merge, cherry-pick, revert or rebase is unfinished in this
+    /// worktree (`HostGitRefusal.operationInProgress`) is thrown, and the handoff stops: moving the chat would leave its
+    /// uncommitted work behind. The refusal also says so in this chat. Any other failure is swallowed as before (the
+    /// snapshot is best effort: the move goes ahead with `HEAD` as it is, and a host-git refusal still posts its banner).
     @discardableResult
-    private func snapshotWorktreeForHandoff() async -> String? {
+    private func snapshotWorktreeForHandoff() async throws -> String? {
         guard let worktreeManager, let worktree else { return nil }
-        try? await worktreeManager.finalize(
-            worktree, commit: .auto(message: "nucleic: step handoff snapshot"), onCommit: nil)
+        // H3 6d: an unfinished merge, cherry-pick, revert or rebase refuses this commit with a banner (M17) that says what
+        // to do next by occasion: bind `.snapshot`.
+        do {
+            try await GitWorktreeManager.$commitOccasion.withValue(.snapshot) {
+                try await worktreeManager.finalize(
+                    worktree, commit: .auto(message: "nucleic: step handoff snapshot"), onCommit: nil)
+            }
+        } catch {
+            // H3 6e (review B1, B6; the wiring step): every commit refusal stops the handoff
+            // (`HostGitPlumbingCommit.isRefusal`): an unfinished operation (M17) and a worktree not on the branch the app
+            // expects (M17b) alike.
+            if HostGitPlumbingCommit.isRefusal(error) {
+                await note(
+                    error is HostGitUnexpectedHead
+                        ? "This chat was not moved: its worktree is not on the branch Nucleic expects for it, so its "
+                            + "uncommitted changes could not be committed first, and moving it now would leave them "
+                            + "behind. Switch the worktree back to its branch, then move the chat again."
+                        : "This chat was not moved: its worktree holds an unfinished git operation (a merge, "
+                            + "cherry-pick, revert or rebase), and moving it now would leave its uncommitted changes "
+                            + "behind. Finish or abort that operation, then move the chat again.",
+                    icon: "exclamationmark.triangle")
+                throw error
+            }
+        }
         return (try? await GitRunner().checked(["rev-parse", "HEAD"], in: worktree.path))?
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -3810,44 +4486,52 @@ public actor SessionController {
         session.status = .running
         session.lastTurnDisposition = nil
         session.updatedAt = now()
-        let prepared = await prepareTurn(restartingAfterAutoship: false)
+        let outcome = await prepareTurn(restartingAfterAutoship: false)
         preparingTurn = false
         guard runTask == nil, !session.status.isTerminal else {
             return StepHandoffError.alreadyRunning
         }
-        let spec = ResumeSpec(
-            sessionID: session.id,
-            backendSessionID: backendSessionID,
-            worktree: worktreePath,
-            model: session.model,
-            effort: resolvedEffort,
-            autoApprove: session.auto,
-            container: prepared.container,
-            allowHostExec: allowsHostExec,
-            allowMacVMExec: allowsMacVMExec,
-            allowMacVMComputer: allowsMacVMComputer,
-            allowLinuxVMExec: allowsLinuxVMExec,
-            allowLinuxVMComputer: allowsLinuxVMComputer,
-            allowAgentContainers: allowsAgentContainers,
-            vmShareRoots: vmShareRoots,
-            orchestraActive: orchestraActive,
-            orchestraWorkerSpawner: activeOrchestraWorkerSpawner,
-            blockingWorkerSpawner: activeBlockingWorkerSpawner,
-            orchestraPlanHandler: activeOrchestraPlanHandler,
-            orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
-            orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
-            orchestraArchiveSubsessionHandler: activeOrchestraArchiveSubsessionHandler,
-            orchestraUpdateWorkerHandler: activeOrchestraUpdateWorkerHandler,
-            orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
-            meshMessaging: meshMessagingHandlers,
-            knowledge: knowledgeHandlers,
-            obsidian: obsidianWiring,
-            obsidianEvents: obsidianEventSink,
-            pullRequestReview: activePullRequestReviewHandlers,
-            monitorEventSink: monitorEventSink,
-            mcp: prepared.mcp,
-            appendSystemPrompt: appendedSystemPrompt(knowledgeBriefing: prepared.knowledgeBriefing))
-        let stream = backend.resume(at: checkpoint, spec: spec)
+        // A refused session home never reaches the backend (on any placement): the continued run
+        // is the refusal itself, which leaves the turn unstarted like a refused checkpoint.
+        let stream: AsyncThrowingStream<AgentEvent, Error>
+        switch outcome {
+        case .refused:
+            stream = refusedTurnStream()
+        case .ready(let prepared):
+            let spec = ResumeSpec(
+                sessionID: session.id,
+                backendSessionID: backendSessionID,
+                worktree: worktreePath,
+                model: session.model,
+                effort: resolvedEffort,
+                autoApprove: session.auto,
+                container: prepared.container,
+                allowHostExec: allowsHostExec,
+                allowMacVMExec: allowsMacVMExec,
+                allowMacVMComputer: allowsMacVMComputer,
+                allowLinuxVMExec: allowsLinuxVMExec,
+                allowLinuxVMComputer: allowsLinuxVMComputer,
+                allowAgentContainers: allowsAgentContainers,
+                vmShareRoots: vmShareRoots,
+                orchestraActive: orchestraActive,
+                orchestraWorkerSpawner: activeOrchestraWorkerSpawner,
+                blockingWorkerSpawner: activeBlockingWorkerSpawner,
+                orchestraPlanHandler: activeOrchestraPlanHandler,
+                orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
+                orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
+                orchestraArchiveSubsessionHandler: activeOrchestraArchiveSubsessionHandler,
+                orchestraUpdateWorkerHandler: activeOrchestraUpdateWorkerHandler,
+                orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
+                meshMessaging: meshMessagingHandlers,
+                knowledge: knowledgeHandlers,
+                obsidian: obsidianWiring,
+                obsidianEvents: obsidianEventSink,
+                pullRequestReview: activePullRequestReviewHandlers,
+                monitorEventSink: monitorEventSink,
+                mcp: prepared.mcp,
+                appendSystemPrompt: appendedSystemPrompt(knowledgeBriefing: prepared.knowledgeBriefing))
+            stream = backend.resume(at: checkpoint, spec: spec)
+        }
 
         // `consume`, with two differences: a refusal before the first event leaves the turn
         // unstarted instead of errored, and carried approvals are matched to the live ones.
@@ -3892,9 +4576,13 @@ public actor SessionController {
     }
 
     /// The backend declined the checkpoint before running anything: the A5 pre-flight, or step
-    /// boundaries switched off on this host.
+    /// boundaries switched off on this host. A refused session home is the same shape: nothing ran.
     static func refusesCheckpoint(_ error: any Error) -> Bool {
         if error is StepResumeError { return true }
+        if error is SessionHomeRefusal { return true }
+        if error is ReadOnlyTurnRefusal { return true }
+        // H3 round 6d: a turn refused for a linked project folder started nothing either.
+        if let refusal = error as? HostGitRefusal, case .linkedFolder = refusal { return true }
         if let backendError = error as? BackendError, case .unsupported = backendError {
             return true
         }
@@ -4272,11 +4960,11 @@ public actor SessionController {
         // dead Allow/Deny card on screen. Runs before any conversational follow-up turn
         // starts, so a stale approval can't bleed into the next turn.
         if !pausedForHandoff || currentRunFinished { await resolveOrphanedApprovals(reason: "The run ended before this request was answered.") }
-        // Preserve legacy credential write-back for homes created by older builds. Brokered Claude
-        // turns have no refresh token and make the Claude half a no-op; Codex still rotates in-run.
-        syncClaudeLoginBack()
-        syncCodexLoginBack()
-        syncGrokLoginBack()
+        // H2-G0: a read-only data root ran no agent, so there is no login to adopt from a home.
+        if readOnlyDataRootRefusal() == nil {
+            syncCodexLoginBack()
+            syncGrokLoginBack()
+        }
         if conversational {
             // Follow-ups that arrived mid-close run now — never dropped. (Guarded on
             // non-terminal so messages queued just as the session is shutting down or

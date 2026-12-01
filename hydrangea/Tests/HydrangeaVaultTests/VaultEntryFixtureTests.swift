@@ -61,7 +61,9 @@ struct VaultEntryFixtureTests {
         }
 
         let present = Set(try FileManager.default.contentsOfDirectory(atPath: Self.corpus.path))
-        #expect(present == Set(Self.cases.map { "\($0.name).json" } + ["README.md"]))
+        // V1's own files only. The corpus also holds V2's signed-entry files, so the full
+        // listing (V1's and V2's, nothing else) is pinned by `VaultSignedEntryFixtureTests`.
+        #expect(Set(Self.cases.map { "\($0.name).json" } + ["README.md"]).isSubset(of: present))
 
         for (name, source) in Self.cases {
             let file = try Data(contentsOf: Self.corpus.appendingPathComponent("\(name).json"))

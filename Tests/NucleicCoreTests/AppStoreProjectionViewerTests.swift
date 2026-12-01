@@ -640,7 +640,7 @@ struct AppStoreProjectionViewerTests {
         let requests = RequestLog()
         store.projectionPeerCommandSender = { message, hostID in
             await commands.record(message, to: hostID)
-            return true
+            return .sent
         }
         store.projectionAppRequestSender = { request, hostID in
             await requests.record(request, to: hostID)
@@ -655,7 +655,7 @@ struct AppStoreProjectionViewerTests {
                         body: try! event.jsonValue()),
                     from: hostID)
             }
-            return true
+            return .sent
         }
 
         let project = try #require(
@@ -753,11 +753,21 @@ struct AppStoreProjectionViewerTests {
         #expect(store.summaries.first { $0.id == sessionID }?.favorite == true)
 
         // 6. An unreachable owner changes nothing and says so.
-        store.projectionPeerCommandSender = { _, _ in false }
+        store.projectionPeerCommandSender = { _, _ in .noSession }
         let unreachable = await router.setFavorite(
             SessionID(rawValue: "peer-1"), false, on: "peer-mac", about: "peer chat")
         #expect(unreachable == .unreachable(hostID: "peer-mac"))
-        #expect(store.lastError?.contains("isn’t reachable") == true)
+        #expect(store.lastError?.hasPrefix("This Mac isn’t connected to ") == true)
+        #expect(store.lastError?.hasSuffix(" right now, so nothing was sent.") == true)
+
+        // A message that cannot be sent as it is says so, and is not called a lost connection.
+        store.projectionPeerCommandSender = { _, _ in .refused }
+        let refused = await router.setFavorite(
+            SessionID(rawValue: "peer-1"), false, on: "peer-mac", about: "peer chat")
+        #expect(refused == .unreachable(hostID: "peer-mac"))
+        #expect(store.lastError?.contains("couldn’t be sent to ") == true)
+        #expect(store.lastError?.contains(" as it is. Nothing was changed.") == true)
+        #expect(store.lastError?.contains("isn’t connected") == false)
     }
 
     /// App requests register before send, retain a failed terminal reason, and a transport loss
@@ -782,7 +792,7 @@ struct AppStoreProjectionViewerTests {
                             requestID: request.requestID, event: kind).jsonValue()),
                     from: hostID)
             }
-            return true
+            return .sent
         }
         let destination = NucleicProjectionSessionKey(
             hostID: "peer-mac", sessionID: SessionID(rawValue: "peer-chat"))
@@ -792,7 +802,7 @@ struct AppStoreProjectionViewerTests {
             hostID: "peer-mac", terminal: .failed(message: "the owner refused this command")))
         #expect(store.lastError == "the owner refused this command")
 
-        store.projectionAppRequestSender = { _, _ in true }
+        store.projectionAppRequestSender = { _, _ in .sent }
         let pending = Task { @MainActor in
             await store.ownerRouter.route(
                 .note(session: destination, text: "wait", icon: nil),
@@ -879,7 +889,7 @@ struct AppStoreProjectionViewerTests {
         let commands = CommandLog()
         store.projectionPeerCommandSender = { message, hostID in
             await commands.record(message, to: hostID)
-            return true
+            return .sent
         }
 
         let body = try NucleicAppEvent(event: .projectionInvalidated).jsonValue()
@@ -954,6 +964,14 @@ struct AppStoreProjectionViewerTests {
 
         let third = peer("third-mac", label: "Third Mac")
         await fold(store, [owner, third]) { store.projectionHostIsReady("third-mac") }
+        // T3 (tenancy plan §7.1.2 table F, critic row 10): a `PeerSummary` carries no trust, so a
+        // second-hand destination is offered only when this Mac pins that device as a member.
+        // Ready but unpinned here, it stays out.
+        #expect(store.transferDestinations(for: remote).map(\.deviceID) == [store.castOriginID])
+
+        store.pairedDevices = [PairedDevice(
+            deviceID: "third-mac", label: "Third Mac", staticPublicKey: Data(),
+            pairedAt: Date(), kind: .mac, capabilities: .hostAndAgents)]
         #expect(store.transferDestinations(for: remote).map(\.deviceID)
             == [store.castOriginID, "third-mac"])
     }

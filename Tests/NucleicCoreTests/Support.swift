@@ -67,7 +67,121 @@ enum TestProcessGuards {
         fileURLWithPath: NSTemporaryDirectory(), isDirectory: true
     ).appendingPathComponent("nucleic-tests-knowledge-\(UUID().uuidString)", isDirectory: true)
 
+    /// The process-default data root this guard sets as `NUCLEIC_DATA_DIR` when the caller did not,
+    /// or `nil` when the caller's own value was kept (`scripts/lib/run-tests.sh` exports one). The
+    /// short name keeps `<root>/run/<name>.sock` inside the ~104-byte AF_UNIX path cap.
+    nonisolated(unsafe) static var ownedDataRoot: URL?
+
+    private static func isolateDataRoot() {
+        let key = NucleicPaths.dataDirEnvKey
+        if let existing = ProcessInfo.processInfo.environment[key], !existing.isEmpty { return }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "nucleic-tests-dr-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        setenv(key, root.path, 1)
+        ownedDataRoot = root
+        atexit {
+            if let root = TestProcessGuards.ownedDataRoot { try? FileManager.default.removeItem(at: root) }
+        }
+    }
+
+    /// The process-default control base this guard installs (`ProjectCloner.controlBase` in a DEBUG test
+    /// process), in the file system's spelling (`realpath`: on macOS `/private/var/...`, not `/var/...`),
+    /// or `nil` before `install()` ran or in a release build. A temporary folder made with mode 0700 beside
+    /// the temporary data root and removed at process exit.
+    nonisolated(unsafe) static var ownedControlBase: URL?
+
+    /// Points `ProjectCloner.controlBase` at a fresh temporary folder, so that no test creates, changes or
+    /// removes anything under the user's real `~/.nucleic/control` (`GitTestRepo(controlled: true)` and
+    /// every product path that clones, stages or relocates below the base).
+    ///
+    /// The spelling is the fully resolved one: `GitTestRepo(controlled: true)` hands `<base>/nucleic-tests-<uuid>/repo`
+    /// to the code under test, the git location resolver demands the file system's spelling of a repository
+    /// (`realPath(common) == common`), and the trust snapshot roots are `realpath`s. `/var` against
+    /// `/private/var` is the one difference none of the snapshot's folds (letter case, normal form) forgives.
+    /// A failure to make the folder is fatal on purpose: falling back to the real base is the bug this prevents.
+    private static func isolateControlBase() {
+        #if DEBUG
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "nucleic-tests-cb-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8).lowercased())",
+            isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(
+                at: folder, withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700])
+        } catch {
+            fatalError("TestProcessGuards: cannot make the temporary control base \(folder.path): \(error)")
+        }
+        guard let resolved = realpath(folder.path, nil) else {
+            fatalError("TestProcessGuards: cannot resolve the temporary control base \(folder.path)")
+        }
+        defer { free(resolved) }
+        let base = String(cString: resolved)
+        ownedControlBase = URL(fileURLWithPath: base, isDirectory: true)
+        ProjectCloner.ControlBaseCache.testProcessDefault = base
+        atexit {
+            if let base = TestProcessGuards.ownedControlBase { try? FileManager.default.removeItem(at: base) }
+        }
+        #endif
+    }
+
+    /// `<control base in the file system's spelling>/nucleic-tests-`: the prefix the `.hostGitTestTrust` trait
+    /// trusts and `HostGitTestTraitsTests` expects. The resolver compares it with a common directory it has
+    /// already respelled by `realpath`, so it must not be `GitWorktreeManager.canonical` (which strips
+    /// `/private`). A base that does not exist (the real one on a fresh machine) falls back to `canonical`.
+    static var trustedControlPrefix: String {
+        let base = ProjectCloner.controlBase
+        var spelling = GitWorktreeManager.canonical(base)
+        if let resolved = realpath(base, nil) {
+            spelling = String(cString: resolved)
+            free(resolved)
+        }
+        return spelling + "/nucleic-tests-"
+    }
+
+    /// Integration round 5a (assigned item a): the folder of the process's own git settings for the host-git rule: an
+    /// empty `home/` and a global file `gitconfig` holding only a fixed, obviously-test identity. Removed at exit.
+    static let userGitSettingsFolder = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        .appendingPathComponent(
+            "nucleic-tests-git-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8).lowercased())",
+            isDirectory: true)
+
+    /// The identity the process default's global file gives every git call of the app's runner that no test configured.
+    static let testGitIdentity = (name: "Nucleic Tests", email: "nucleic-tests@example.invalid")
+
+    /// Integration round 5a (assigned item a): no suite reads the DEVELOPER's own git settings through the app's runner
+    /// unless it binds a seam itself. The probe that lists the user's global configuration (which the app-owned profile
+    /// carries: identity, `core.autocrlf`, `core.hooksPath`, signing, `filter.lfs.*`, …) reads the global file above
+    /// (`GitRunner.HostGitTestHooks.userGlobalConfigProcessDefault`), and the default excludes and attributes files are
+    /// looked up in the empty home with no `XDG_CONFIG_HOME` (`HostGitReadRepository.testUserFileEnvironmentProcessDefault`).
+    /// Task-local bindings (`$userGlobalConfig`, `$testUserFileEnvironment`, the `.hostGitTestTrust` trait's home) still
+    /// win. A failure to make the folder is fatal on purpose: falling back to the developer's files is what this prevents.
+    private static func isolateUserGitSettings() {
+        #if DEBUG
+        let folder = userGitSettingsFolder
+        let home = folder.appendingPathComponent("home", isDirectory: true)
+        let global = folder.appendingPathComponent("gitconfig")
+        do {
+            try FileManager.default.createDirectory(
+                at: home, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try Data("[user]\n\tname = \(testGitIdentity.name)\n\temail = \(testGitIdentity.email)\n".utf8)
+                .write(to: global)
+        } catch {
+            fatalError("TestProcessGuards: cannot make the test git settings folder \(folder.path): \(error)")
+        }
+        GitRunner.HostGitTestHooks.userGlobalConfigProcessDefault = global.path
+        HostGitReadRepository.testUserFileEnvironmentProcessDefault = ["HOME": home.path]
+        atexit { try? FileManager.default.removeItem(at: TestProcessGuards.userGitSettingsFolder) }
+        #endif
+    }
+
     private static let installed: Void = {
+        // First, before any product code can read `NucleicPaths.dataRoot`: no test may use the real root.
+        isolateDataRoot()
+        // Likewise the control base, before any `ProjectCloner.controlBase` read or `GitTestRepo(controlled: true)`.
+        isolateControlBase()
+        // And the developer's own git settings, before any host-git call of the app's runner lists them.
+        isolateUserGitSettings()
         KnowledgeStoreManager.setProcessRootDirectory(knowledgeRoot)
         // Sweep the per-process scratch graphs when the test process exits, so runs do not
         // accumulate them in the temp directory.
@@ -526,6 +640,69 @@ struct SerializedHydrangeaNodeOverrideGateTests {
 
 extension Trait where Self == SerializedHydrangeaNodeOverrideTrait {
     static var serializedHydrangeaNodeOverride: Self { Self() }
+}
+
+/// Runs every test in the suite with local git transports allowed, as the "Convert to control" clone has them
+/// (hydrangea/docs/HYDRANGEA_HOST_GIT_HARDENING_PLAN.md, section 3.7).
+struct LocalGitTransportTrait: TestTrait, SuiteTrait, TestScoping {
+    var isRecursive: Bool { true }
+
+    /// Runs `function` inside `HostGitSpawnPolicy.$testOverride.withValue(.allowingLocalClone)`.
+    func provideScope(
+        for test: Test, testCase: Test.Case?,
+        performing function: @Sendable () async throws -> Void
+    ) async throws {
+        TestProcessGuards.install()
+        #if DEBUG
+        try await HostGitSpawnPolicy.$testOverride.withValue(.allowingLocalClone) {
+            try await function()
+        }
+        #else
+        try await function()
+        #endif
+    }
+}
+
+extension Trait where Self == LocalGitTransportTrait {
+    static var localGitTransport: Self { Self() }
+}
+
+/// Seam T1 (section 5.3 of the plan): runs `function` inside `HostGitTrust.$testTrustedPrefixes.withValue([<canonical
+/// ProjectCloner.controlBase>/nucleic-tests-])`, so `GitTestRepo(controlled: true)` fixtures are treated as recorded.
+struct HostGitTestTrustTrait: TestTrait, SuiteTrait, TestScoping {
+    var isRecursive: Bool { true }
+
+    func provideScope(
+        for test: Test, testCase: Test.Case?,
+        performing function: @Sendable () async throws -> Void
+    ) async throws {
+        TestProcessGuards.install()
+        #if DEBUG
+        let prefix = TestProcessGuards.trustedControlPrefix
+        // Also a fresh data root for the scope, so the git runner's `host-git` folders, journal and index copies never land
+        // in the real one (`swift test` and `run-tests.sh` both leave `NUCLEIC_DATA_DIR` unset). The folder is named, not
+        // created: the runner creates what it needs, and a test that never writes leaves nothing to remove.
+        let dataRoot = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("nucleic-tests-dr-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8).lowercased())", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dataRoot) }
+        // Round 6e (worker E2, item 7): the developer's own home and XDG folders never decide the default excludes and
+        // attributes files of a test: `HOME` names a folder beside the data root that is never created (so the default
+        // file is absent, and outside every root), and no `XDG_CONFIG_HOME` is passed.
+        try await HostGitReadRepository.$testUserFileEnvironment.withValue(["HOME": dataRoot.path + "-home"]) {
+            try await NucleicPaths.$testDataRoot.withValue(dataRoot) {
+                try await HostGitTrust.$testTrustedPrefixes.withValue([prefix]) {
+                    try await function()
+                }
+            }
+        }
+        #else
+        try await function()
+        #endif
+    }
+}
+
+extension Trait where Self == HostGitTestTrustTrait {
+    static var hostGitTestTrust: Self { Self() }
 }
 
 enum Fixtures {

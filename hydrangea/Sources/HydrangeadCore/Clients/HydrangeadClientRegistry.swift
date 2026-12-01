@@ -116,12 +116,21 @@ final class HydrangeadClientRegistry: @unchecked Sendable {
         .sessionsOwn, .sessionsAll, .meshView, .meshDispatch, .runnerAdmin, .credentialsStatus,
         .pairingAdmin, .operator,
     ]
-    /// What `clientApprove` grants when it names no rights.
-    static let defaultApprovedRights: [ControlClientRight] = [.sessionsOwn, .meshView, .meshDispatch]
+    /// What `clientApprove` grants when it names no rights. `mesh.view` is not in it (owner
+    /// decision ae, node tenancy T4): it reads every host's sessions and transcripts, so a program
+    /// holds it only when the operator names it. The operator and legacy clients keep it.
+    static let defaultApprovedRights: [ControlClientRight] = [.sessionsOwn, .meshDispatch]
+    /// What `clientApprove` granted when it named no rights, before owner decision ae. `approve`
+    /// wrote these into the file explicitly, so a record approved that way holds them still.
+    static let formerDefaultApprovedRights: Set<ControlClientRight> = [.sessionsOwn, .meshView, .meshDispatch]
+    /// The file's version. 2: `mesh.view` was dropped, once, from every record approved with the
+    /// former default rights (``migrate(_:)``); a file below it is migrated on load and written back
+    /// at this version, so the migration never runs twice and never touches a grant made after it.
+    static let storedVersion = 2
 
     /// The file's shape.
     struct Stored: Codable {
-        var version: Int = 1
+        var version: Int = HydrangeadClientRegistry.storedVersion
         /// Set once an operator exists (bootstrapped or approved): the bootstrap rule fires once.
         var operatorBootstrapped: Bool = false
         var clients: [HydrangeadClientRecord] = []
@@ -173,7 +182,18 @@ final class HydrangeadClientRegistry: @unchecked Sendable {
         self.now = now
         self.verifyTeamID = verifyTeamID
         self.makeID = makeID
-        stored = Self.load(path)
+        var loaded = Self.load(path)
+        let needsMigration = loaded.version < Self.storedVersion
+        let migrated = Self.migrate(&loaded)
+        stored = loaded
+        for record in migrated {
+            FileHandle.standardError.write(
+                Data(
+                    ("hydrangead: clients: client \(Self.logName(record.name)) (\(Self.logID(record.id))) "
+                        + "was approved with the former default rights: mesh.view dropped "
+                        + "(grant it by name with `hydrangead clients approve <client> --rights ...`)\n").utf8))
+        }
+        if needsMigration { saveLocked() }
     }
 
     /// The registry under the daemon's state directory.
@@ -530,6 +550,44 @@ final class HydrangeadClientRegistry: @unchecked Sendable {
         var id = makeID()
         while stored.clients.contains(where: { $0.id == id }) { id = makeID() }
         return id
+    }
+
+    /// The one-time migration of owner decision ae (node tenancy T4). Before it, `approve` wrote
+    /// the former default rights (`sessions.own`, `mesh.view`, `mesh.dispatch`) into the file for a
+    /// program approved with none named, and nothing checked `mesh.view`; now the verbs do, so such
+    /// a program would read every host's sessions, transcripts and diffs without the operator ever
+    /// naming the right. A record whose `decidedBy` is neither `legacy` nor `bootstrap` (those two
+    /// keep the operator rights) and whose rights are exactly that set loses `mesh.view`; any other
+    /// set was named by the operator and stays as it is.
+    ///
+    /// Run only for a file below ``storedVersion``, which it then raises, so it is idempotent and a
+    /// client the operator re-approves with the same three rights by name afterwards (the file is
+    /// already at the current version) keeps `mesh.view`. Returns the records it changed.
+    static func migrate(_ stored: inout Stored) -> [HydrangeadClientRecord] {
+        guard stored.version < storedVersion else { return [] }
+        var changed: [HydrangeadClientRecord] = []
+        for index in stored.clients.indices {
+            let record = stored.clients[index]
+            guard record.decidedBy != "legacy", record.decidedBy != "bootstrap",
+                Set(record.rights) == formerDefaultApprovedRights
+            else { continue }
+            stored.clients[index].rights.removeAll { $0 == .meshView }
+            changed.append(stored.clients[index])
+        }
+        stored.version = storedVersion
+        return changed
+    }
+
+    /// A client name for a log line: a conforming one as is, anything else as the daemon files it.
+    private static func logName(_ name: String) -> String {
+        ControlClientName.isConforming(name) ? name : ControlClientName.resolve(name).name
+    }
+
+    /// A client id for a log line: its first eight bytes, printable ASCII only.
+    private static func logID(_ id: String) -> String {
+        String(
+            decoding: id.utf8.prefix(8).map { (33...126).contains($0) ? $0 : UInt8(ascii: "?") },
+            as: UTF8.self)
     }
 
     private static func load(_ path: String?) -> Stored {

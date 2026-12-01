@@ -2,6 +2,8 @@ import Foundation
 
 #if canImport(Darwin)
 import Darwin
+#elseif canImport(Musl)
+import Musl
 #elseif canImport(Glibc)
 import Glibc
 #endif
@@ -270,6 +272,8 @@ public enum SecretFile {
     ) -> Int {
         #if canImport(Darwin)
         return Darwin.write(descriptor, buffer, count)
+        #elseif canImport(Musl)
+        return Musl.write(descriptor, buffer, count)
         #else
         return Glibc.write(descriptor, buffer, count)
         #endif

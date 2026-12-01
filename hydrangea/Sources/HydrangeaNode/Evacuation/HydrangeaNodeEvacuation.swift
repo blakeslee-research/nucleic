@@ -189,8 +189,16 @@ extension HydrangeaNode {
     var preferredRefugeHostIDs: [String] { evacuation.preferredRefugeHostIDs }
 
     func evacuationRefuges() async -> [MeshDispatchScorer.Candidate] {
-        if let source = Self.evacuationRefugeSource { return await source(self) }
-        return dispatchCandidates()
+        let refuges: [MeshDispatchScorer.Candidate]
+        if let source = Self.evacuationRefugeSource {
+            refuges = await source(self)
+        } else {
+            refuges = dispatchCandidates()
+        }
+        // T3 backstop (tenancy plan §7.1.2 table F): a guest pin is never a refuge, whatever its
+        // card declares, from either source.
+        let guests = await guestPinIDs()
+        return refuges.filter { !guests.contains($0.hostID) }
     }
 
     /// The planner's answer for the current candidates and refuges. A session with a move still

@@ -3459,14 +3459,22 @@ struct HydrangeaShardStoreTests {
             return (root, store)
         }
         let retention = HydrangeaRetention(sweepMinAge: 3600)
+        // The report's one measurement, not a policy outcome: the process's sampled memory
+        // footprint over the pass, which anything else allocating in the test process moves.
+        // Every other field (the timestamps are `now`) is compared exactly.
+        func outcome(_ report: HydrangeaGCProjectReport) -> HydrangeaGCProjectReport {
+            var normalized = report
+            normalized.peakFootprintDeltaBytes = nil
+            return normalized
+        }
 
         let plain = try await fixture()
         let policied = try await fixture()
-        let withoutPolicy = await plain.store.collectGarbage(
-            project: projectUUID, policy: retention, mode: .reportOnly, now: now)
-        let withPolicy = await policied.store.collectGarbage(
+        let withoutPolicy = outcome(await plain.store.collectGarbage(
+            project: projectUUID, policy: retention, mode: .reportOnly, now: now))
+        let withPolicy = outcome(await policied.store.collectGarbage(
             project: projectUUID, policy: retention, mode: .reportOnly, now: now,
-            fullModePolicy: fullModePolicy())
+            fullModePolicy: fullModePolicy()))
         #expect(withoutPolicy == withPolicy)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
@@ -3477,11 +3485,11 @@ struct HydrangeaShardStoreTests {
 
         let plainSweep = try await fixture()
         let policiedSweep = try await fixture()
-        let sweptWithout = await plainSweep.store.collectGarbage(
-            project: projectUUID, policy: retention, mode: .orphanOnly, now: now)
-        let sweptWith = await policiedSweep.store.collectGarbage(
+        let sweptWithout = outcome(await plainSweep.store.collectGarbage(
+            project: projectUUID, policy: retention, mode: .orphanOnly, now: now))
+        let sweptWith = outcome(await policiedSweep.store.collectGarbage(
             project: projectUUID, policy: retention, mode: .orphanOnly, now: now,
-            fullModePolicy: fullModePolicy())
+            fullModePolicy: fullModePolicy()))
         #expect(sweptWithout == sweptWith)
         #expect(try encoder.encode(sweptWithout) == encoder.encode(sweptWith))
         #expect(sweptWith.fullMode == nil)

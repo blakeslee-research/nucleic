@@ -21,6 +21,11 @@ public enum MeshCastChannel {
     /// while `editing`, settles into them when the editor stops, and is tombstoned only when the
     /// draft is actually consumed (sent) or emptied.
     public static let composerTyping = "composer.typing"
+    /// The credential vault's signed audit hash chain (credential vault plan §6.1), one `VaultAuditEvent` per cast. Stream,
+    /// control scope. Served only to a member that advertised `canHoldVaultEntries` on its connection
+    /// (`CastChannelRegistry.vaultAdmits`): a build without the bit would mirror it as an unknown channel and re-serve it
+    /// under the default `.view` policy. No guest receives it in V2.
+    public static let vaultAudit = "vault.audit"
 }
 
 /// Per-channel policy for mesh casting: how a channel converges, who may read it, and how much
@@ -69,6 +74,10 @@ public enum CastChannelRegistry {
             // Casts are signals: the streamed draft is truncated at publish time
             // (`ComposerTypingState.maxTextChars`), so the cap stays small.
             return CastChannelPolicy(mode: .state, maxPayloadBytes: 16 * 1024)
+        case MeshCastChannel.vaultAudit:
+            return CastChannelPolicy(
+                mode: .stream, minimumScope: .control, maxEvents: 20_000, maxAge: 90 * 24 * 3600,
+                maxPayloadBytes: 4096)
         default:
             return CastChannelPolicy(mode: nil)
         }
@@ -78,6 +87,16 @@ public enum CastChannelRegistry {
     /// per-connection fanout filter can consult it without an actor hop.
     public static func minimumScope(for channel: String) -> DeviceScope {
         policy(for: channel).minimumScope
+    }
+}
+
+extension CastChannelRegistry {
+    /// The vault condition both cast fan-out sites add beside the scope test and T3's guest rule (credential vault plan
+    /// §6.1.4 W1): true for every channel but `vault.audit`; for `vault.audit`, true only for a member (not a guest) that
+    /// advertised `canHoldVaultEntries` on this connection. Pure, so the fan-out filter consults it without an actor hop.
+    package static func vaultAdmits(channel: String, isGuest: Bool, holdsVaultEntries: Bool) -> Bool {
+        guard channel == MeshCastChannel.vaultAudit else { return true }
+        return !isGuest && holdsVaultEntries
     }
 }
 

@@ -1,6 +1,7 @@
 import SwiftUI
 import NucleicCore
 import HydrangeaProtocol
+import HydrangeaMesh
 import HydrangeaNode
 
 /// What the **Fleet gate** section of the Hydrangea Mesh Viewer shows, as plain data: the three
@@ -158,13 +159,20 @@ struct HydrangeaFleetGateReadout: Equatable {
 struct HydrangeaFleetGateSection: View {
     @Environment(AppStore.self) private var store
 
+    /// The devices the gates count: a guest is left out, whatever kind it declares, matching the
+    /// node's own fleet-gate rows (tenancy plan §7.1), so a guest that claims `mac` cannot hold the
+    /// crypto floor down or be counted among the controllers.
+    private var members: [PairedDevice] {
+        store.pairedDevices.filter { !$0.isGuest }
+    }
+
     private var readout: HydrangeaFleetGateReadout {
         HydrangeaFleetGateReadout(
-            summary: HydrangeaFleetGateSummary(rows: store.pairedDevices.map {
+            summary: HydrangeaFleetGateSummary(rows: members.map {
                 .init(deviceID: $0.deviceID, kind: $0.kind, observation: $0.wireObservation)
             }),
             names: Dictionary(
-                store.pairedDevices.map { ($0.deviceID, $0.label) }, uniquingKeysWith: { first, _ in first }))
+                members.map { ($0.deviceID, $0.label) }, uniquingKeysWith: { first, _ in first }))
     }
 
     var body: some View {

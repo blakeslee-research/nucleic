@@ -957,10 +957,12 @@ struct HydrangeaShardStoreGCTests {
         #expect(stats.line == "gc pass: project=6A1C2D3E outcome=completed manifests=50000 "
             + "decoded=12 shards=4096 refs=1200000 graphBytes=9000000 bytesFreed=123 "
             + "peakFootprintDeltaBytes=4000000 elapsedMs=1235 warmMs=0 tailWaitMs=0 resumed=false "
-            + "decodedThisPass=12 peakPhase=entry graphNodes=0 cacheSeeded=0")
+            + "decodedThisPass=12 peakPhase=entry graphNodes=0 cacheSeeded=0"
+            + " seedDeltaBytes=0 graphBytesAtPeak=0 tailMs=0 tailFanouts=0/0 tailStatMs=0"
+            + " tailListMs=0 tailSweepMs=0 tailMarkMs=0 tailDecodeMs=0")
         stats.peakPhase = "tail"
         stats.graphNodes = 50_000
-        #expect(stats.line.hasSuffix(" decodedThisPass=12 peakPhase=tail graphNodes=50000 cacheSeeded=0"))
+        #expect(stats.line.contains(" decodedThisPass=12 peakPhase=tail graphNodes=50000 cacheSeeded=0 "))
         stats.abortedBusy = true
         stats.outcome = .skippedBusy
         stats.peakFootprintDeltaBytes = nil
@@ -985,6 +987,99 @@ struct HydrangeaShardStoreGCTests {
         _ = await store.collectGarbage(project: projectUUID, mode: .reportOnly)
         let stats = try #require(await store.garbageCollectionPassStats(project: projectUUID))
         #expect(stats.peakFootprintDeltaBytes == 4_000)
+        // A pass that seeded nothing reports no seed and read the footprint no extra time (1043).
+        #expect(stats.seedDeltaBytes == 0)
+    }
+
+    // MARK: - The age check reads one lstat (1043)
+
+    /// The age check's one `lstat` answers what `attributesOfItem` answered — mtime, size, inode —
+    /// for a regular file, a directory, a symlink (answered for itself, not its target) and a
+    /// dangling symlink, and fails where the attribute read threw: for a missing path.
+    @Test func lstatFactsAnswerWhatTheAttributeReadAnswered() throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("regular")
+        try Data("0123456789".utf8).write(to: file)
+        try setAge(file, Date(timeIntervalSince1970: 1_700_000_123.456))
+        let directory = root.appendingPathComponent("directory", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        let link = root.appendingPathComponent("link")
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: file.path)
+        let dangling = root.appendingPathComponent("dangling")
+        try FileManager.default.createSymbolicLink(
+            atPath: dangling.path, withDestinationPath: root.appendingPathComponent("gone").path)
+        let missing = root.appendingPathComponent("missing")
+
+        for url in [file, directory, link, dangling] {
+            let reference = try FileManager.default.attributesOfItem(atPath: url.path)
+            let facts = try #require(HydrangeaGCWarmState.lstatFacts(atPath: url.path))
+            let referenceDate = try #require(reference[.modificationDate] as? Date)
+            #expect(abs(facts.modified.timeIntervalSince(referenceDate)) < 1e-6, "\(url.lastPathComponent)")
+            #expect(facts.size == (reference[.size] as? NSNumber)?.uint64Value, "\(url.lastPathComponent)")
+            #expect(
+                facts.inode == (reference[.systemFileNumber] as? NSNumber)?.uint64Value,
+                "\(url.lastPathComponent)")
+        }
+        let regular = try #require(HydrangeaGCWarmState.lstatFacts(atPath: file.path))
+        #expect(regular.size == 10)
+        #expect(abs(regular.modified.timeIntervalSince1970 - 1_700_000_123.456) < 1e-3)
+        // Never followed: the link is its own entry, as long as the path it holds.
+        let linkFacts = try #require(HydrangeaGCWarmState.lstatFacts(atPath: link.path))
+        #expect(linkFacts.size == UInt64(file.path.utf8.count))
+        #expect(linkFacts.inode != regular.inode)
+        #expect(HydrangeaGCWarmState.lstatFacts(atPath: dangling.path) != nil)
+        #expect(HydrangeaGCWarmState.lstatFacts(atPath: missing.path) == nil)
+        #expect((try? FileManager.default.attributesOfItem(atPath: missing.path)) == nil)
+    }
+
+    /// The streamed tail's age check decides exactly what the attribute read decided: the same
+    /// candidates and the same bytes for loose shards, a symlink and a dangling symlink; and none
+    /// of them under an age floor nothing has reached.
+    @Test func theAgeCheckSeesTheSameCandidatesAndBytesAsTheAttributeReadDid() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = await makeStore(root: root)
+        var loose: [String] = []
+        for index in 0..<3 {
+            loose.append(try await putShard(store, payload: "age-loose-\(index)").id)
+        }
+        let objects = projectDir(root).appendingPathComponent("objects", isDirectory: true)
+        let fanout = objects.appendingPathComponent(String(loose[0].prefix(2)), isDirectory: true)
+        try FileManager.default.createSymbolicLink(
+            atPath: fanout.appendingPathComponent("zz-link").path,
+            withDestinationPath: fanout.appendingPathComponent(loose[0]).path)
+        try FileManager.default.createSymbolicLink(
+            atPath: fanout.appendingPathComponent("zz-dangling").path,
+            withDestinationPath: "/nonexistent/hydrangea-gc-age-target")
+        // The reference: every entry of the objects fan-outs, read with the call it replaced.
+        var expectedCount = 0
+        var expectedBytes: UInt64 = 0
+        for name in try FileManager.default.contentsOfDirectory(atPath: objects.path)
+        where name != "quarantine" && !name.hasPrefix(".") {
+            let directory = objects.appendingPathComponent(name, isDirectory: true)
+            for entry in try FileManager.default.contentsOfDirectory(atPath: directory.path)
+            where !entry.hasPrefix(".") {
+                let attributes = try FileManager.default.attributesOfItem(
+                    atPath: directory.appendingPathComponent(entry).path)
+                expectedCount += 1
+                expectedBytes += (attributes[.size] as? NSNumber)?.uint64Value ?? 0
+            }
+        }
+        #expect(expectedCount == 5)
+
+        let eligible = await store.collectGarbage(
+            project: projectUUID, policy: HydrangeaRetention(sweepMinAge: 0, quarantineMinAge: 0),
+            mode: .reportOnly, now: Date().addingTimeInterval(120))
+        #expect(eligible.outcome == .reportOnly)
+        #expect(eligible.shardFilesEligible == expectedCount)
+        #expect(eligible.shardBytesEligible == expectedBytes)
+
+        let young = await store.collectGarbage(
+            project: projectUUID, policy: HydrangeaRetention(sweepMinAge: 3600, quarantineMinAge: 3600),
+            mode: .reportOnly, now: Date())
+        #expect(young.outcome == .reportOnly)
+        #expect(young.shardFilesEligible == 0)
     }
 
     // MARK: - Memory budget

@@ -179,11 +179,46 @@ struct LinuxContainerExecTests {
         return tools
     }
 
+    /// One folder per test (Swift Testing makes a fresh suite value for each), removed when the test's
+    /// suite value is released: every call of a test must see the same worktree, because each
+    /// `exec` checks the stored mounts against a fresh selection (section 3.8).
+    private let scratchFolder = ScratchFolder()
+
+    private final class ScratchFolder: Sendable {
+        let path: String
+
+        init() {
+            let fileManager = FileManager.default
+            let folder = fileManager.temporaryDirectory
+                .appendingPathComponent("linux-container-exec-\(UUID().uuidString)", isDirectory: true)
+            try? fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
+            path = realpath(folder.path, nil).map { resolved in
+                defer { free(resolved) }
+                return String(cString: resolved)
+            } ?? folder.path
+        }
+
+        deinit {
+            try? FileManager.default.removeItem(atPath: path)
+        }
+    }
+
     private func call(
         _ backend: NucleicPlatformTools, _ call: MCPApprovalServer.ContainerToolCall
     ) async -> MCPApprovalServer.ContainerToolReply {
+        // A scratch container mounts only roots of its parent session container
+        // (hydrangea/docs/HYDRANGEA_HOST_GIT_HARDENING_PLAN.md, section 3.8). The parent here mounts
+        // the test's one folder, which is also the worktree and the recorded project root; it is
+        // not a repository, so no git pointer is checked. The engine never reads the folder.
+        let worktree = scratchFolder.path
+        let parent = ContainerSpec(
+            name: "nucleic-parent", image: "test-image",
+            mounts: [ContainerSpec.Mount(host: worktree, container: worktree, readOnly: false)],
+            workdir: worktree, env: [:], idleTimeout: 60,
+            agentHomeStaging: "", agentHomeWritable: "")
         return await backend.handleLinuxContainerCall(
-            call, defaultImage: "test-image", hostWorktree: FileManager.default.currentDirectoryPath)
+            call, defaultImage: "test-image", hostWorktree: worktree,
+            parentSpec: parent, recordedProjectRoot: worktree)
     }
 
     private func createContainer(_ backend: NucleicPlatformTools) async throws -> String {

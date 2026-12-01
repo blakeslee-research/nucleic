@@ -98,6 +98,23 @@ unfinished_tests() {
 # PID is not universally implemented (hash, the agent-image shell this repo ships, rejects it),
 # and the polling loop below already needs the child backgrounded — so the status is recorded
 # where any shell can read it.
+# The test process must never use the real data root (the installed app's own folder on a developer's
+# Mac): give the run a throwaway one, unless the caller already chose a root, which is then left alone.
+# Short on purpose, and NOT under `$TMPDIR`: `<root>/run/<name>.sock` has to fit the AF_UNIX
+# `sun_path` cap (104 bytes with the NUL, so at most 103 characters). macOS's `$TMPDIR`
+# (`/var/folders/xx/<28 chars>/T/`) alone is 49 characters, which leaves too little for the longest
+# name the app derives below `run/` (`nucleic-control-opencode-canary-proxy.sock`, 42 characters).
+# `/private/tmp/ndr.XXXXXX` is 23 characters, so the longest socket path is 23 + 5 + 42 = 70. On
+# macOS the canonical `/private/tmp` spelling is used, so no path comparison meets the `/tmp` link;
+# elsewhere (Linux) plain `/tmp`.
+if [ -z "${NUCLEIC_DATA_DIR:-}" ]; then
+    data_dir_parent=/tmp
+    if [ -d /private/tmp ] && [ ! -L /private/tmp ]; then data_dir_parent=/private/tmp; fi
+    NUCLEIC_DATA_DIR="$(mktemp -d "$data_dir_parent/ndr.XXXXXX")"
+    export NUCLEIC_DATA_DIR
+    trap 'rm -rf "$NUCLEIC_DATA_DIR"' EXIT
+fi
+
 {
     swift test "$@" >"$log" 2>&1
     printf '%s' "$?" >"$status_file"

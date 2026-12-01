@@ -240,8 +240,6 @@ actor NucleicPlatformTools {
     private var linuxVMComputerAllowed = false
     /// Name of the Linux VM the current session booted (for the `finished` callback).
     private var activeLinuxVMName: String?
-    /// The run's project directories (`run.vmShareRoots`) the session VMs share beside the worktree.
-    private var vmShareRoots: [String] = []
     /// Background poller that keeps the Hydrashell Viewer current while a VM is running (docs/HYDRASHELL.md
     /// §6.2). Started the first time this session activates a VM; cancelled on ``shutdown()``.
     private var vmShellDrainTask: Task<Void, Never>?
@@ -593,10 +591,14 @@ actor NucleicPlatformTools {
         // mode goes back to the interactive alert on its next turn.
         autoKillStalledPlatformCommands = run.unattended
         // Purpose-built host-file import. The handler is a one-off user gate and can only write
-        // below this run's worktree; it never grants the agent a host shell.
+        // below this run's worktree; it never grants the agent a host shell. Whether a run is
+        // sandboxed and whether it may use host execution are captured with the run (as the
+        // worktree is): they decide whether an Auto chat still sees the card (`CopyArtifactGate`).
         await server.registerCopyArtifact(token: token) { [weak self] call in
             guard let self else { return .denied(message: "Session terminated") }
-            return await self.handleCopyArtifactCall(call, worktree: run.worktree)
+            return await self.handleCopyArtifactCall(
+                call, worktree: run.worktree, runsInSandbox: run.container != nil,
+                hostExecAllowed: run.allowHostExec)
         }
         // Host-exec bridge (HOST_EXEC): when this run opts in, expose the `host_exec`
         // tool. Its handler is the sole gate — every call surfaces an approval (never
@@ -612,27 +614,27 @@ actor NucleicPlatformTools {
         // Its handler is the sole gate (every call surfaces an approval, never auto-approved) and,
         // once granted, boots/reuses this session's isolated macOS VM and runs the command through
         // its vsock agent — the Mac-native, per-agent alternative to shared-host `host_exec`.
-        vmShareRoots = run.vmShareRoots
+        // What every VM tool of THIS run selects its shares from (H3, 3.8), captured here and handed to each handler by
+        // its own closure: never an actor-wide value another run's registration may have replaced since.
+        let vmShareInputs = VMShareInputs(run)
         if run.allowMacVMExec, macVMManager != nil {
-            let hostWorktree = run.worktree
             await server.registerMacVMExec(token: token) { [weak self] call in
                 guard let self else { return .denied(message: "Session terminated") }
-                return await self.handleMacVMExecCall(call, hostWorktree: hostWorktree)
+                return await self.handleMacVMExecCall(call, shareInputs: vmShareInputs)
             }
         }
         // macOS-VM computer-use bridge: when opted in, expose `mac_vm_computer` so the agent can
         // see and drive the VM's GUI. Actions run in the VM sandbox and are NOT per-action gated.
         macVMComputerAllowed = run.allowMacVMComputer
         if run.allowMacVMComputer, macVMManager != nil {
-            let hostWorktree = run.worktree
             await server.registerMacVMComputer(token: token) { [weak self] call in
                 guard let self else { return .denied(message: "Session terminated") }
-                return await self.handleMacVMComputerCall(call, hostWorktree: hostWorktree)
+                return await self.handleMacVMComputerCall(call, shareInputs: vmShareInputs)
             }
             // Batch sibling: run an ordered sequence of computer-use actions in one call.
             await server.registerMacVMComputerBatch(token: token) { [weak self] call in
                 guard let self else { return .denied(message: "Session terminated") }
-                return await self.handleMacVMComputerBatchCall(call, hostWorktree: hostWorktree)
+                return await self.handleMacVMComputerBatchCall(call, shareInputs: vmShareInputs)
             }
             // macOS-VM operator-assist bridge: rides on computer-use (the interactive host-side
             // surface only exists for a computer-use VM). Its handler is the sole gate — every
@@ -640,14 +642,14 @@ actor NucleicPlatformTools {
             // the user accepts, hands them an interactive viewer to operate the VM by hand.
             await server.registerMacVMOperator(token: token) { [weak self] call in
                 guard let self else { return .denied(message: "Session terminated") }
-                return await self.handleMacVMOperatorCall(call, hostWorktree: hostWorktree)
+                return await self.handleMacVMOperatorCall(call, shareInputs: vmShareInputs)
             }
             // macOS-VM notification-clearing bridge: rides on computer-use (only meaningful when the
             // agent is looking at the VM's screen). Not gated — a fixed `killall NotificationCenter`
             // against the agent's own disposable VM.
             await server.registerMacVMClearNotifications(token: token) { [weak self] _ in
                 guard let self else { return .denied(message: "Session terminated") }
-                return await self.handleMacVMClearNotificationsCall(hostWorktree: hostWorktree)
+                return await self.handleMacVMClearNotificationsCall(shareInputs: vmShareInputs)
             }
         }
         // macOS-VM lifecycle bridge: expose `mac_vm_control` whenever this session can use the
@@ -656,37 +658,35 @@ actor NucleicPlatformTools {
         if (run.allowMacVMExec || run.allowMacVMComputer), macVMManager != nil {
             await server.registerMacVMControl(token: token) { [weak self] call in
                 guard let self else { return .denied(message: "Session terminated") }
-                return await self.handleMacVMControlCall(call)
+                return await self.handleMacVMControlCall(call, shareInputs: vmShareInputs)
             }
         }
         // Linux-VM bridge: exposes `linux_vm_exec` — this session's own isolated Linux VM (the
         // lighter, faster-booting sibling of the macOS VM), for Linux dev work a container can't do.
         if run.allowLinuxVMExec, macVMManager != nil {
-            let hostWorktree = run.worktree
             await server.registerLinuxVMExec(token: token) { [weak self] call in
                 guard let self else { return .denied(message: "Session terminated") }
-                return await self.handleLinuxVMExecCall(call, hostWorktree: hostWorktree)
+                return await self.handleLinuxVMExecCall(call, shareInputs: vmShareInputs)
             }
         }
         // Linux-VM computer-use bridge: exposes `linux_vm_computer` (GUI over the Linux VM).
         linuxVMComputerAllowed = run.allowLinuxVMComputer
         if run.allowLinuxVMComputer, macVMManager != nil {
-            let hostWorktree = run.worktree
             await server.registerLinuxVMComputer(token: token) { [weak self] call in
                 guard let self else { return .denied(message: "Session terminated") }
-                return await self.handleLinuxVMComputerCall(call, hostWorktree: hostWorktree)
+                return await self.handleLinuxVMComputerCall(call, shareInputs: vmShareInputs)
             }
             // Batch sibling: run an ordered sequence of computer-use actions in one call.
             await server.registerLinuxVMComputerBatch(token: token) { [weak self] call in
                 guard let self else { return .denied(message: "Session terminated") }
-                return await self.handleLinuxVMComputerBatchCall(call, hostWorktree: hostWorktree)
+                return await self.handleLinuxVMComputerBatchCall(call, shareInputs: vmShareInputs)
             }
         }
         // Linux-VM lifecycle bridge: the Linux sibling of `mac_vm_control` above.
         if (run.allowLinuxVMExec || run.allowLinuxVMComputer), macVMManager != nil {
             await server.registerLinuxVMControl(token: token) { [weak self] call in
                 guard let self else { return .denied(message: "Session terminated") }
-                return await self.handleLinuxVMControlCall(call)
+                return await self.handleLinuxVMControlCall(call, shareInputs: vmShareInputs)
             }
         }
         // Agent-container bridge: exposes `linux_container` so the agent can spin up its own
@@ -694,12 +694,26 @@ actor NucleicPlatformTools {
         if run.allowAgentContainers, containerManager != nil {
             let sessionImage = run.container?.image ?? ProjectSandbox.defaultImage
             let hostWorktree = run.worktree
+            // The scratch mounts are chosen from app records only (hydrangea/docs/HYDRANGEA_HOST_GIT_HARDENING_PLAN.md,
+            // section 3.8): the parent session container's spec and the recorded project root (H3-D14).
+            let parentSpec = run.container
+            let recordedProjectRoot = run.vmShareRoots.first
             await server.registerLinuxContainer(token: token) { [weak self] call in
                 guard let self else { return .denied(message: "Session terminated") }
                 return await self.handleLinuxContainerCall(
-                    call, defaultImage: sessionImage, hostWorktree: hostWorktree)
+                    call, defaultImage: sessionImage, hostWorktree: hostWorktree,
+                    parentSpec: parentSpec, recordedProjectRoot: recordedProjectRoot)
             }
         }
+    }
+
+    /// The environment a monitor's command is spawned with: the session container's own, without any
+    /// credential variable (companion item E1). The monitor runs as the agent's user and the agent
+    /// chooses its command, so `printenv` would otherwise hand it every key the spec holds (the
+    /// access token before the proxy rule, a shared control container's provider keys still).
+    /// Whatever the login-proxied predicate says; nil spec (a host run) is empty. Pure, for tests.
+    static func monitorEnvironment(for container: ContainerSpec?) -> [String: String] {
+        NucleicCredentialPort.withoutCredentialVariables(container?.env ?? [:])
     }
 
     /// Register `nucleic_monitor` when the host wired an event sink.
@@ -717,12 +731,14 @@ actor NucleicPlatformTools {
                 containerName: run.activeContainerName,
                 cspec: run.container,
                 workdir: run.container?.workdir ?? run.worktree,
-                env: run.container?.env ?? [:],
+                env: Self.monitorEnvironment(for: run.container),
                 uid: run.container?.runAsUID,
                 gid: run.container?.runAsGID)
+            // The recorded project root of THIS run, for the scratch check of a `container:` start (H3, 3.8).
+            let recordedProjectRoot = run.vmShareRoots.first
             await server.registerMonitor(token: token) { [weak self] call in
                 guard let self else { return "Session terminated." }
-                return await self.handleMonitorCall(call)
+                return await self.handleMonitorCall(call, recordedProjectRoot: recordedProjectRoot)
             }
         }
     }
@@ -752,7 +768,9 @@ actor NucleicPlatformTools {
     /// turns. Each batch of output is delivered back to the session as a fresh turn via
     /// ``monitorEventSink``, which is the cross-turn re-invocation the native `Monitor` can't do.
     /// Returns immediately with an armed confirmation; it never blocks the turn.
-    private func handleMonitorCall(_ call: MCPApprovalServer.MonitorCall) async -> String {
+    private func handleMonitorCall(
+        _ call: MCPApprovalServer.MonitorCall, recordedProjectRoot: String?
+    ) async -> String {
         guard monitorEventSink != nil, let ctx = monitorSpawnContext else {
             return "Monitoring isn't available in this session."
         }
@@ -791,6 +809,20 @@ actor NucleicPlatformTools {
             guard let spec = agentContainerSpecs[requested] else {
                 return "Unknown container '\(requested)'. Create one with linux_container first, or "
                     + "check `list` for the name."
+            }
+            // The start below restarts a stopped scratch box with its stored mounts, so it is preceded by the
+            // check that `linux_container exec` runs before its own start (section 3.8, steps 1 to 6): between
+            // a stop and this arm the agent can have replaced the worktree or a root by a link. Not gated on
+            // whether the box is running. The worktree is the one the stored spec was created for (`create`
+            // stores `hostWorktree` as its `workdir`); the parent's spec and the recorded root are the run's own
+            // (`ctx.cspec`, and the recorded root this monitor's registration captured), the values the
+            // `linux_container` registration captures. A refusal arms nothing and starts nothing.
+            guard let sid = sessionID else { return "No active session for containers." }
+            if let message = scratchStartRefusalMessage(
+                for: spec, sessionID: sid, hostWorktree: spec.workdir, parentSpec: ctx.cspec,
+                recordedProjectRoot: recordedProjectRoot)
+            {
+                return message
             }
             // A scratch box has no agent shell wiring of its own, so the watch runs with a bare
             // environment in the box's workdir — as `linux_container exec` does.
@@ -1292,12 +1324,19 @@ actor NucleicPlatformTools {
         return stopped
     }
 
-    /// Review and import one host file into the agent worktree. Remembered grants are never
+    /// Review and import one host file into the agent worktree, in three steps. First
+    /// `ArtifactCopier.prepare` opens the source once and walks the worktree and the existing
+    /// destination folders link-free; a refusal goes to the agent with NO card. Then the card, which
+    /// shows the real source and the real destination that were just opened. Last
+    /// `ArtifactCopier.commit` writes through what `prepare` held. Remembered grants are never
     /// consulted: an unrestricted source path is host access even though the write side is
     /// confined, so outside Auto the user sees the exact source and destination every time. An Auto
-    /// chat (which allows everything) copies without asking.
+    /// chat copies without asking unless its run is sandboxed and host execution is off
+    /// (`CopyArtifactGate.needsCard`): then the card shows in Auto too, because the copy is the only
+    /// way left for that agent to read a host file.
     private func handleCopyArtifactCall(
-        _ call: MCPApprovalServer.CopyArtifactCall, worktree: String
+        _ call: MCPApprovalServer.CopyArtifactCall, worktree: String, runsInSandbox: Bool,
+        hostExecAllowed: Bool
     ) async -> MCPApprovalServer.CopyArtifactReply {
         let relativeDestination: String
         do {
@@ -1309,8 +1348,18 @@ actor NucleicPlatformTools {
             return .failed(message: ArtifactCopier.CopyError.sourceMustBeAbsolute.localizedDescription)
         }
 
-        if !autoApprove {
-            if let denial = await approveCopyArtifact(call, relativeDestination: relativeDestination) {
+        let prepared: ArtifactCopier.Prepared
+        do {
+            prepared = try ArtifactCopier.prepare(
+                source: call.source, destination: relativeDestination, worktree: worktree)
+        } catch {
+            return .failed(message: error.localizedDescription)
+        }
+
+        if CopyArtifactGate.needsCard(
+            autoApprove: autoApprove, runsInSandbox: runsInSandbox, hostExecAllowed: hostExecAllowed)
+        {
+            if let denial = await approveCopyArtifact(prepared) {
                 return denial
             }
         }
@@ -1331,8 +1380,7 @@ actor NucleicPlatformTools {
         }
 
         do {
-            let result = try ArtifactCopier.copy(
-                source: call.source, destination: relativeDestination, worktree: worktree)
+            let result = try ArtifactCopier.commit(prepared)
             return .copied(
                 source: result.source, destination: result.destination,
                 byteCount: result.byteCount)
@@ -1342,9 +1390,10 @@ actor NucleicPlatformTools {
     }
 
     /// Surface the `copy_artifact` card and wait for it: nil when the user allows the copy, else the
-    /// reply to send back.
+    /// reply to send back. The card names the file that was OPENED (its real path) and the folder
+    /// that was walked (the real destination), not the agent's spelling of either.
     private func approveCopyArtifact(
-        _ call: MCPApprovalServer.CopyArtifactCall, relativeDestination: String
+        _ prepared: ArtifactCopier.Prepared
     ) async -> MCPApprovalServer.CopyArtifactReply? {
         let request = ApprovalRequest(
             id: .generate(),
@@ -1352,10 +1401,11 @@ actor NucleicPlatformTools {
             toolCallID: nil,
             toolName: MCPApprovalServer.qualifiedCopyArtifactToolName,
             input: .object([
-                "source": .string(call.source),
-                "destination": .string(relativeDestination),
+                "source": .string(prepared.realSource),
+                "destination": .string(prepared.realDestination),
             ]),
-            title: "Copy artifact: \((relativeDestination as NSString).lastPathComponent)",
+            title: HostWriteTexts.copyArtifactCardTitle(
+                name: (prepared.relative as NSString).lastPathComponent),
             // Reading an arbitrary host path crosses the same trust boundary as host_exec, even
             // though this tool cannot execute and its destination is confined to the worktree.
             risk: .hostExec,
@@ -1646,23 +1696,67 @@ actor NucleicPlatformTools {
     }
 
     /// Gate + run a `mac_vm_exec` call: it boots or reuses **this session's own** isolated macOS VM and
-    /// runs the command through its vsock agent. `hostWorktree` is shared into the VM so the build sees the
-    /// repo, mounted directly at its original absolute host path. Because each session gets a distinct VM,
+    /// runs the command through its vsock agent. The chat's project folders (``vmShares(_:sessionID:)``) are shared
+    /// into the VM so the build sees the repo, mounted directly at their original absolute host paths. Because each session gets a distinct VM,
     /// there is no shared-host concurrency gate — parallel agents don't collide the way they do on
     /// `host_exec`. For the same reason the VM is disposable and can't escape onto the shared host,
     /// **Auto mode approves every call without prompting**; interactive sessions surface an explicit
     /// approval unless the user already chose "Allow for this session".
-    /// The shares every session VM spec carries: the project root and worktree base at their host
-    /// paths (so git works in the guest), or the worktree alone without a project. Every spec builder
-    /// must use this one list — the shares are fixed at boot, and a saved state only restores into an
-    /// identical configuration.
-    private func vmMounts(worktree: String) -> [MacVMSpec.Mount] {
-        MacVMSpec.sessionMounts(
-            MacVMSpec.sessionShareDirectories(worktree: worktree, projectDirectories: vmShareRoots))
+    /// What a chat's VM shares are selected from, captured once per registration (per chat run) and handed to each VM
+    /// tool's handler by its own registration closure, so no handler reads a value another run's registration replaced
+    /// (H3, finding S2 of .orchestra-notes/h3-delta-review-3.md): the run's worktree, the chat's own container spec (the
+    /// parent a scratch container's mounts are selected from) and the recorded project root (`run.vmShareRoots.first`,
+    /// as the `linux_container` registration passes it).
+    struct VMShareInputs: Sendable {
+        let worktree: String
+        let parent: ContainerSpec?
+        let recordedProjectRoot: String?
+
+        init(_ run: NucleicPlatformToolRun) {
+            worktree = run.worktree
+            parent = run.container
+            recordedProjectRoot = run.vmShareRoots.first
+        }
+    }
+
+    /// The shares every session VM spec carries, and its working directory. Every spec builder must use this one list —
+    /// the shares are fixed at boot, and a saved state only restores into an identical configuration.
+    ///
+    /// H3 (3.8, .orchestra-notes/h3-g-fix-4.md): decided at the hand-over, on every call, right before the spec reaches
+    /// `ensureRunning`, by the scratch container's rule: the shares are the mounts of the chat's own container that
+    /// `ScratchContainerMounts.select` selects (each at its host path, with the parent's read-only flag), checked as
+    /// unmoved at this call, and the working directory is the canonical worktree inside one of them
+    /// (`SessionController.vmSessionShares`). Read against the trust snapshot current at the call. Otherwise the call is
+    /// refused (`refusal` is the message for the agent, no path) and no machine starts.
+    private func vmShares(
+        _ inputs: VMShareInputs, sessionID sid: SessionID
+    ) -> (mounts: [MacVMSpec.Mount], workdir: String, refusal: String?) {
+        let shares = SessionController.vmSessionShares(
+            worktree: inputs.worktree, parent: inputs.parent, recordedProjectRoot: inputs.recordedProjectRoot,
+            trust: HostGitTrust.current)
+        if let refusal = shares.refusal {
+            HostGitNotices.log(
+                "hostgit.mount.refused session=\(sid.short) reason=\(refusal.rawValue)", dedupeKey: nil)
+            return ([], "", Self.vmShareRefusalMessage())
+        }
+        // The share names a session VM has always used (`workspace`, `workspace-1`, ...), and the parent's access.
+        let named = MacVMSpec.sessionMounts(shares.mounts.map(\.host))
+        let mounts = zip(named, shares.mounts).map { share, parentMount in
+            MacVMSpec.Mount(host: share.host, name: share.name, readOnly: parentMount.readOnly)
+        }
+        return (mounts, shares.workdir, nil)
+    }
+
+    /// The agent's message when a session VM is refused its shares (no path, no hash). One message for every reason;
+    /// the reason is in the log line only.
+    static func vmShareRefusalMessage() -> String {
+        "The virtual machine was not started: it may share only the project folders this chat's own container shares, "
+            + "and this chat's working folder is not inside one of them, one of them was moved or replaced, or this "
+            + "chat has no container of its own on this Mac."
     }
 
     private func handleMacVMExecCall(
-        _ call: MCPApprovalServer.MacVMExecCall, hostWorktree: String
+        _ call: MCPApprovalServer.MacVMExecCall, shareInputs: VMShareInputs
     ) async -> MCPApprovalServer.MacVMExecReply {
         guard let manager = macVMManager else {
             return .denied(message: "The macOS VM service is not available.")
@@ -1711,14 +1805,16 @@ actor NucleicPlatformTools {
         }
         let vmName = MacVMManager.vmName(for: sid)
         // Boot mounts the custom-tagged share directly here and fails readiness if attachment fails.
-        let guestWorkdir = hostWorktree
+        let shares = vmShares(shareInputs, sessionID: sid)
+        if let message = shares.refusal { return .denied(message: message) }
+        let guestWorkdir = shares.workdir
         // Honor the user's configured per-session VM resources + SSH account (Settings ▸ Virtual
         // Machines), not the bare `MacVMSpec` defaults.
         let spec = MacVMSpec(
             name: vmName,
             cpus: MacVMSettings.vmCPUs,
             memoryGiB: MacVMSettings.vmMemoryGiB,
-            mounts: vmMounts(worktree: hostWorktree),
+            mounts: shares.mounts,
             workdir: guestWorkdir,
             sshUser: MacVMSettings.sshUser,
             computerUse: macVMComputerAllowed)
@@ -1797,7 +1893,7 @@ actor NucleicPlatformTools {
     /// approval-gated — a per-click prompt would make a navigation loop unusable, and the blast radius
     /// is the agent's own disposable VM. Exposure (the tool being advertised at all) is the opt-in gate.
     private func handleMacVMComputerCall(
-        _ call: MCPApprovalServer.MacVMComputerCall, hostWorktree: String
+        _ call: MCPApprovalServer.MacVMComputerCall, shareInputs: VMShareInputs
     ) async -> MCPApprovalServer.MacVMComputerReply {
         guard let manager = macVMManager else {
             return .denied(message: "The macOS VM service is not available.")
@@ -1806,12 +1902,14 @@ actor NucleicPlatformTools {
             return .denied(message: "No active session for the macOS VM.")
         }
         let vmName = MacVMManager.vmName(for: sid)
+        let shares = vmShares(shareInputs, sessionID: sid)
+        if let message = shares.refusal { return .denied(message: message) }
         let spec = MacVMSpec(
             name: vmName,
             cpus: MacVMSettings.vmCPUs,
             memoryGiB: MacVMSettings.vmMemoryGiB,
-            mounts: vmMounts(worktree: hostWorktree),
-            workdir: hostWorktree,  // the re-created identical host path (see MacVMEngine+HostPaths)
+            mounts: shares.mounts,
+            workdir: shares.workdir,  // the re-created identical host path (see MacVMEngine+HostPaths)
             sshUser: MacVMSettings.sshUser,
             computerUse: macVMComputerAllowed)
         do {
@@ -1839,7 +1937,7 @@ actor NucleicPlatformTools {
     /// Handle a `mac_vm_computer_batch` call: boot/reuse this session's macOS VM once, then run every
     /// step in order. Delegates to ``performComputerBatch`` after building the macOS VM spec.
     private func handleMacVMComputerBatchCall(
-        _ call: MCPApprovalServer.MacVMComputerBatchCall, hostWorktree: String
+        _ call: MCPApprovalServer.MacVMComputerBatchCall, shareInputs: VMShareInputs
     ) async -> MCPApprovalServer.MacVMComputerBatchReply {
         guard let manager = macVMManager else {
             return .denied(message: "The macOS VM service is not available.")
@@ -1848,12 +1946,14 @@ actor NucleicPlatformTools {
             return .denied(message: "No active session for the macOS VM.")
         }
         let vmName = MacVMManager.vmName(for: sid)
+        let shares = vmShares(shareInputs, sessionID: sid)
+        if let message = shares.refusal { return .denied(message: message) }
         let spec = MacVMSpec(
             name: vmName,
             cpus: MacVMSettings.vmCPUs,
             memoryGiB: MacVMSettings.vmMemoryGiB,
-            mounts: vmMounts(worktree: hostWorktree),
-            workdir: hostWorktree,  // the re-created identical host path (see MacVMEngine+HostPaths)
+            mounts: shares.mounts,
+            workdir: shares.workdir,  // the re-created identical host path (see MacVMEngine+HostPaths)
             sshUser: MacVMSettings.sshUser,
             computerUse: macVMComputerAllowed)
         return await performComputerBatch(
@@ -1927,7 +2027,7 @@ actor NucleicPlatformTools {
     /// computer-use actions it only touches the agent's own disposable VM. Boots/reuses the SAME VM
     /// `mac_vm_exec`/`mac_vm_computer` use, then runs the fixed command over the exec channel.
     private func handleMacVMClearNotificationsCall(
-        hostWorktree: String
+        shareInputs: VMShareInputs
     ) async -> MCPApprovalServer.MacVMExecReply {
         guard let manager = macVMManager else {
             return .denied(message: "The macOS VM service is not available.")
@@ -1936,12 +2036,14 @@ actor NucleicPlatformTools {
             return .denied(message: "No active session for the macOS VM.")
         }
         let vmName = MacVMManager.vmName(for: sid)
+        let shares = vmShares(shareInputs, sessionID: sid)
+        if let message = shares.refusal { return .denied(message: message) }
         let spec = MacVMSpec(
             name: vmName,
             cpus: MacVMSettings.vmCPUs,
             memoryGiB: MacVMSettings.vmMemoryGiB,
-            mounts: vmMounts(worktree: hostWorktree),
-            workdir: hostWorktree,  // the re-created identical host path (see MacVMEngine+HostPaths)
+            mounts: shares.mounts,
+            workdir: shares.workdir,  // the re-created identical host path (see MacVMEngine+HostPaths)
             sshUser: MacVMSettings.sshUser,
             computerUse: macVMComputerAllowed)
         do {
@@ -1987,7 +2089,7 @@ actor NucleicPlatformTools {
     /// the whole hand-off so the interactive host-side surface exists when the user opens the viewer; the
     /// in-app card + walkthrough popup drive the viewer and resolve this approval. Never auto-approved.
     private func handleMacVMOperatorCall(
-        _ call: MCPApprovalServer.MacVMOperatorCall, hostWorktree: String
+        _ call: MCPApprovalServer.MacVMOperatorCall, shareInputs: VMShareInputs
     ) async -> MCPApprovalServer.MacVMOperatorReply {
         guard let manager = macVMManager else {
             return .denied(message: "The macOS VM service is not available.")
@@ -2012,12 +2114,14 @@ actor NucleicPlatformTools {
         // the matching `finished` runs only when this handler returns — i.e. after the user is done — so
         // the VM stays alive for the whole hand-off.
         let vmName = MacVMManager.vmName(for: sid)
+        let shares = vmShares(shareInputs, sessionID: sid)
+        if let message = shares.refusal { return .denied(message: message) }
         let spec = MacVMSpec(
             name: vmName,
             cpus: MacVMSettings.vmCPUs,
             memoryGiB: MacVMSettings.vmMemoryGiB,
-            mounts: vmMounts(worktree: hostWorktree),
-            workdir: hostWorktree,  // the re-created identical host path (see MacVMEngine+HostPaths)
+            mounts: shares.mounts,
+            workdir: shares.workdir,  // the re-created identical host path (see MacVMEngine+HostPaths)
             sshUser: MacVMSettings.sshUser,
             computerUse: macVMComputerAllowed)
         let runningName: String
@@ -2083,7 +2187,7 @@ actor NucleicPlatformTools {
     /// session), never auto-approved through Claude's path; Auto mode waves it through (the VM is
     /// isolated and disposable).
     private func handleLinuxVMExecCall(
-        _ call: MCPApprovalServer.MacVMExecCall, hostWorktree: String
+        _ call: MCPApprovalServer.MacVMExecCall, shareInputs: VMShareInputs
     ) async -> MCPApprovalServer.MacVMExecReply {
         guard let manager = macVMManager else {
             return .denied(message: "The Linux VM service is not available.")
@@ -2129,14 +2233,16 @@ actor NucleicPlatformTools {
         // guest/linux-base/bootstrap/init), so mount the session share on demand and run from it.
         // `nucleicshare` is the fixed virtiofs tag both sides agree on (MacVMEngine+LinuxConfig).
         let guestMountRoot = "/mnt/nucleic"
-        let mounts = vmMounts(worktree: hostWorktree)
-        // Where the worktree sits inside the share root (under the project-root share, not its own).
-        let sharePath = MacVMSpec.linuxSharePath(
-            for: hostWorktree, mounts: mounts, shareRoot: guestMountRoot) ?? guestMountRoot
+        let shares = vmShares(shareInputs, sessionID: sid)
+        if let message = shares.refusal { return .denied(message: message) }
+        let mounts = shares.mounts
         // Run from the re-created **identical host path** — host-path re-creation bind-mounts the share
         // there at boot (see MacVMEngine+HostPaths), so artifacts that hardcode it resolve — falling
         // back to the share path then the mount root, since that re-creation is best-effort.
-        let guestWorkdir = hostWorktree
+        let guestWorkdir = shares.workdir
+        // Where the worktree sits inside the share root (under the project-root share, not its own).
+        let sharePath = MacVMSpec.linuxSharePath(
+            for: guestWorkdir, mounts: mounts, shareRoot: guestMountRoot) ?? guestMountRoot
         let spec = MacVMSpec(
             name: vmName,
             os: .linux,
@@ -2283,7 +2389,7 @@ actor NucleicPlatformTools {
     /// post-action screenshot. Boots/reuses the SAME VM `linux_vm_exec` uses. Not per-action gated —
     /// exposure is the opt-in boundary (the blast radius is the agent's own disposable VM).
     private func handleLinuxVMComputerCall(
-        _ call: MCPApprovalServer.MacVMComputerCall, hostWorktree: String
+        _ call: MCPApprovalServer.MacVMComputerCall, shareInputs: VMShareInputs
     ) async -> MCPApprovalServer.MacVMComputerReply {
         guard let manager = macVMManager else {
             return .denied(message: "The Linux VM service is not available.")
@@ -2292,13 +2398,15 @@ actor NucleicPlatformTools {
             return .denied(message: "No active session for the Linux VM.")
         }
         let vmName = MacVMManager.linuxVMName(for: sid)
+        let shares = vmShares(shareInputs, sessionID: sid)
+        if let message = shares.refusal { return .denied(message: message) }
         let spec = MacVMSpec(
             name: vmName,
             os: .linux,
             cpus: MacVMSettings.vmCPUs,
             memoryGiB: MacVMSettings.vmMemoryGiB,
-            mounts: vmMounts(worktree: hostWorktree),
-            workdir: hostWorktree,  // the re-created identical host path (see MacVMEngine+HostPaths)
+            mounts: shares.mounts,
+            workdir: shares.workdir,  // the re-created identical host path (see MacVMEngine+HostPaths)
             sshUser: MacVMSettings.sshUser,
             computerUse: linuxVMComputerAllowed)
         do {
@@ -2326,7 +2434,7 @@ actor NucleicPlatformTools {
     /// Handle a `linux_vm_computer_batch` call: the Linux sibling of ``handleMacVMComputerBatchCall`` —
     /// build the Linux VM spec, then run every step in order via ``performComputerBatch``.
     private func handleLinuxVMComputerBatchCall(
-        _ call: MCPApprovalServer.MacVMComputerBatchCall, hostWorktree: String
+        _ call: MCPApprovalServer.MacVMComputerBatchCall, shareInputs: VMShareInputs
     ) async -> MCPApprovalServer.MacVMComputerBatchReply {
         guard let manager = macVMManager else {
             return .denied(message: "The Linux VM service is not available.")
@@ -2335,13 +2443,15 @@ actor NucleicPlatformTools {
             return .denied(message: "No active session for the Linux VM.")
         }
         let vmName = MacVMManager.linuxVMName(for: sid)
+        let shares = vmShares(shareInputs, sessionID: sid)
+        if let message = shares.refusal { return .denied(message: message) }
         let spec = MacVMSpec(
             name: vmName,
             os: .linux,
             cpus: MacVMSettings.vmCPUs,
             memoryGiB: MacVMSettings.vmMemoryGiB,
-            mounts: vmMounts(worktree: hostWorktree),
-            workdir: hostWorktree,  // the re-created identical host path (see MacVMEngine+HostPaths)
+            mounts: shares.mounts,
+            workdir: shares.workdir,  // the re-created identical host path (see MacVMEngine+HostPaths)
             sshUser: MacVMSettings.sshUser,
             computerUse: linuxVMComputerAllowed)
         return await performComputerBatch(
@@ -2350,7 +2460,7 @@ actor NucleicPlatformTools {
 
     /// Handle a `mac_vm_control` call: apply one lifecycle op to this session's macOS VM.
     private func handleMacVMControlCall(
-        _ call: MCPApprovalServer.VMControlCall
+        _ call: MCPApprovalServer.VMControlCall, shareInputs: VMShareInputs
     ) async -> MCPApprovalServer.VMControlReply {
         guard let manager = macVMManager else {
             return .denied(message: "The macOS VM service is not available.")
@@ -2359,12 +2469,13 @@ actor NucleicPlatformTools {
             return .denied(message: "No active session for the macOS VM.")
         }
         return await performVMControl(
-            op: call.op, vmName: MacVMManager.vmName(for: sid), label: "macOS", manager: manager)
+            op: call.op, vmName: MacVMManager.vmName(for: sid), label: "macOS", manager: manager,
+            shareInputs: shareInputs, sessionID: sid)
     }
 
     /// Handle a `linux_vm_control` call: the Linux-VM sibling of ``handleMacVMControlCall(_:)``.
     private func handleLinuxVMControlCall(
-        _ call: MCPApprovalServer.VMControlCall
+        _ call: MCPApprovalServer.VMControlCall, shareInputs: VMShareInputs
     ) async -> MCPApprovalServer.VMControlReply {
         guard let manager = macVMManager else {
             return .denied(message: "The Linux VM service is not available.")
@@ -2373,15 +2484,27 @@ actor NucleicPlatformTools {
             return .denied(message: "No active session for the Linux VM.")
         }
         return await performVMControl(
-            op: call.op, vmName: MacVMManager.linuxVMName(for: sid), label: "Linux", manager: manager)
+            op: call.op, vmName: MacVMManager.linuxVMName(for: sid), label: "Linux", manager: manager,
+            shareInputs: shareInputs, sessionID: sid)
     }
 
     /// Shared core for `mac_vm_control` / `linux_vm_control`: apply one lifecycle `op` to the named
     /// per-session VM. Not approval-gated — the blast radius is the agent's own disposable VM (exposure
     /// is the opt-in boundary, like the computer-use tools), and these ops only change that VM's power
     /// state. `label` is the guest-OS word ("macOS" / "Linux") used in the notes and messages.
+    ///
+    /// H3: the manager's `resume(name:)` and `restart(name:)` make the engine open a machine's shares again by path,
+    /// with the share list stored at its last start and no fresh check, and a suspend racing a resume can turn a thaw
+    /// into exactly that (finding S1 of .orchestra-notes/h3-delta-review-3.md). So neither is ever called here. `resume`
+    /// and `restart` run the same check as a start (`vmShares`) first and are refused with the same `.denied` message.
+    /// When it passes, `resume` leaves the machine suspended, paused in memory or saved to disk alike, and says so: the
+    /// next tool call builds a fresh spec, checks it and calls `ensureRunning`, which thaws a machine paused in memory
+    /// in place (it reopens no share) and restores a saved one through `performBoot` (its saved share list compared with
+    /// the fresh one). `restart` stops the machine (`vmControlStoppedInstead`, after a bounded `sync` in a Linux guest);
+    /// the next tool call boots it with a freshly checked list. `status`, `stop`, `suspend`, `kill` open nothing.
     private func performVMControl(
-        op rawOp: String, vmName: String, label: String, manager: MacVMManager
+        op rawOp: String, vmName: String, label: String, manager: MacVMManager,
+        shareInputs: VMShareInputs, sessionID sid: SessionID
     ) async -> MCPApprovalServer.VMControlReply {
         let op = rawOp.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         switch op {
@@ -2392,8 +2515,8 @@ actor NucleicPlatformTools {
             if await manager.isPaused(name: vmName) {
                 return .ok(
                     state: "suspended",
-                    message: "The \(label) VM is suspended; `resume` — or the next command — "
-                        + "restores it with all its state.")
+                    message: "The \(label) VM is suspended; the next command restores it from its saved "
+                        + "state (it boots fresh if this chat's shared folders changed).")
             }
             if await manager.isRunning(name: vmName) {
                 return .ok(state: "running", message: "The \(label) VM is running.")
@@ -2435,53 +2558,42 @@ actor NucleicPlatformTools {
                 ? .ok(
                     state: "suspended",
                     message: "Suspended the \(label) VM (state saved to disk, its RAM and VM slot "
-                        + "freed; `resume` — or the next command — restores it where it left off, "
-                        + "and tells you if the state could not be restored).")
+                        + "freed; the next command restores it where it left off, and tells you if "
+                        + "the state could not be restored or its shared folders changed).")
                 : .denied(message: "The \(label) VM isn't running, so there's nothing to suspend.")
 
         case "resume":
-            // Narrate only when there's a suspended VM to thaw.
-            var line: ActivityLine?
-            if await manager.isPaused(name: vmName) {
-                line = beginLifecycleTransition(
-                    "Resuming the \(label) VM…", settled: "Resumed the \(label) VM.",
-                    icon: "play.circle")
-            }
-            let resumed = await manager.resume(name: vmName)
-            guard resumed else {
-                finishActivity(line, "Couldn't resume the \(label) VM.")
+            // Never the manager's `resume(name:)` (finding S1): whether paused in memory or saved to disk, the state
+            // can change between this read and that call, and a disk resume reopens the stored share list unchecked.
+            // Check as for a start; on a pass the machine stays as it is and the next VM tool call continues it through
+            // the checked start path (`ensureRunning` thaws a machine paused in memory without reopening a share, and
+            // restores a saved one only when its saved share list equals the fresh, checked one). The announcement of
+            // the thaw, and of a state that could not be restored, comes with that call (`announceVMOpened`).
+            guard await manager.isPaused(name: vmName) else {
                 return .denied(message: "The \(label) VM isn't suspended.")
             }
-            // An explicit thaw re-opens the guest's live screen — surface the monitor link, same as the
-            // transparent resume a reusing exec/computer call triggers. This also consumes (once) any
-            // failed-restore notice, which we repeat in the reply: a disk-restore VZ refused silently
-            // cold-boots the guest, and saying only "Resumed" would confirm a state promise we just
-            // failed to keep. Still `.ok` — the VM *is* running, just empty.
-            let lost = await announceVMOpened(
-                wasRunning: true, wasPaused: true, label: label, manager: manager, name: vmName,
-                finishing: line)
-            if let lost {
-                return .ok(state: "running", message: "Rebooted the \(label) VM. \(lost)")
+            if let message = vmControlShareRefusal(shareInputs, sessionID: sid) {
+                return .denied(message: message)
             }
-            return .ok(state: "running", message: "Resumed the \(label) VM.")
+            return .ok(
+                state: "suspended",
+                message: "The \(label) VM stays suspended until your next command, which continues it where it left "
+                    + "off (it boots fresh instead if its saved state can't be restored or this chat's shared folders "
+                    + "changed).")
 
         case "restart":
             guard await manager.exists(name: vmName) else {
                 return .denied(
                     message: "No \(label) VM exists yet to restart — run a command to boot one first.")
             }
-            let line = beginLifecycleTransition(
-                "Restarting the \(label) VM…", settled: "Restarted the \(label) VM.",
-                icon: "arrow.clockwise")
-            do {
-                try await manager.restart(name: vmName)
-                finishActivity(line, "Restarted the \(label) VM.")
-                return .ok(state: "running", message: "Restarted the \(label) VM.")
-            } catch {
-                finishActivity(
-                    line, "Couldn't restart the \(label) VM.", icon: "exclamationmark.triangle")
-                return .denied(message: Self.vmBootErrorMessage(error, kind: label))
+            // The engine's restart boots the stored share list again by path (live, suspended or stopped alike):
+            // check as for a start; on a pass stop the machine (engine `stop` also deletes a saved state and its
+            // manifest, so nothing comes back from the old save) and the next command boots it with a fresh list.
+            if let message = vmControlShareRefusal(shareInputs, sessionID: sid) {
+                return .denied(message: message)
             }
+            return await vmControlStoppedInstead(
+                vmName: vmName, label: label, manager: manager, syncFirst: label == "Linux")
 
         case "kill", "remove":
             // Narrate only when there's a clone to delete.
@@ -2505,6 +2617,71 @@ actor NucleicPlatformTools {
         }
     }
 
+    /// The share check of a start (`vmShares`) for a lifecycle operation that reopens a machine's shares: the message
+    /// for the agent when it is refused, else nil. The one place the control handlers decide it.
+    private func vmControlShareRefusal(_ inputs: VMShareInputs, sessionID sid: SessionID) -> String? {
+        vmShares(inputs, sessionID: sid).refusal
+    }
+
+    /// How long `restart` waits for a Linux guest's `sync` before it stops the machine anyway.
+    static let restartSyncTimeoutNanos: UInt64 = 30_000_000_000
+
+    /// `restart` after the share check passed: stop the machine (its running state is lost by a restart anyway; engine
+    /// `stop` also deletes a saved state of a suspended one) instead of letting the engine boot the list stored at its
+    /// last start; the next tool call builds a fresh spec, checks it and boots it. Its disk is kept. No path in the reply.
+    ///
+    /// The manager's stop cuts power at once, and the manager offers no clean shutdown other than its `restart(name:)`
+    /// (which reboots the stored list). A Linux guest's root file system can then need recovery at the next boot (the
+    /// engine's own restart synced and powered off first for that reason), so when `syncFirst` is set and the guest is
+    /// live and not paused, its buffers are flushed first with `/bin/sync`, through the command path the tools use
+    /// (`manager.run`), bounded by ``restartSyncTimeoutNanos`` (the channel's connect is bounded by the engine as
+    /// well). A guest that does not answer, or a sync that fails or times out, only costs that wait: the stop follows.
+    private func vmControlStoppedInstead(
+        vmName: String, label: String, manager: MacVMManager, syncFirst: Bool
+    ) async -> MCPApprovalServer.VMControlReply {
+        let line = beginLifecycleTransition(
+            "Shutting down the \(label) VM…", settled: "Shut down the \(label) VM.", icon: "power")
+        if syncFirst, await manager.isRunning(name: vmName), await !manager.isPaused(name: vmName) {
+            _ = try? await manager.run(
+                name: vmName, command: "/bin/sync", workdir: nil, timeoutNanos: Self.restartSyncTimeoutNanos,
+                asBackgroundWork: false)
+        }
+        await manager.stop(name: vmName)
+        finishActivity(line, "Shut down the \(label) VM.")
+        return .ok(
+            state: "stopped",
+            message: "Stopped the \(label) VM for the restart (its running state is gone, its disk is kept): the next "
+                + "command boots it with this chat's current shared folders.")
+    }
+
+    /// The check that precedes every restart of an existing scratch container from the app (section 3.8, steps 1 to 6):
+    /// the `exec` operation and the monitor's `container:` start both call it directly before their `ensureRunning`.
+    /// The selection is made again from app records (the parent's spec, the recorded project root, the trust snapshot)
+    /// and must equal the stored spec's mounts, then each root and the worktree must still resolve to themselves.
+    /// Returns nil when the start may go ahead; otherwise logs the refusal (LOG10) and returns the message for the agent
+    /// (M9, no path). The caller does not start the container.
+    private func scratchStartRefusalMessage(
+        for spec: ContainerSpec, sessionID sid: SessionID, hostWorktree: String,
+        parentSpec: ContainerSpec?, recordedProjectRoot: String?
+    ) -> String? {
+        let refusal: ScratchContainerMounts.Refusal?
+        switch ScratchContainerMounts.select(
+            worktree: hostWorktree, parent: parentSpec,
+            recordedProjectRoot: recordedProjectRoot, trust: HostGitTrust.current)
+        {
+        case .failure(let selectionRefusal):
+            refusal = selectionRefusal
+        case .success(let selected) where selected != spec.mounts:
+            refusal = .rootMoved
+        case .success:
+            refusal = ScratchContainerMounts.verifyAtMountTime(spec.mounts, worktree: hostWorktree)
+        }
+        guard let refusal else { return nil }
+        HostGitNotices.log(
+            "hostgit.mount.refused session=\(sid.short) reason=\(refusal.rawValue)", dedupeKey: nil)
+        return ScratchContainerMounts.agentMessage(refusal)
+    }
+
     /// Handle a `linux_container` call: the agent manages its own throwaway Linux containers. Every
     /// operation is authorized by ownership rather than a host-style approval: names are resolved only
     /// through this backend session's private `agentContainerSpecs` map, so the agent cannot address a
@@ -2512,7 +2689,8 @@ actor NucleicPlatformTools {
     /// session-scoped `nucleic-scr-<short>-…` name; the idle timer stops them and launch-time disk GC
     /// reaps their clones, so a forgotten container costs nothing durable.
     func handleLinuxContainerCall(
-        _ call: MCPApprovalServer.ContainerToolCall, defaultImage: String, hostWorktree: String
+        _ call: MCPApprovalServer.ContainerToolCall, defaultImage: String, hostWorktree: String,
+        parentSpec: ContainerSpec?, recordedProjectRoot: String?
     ) async -> MCPApprovalServer.ContainerToolReply {
         guard let manager = containerManager else {
             return .denied(message: "Agent-managed containers are not available.")
@@ -2558,18 +2736,27 @@ actor NucleicPlatformTools {
             let line = beginLifecycleTransition(
                 "Creating the Linux container from \(image)…",
                 settled: "Created the Linux container from \(image).", icon: "shippingbox")
-            // The session runs in a linked git worktree, whose `.git` is a file pointing at the
-            // repo's common git dir (`<repo>/.git`) — a SIBLING of the worktree, not underneath it.
-            // Mounting only the worktree subtree leaves git unable to follow that pointer, so every
-            // in-container `git` fails with `fatal: not a git repository: <repo>/.git/worktrees/…`.
-            // Also mount the common dir at its identical host path (when it lies outside the
-            // worktree) so the worktree's absolute pointers resolve; the per-worktree git dir lives
-            // under it, so the one mount covers both. Writable, to match the worktree mount (so the
-            // agent can commit/merge from the throwaway container).
-            var mounts = [ContainerSpec.Mount(
-                host: hostWorktree, container: hostWorktree, readOnly: false)]
-            if let gitMount = GitDirResolver.commonDirMount(forWorktree: hostWorktree) {
-                mounts.append(gitMount)
+            // The scratch container gets no host path that is not a mount root of its parent
+            // session container, and only the roots that cover the worktree and the project's
+            // `.git` (hydrangea/docs/HYDRANGEA_HOST_GIT_HARDENING_PLAN.md, section 3.8). Each root
+            // is a mount point inside the parent, which the agent cannot rename from there, so no
+            // file or link the agent wrote (a `.git` pointer, a `commondir`) chooses a mount
+            // source. The roots are mounted at their own host paths, so the worktree's absolute
+            // git pointers resolve inside the guest.
+            let mounts: [ContainerSpec.Mount]
+            switch ScratchContainerMounts.select(
+                worktree: hostWorktree, parent: parentSpec,
+                recordedProjectRoot: recordedProjectRoot, trust: HostGitTrust.current)
+            {
+            case .success(let selected):
+                mounts = selected
+            case .failure(let refusal):
+                HostGitNotices.log(
+                    "hostgit.mount.refused session=\(sid.short) reason=\(refusal.rawValue)",
+                    dedupeKey: nil)
+                let message = ScratchContainerMounts.agentMessage(refusal)
+                finishActivity(line, message, icon: "exclamationmark.triangle")
+                return .denied(message: message)
             }
             // A host-run session normally serves MCP over loopback TCP, which an isolated scratch
             // container cannot reach. Lazily add a sibling unix listener and relay that into the
@@ -2588,7 +2775,13 @@ actor NucleicPlatformTools {
                 name: logical,
                 image: image,
                 mounts: mounts,
-                workdir: hostWorktree,
+                // H3 round 6d (forced by the mount check): a per-session parent's project mounts are now spelled as
+                // `realpath` spells them. Round 6e (forced by the mount change, review C-12): `select` places each mount
+                // where the parent placed it inside its container (the canonical spelling), so the working directory is
+                // spelled inside that place (`ScratchContainerMounts.guestPath(_:inside:trust:)`); `select` has just
+                // found a mount that covers it.
+                workdir: ScratchContainerMounts.guestPath(hostWorktree, inside: mounts, trust: HostGitTrust.current)
+                    ?? hostWorktree,
                 env: [:],
                 idleTimeout: TimeInterval(ProjectSandbox.defaultIdleTimeoutSeconds),
                 agentHomeStaging: "",
@@ -2598,6 +2791,18 @@ actor NucleicPlatformTools {
                 // Custom images keep their existing no-control-plane degradation behavior.
                 relayedSockets: (image == ProjectSandbox.defaultImage ? hostShellSocketPath : nil)
                     .map { [.control(hostPath: $0)] } ?? [])
+            // Section 3.8 step 6, immediately before the engine shares the roots: each selected
+            // root and the worktree still resolve to themselves.
+            if let refusal = ScratchContainerMounts.verifyAtMountTime(mounts, worktree: hostWorktree) {
+                HostGitNotices.log(
+                    "hostgit.mount.refused session=\(sid.short) reason=\(refusal.rawValue)",
+                    dedupeKey: nil)
+                let message = ScratchContainerMounts.agentMessage(refusal)
+                finishActivity(line, message, icon: "exclamationmark.triangle")
+                return .denied(message: message)
+            }
+            HostGitNotices.log(
+                "hostgit.mount.ok session=\(sid.short) roots=\(mounts.count)", dedupeKey: nil)
             do {
                 _ = try await manager.ensureRunning(spec)
                 await manager.finished(name: logical)  // arm the idle timer; the agent execs later
@@ -2665,6 +2870,20 @@ actor NucleicPlatformTools {
                     startLine = beginActivity(
                         "Starting the Linux container \(logical)…",
                         settled: "Started the Linux container \(logical).", icon: "hourglass")
+                }
+                // Every start is preceded by the check of the first start (section 3.8, steps 1 to 6):
+                // between a stop and this restart the agent can have replaced the worktree or a root by
+                // a link, which the stored mounts would follow. The selection is made again from app
+                // records and must equal the stored mounts, then each still resolves to itself.
+                // Not gated on `isRunning`: a `stop` call or the idle timer can land between that await
+                // and the start, and only the manager knows whether the call below starts the box.
+                // The check is `scratchStartRefusalMessage`, which the monitor's start calls as well.
+                if let message = scratchStartRefusalMessage(
+                    for: spec, sessionID: sid, hostWorktree: hostWorktree, parentSpec: parentSpec,
+                    recordedProjectRoot: recordedProjectRoot)
+                {
+                    finishActivity(startLine, message, icon: "exclamationmark.triangle")
+                    return .denied(message: message)
                 }
                 _ = try await manager.ensureRunning(spec)  // restart it if it idle-stopped
                 finishActivity(startLine, "Started the Linux container \(logical).")

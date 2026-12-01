@@ -1,6 +1,7 @@
 #if os(Linux)
 import Foundation
 import Glibc
+import HydrangeaProtocol
 import HydrangeaWorkspaces
 
 /// An OCI container's state as the runtime reports it.
@@ -140,7 +141,11 @@ enum HostKernelSpawn {
         let argv: [UnsafeMutablePointer<CChar>?] = ([path] + arguments).map { strdup($0) } + [nil]
         defer { argv.forEach { free($0) } }
         var pid: pid_t = 0
-        let result = posix_spawn(&pid, path, &actions, nil, argv, environ)
+        // An empty signal mask for the child: it would otherwise inherit this thread's, with
+        // SIGTERM, SIGINT and SIGHUP blocked, and never receive `runc kill`'s or a client's signal.
+        let result = SpawnSignalMask.withEmptyMaskAttributes { attributes in
+            posix_spawn(&pid, path, &actions, attributes, argv, environ)
+        }
         guard result == 0 else {
             throw HostKernelError.runtime(
                 command: path, status: -1, output: String(cString: strerror(result)))

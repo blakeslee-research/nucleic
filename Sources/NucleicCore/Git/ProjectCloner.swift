@@ -18,10 +18,84 @@ public struct ProjectCloner: Sendable {
     // MARK: - Control location (pure)
 
     /// Base directory for Nucleic-controlled repos: `~/.nucleic/control`.
+    ///
+    /// The home directory is looked up once (`getpwuid` on every call showed up in main-thread
+    /// hang samples, via `Project.isNucleicControlled` from the sidebar's project summaries) and
+    /// the answer is dropped whenever the `HOME` environment value it was derived under changes —
+    /// the same "inputs changed, forget the base" rule ``ProjectControlCache`` applies — so a
+    /// caller that redirects `HOME` still gets the redirected base. See ``ControlBaseCache``.
     public static var controlBase: String {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        return ((home as NSString).appendingPathComponent(".nucleic") as NSString)
-            .appendingPathComponent("control")
+        #if DEBUG
+        // The test seam is answered before the cache is consulted, so a base cached before a test
+        // process installed its redirect can never be served in its place. See ``ControlBaseCache``.
+        if let redirected = ControlBaseCache.testRedirectedBase { return redirected }
+        #endif
+        return ControlBaseCache.shared.base
+    }
+
+    /// Remembers the control base so it isn't rebuilt from a home-directory lookup on every call.
+    ///
+    /// What `FileManager.homeDirectoryForCurrentUser` answers is a function of the process's `HOME`
+    /// environment value (falling back to the password database when unset). `getenv` is a cheap
+    /// read, so each call compares the current `HOME` with the one the cached base was built under
+    /// and rebuilds only when it differs — the lookup itself runs once per distinct `HOME`.
+    /// Both inputs are injectable so a test can count lookups and move `HOME`.
+    final class ControlBaseCache: @unchecked Sendable {
+        static let shared = ControlBaseCache()
+
+        #if DEBUG
+        /// Test seam (DEBUG builds only; absent from a release build): the control base a test
+        /// wants instead of `<home>/.nucleic/control`. Task-local, so a test binds its own and
+        /// parallel tests don't see each other's; it wins over ``testProcessDefault``. It is read
+        /// by ``ProjectCloner/controlBase`` before the cache answers, and the cache itself is
+        /// untouched (a `ControlBaseCache` a test builds, or `shared.base`, still derives from `HOME`).
+        @TaskLocal static var testControlBase: String?
+
+        private static let processDefaultLock = NSLock()
+        nonisolated(unsafe) private static var processDefaultBase: String?
+
+        /// The base every task in the test process sees when none binds ``testControlBase``: set
+        /// once by the test bundle's process guards to a fresh temporary folder, so no test touches
+        /// the user's real control base. `nil` (the initial state) means "derive from `HOME`".
+        static var testProcessDefault: String? {
+            get { processDefaultLock.withLock { processDefaultBase } }
+            set { processDefaultLock.withLock { processDefaultBase = newValue } }
+        }
+
+        /// The seam's answer: the task-local binding, else the process default, else `nil`.
+        static var testRedirectedBase: String? { testControlBase ?? testProcessDefault }
+        #endif
+
+        private let environmentHome: @Sendable () -> String?
+        private let lookupHome: @Sendable () -> String
+        private let lock = NSLock()
+        private var cached: (environmentHome: String?, base: String)?
+
+        init(
+            environmentHome: @escaping @Sendable () -> String? = {
+                getenv("HOME").map { String(cString: $0) }
+            },
+            lookupHome: @escaping @Sendable () -> String = {
+                FileManager.default.homeDirectoryForCurrentUser.path
+            }
+        ) {
+            self.environmentHome = environmentHome
+            self.lookupHome = lookupHome
+        }
+
+        var base: String {
+            let environment = environmentHome()
+            let hit = lock.withLock { () -> String? in
+                guard let cached, cached.environmentHome == environment else { return nil }
+                return cached.base
+            }
+            if let hit { return hit }
+            let home = lookupHome()
+            let base = ((home as NSString).appendingPathComponent(".nucleic") as NSString)
+                .appendingPathComponent("control")
+            lock.withLock { cached = (environment, base) }
+            return base
+        }
     }
 
     /// Whether `path` lives at or under the Nucleic-Control base directory — i.e. this is a
@@ -66,14 +140,19 @@ public struct ProjectCloner: Sendable {
     /// A collision-free `parent/<folder>` path: returns `parent/folder` if free, else
     /// `parent/folder-2`, `-3`, … until one doesn't exist. Used so a controlled clone never
     /// clobbers an existing controlled repo of the same name.
+    ///
+    /// Round 6h (review X, X-N1): a candidate is free only when NOTHING is at its name, a link of any kind included
+    /// (dangling or not): `attributesOfItem` does not follow the last component (`lstat`), where `fileExists` followed a
+    /// link, so a dangling link at `<parent>/<folder>` used to be picked and every later step then refused that name.
     public static func uniqueDestination(parent: String, folder: String) -> String {
         let fm = FileManager.default
+        func isFree(_ path: String) -> Bool { (try? fm.attributesOfItem(atPath: path)) == nil }
         let base = (parent as NSString).appendingPathComponent(folder)
-        if !fm.fileExists(atPath: base) { return base }
+        if isFree(base) { return base }
         var n = 2
         while true {
             let candidate = (parent as NSString).appendingPathComponent("\(folder)-\(n)")
-            if !fm.fileExists(atPath: candidate) { return candidate }
+            if isFree(candidate) { return candidate }
             n += 1
         }
     }
@@ -96,10 +175,30 @@ public struct ProjectCloner: Sendable {
         // unaffected; a no-op when no Managed Git credential is configured.
         let (env, cleanup) = GitHubCredentialProvisioner.provisionHost()
         defer { cleanup() }
+        // Round 6d (delta review 8 F7; the call-site change round 6b specified): the URL is checked before any spawn
+        // (`GitRemoteManager.validateURL`: no leading `-`, no control character), and `--end-of-options` stands before
+        // the URL and the destination (parse-options, git 2.24.0 and later), so neither can be read as an option.
+        // `--branch` takes its value, whatever it starts with.
+        if let why = GitRemoteManager.validateURL(url) {
+            throw GitError.commandFailed(command: "git clone", status: 128, stderr: why)
+        }
         var args = ["clone"]
         if let branch { args += ["--branch", branch.value] }
-        // A real network clone of a large repo can honestly outlive the default local-op bound.
-        try await git.checked(args + [url, destination], in: parent, env: env, timeout: 900)
+        // A real network clone of a large repo can honestly outlive the default local-op bound. Round 6f (review RA, S1-1,
+        // S3-1, S5-3): inside an agent-writable root the runner clones into its own staging folder in Nucleic's data folder
+        // and moves the finished clone to `destination` afterwards. Round 6g (review RA, RA6f-1; H3-D124 revised): before
+        // git runs, the runner RESERVES `destination` with an empty folder of its own, so a second set-up that picked the
+        // same name (`uniqueDestination` sees the folder) is refused before its git runs
+        // (`HostGitRefusal.location(.pointerMismatch, …)`, nothing recorded); the finished clone replaces that empty folder
+        // by one plain rename. Something that filled or replaced it by then, a parent folder replaced while git ran, or a
+        // clone that is not what git makes throws the runner's `HostGitRefusal.setupDestinationReplaced(.clone, …)` (M31),
+        // and nothing of the clone is left at `destination`; a move that fails for another reason is a plain
+        // `GitError.commandFailed`. A refused or failed clone leaves at `destination` nothing of its own (the empty folder
+        // is removed while it is still the runner's), so a caller removes nothing after a throw. A destination on another
+        // disk than the data folder throws `cloneAcrossVolumes` (M39) before git runs. Like every other refusal, nothing
+        // here swallows them. `url` is a URL or an absolute path: a relative local source is refused there (it would be
+        // read against the staging folder).
+        try await git.checked(args + ["--end-of-options", url, destination], in: parent, env: env, timeout: 900)
     }
 
     /// Initialize a brand-new git repo at `destination` (which must already exist) on `branch`
@@ -172,10 +271,22 @@ public struct ProjectCloner: Sendable {
     public func adoptUpstreamRemote(fromLocalSource source: String, into clone: String) async {
         let upstream = (try? await git.checked(["remote", "get-url", "origin"], in: source))?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        if let upstream, !upstream.isEmpty {
-            _ = try? await git.run(["remote", "set-url", "origin", upstream], in: clone)
-        } else {
-            _ = try? await git.run(["remote", "remove", "origin"], in: clone)
+        // Round 6d (delta review 8 F7; round 6b's specified change): `upstream` is read from the local source's own
+        // config, which an agent may have written, so it is used only when `GitRemoteManager.validateURL` accepts it, and
+        // after `--end-of-options` (`remote` subcommands use parse-options, git 2.24.0 and later). One it refuses is
+        // treated as no upstream: the clone's `origin` (the local source path) is removed, as when the source has none.
+        // Round 6i (review X, X-§7b): a thrown call (a refusal of the host-git rule, M51 among them) is one log line instead
+        // of nothing; no user text (the convert's result stands: the clone is complete either way). The line names the
+        // kind of error only (git's own words can name a path; the host-git log lines carry none).
+        do {
+            if let upstream, !upstream.isEmpty, GitRemoteManager.validateURL(upstream) == nil {
+                _ = try await git.run(["remote", "set-url", "--end-of-options", "origin", upstream], in: clone)
+            } else {
+                _ = try await git.run(["remote", "remove", "origin"], in: clone)
+            }
+        } catch {
+            let kind = error is HostGitRefusal ? "refusal" : (error is GitError ? "git" : "other")
+            HostGitNotices.log("hostgit.convert.adopt-upstream failed=1 kind=\(kind)", dedupeKey: nil)
         }
     }
 }
@@ -194,8 +305,45 @@ public struct ProjectCloner: Sendable {
 public final class ProjectControlCache: @unchecked Sendable {
     public typealias Resolver = @Sendable (String) -> String
 
-    public static let defaultResolver: Resolver = { GitWorktreeManager.canonical($0) }
+    /// The spelling both sides of the comparison are brought into, whether or not the path exists yet:
+    /// the deepest ancestor that exists is resolved through every link (`realpath`) and the rest is
+    /// appended unchanged. `GitWorktreeManager.canonical` is not enough here: Foundation's
+    /// `resolvingSymlinksInPath` strips `/private` from `/private/var/…` only for a path that exists, and
+    /// stops at the first missing component, so a not-yet-created repository below a base reached
+    /// through a link kept the link's spelling while the base was resolved, and never matched it.
+    /// A `..` in the part that does not exist cannot be resolved against a link, so such a path answers
+    /// ``unresolvable`` (the empty string), which lies under no base.
+    public static let defaultResolver: Resolver = { resolveDeepestExisting($0) }
     public static let shared = ProjectControlCache()
+
+    /// What ``defaultResolver`` answers for a path it refuses (a `..` below the deepest existing
+    /// ancestor); ``compare(canonical:base:)`` never counts it as under anything.
+    static let unresolvable = ""
+
+    static func resolveDeepestExisting(_ path: String) -> String {
+        #if os(Windows)
+        return GitWorktreeManager.canonical(path)
+        #else
+        // Cut at the byte `/`, and `.`/`..` recognised as whole byte components (round 6d, review 10 S2-2: a `Character`
+        // cut kept `a/\u{301}b` as one component and missed the `..` the kernel sees in `../\u{301}q`).
+        let absolute = path.utf8.first == HostPathBytes.slash ? path : FileManager.default.currentDirectoryPath + "/" + path
+        var head = HostPathBytes.components(absolute, omittingEmpty: true).filter { !HostPathBytes.same($0, ".") }
+        var remainder: [String] = []
+        while true {
+            let candidate = "/" + head.joined(separator: "/")
+            if let resolved = realpath(candidate, nil) {
+                defer { free(resolved) }
+                let existing = String(cString: resolved)
+                if remainder.contains(where: { HostPathBytes.same($0, "..") }) { return unresolvable }
+                let tail = remainder.reversed().joined(separator: "/")
+                if tail.isEmpty { return existing }
+                return existing == "/" ? "/" + tail : existing + "/" + tail
+            }
+            guard let last = head.popLast() else { return unresolvable }
+            remainder.append(last)
+        }
+        #endif
+    }
 
     /// Entries are tiny, but a long-lived process that sees many transient paths shouldn't grow
     /// without bound. Hitting the cap clears the table; the next answers re-resolve.
@@ -264,7 +412,19 @@ public final class ProjectControlCache: @unchecked Sendable {
         compare(canonical: resolve(path), base: resolve(controlBase))
     }
 
+    /// Whole path components: `base` itself or anything below it, never a sibling that merely starts
+    /// with the base's name. A refused path (``unresolvable``) is under nothing, and nothing is under
+    /// a refused base.
     private static func compare(canonical canon: String, base: String) -> Bool {
-        canon == base || canon.hasPrefix(base + "/")
+        guard canon != unresolvable, base != unresolvable else { return false }
+        // Whole components compared by bytes (round 6d, review 10: `Character` cuts and `==` merged a component that
+        // starts with a combining mark into the one before it, and two Unicode spellings into one).
+        // Round 6j (review S, S6i-4): the bytes of each side's CONTAINMENT KEY (`HostPathBytes.containmentKey`: the APFS
+        // fold, and `/System/Volumes/Data/<firmlinked entry>` read as `/<entry>`), cut at 0x2F only, so a path given under
+        // the data volume's name, or in another case or Unicode form of the same folder, is compared as the folder it is
+        // (`realpath` keeps the firmlink spelling it is given, facts2 D(M-e)). Still whole components, never a prefix.
+        let path = HostPathBytes.components(bytes: HostPathBytes.containmentKey(canon).bytes, omittingEmpty: true)
+        let top = HostPathBytes.components(bytes: HostPathBytes.containmentKey(base).bytes, omittingEmpty: true)
+        return path.count >= top.count && path.starts(with: top)
     }
 }

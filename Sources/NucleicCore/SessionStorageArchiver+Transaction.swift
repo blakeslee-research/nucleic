@@ -44,6 +44,12 @@ extension SessionStorageArchiver {
 
         var dir: URL { root.appendingPathComponent(id, isDirectory: true) }
         var archive: URL { SessionStorageArchiver.archiveURL(forSessionDir: dir) }
+        /// LEGACY root names (`partial`, `verify`, `unpack`, `memberList`, `read`, `restore`):
+        /// where builds before the private work directory kept their scratch. Nothing writes
+        /// them any more (the scratch lives in a ``SessionStorageWorkDirectory`` operation, the
+        /// `in:` names below); with archive mutations on, reconcile still deletes (path-based
+        /// `deleteTree`) or quarantines whatever it finds at one of them, so an entry planted
+        /// there is still acted on (left open for H2).
         var partial: URL { hidden("tar.gz.partial", directory: false) }
         var verify: URL { hidden("verify") }
         var unpack: URL { hidden("unpack") }
@@ -52,7 +58,7 @@ extension SessionStorageArchiver {
         var slim: URL { hidden("slim") }
         var memberList: URL { hidden("members", directory: false) }
         /// Containment's staged-read directories (``withStagedSession(sessionDir:members:_:)``,
-        /// ``restoreForHydration(sessionDir:)``).
+        /// ``restoreForHydration(sessionDir:)``), legacy root names (see above).
         var read: URL { hidden("read") }
         var restore: URL { hidden("restore") }
 
@@ -60,6 +66,38 @@ extension SessionStorageArchiver {
 
         private func hidden(_ suffix: String, directory: Bool = true) -> URL {
             root.appendingPathComponent(".\(id).\(suffix)", isDirectory: directory)
+        }
+
+        // Scratch names inside one work-directory operation directory (`operation`, from
+        // `SessionStorageWorkDirectory.beginOperation`). In the default placement (beside the
+        // sessions root) no container the app starts mounts it, so nothing but this user's own
+        // processes can plant a link, a FIFO or a directory at these names; that is not enforced
+        // until H2's mount guard. There is no placement inside the root: where the sibling cannot
+        // be used, operations are refused (`ArchiveError.workDirectoryUnavailable`).
+
+        /// The work directory beside the sessions root (nil for an unusable root name); see
+        /// `SessionStorageWorkDirectory.placement` for when it is unavailable.
+        var workDirectory: URL? { SessionStorageWorkDirectory.url(forSessionsRoot: root) }
+        /// The archive being written; renamed to ``archive`` once verified.
+        func partial(in operation: URL) -> URL {
+            operation.appendingPathComponent("\(id).tar.gz.partial", isDirectory: false)
+        }
+        /// tar's NUL-separated `-T` member list.
+        func memberList(in operation: URL) -> URL {
+            operation.appendingPathComponent("members", isDirectory: false)
+        }
+        /// The verification extraction of a partial or an archive.
+        func verify(in operation: URL) -> URL {
+            operation.appendingPathComponent("verify", isDirectory: true)
+        }
+        /// A transactional unpack's staging root, holding `<id>/` until it is renamed to ``dir``.
+        func unpack(in operation: URL) -> URL {
+            operation.appendingPathComponent(SessionStorageWorkDirectory.unpackName, isDirectory: true)
+        }
+        /// A staged read's or restore's staging root (`label` is `read` or `restore`), named
+        /// `.<id>.<label>` as before so the staged `<id>/` sits in a directory of the same name.
+        func staging(_ label: String, in operation: URL) -> URL {
+            operation.appendingPathComponent(".\(id).\(label)", isDirectory: true)
         }
 
         /// The dot-prefixed suffixes above that reconcile owns (quarantine directories excluded:
@@ -318,11 +356,16 @@ extension SessionStorageArchiver {
 
         // C. Directory beside archive: only a full reconcile compares them.
         if scope == .full, exists(names.dir), exists(names.archive) {
-            let verdict: DirectoryArchiveVerdict
+            let verdict: DirectoryArchiveVerdict?
             do {
                 verdict = try compareDirectoryWithArchive(names)
             } catch let error as ArchiveError {
                 switch error {
+                case .workDirectoryUnavailable:
+                    // The root cannot be archived now (logged once per root and reason by the
+                    // work directory): skip the comparison and change nothing, so no record keeps
+                    // the session out of maintenance once the root is usable again.
+                    verdict = nil
                 case .incompleteEnumeration, .unsupportedMember, .tarNotFound, .missingDirectory:
                     verdict = .unverifiable("\(error.localizedDescription)")
                 default:
@@ -353,6 +396,8 @@ extension SessionStorageArchiver {
                 apply(.keepBothUnverifiable) {
                     try recordQuarantine(names, rule: .keepBothUnverifiable, detail: detail, moved: nil)
                 }
+            case nil:
+                break
             }
         }
 
@@ -409,7 +454,14 @@ extension SessionStorageArchiver {
     /// counted as directory-only extras.
     static func compareDirectoryWithArchive(_ names: TransactionNames) throws -> DirectoryArchiveVerdict {
         let directory = try archiveMemberList(of: names.dir, applyingExclusions: false)
-        let archived = try manifestOfArchive(names.archive, verifyRoot: names.verify, sessionName: names.id)
+        // The verification extraction goes into a private work-directory operation, never
+        // `.<id>.verify/` in the sessions root. An unusable work directory throws: reconcile
+        // records `missingDirectory` as unverifiable (both copies kept) and skips the comparison
+        // on `workDirectoryUnavailable` (nothing recorded, nothing changed).
+        let operation = try SessionStorageWorkDirectory.beginOperation(sessionsRoot: names.root)
+        defer { SessionStorageWorkDirectory.endOperation(operation) }
+        let archived = try manifestOfArchive(
+            names.archive, verifyRoot: names.verify(in: operation), sessionName: names.id)
         var missing = Set<String>()
         for (name, member) in archived.members {
             guard let mine = directory.members[name] else {
@@ -440,14 +492,22 @@ extension SessionStorageArchiver {
 
     /// Extract `archive` into a fresh `verifyRoot`, require the extracted tree to hold exactly the
     /// listed members, and return its manifest. `verifyRoot` is always removed.
+    ///
+    /// The extraction is wherever the CALLER puts `verifyRoot`: the archiver's own callers pass a
+    /// directory inside a private work-directory operation (`TransactionNames.verify(in:)`), never
+    /// a name in the sessions root; tests pass their own scratch directory. The archive goes
+    /// through ``extractJudgedArchive(_:into:sessionName:members:extract:)``: opened once
+    /// (no-follow, non-blocking, regular files only), its listing judged before tar writes
+    /// anything, and listed and extracted from that one descriptor.
     static func manifestOfArchive(_ archive: URL, verifyRoot: URL, sessionName: String) throws -> MemberManifest {
         let fm = FileManager.default
         removeCopy(verifyRoot)
         defer { removeCopy(verifyRoot) }
         try fm.createDirectory(at: verifyRoot, withIntermediateDirectories: false)
         try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: verifyRoot.path)
-        let listed = try normalizedListing(archive)
-        try runTar(["-xpzf", archive.path, "-C", verifyRoot.path])
+        let judged = try extractJudgedArchive(
+            archive, into: verifyRoot, sessionName: sessionName, members: [], extract: nil)
+        let listed = try normalizedNames(judged.listing)
         let extracted = verifyRoot.appendingPathComponent(sessionName, isDirectory: true)
         let manifest = try archiveMemberList(of: extracted, applyingExclusions: false)
         guard manifest.names == listed else {
@@ -495,6 +555,12 @@ extension SessionStorageArchiver {
     /// `faults`, ``FaultPoint/deletingEntry(_:)`` fires before each removal (the `.deleting` walk;
     /// copies are removed without it). Directories without owner write/search permission (Go's
     /// read-only module cache, say) are opened up first. A missing `url` is not an error.
+    ///
+    /// Path-based, so "without following" holds only for an entry that does not change while it
+    /// runs: a directory swapped for a link between its type check and its listing is recursed
+    /// through, and the permission repair (`chmod` by path) follows a link swapped in at the
+    /// final component. Left open for H2 for the names in the sessions root; the work
+    /// directory's own removal (`SessionStorageWorkDirectory.removeContents`) is descriptor-based.
     static func deleteTree(_ url: URL, faults: Bool) throws {
         var counter = 0
         try deleteEntry(url.path, faults: faults, counter: &counter)

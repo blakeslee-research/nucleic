@@ -1,6 +1,10 @@
 #if os(Linux)
 import Foundation
+#if canImport(Musl)
+import Musl
+#elseif canImport(Glibc)
 import Glibc
+#endif
 import HydrangeaProtocol
 
 /// The Linux tree watcher (hydrangea/docs/HYDRANGEA_CONVERGENCE_B5_PLAN.md S1 and §12): one
@@ -175,7 +179,11 @@ final class LinuxInotifyTreeWatch: HydrangeaTreeWatchHandle, @unchecked Sendable
 
     /// Reader thread only, once.
     func close() {
+        #if canImport(Musl)
+        if fd >= 0 { Musl.close(fd) }
+        #else
         if fd >= 0 { Glibc.close(fd) }
+        #endif
         fd = -1
         finish()
     }

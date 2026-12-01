@@ -37,6 +37,9 @@ public final class ControlSocketServer: @unchecked Sendable {
   public let policy: ControlSocketLimitPolicy
   /// Names this listener's service in refusal bodies and log lines ("model-proxy", "approval").
   public let label: String
+  /// Decides each request's admission key, or refuses it, before any per-key count is taken; nil
+  /// keys admission on the bearer token.
+  private let admissionResolver: ControlSocketAdmissionResolver?
   private let handler: Handler
   private let pressureHandler: PressureHandler?
   private let admission: ControlSocketAdmission
@@ -62,10 +65,12 @@ public final class ControlSocketServer: @unchecked Sendable {
     onPressure: PressureHandler? = nil,
     telemetry: ControlSocketTelemetry = ControlSocketTelemetry(),
     label: String = ControlSocketServer.defaultLabel,
-    handler: @escaping Handler
+    handler: @escaping Handler,
+    admissionResolver: ControlSocketAdmissionResolver? = nil
   ) {
     self.policy = policy
     self.label = label
+    self.admissionResolver = admissionResolver
     self.telemetry = telemetry
     self.handler = handler
     self.pressureHandler = onPressure
@@ -458,7 +463,8 @@ public final class ControlSocketServer: @unchecked Sendable {
       )
       .childChannelOption(ChannelOptions.autoRead, value: true)
       .childChannelInitializer {
-        [weak self, admission, handler, policy, pressureHandler, telemetry, label] channel in
+        [weak self, admission, handler, policy, pressureHandler, telemetry, label, admissionResolver]
+        channel in
         let (transport, generation) =
           self?.listenerContext(
             isUnix: Self.isUnixListener(channel.parent?.localAddress ?? channel.localAddress))
@@ -491,7 +497,8 @@ public final class ControlSocketServer: @unchecked Sendable {
           telemetry: telemetry,
           transport: transport,
           generation: generation,
-          label: label)
+          label: label,
+          admissionResolver: admissionResolver)
         var decoderLimits = NIOHTTPDecoderLimitConfiguration()
         decoderLimits.maxHeaderFieldSize = policy.maximumHeaderBytes
         decoderLimits.maxHeaderListSize = policy.maximumHeaderBytes
@@ -504,6 +511,25 @@ public final class ControlSocketServer: @unchecked Sendable {
       }
   }
 }
+
+/// What an admission resolver decides about one request.
+public enum ControlSocketAdmissionDecision: Sendable {
+  /// The admission key to count against, for both the per-listener connection count and the
+  /// process-wide handler count. Never a secret: it can reach logs and telemetry.
+  case key(String)
+  /// No per-key caps (a health route, say); counted as key "". The service and global caps apply.
+  case exempt
+  /// Refused before any handler runs, with this status. `detail` is a short word (`unknown`,
+  /// `absent`) for the log line, never header content.
+  case refuse(status: Int, reason: ControlSocketRejectionReason, detail: String)
+}
+
+/// Decides a request's admission from its method, path and headers, on the connection's event loop
+/// and before any per-key count is taken. The header names are lower-cased (the handler's own
+/// dictionary, with the last value of a repeated header). Must be quick and must not block.
+public typealias ControlSocketAdmissionResolver =
+  @Sendable (_ method: String, _ path: String, _ headers: [String: String]) ->
+  ControlSocketAdmissionDecision
 
 public struct ControlSocketLimitPolicy: Sendable {
   public var serviceConnections: Int
@@ -1510,6 +1536,8 @@ private final class ControlSocketHTTPHandler: ChannelDuplexHandler, @unchecked S
   private let generation: UInt64
   /// The owning listener's service label, for refusal bodies and log lines.
   private let label: String
+  /// Keys admission in place of the bearer token; nil keeps the bearer token as the key.
+  private let admissionResolver: ControlSocketAdmissionResolver?
   private let shortID: String
   private let openedAt: UInt64
   /// Why this handler closed the channel itself (a timeout, a refusal); nil when the peer or the
@@ -1535,12 +1563,14 @@ private final class ControlSocketHTTPHandler: ChannelDuplexHandler, @unchecked S
     telemetry: ControlSocketTelemetry,
     transport: ControlSocketTransport,
     generation: UInt64,
-    label: String
+    label: String,
+    admissionResolver: ControlSocketAdmissionResolver? = nil
   ) {
     self.telemetry = telemetry
     self.transport = transport
     self.generation = generation
     self.label = label
+    self.admissionResolver = admissionResolver
     let short = String(connectionID.uuidString.prefix(8))
     self.shortID = short
     self.openedAt = telemetry.now()
@@ -1597,7 +1627,25 @@ private final class ControlSocketHTTPHandler: ChannelDuplexHandler, @unchecked S
         return
       }
       sawBytes = true
-      let token = bearerToken(headers)
+      let token: String
+      if let admissionResolver {
+        switch admissionResolver(head.method.rawValue, head.uri, headers) {
+        case .key(let key):
+          token = key
+        case .exempt:
+          token = ""
+        case .refuse(let status, let rejection, let detail):
+          currentRejected = true
+          reject(
+            writer: writer, status: status,
+            reason: HTTPResponseStatus(statusCode: status).reasonPhrase,
+            retryAfter: rejection != .unauthenticated && (status == 429 || status == 503),
+            channel: context.channel, because: rejection, keyDetail: detail)
+          return
+        }
+      } else {
+        token = bearerToken(headers)
+      }
 
       guard admission.register(token: token, on: connectionID) else {
         currentRejected = true
@@ -1746,12 +1794,21 @@ private final class ControlSocketHTTPHandler: ChannelDuplexHandler, @unchecked S
     reason: String,
     retryAfter: Bool,
     channel: Channel,
-    because rejection: ControlSocketRejectionReason
+    because rejection: ControlSocketRejectionReason,
+    keyDetail: String? = nil
   ) {
     let limit = ControlSocketLocalLimit.limit(for: rejection, policy: policy)
-    noteRejected(status: status, because: rejection, limit: limit)
-    noteRejection(rejection, phase: .admission, detail: "status_\(status)")
-    ControlSocketLocalRejections.shared.note(label: label)
+    noteRejected(status: status, because: rejection, limit: limit, keyDetail: keyDetail)
+    noteRejection(
+      rejection, phase: .admission,
+      detail: keyDetail.map { "status_\(status)_key_\(ControlSocketLocalLimit.sanitized($0))" }
+        ?? "status_\(status)")
+    // The local-limit flag makes the app label every retry message on this listener for a minute
+    // ("local token-proxy limit"). An unauthenticated refusal is not a limit, and one stray
+    // request must not mislabel real upstream errors in every session, so it does not set it.
+    if rejection != .unauthenticated {
+      ControlSocketLocalRejections.shared.note(label: label)
+    }
     // The body says the refusal is this listener's own, so a client that reports it (the agent CLI
     // calls any 429 an API rate limit) does not pass it off as the model provider's.
     let body = ControlSocketLocalLimit.responseBody(
@@ -1798,12 +1855,15 @@ private final class ControlSocketHTTPHandler: ChannelDuplexHandler, @unchecked S
   }
 
   /// One rate-limited line per refused request, with the depth the admission stood at.
-  private func noteRejected(status: Int, because rejection: ControlSocketRejectionReason, limit: Int) {
+  private func noteRejected(
+    status: Int, because rejection: ControlSocketRejectionReason, limit: Int,
+    keyDetail: String? = nil
+  ) {
     controlSocketLog.notice(
       site: "reject-\(status)",
       ControlSocketLocalLimit.logLine(
         status: status, rejection: rejection, limit: limit, label: label,
-        connections: admission.connectionCount, policy: policy))
+        connections: admission.connectionCount, policy: policy, keyDetail: keyDetail))
   }
 
   private func armIdle(
@@ -2003,7 +2063,29 @@ enum ControlSocketLocalLimit {
     case .tokenHandlerLimit: return policy.tokenHandlers
     case .globalHandlerLimit: return policy.globalHandlers
     case .requestTooLarge: return policy.maximumRequestBytes
+    case .unauthenticated: return 0
     }
+  }
+
+  /// A resolver's short detail word as a log line may carry it: ASCII letters, digits, `-` and
+  /// `_`, at most 24 of them; `unknown` when nothing remains.
+  static func sanitized(_ detail: String) -> String {
+    var word = ""
+    for scalar in detail.unicodeScalars {
+      if word.count >= 24 { break }
+      if isLogSafe(scalar) { word.unicodeScalars.append(scalar) }
+    }
+    return word.isEmpty ? "unknown" : word
+  }
+
+  /// One ASCII letter, digit, `-` or `_`, tested in separate steps so the type checker has one
+  /// small expression at a time.
+  private static func isLogSafe(_ scalar: Unicode.Scalar) -> Bool {
+    let value = scalar.value
+    if value >= 0x61 && value <= 0x7A { return true }  // a-z
+    if value >= 0x41 && value <= 0x5A { return true }  // A-Z
+    if value >= 0x30 && value <= 0x39 { return true }  // 0-9
+    return value == 0x2D || value == 0x5F  // - _
   }
 
   /// The sentence a refusal carries, e.g. "Local limit: 64 concurrent requests for this credential
@@ -2015,20 +2097,25 @@ enum ControlSocketLocalLimit {
     case .tokenConnectionLimit, .tokenHandlerLimit:
       return "Local limit: \(limit) concurrent requests for this credential on \(label) "
         + "(not the model provider)"
+    case .unauthenticated:
+      return "Local refusal: no valid proxy lease key for this container on \(label) "
+        + "(not the model provider)"
     default:
       return "Local limit: \(limit) concurrent requests on \(label) (not the model provider)"
     }
   }
 
   /// The JSON error body in the shape the model API uses: `{"type":"error","error":{...}}`. A 429 is
-  /// a `rate_limit_error`; any other status is an `api_error`.
+  /// a `rate_limit_error`, an unauthenticated refusal a `permission_error`; any other status is an
+  /// `api_error`.
   static func responseBody(
     status: Int, rejection: ControlSocketRejectionReason, limit: Int, label: String
   ) -> Data {
     let object: [String: Any] = [
       "type": "error",
       "error": [
-        "type": status == 429 ? "rate_limit_error" : "api_error",
+        "type": rejection == .unauthenticated
+          ? "permission_error" : (status == 429 ? "rate_limit_error" : "api_error"),
         "message": message(rejection: rejection, limit: limit, label: label),
       ],
     ]
@@ -2039,9 +2126,14 @@ enum ControlSocketLocalLimit {
   /// admission stood at.
   static func logLine(
     status: Int, rejection: ControlSocketRejectionReason, limit: Int, label: String,
-    connections: Int, policy: ControlSocketLimitPolicy
+    connections: Int, policy: ControlSocketLimitPolicy, keyDetail: String? = nil
   ) -> String {
-    "control socket request refused with \(status) by \(label) (\(rejection.rawValue), "
+    if rejection == .unauthenticated {
+      return "control socket request refused with \(status) by \(label) "
+        + "(\(rejection.rawValue), key \(sanitized(keyDetail ?? ""))): \(connections) "
+        + "connections open, service limit \(policy.serviceConnections)"
+    }
+    return "control socket request refused with \(status) by \(label) (\(rejection.rawValue), "
       + "limit \(limit)): \(connections) connections open, service limit "
       + "\(policy.serviceConnections), token limit \(policy.tokenConnections)"
   }

@@ -154,11 +154,10 @@ final class StandardIO: ManagedProcess.IO & Sendable {
     }
 
     func closeStdin() throws {
+        // [Nucleic vendored patch] Graceful: don't drop stdin bytes the child hasn't read yet. The
+        // pair stays in state so the full `close()` teardown still reaches it.
         self.state.withLock {
-            if let stdin = $0.stdin {
-                stdin.close()
-                $0.stdin = nil
-            }
+            $0.stdin?.closeGracefully()
         }
     }
 

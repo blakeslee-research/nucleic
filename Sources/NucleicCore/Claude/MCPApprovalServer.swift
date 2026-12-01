@@ -1063,6 +1063,27 @@ public actor MCPApprovalServer {
     public static let orchestraPlanToolName = "nucleic_delegate_plan"
     public static let qualifiedOrchestraPlanToolName = "mcp__nucleic__nucleic_delegate_plan"
 
+    /// The cost-first opening of the supervisor's two dispatch tools (`nucleic_delegate_plan` and
+    /// the supervisor shape of `nucleic_worker`). Anthropic's Fable 5.2 guidance: a model whose
+    /// prompts invite delegation delegates readily, and the remedy is a spawn-tool description that
+    /// says what a worker adds to the session's cost, when delegating is worth it and when it isn't,
+    /// and how to brief one, with cost first (about a third fewer delegations at equal task success
+    /// in Anthropic's testing). After the Fable 5.1 to 5.2 move, the same supervisor chat dispatched
+    /// roughly three times as many workers per day at a similar cost per worker, so the worker
+    /// count, not the per-worker price, is what this text is meant to hold down.
+    static let orchestraDelegationCostLead =
+        "Cost first: each task you dispatch is a separate worker that rebuilds its context from "
+        + "scratch (re-reading the code it needs, often 100K+ tokens, then re-reading that whole "
+        + "context on every tool call) and bills separately, and you then read its report, so the "
+        + "number of workers is the main cost of an Orchestra run. Dispatch few, substantial tasks: "
+        + "give one worker a whole coherent piece of work end to end (find what it needs, change "
+        + "it, build and test it), put small related items in one worker together, and run workers "
+        + "in parallel only for genuinely independent, sizeable tracks. Do not add a worker whose "
+        + "only job is to explore for, re-check, review, or verify another worker's task unless an "
+        + "undetected mistake would be expensive (security, data loss, concurrency, a change much "
+        + "else builds on) or the user asked for it. Brief each worker completely the first time "
+        + "and use its report as given; do not re-dispatch work to re-derive what it found. "
+
     /// JSON Schema for a delegated task's `files` write scope, shared by `nucleic_delegate_plan`'s
     /// per-task object and the supervisor's `nucleic_worker` (LOCKING §11.2). Orchestra file locks
     /// belong to the supervisor, so sibling workers never block each other — this list is what keeps
@@ -1735,10 +1756,11 @@ public actor MCPApprovalServer {
                     + "One `op`: `status` reports whether the VM is running / suspended / stopped / "
                     + "absent (a free, read-only query); `stop` powers it off but keeps its disk, so the "
                     + "next command reboots it (frees its RAM); `suspend` saves the VM's full state to "
-                    + "disk and frees its RAM AND its VM slot (so another VM can boot in its place), and "
-                    + "`resume` restores it exactly where it left off — the next command also "
-                    + "auto-resumes; `restart` stops and reboots it in place (reclaims RAM a long-running "
-                    + "VM holds); `kill` powers it off AND deletes its disk clone (the next command "
+                    + "disk and frees its RAM AND its VM slot (so another VM can boot in its place); the "
+                    + "next command continues it where it left off (`resume` only confirms that; it boots "
+                    + "fresh instead if this chat's shared folders changed); `restart` stops it, and the next "
+                    + "command boots it fresh (reclaims RAM a long-running VM holds; its running state is "
+                    + "lost, its disk kept); `kill` powers it off AND deletes its disk clone (the next command "
                     + "boots a fresh one — you lose any state you built up inside it). These ops act only "
                     + "on your own disposable VM, so they need NO approval. Returns {ok, state, message}. "
                     + lifecycleDuty),
@@ -3072,32 +3094,33 @@ public actor MCPApprovalServer {
             if orchestraWorkerHandlers[token] != nil {
                 let isSupervisor = orchestraSuperviseHandlers[token] != nil
                 let description = isSupervisor
-                    ? ("Spawn ONE Nucleic-managed worker for Orchestra — the single-task "
+                    ? (Self.orchestraDelegationCostLead
+                        + "Spawn one Nucleic-managed worker for Orchestra: the single-task "
                         + "sibling of `nucleic_delegate_plan` (prefer the plan tool to dispatch a "
                         + "whole decomposition at once; use this for a one-off follow-up worker). "
                         + "Use either instead of native Task/Agent tools: Nucleic creates an "
                         + "ordinary observed session for the worker, applies the user's configured "
                         + "worker model, and routes it through Nucleic Control/sandboxing, tracking "
-                        + "its transcript and approvals. NON-BLOCKING: it returns as soon as the "
-                        + "worker starts, with a `worker_id` to track it — it does NOT wait "
-                        + "for the worker to finish. ONE WORKER, ONE TASK: every task, and every "
-                        + "new request or event that arrives mid-run, gets its own newly created "
-                        + "worker — never a second task to a worker that already exists, however "
-                        + "related the work (same file, same subsystem, obvious next step). "
-                        + "`worker_id` continues THE SAME task a worker already has and nothing "
-                        + "else, and only with a strong, specific reason: every re-bind grows a "
+                        + "its transcript and approvals. Non-blocking: it returns as soon as the "
+                        + "worker starts, with a `worker_id` to track it, and does not wait for "
+                        + "the worker to finish. One worker per task: every task, and every new "
+                        + "request or event that arrives mid-run, gets its own newly created "
+                        + "worker rather than a second task for an existing one, however related "
+                        + "the work (same file, same subsystem, obvious next step). `worker_id` "
+                        + "continues the same task a worker already has and nothing else, and "
+                        + "only with a strong, specific reason, because every re-bind grows a "
                         + "chat that already holds its whole task, and a worker pushed toward its "
                         + "context limit degrades. Default to a fresh worker briefed with the "
                         + "earlier one's report even for a same-task follow-up; re-bind only to "
                         + "resume a task cut short by a crash or chat restart, or for a small "
-                        + "correction that truly needs that worker's live context — and not "
-                        + "repeatedly. To re-bind, pass one of THIS supervisor chat's prior "
-                        + "`worker_id`s with the SAME `task` label it was dispatched with; Nucleic "
+                        + "correction that truly needs that worker's live context, and not "
+                        + "repeatedly. To re-bind, pass one of this supervisor chat's earlier "
+                        + "`worker_id`s with the same `task` label it was dispatched with; Nucleic "
                         + "re-binds that chat to the new live supervision channel "
                         + "and sends `prompt` as its next turn instead of creating a blank worker. "
-                        + "A re-bind naming a different task is REFUSED — spawn a new worker for it "
-                        + "and put whatever it needs from the earlier one in its prompt. Otherwise "
-                        + "omit `worker_id`. Pass `task`: a short "
+                        + "Nucleic refuses a re-bind naming a different task; spawn a new worker "
+                        + "for it and put whatever it needs from the earlier one in its prompt. "
+                        + "Otherwise omit `worker_id`. Pass `task`: a short "
                         + "label, and `prompt`: "
                         + "the complete self-contained instructions the worker should execute; "
                         + "`files`: the write scope it is allowed (required for any worker that "
@@ -3223,7 +3246,8 @@ public actor MCPApprovalServer {
                     .object([
                         "name": .string(Self.orchestraPlanToolName),
                         "description": .string(
-                            "Submit your delegation plan and dispatch it in one call — the primary way "
+                            Self.orchestraDelegationCostLead
+                                + "Submit your delegation plan and dispatch it in one call — the primary way "
                                 + "to fan work out in Orchestra. Pass `plan` (your plan in prose, shown "
                                 + "to the user), plus `batches` for independent tasks and/or `sequences` "
                                 + "for ordered chains; both contain {name, purpose, tasks:[{task, prompt, "
@@ -3235,7 +3259,7 @@ public actor MCPApprovalServer {
                                 + "may be arbitrarily long, and separate groups still fan out subject to "
                                 + "the user's worker cap. Returns {ok, total_spawned, batches:[{batch, "
                                 + "mode, spawned, workers:[{worker_id, task, "
-                                + "depends_on_worker_id?}], rejected}]}. NON-BLOCKING. "
+                                + "depends_on_worker_id?}], rejected}]}. Non-blocking: it returns once the workers exist. "
                                 + "A batch is a group whose results you can act on WITHOUT the rest — "
                                 + "typically an explore/research batch that shapes the work you "
                                 + "dispatch next. Wait for one with `nucleic_supervise` {batch:\"name\"}: "
@@ -3503,7 +3527,7 @@ public actor MCPApprovalServer {
                     .object([
                         "name": .string(Self.orchestraSuperviseToolName),
                         "description": .string(
-                            "Drive your dispatched Orchestra workers. BLOCKS until there is something "
+                            "Drive your dispatched Orchestra workers. Blocks until there is something "
                                 + "to act on, then drains every pending event: {events:[…], "
                                 + "remaining_running, batches:[{batch, running, completed, failed, "
                                 + "complete}]}. Each event has a `kind`: \"question\" ({worker_id, "

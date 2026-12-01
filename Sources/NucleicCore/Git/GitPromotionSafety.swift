@@ -34,8 +34,9 @@ public enum GitPromotionError: Error, Sendable, Equatable, CustomStringConvertib
     /// The holder is no longer the checkout, or no longer at the commit, the promotion captured.
     case holderChanged(String)
     case baseMoved(base: String, expected: String, actual: String)
-    /// An unresolved promotion (or other operation) on the same ref or checkout.
-    case pendingRecovery(operationIDs: [String], ref: String)
+    /// An unresolved promotion (or other operation) on the same ref or checkout. Round 6e (C-8): `unreadable` counts the
+    /// journal entries that could not be read or failed the checks; they are never named.
+    case pendingRecovery(operationIDs: [String], ref: String, unreadable: Int = 0)
     /// The fast-forward would overwrite untracked files; nothing was changed.
     case untrackedWouldBeOverwritten(holder: String, files: [String])
     /// A promotion branch holds commits the promotion did not make and no other ref has.
@@ -56,8 +57,9 @@ public enum GitPromotionError: Error, Sendable, Equatable, CustomStringConvertib
         case .holderChanged(let why): return "refusing to promote: the checkout holding the base branch changed (\(why))"
         case .baseMoved(let base, let expected, let actual):
             return "base branch \(base) moved from \(expected) to \(actual) during the promotion; nothing was published"
-        case .pendingRecovery(let ops, let ref):
-            return "refusing to promote onto \(ref): interrupted git operation(s) \(ops.joined(separator: ", ")) need recovery first"
+        case .pendingRecovery(let ops, let ref, let unreadable):
+            return "refusing to promote onto \(ref): "
+                + GitOperationJournalError.pendingRecoveryText(operationIDs: ops, checkout: nil, unreadable: unreadable)
         case .untrackedWouldBeOverwritten(let holder, let files):
             return "refusing to promote: untracked files in \(holder) would be overwritten (\(files.prefix(5).joined(separator: ", "))"
                 + (files.count > 5 ? ", +\(files.count - 5) more" : "") + "); nothing was changed"
@@ -86,20 +88,94 @@ public enum GitPromotionSafety {
 
     /// Every worktree of the repository containing `cwd`, the main one included. A failing
     /// listing throws: "no worktree holds `base`" must never be concluded from a failed read.
+    ///
+    /// Round 6e (review B10): `--porcelain -z` (git 2.36 and later; the landing's floor is 2.39), read as bytes and cut
+    /// at NUL (``parseWorktreesZ(_:)``): a registered worktree whose path holds a line feed (APFS allows it, and an agent
+    /// registers worktrees in the common directory) can no longer forge a `branch` line for another record and so choose
+    /// where a ship merges or which checkout a promotion fast-forwards. A record that does not have exactly the expected
+    /// fields, or a path that is not UTF-8, refuses the whole listing (`worktreesUnreadable`).
     public static func worktrees(in cwd: String, git: GitRunner) async throws -> [WorktreeEntry] {
-        let result: GitCommandResult
-        do { result = try await git.run(["worktree", "list", "--porcelain"], in: cwd) } catch {
+        let result: GitNameList.RawResult
+        do { result = try await GitNameList.runRaw(git: git, ["worktree", "list", "--porcelain", "-z"], in: cwd) } catch {
             throw GitPromotionError.worktreesUnreadable("\(error)")
         }
         guard result.ok else {
             throw GitPromotionError.worktreesUnreadable(
                 result.stderr.trimmingCharacters(in: .whitespacesAndNewlines))
         }
-        return parseWorktrees(result.stdout)
+        guard let entries = parseWorktreesZ(result.stdout) else {
+            throw GitPromotionError.worktreesUnreadable("a record of the list is not in the form git writes")
+        }
+        return entries
     }
 
-    /// The records of `git worktree list --porcelain`: blank-line separated blocks of
-    /// `worktree <path>`, `HEAD <oid>`, `branch <ref>` | `detached` | `bare`, `locked`, `prunable`.
+    /// The records of `git worktree list --porcelain -z`: per worktree NUL-ended attribute pieces `worktree <path>`,
+    /// then `HEAD <oid>` and at most one of `branch <ref>` or `detached` (or `bare` alone, without `HEAD`), optionally
+    /// `locked[ <reason>]` and `prunable[ <reason>]`, each at most once, then an empty piece. Round 6f (review RB, RB-4):
+    /// a record with `HEAD` and neither `branch` nor `detached` is accepted: git writes exactly that for a worktree whose
+    /// HEAD names nothing it can describe (an agent can plant a garbage `HEAD` in an admin entry, and one such record must
+    /// not make every ship, promotion and relocation refuse the whole listing); such an entry has `branch == nil`, so it
+    /// holds no branch. Nil when any record breaks the form (an unknown or repeated attribute, a missing `HEAD`, both
+    /// `branch` and `detached`, a `branch` outside `refs/`, a record not ended) or a path or ref is not UTF-8: the caller
+    /// refuses the listing.
+    static func parseWorktreesZ(_ bytes: [UInt8]) -> [WorktreeEntry]? {
+        var entries: [WorktreeEntry] = []
+        var current: WorktreeEntry?
+        var seen: Set<String> = []
+        func value(_ piece: [UInt8], after prefix: String) -> String? {
+            let head = Array(prefix.utf8)
+            guard piece.count > head.count, piece.starts(with: head) else { return nil }
+            return HostPathBytes.validUTF8(piece.dropFirst(head.count))
+        }
+        func complete(_ entry: WorktreeEntry) -> Bool {
+            if entry.isBare { return entry.head == nil && entry.branch == nil && !seen.contains("detached") }
+            return entry.head != nil && !(entry.branch != nil && seen.contains("detached"))
+        }
+        for piece in HostPathBytes.splitAtNUL(bytes) {
+            if piece.isEmpty {
+                guard let entry = current, complete(entry) else { return nil }
+                entries.append(entry)
+                current = nil
+                seen = []
+                continue
+            }
+            if current == nil {
+                guard let path = value(piece, after: "worktree "), path.utf8.first == HostPathBytes.slash else { return nil }
+                current = WorktreeEntry(path: path)
+                continue
+            }
+            let name = String(decoding: piece.prefix(while: { $0 != 0x20 }), as: UTF8.self)
+            guard seen.insert(name).inserted else { return nil }
+            switch name {
+            case "HEAD":
+                guard let id = value(piece, after: "HEAD "),
+                      id.utf8.allSatisfy({ (0x30...0x39).contains($0) || (0x61...0x66).contains($0) }),
+                      id.utf8.count == 40 || id.utf8.count == 64
+                else { return nil }
+                current?.head = id
+            case "branch":
+                guard let ref = value(piece, after: "branch "), ref.utf8.starts(with: "refs/".utf8) else { return nil }
+                current?.branch = ref
+            case "detached":
+                guard piece.count == "detached".utf8.count else { return nil }
+            case "bare":
+                guard piece.count == "bare".utf8.count else { return nil }
+                current?.isBare = true
+            case "locked":
+                current?.isLocked = true
+            case "prunable":
+                current?.isPrunable = true
+            default:
+                return nil
+            }
+        }
+        // Every record ends with an empty piece; one left open is not the form git writes.
+        return current == nil ? entries : nil
+    }
+
+    /// The records of `git worktree list --porcelain` (the line form): blank-line separated blocks of
+    /// `worktree <path>`, `HEAD <oid>`, `branch <ref>` | `detached` | `bare`, `locked`, `prunable`. Round 6e: no longer
+    /// used by the app (``parseWorktreesZ(_:)``): a path holding a line feed makes this form ambiguous.
     static func parseWorktrees(_ porcelain: String) -> [WorktreeEntry] {
         var entries: [WorktreeEntry] = []
         var current: WorktreeEntry?
@@ -131,28 +207,51 @@ public enum GitPromotionSafety {
 
     /// The worktrees that hold `ref`: those with it checked out, and those whose HEAD is detached
     /// *because* a rebase or bisect of it is in flight (`git worktree list` shows those as
-    /// detached, but the operation will move the branch when it finishes). A worktree whose state
-    /// directory cannot be read is not guessed at; it is simply not listed as a holder.
+    /// detached, but the operation will move the branch when it finishes). A worktree without a
+    /// `.git`, or without these files, holds nothing.
+    ///
+    /// Every file is read by descriptor (H3, fifth delta review, section 3), at most
+    /// `GitOperationSafety.stateLineLimit` bytes, never through a link and never blocking on a
+    /// FIFO. One that exists but cannot be read so (`.git` itself, or a state file: a link, a FIFO,
+    /// over-long, not UTF-8) counts as a holder: the promotion then refuses (more than one holder,
+    /// a holder that is not ready, or a holder that changed) rather than move a branch a rebase or
+    /// bisect may be working on. An agent gains nothing by it that a real `head-name` naming the
+    /// branch would not give it.
     static func holders(of ref: String, in entries: [WorktreeEntry]) -> [WorktreeEntry] {
-        let short = ref.hasPrefix("refs/heads/") ? String(ref.dropFirst("refs/heads/".count)) : ref
+        // By bytes (round 6d, review 10): the prefix, the cut and every comparison below.
+        let prefix = Array("refs/heads/".utf8)
+        let short = Array(ref.utf8).starts(with: prefix)
+            ? (HostPathBytes.validUTF8(Array(ref.utf8).dropFirst(prefix.count)) ?? ref) : ref
         return entries.filter { entry in
-            if entry.branch == ref { return true }
-            guard entry.branch == nil, !entry.isBare, !entry.isPrunable,
-                  let gitDir = HydrangeaGitWorktreeStateProbe.gitDirectory(ofWorktree: entry.path)
-            else { return false }
-            func read(_ name: String) -> String? {
-                (try? String(
-                    contentsOfFile: (gitDir as NSString).appendingPathComponent(name), encoding: .utf8))?
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            if HostPathBytes.same(entry.branch, ref) { return true }
+            guard entry.branch == nil, !entry.isBare, !entry.isPrunable else { return false }
+            let gitDir: String
+            switch GitOperationSafety.worktreeGitDirectory(entry.path) {
+            case .absent: return false
+            case .unreadable: return true
+            case .found(let found): gitDir = found
             }
-            return read("rebase-merge/head-name") == ref || read("rebase-apply/head-name") == ref
-                || read("BISECT_START") == short
+            let markers = [("rebase-merge/head-name", ref), ("rebase-apply/head-name", ref), ("BISECT_START", short)]
+            for (name, wanted) in markers {
+                let read = GitOperationSafety.readStateFile(
+                    name, below: gitDir, limit: GitOperationSafety.stateLineLimit)
+                switch read {
+                case .absent:
+                    continue
+                case .unreadable:
+                    return true
+                case .content:
+                    guard let text = read.trimmedText else { return true }
+                    if HostPathBytes.same(text, wanted) { return true }
+                }
+            }
+            return false
         }
     }
 
     /// `ref`'s commit; nil only for a clean "no such ref" (exit 1), any other failure throws.
     static func resolveCommit(_ ref: String, in cwd: String, git: GitRunner) async throws -> String? {
-        let result = try await git.run(["rev-parse", "--verify", "--quiet", "\(ref)^{commit}"], in: cwd)
+        let result = try await git.run(["rev-parse", "--verify", "--quiet", "--end-of-options", "\(ref)^{commit}"], in: cwd)
         if result.ok { return result.stdout.trimmingCharacters(in: .whitespacesAndNewlines) }
         guard result.status == 1 else {
             throw GitError.commandFailed(
@@ -162,7 +261,7 @@ public enum GitPromotionSafety {
     }
 
     static func isAncestor(_ oid: String, of ref: String, in cwd: String, git: GitRunner) async throws -> Bool {
-        let result = try await git.run(["merge-base", "--is-ancestor", oid, ref], in: cwd)
+        let result = try await git.run(["merge-base", "--is-ancestor", "--end-of-options", oid, ref], in: cwd)
         guard result.status == 0 || result.status == 1 else {
             throw GitError.commandFailed(
                 command: "git merge-base --is-ancestor", status: result.status, stderr: result.stderr)
@@ -238,10 +337,16 @@ public enum GitPromotionSafety {
         _ journal: GitOperationJournal, git: GitRunner, serialRef: String, checkoutPath: String?
     ) async throws {
         var pending: [String] = []
+        // Round 6e (C-8): entries that could not be read or failed the checks are counted, never named (their file
+        // names are an agent's choice). The settlement reports records whose claim failed (and a folder it could not
+        // list, which the listing below then throws for); the listing reports entries that do not decode or fail the
+        // checks: different entries, so the two counts add up.
+        var unreadableSettled = 0
+        var unreadableListed = 0
         for settlement in await GitPromotionReconciler(git: git).settleAll(in: journal) {
             switch settlement {
-            case .unreadable(let path, _):
-                pending.append((path as NSString).lastPathComponent)
+            case .unreadable, .newerBuild:
+                unreadableSettled += 1
             case .ownedElsewhere(let record), .deferred(let record, _), .needsAttention(let record):
                 if blocksPromotion(record, serialRef: serialRef, checkoutPath: checkoutPath) {
                     pending.append(record.operationID)
@@ -256,17 +361,18 @@ public enum GitPromotionSafety {
         }
         for entry in entries {
             switch entry {
-            case .unreadable(let path, _):
-                pending.append((path as NSString).lastPathComponent)
+            case .unreadable, .newerBuild:
+                unreadableListed += 1
             case .record(let record):
                 if blocksPromotion(record, serialRef: serialRef, checkoutPath: checkoutPath) {
                     pending.append(record.operationID)
                 }
             }
         }
-        guard pending.isEmpty else {
+        let unreadable = unreadableSettled + unreadableListed
+        guard pending.isEmpty, unreadable == 0 else {
             throw GitPromotionError.pendingRecovery(
-                operationIDs: Array(Set(pending)).sorted(), ref: serialRef)
+                operationIDs: Array(Set(pending)).sorted(), ref: serialRef, unreadable: unreadable)
         }
     }
 
@@ -306,8 +412,9 @@ public struct GitPromotion: Sendable {
         public var branchName: String?
         /// Where private worktrees go: `<repo>/.nucleic/promotions`.
         public var workspaceParent: String
-        /// Worktrees of older builds that may still hold `branchName` checked out; removed
-        /// without `--force` (so only when clean) before the branch is cut again.
+        /// Worktrees of older builds that may still hold `branchName` checked out. One is probed
+        /// first and removed with `--force` only when its checkout is settled (no operation in
+        /// progress) and clean, before the branch is cut again; otherwise the promotion refuses.
         public var legacyWorkspaces: [String] = []
 
         public init(
@@ -344,12 +451,23 @@ public struct GitPromotion: Sendable {
             guard let name = request.branchName else { throw GitPromotionError.workspaceFailed("no branch name") }
             serialRef = "refs/heads/\(name)"
             if let held = entries.first(where: { $0.branch == serialRef }) {
-                // A tree of an older build parked on the branch: adopt it only if git agrees it
-                // is clean (a plain `worktree remove` refuses otherwise).
+                // A tree of an older build parked on the branch: adopt it only if it is clean.
+                // Host-git plan 3.12.4 (H3-D90): no `worktree remove` without `--force` (its own
+                // check starts a child `git status` that reads the calling git directory's profile),
+                // so the app checks the tree itself and forces only one that is settled and clean.
+                // Review 5 (section G) judged this call correct as it is: the path is one the app's own legacy list
+                // names, git validates that the folder's `.git` points back at its registration before it removes
+                // anything, and an agent that swaps the tree between probe and removal can only change which of its
+                // own checkouts is deleted (it cannot make the pointer valid for a folder outside its roots).
                 let canonical = GitOperationSafety.canonicalPath(held.path)
                 guard request.legacyWorkspaces.contains(where: {
-                    GitOperationSafety.canonicalPath($0) == canonical
-                }), (try? await git.run(["worktree", "remove", held.path], in: root))?.ok == true
+                    HostPathBytes.same(GitOperationSafety.canonicalPath($0), canonical)
+                }) else { throw GitPromotionError.branchCheckedOut(branch: name, path: canonical) }
+                let checked = await GitOperationSafety.probe(held.path, git: git)
+                // Round 6e (worker E-fd, section 6.3): the removal goes through descriptors
+                // (`WorktreeFolders.removeWorktree`), never `git worktree remove`, which deletes by path.
+                guard checked.isSettled, checked.isClean,
+                      (try? await WorktreeFolders.removeWorktree(git: git, root: root, path: held.path))?.ok == true
                 else { throw GitPromotionError.branchCheckedOut(branch: name, path: canonical) }
                 entries = try await GitPromotionSafety.worktrees(in: root, git: git)
                 if let still = entries.first(where: { $0.branch == serialRef }) {
@@ -380,8 +498,15 @@ public struct GitPromotion: Sendable {
         }
 
         let opID = GitOperationJournal.newOperationID()
-        try FileManager.default.createDirectory(
-            atPath: request.workspaceParent, withIntermediateDirectories: true)
+        // Delta review 9 F1 (round 6d): `<repo>/.nucleic/promotions` is reached without a link below an agent-writable
+        // root (or the private worktree would be created wherever the link points), and its missing folders are made
+        // without following one; otherwise M29, before anything is journaled. Round 6e (review B8): with the promotion's
+        // own text (`.promotion`), not the chat-worktree one.
+        do {
+            try WorktreeFolders.prepare(request.workspaceParent)
+        } catch HostGitRefusal.linkedFolder {
+            throw HostGitRefusal.linkedFolder(.promotion)
+        }
         let workspace = (GitOperationSafety.canonicalPath(request.workspaceParent) as NSString)
             .appendingPathComponent(opID)
         let holderPath = holder.map { GitOperationSafety.canonicalPath($0.path) }
@@ -426,12 +551,22 @@ public struct GitPromotion: Sendable {
                 try transaction.crossing(.promotePinned)
             }
             try lease.update { $0.promotion?.step = .workspaceIntent }
+            // Round 6e (worker E-fd, section 6.2): the private worktree's folder is made by the app inside the held
+            // `<repo>/.nucleic/promotions` and git is started in it by descriptor (`WorktreeFolders.addWorktree`). The
+            // helper is given the LEXICAL path (the configured spelling, which its walk judges); the journal keeps
+            // `workspace`. A linked folder keeps the promotion's own text.
+            let lexicalWorkspace = (request.workspaceParent as NSString).appendingPathComponent(opID)
             let add: GitCommandResult
-            if request.flavor == .branch, let name = request.branchName {
-                add = try await git.run(
-                    ["worktree", "add", "-B", name, workspace, baseOID], in: root)
-            } else {
-                add = try await git.run(["worktree", "add", "--detach", workspace, baseOID], in: root)
+            do {
+                if request.flavor == .branch, let name = request.branchName {
+                    add = try await WorktreeFolders.addWorktree(
+                        git: git, root: root, path: lexicalWorkspace, options: ["-B", name], commitish: [baseOID])
+                } else {
+                    add = try await WorktreeFolders.addWorktree(
+                        git: git, root: root, path: lexicalWorkspace, options: ["--detach"], commitish: [baseOID])
+                }
+            } catch HostGitRefusal.linkedFolder {
+                throw HostGitRefusal.linkedFolder(.promotion)
             }
             guard add.ok else {
                 throw GitPromotionError.workspaceFailed(
@@ -461,9 +596,12 @@ public struct GitPromotion: Sendable {
             ["for-each-ref", "--contains", tip, "--format=%(refname)", "refs/heads", "refs/remotes"],
             in: root)
         if refs.split(separator: "\n").contains(where: { $0 != "refs/heads/\(name)" }) { return }
+        // Round 6i (X6h-3; H3-D178): one line per commit of the range; an honest promotion branch holds a handful of commits
+        // (3,000 trailers are 18 KB), so 4 MiB is the maximum read. Past it the call is refused (`outputTooLarge`): the
+        // check fails closed, it refuses the promotion and never reports a cut list as "only promotion commits".
         let log = try await git.checked(
             ["log", "--format=%H%x09%(trailers:key=Nucleic-Promote,valueonly,separator=%x2C)",
-             "\(baseOID)..\(tip)"], in: root)
+             "--end-of-options", "\(baseOID)..\(tip)"], in: root, outputLimit: 4 << 20)
         let lines = log.split(separator: "\n").map(String.init)
         let promoteOnly = !lines.isEmpty && lines.allSatisfy {
             let parts = $0.split(separator: "\t", omittingEmptySubsequences: false)
@@ -491,6 +629,13 @@ public final class GitPromotionTransaction: @unchecked Sendable {
     public var workspacePath: String { promotion.workspacePath }
     /// `base`'s commit when the promotion began; the compare-and-swap old value.
     public var baseOID: String { promotion.baseOID }
+    /// Round 6e (review B1): what the private worktree's HEAD must be when the promotion commits there, from the app's
+    /// own record of this transaction (never from the worktree's HEAD): the promotion branch for a `branch` promotion
+    /// (made with `worktree add -B <name>`), a detached HEAD otherwise (`worktree add --detach`).
+    var expectedHead: HostGitPlumbingCommit.ExpectedHead {
+        if promotion.flavor == .branch, let name = promotion.branchName { return .branch(name) }
+        return .detached
+    }
     public var operationID: String { lease.record.operationID }
 
     /// A crash-test checkpoint; a simulated kill releases the lease exactly as process death.
@@ -540,13 +685,20 @@ public final class GitPromotionTransaction: @unchecked Sendable {
         let listed = try await GitPromotionSafety.worktrees(in: root, git: git)
         let held = GitPromotionSafety.holders(of: p.baseRef, in: listed)
         if let holderPath = p.holderPath {
-            guard held.count == 1, GitOperationSafety.canonicalPath(held[0].path) == holderPath else {
+            guard held.count == 1, HostPathBytes.same(GitOperationSafety.canonicalPath(held[0].path), holderPath) else {
                 throw GitPromotionError.holderChanged(
                     "\(holderPath) no longer holds \(base) alone (now: \(held.map(\.path).joined(separator: ", ")))")
             }
             try await GitPromotionSafety.requireHolderReady(
                 held[0], base: base, baseOID: p.baseOID, git: git)
-            let merge = try await git.run(["merge", "--ff-only", commit], in: held[0].path)
+            // Round 6f (review RB, RB-2; H3-D131): the holder's HEAD is read again right before the porcelain
+            // fast-forward, which follows HEAD: it must still name the base branch the promotion recorded. A throw here is
+            // like the holder check just above (nothing changed; the conclusion reads the truth back).
+            HostGitPlumbingCommit.porcelainSiteReached("publish", workTree: held[0].path)  // tests only (seam)
+            try await HostGitPlumbingCommit.requireExpectedHead(
+                git: git, workTree: held[0].path, expecting: .branch(base), occasion: .promote)
+            HostGitPlumbingCommit.porcelainCheckPassed("publish", workTree: held[0].path)  // tests only (seam)
+            let merge = try await git.run(["merge", "--ff-only", "--end-of-options", commit], in: held[0].path)
             guard merge.ok else {
                 if let files = GitPromotionSafety.untrackedOverwritten(in: merge.stderr) {
                     throw GitPromotionError.untrackedWouldBeOverwritten(holder: holderPath, files: files)
@@ -554,13 +706,30 @@ public final class GitPromotionTransaction: @unchecked Sendable {
                 throw GitPromotionError.publishFailed(
                     (merge.stderr + merge.stdout).trimmingCharacters(in: .whitespacesAndNewlines))
             }
+            // Round 6g (review RD, RD6f-4; H3-D143): after the fast-forward git reported done, the base branch must be
+            // exactly the promotion commit and the holder's HEAD must still name it. Otherwise git may have moved another
+            // branch: the record says so (`.needsAttention`, which `finish()` keeps rather than concluding), M17c is
+            // posted, and the refusal is thrown (the promotion reports a failure). Nothing is undone.
+            do {
+                // Round 6h (Z6g-19): journaled (the record below stays in the recovery list), so M17c says so.
+                _ = try await HostGitPlumbingCommit.requireExpectedOutcome(
+                    git: git, workTree: held[0].path, expecting: .branch(base), occasion: .promote,
+                    rule: .equals(commit), journaled: true)
+            } catch let refusal as HostGitUnexpectedHead {
+                try? lease.update {
+                    $0.attention = .init(reason: HostGitUnexpectedHead.attentionReason, phase: $0.phase)
+                    $0.phase = .needsAttention
+                }
+                throw refusal
+            }
         } else {
             guard held.isEmpty else {
                 throw GitPromotionError.holderChanged(
                     "\(base) was checked out at \(held.map(\.path).joined(separator: ", ")) after the promotion began")
             }
             let update = try await git.run(
-                ["update-ref", "-m", "nucleic promote", p.baseRef, commit, p.baseOID], in: root)
+                ["update-ref", "--no-deref", "-m", "nucleic promote", "--end-of-options", p.baseRef, commit, p.baseOID],
+                in: root)
             guard update.ok else {
                 throw GitPromotionError.publishFailed(
                     update.stderr.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -574,10 +743,12 @@ public final class GitPromotionTransaction: @unchecked Sendable {
     /// Conclude from what the repository shows now (the same code recovery runs), then release
     /// ownership. Returns the record's final phase. A non-crash failure leaves the record for the
     /// next launch's recovery.
+    /// Round 6g (review RD, RD6f-4): a record already in `.needsAttention` (the publication's outcome check refused) is not
+    /// concluded again, as `GitPromotionReconciler.settle` already rules: it stays, with its pins and worktree, for the user.
     @discardableResult
     public func finish() async throws -> GitOperationRecord.Phase {
         do {
-            try await GitPromotionReconciler(git: git).conclude(lease)
+            if lease.record.phase != .needsAttention { try await GitPromotionReconciler(git: git).conclude(lease) }
         } catch let crash as GitOperationSimulatedCrash {
             lease.abandon()
             throw crash
@@ -639,7 +810,7 @@ public struct GitPromotionReconciler: Sendable {
         for case .record(let listed) in entries where listed.kind == GitOperationRecord.promoteKind {
             let lease: GitOperationLease?
             do { lease = try journal.claim(listed.operationID) } catch {
-                out.append(.unreadable(path: journal.recordPath(listed.operationID), reason: "\(error)"))
+                out.append(.failedClaim(error, path: journal.recordPath(listed.operationID)))
                 continue
             }
             guard let lease else {
@@ -715,7 +886,7 @@ public struct GitPromotionReconciler: Sendable {
 
         // A pin another recovery or the user changed is evidence, not ours to release.
         for pin in p.pins {
-            let current = try await git.run(["rev-parse", "--verify", "--quiet", pin.ref], in: cwd)
+            let current = try await git.run(["rev-parse", "--verify", "--quiet", "--end-of-options", pin.ref], in: cwd)
             if current.ok,
                current.stdout.trimmingCharacters(in: .whitespacesAndNewlines) != pin.oid {
                 try attention(lease, "recovery ref \(pin.ref) no longer points at \(pin.oid)")
@@ -744,22 +915,47 @@ public struct GitPromotionReconciler: Sendable {
     ) async -> String? {
         let path = p.workspacePath
         let fm = FileManager.default
-        let components = (path as NSString).pathComponents
-        guard let opID = components.last, opID.hasPrefix("gop-"),
-              components.count >= 2, components[components.count - 2] == "promotions"
+        // Cut and compared by bytes (round 6d, review 10: NSString's `pathComponents` cuts at grapheme clusters on Linux);
+        // the last component must be an operation id (`GitOperationRecordCheck.isOperationID`: ASCII, one component).
+        let opID = HostPathBytes.lastComponent(path)
+        guard GitOperationRecordCheck.isOperationID(opID), let parent = HostPathBytes.parent(path),
+              HostPathBytes.same(HostPathBytes.lastComponent(parent), "promotions")
         else { return "refused to remove \(path): not a promotion workspace" }
+        /// Removes `gop-<id>` relative to a descriptor of its parent; a parent that is not reached link-free, or any
+        /// failure, leaves the folder (the note below then says so).
+        func removeFolder() {
+            guard let walked = HostGitLocationResolver.linkFreePath(parent, trust: HostGitTrust.current),
+                  let directory = try? HostGitDescriptorFiles.openDirectory(walked, expected: nil)
+            else { return }
+            defer { HostGitDescriptorFiles.close(directory) }
+            try? HostGitDescriptorFiles.removeTree(named: opID, in: directory)
+        }
         if fm.fileExists(atPath: path) {
-            let removed = try? await git.run(["worktree", "remove", "--force", path], in: cwd)
+            // Round 6e (worker E-fd, section 6.4): through descriptors, never `git worktree remove` (which deletes by
+            // path); `removeFolder()` below stays the fallback.
+            let removed = try? await WorktreeFolders.removeWorktree(git: git, root: cwd, path: path)
             if fm.fileExists(atPath: path) {
                 // Not a valid worktree any more (its `.git` is gone, or git refused): the
                 // directory is named for this operation and holds only what it built.
-                if removed?.ok != true { try? fm.removeItem(atPath: path) }
+                // Review 5 (section G, N9): not by path. The parent `<repo>/.nucleic/promotions` is reached by a walk
+                // that refuses a link below an agent-writable root and opened `O_NOFOLLOW`; `gop-<id>` is then removed
+                // relative to that descriptor (a link there goes as a link, a folder is emptied by descriptors).
+                if removed?.ok != true { removeFolder() }
             }
         }
-        // The registration of a directory that is gone (or just removed by hand).
+        // The registration of a directory that is gone (or just removed by hand). Host-git plan
+        // 3.12.4 (H3-D70): never by path, since the match reads `gitdir` back-links an agent can
+        // write; only the matched entry's name is kept, and that entry of `<C>/worktrees` (the
+        // location rule's common directory) is removed relative to descriptors, never through a link.
         if !fm.fileExists(atPath: path),
-           let admin = try? GitOperationSafety.registeredAdminDirectory(forWorktree: path, commonDir: commonDir) {
-            try? fm.removeItem(atPath: admin)
+           let admin = try? GitOperationSafety.registeredAdminDirectory(forWorktree: path, commonDir: commonDir),
+           case .success(.some(let location)) = HostGitLocationResolver.resolve(
+               cwd: cwd, args: ["worktree", "remove", "--force", path], callerEnvironment: [:],
+               trust: HostGitTrust.current)
+        {
+            try? HostGitWorktreeAdmin.removeAdminDirectory(
+                location: location, named: (admin as NSString).lastPathComponent,
+                dataRoot: NucleicPaths.dataRoot)
         }
         return fm.fileExists(atPath: path) ? "the promotion worktree \(path) could not be removed" : nil
     }

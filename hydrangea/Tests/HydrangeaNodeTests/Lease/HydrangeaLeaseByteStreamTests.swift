@@ -46,6 +46,11 @@ struct HydrangeaLeaseStdinResendTests {
         #expect(await leaseEventually { log.count == 4 + 3 })
         let again = Array(log.stdin.dropFirst(4))
         #expect(again.map(\.offset) == [8, 10, 15])
+        // h3-sdk-fix-7 (class T): the wait above only records its failure; an index past the end ends the test process.
+        guard again.count >= 3 else {
+            Issue.record("only \(again.count) of the 3 resent inputs arrived (h3-sdk-fix-7: index after a wait)")
+            return
+        }
         #expect(again[0].bytes == Data("g\u{0}".utf8))
         #expect(again[1].bytes == Data("world".utf8))
         #expect(again[2].eof && again[2].bytes.isEmpty)
@@ -86,8 +91,14 @@ struct HydrangeaLeaseStdinResendTests {
         #expect(await leaseEventually { log.count == 3 })        // the second is sent again
         remote.grantorHoldsStdin(through: 0, closed: false)      // a stale, lower position
         #expect(await leaseEventually { log.count == 4 })
-        #expect(log.stdin[3].offset == 3, "the freed chunk is not sent again, whatever the position says")
-        #expect(log.stdin[3].bytes == Data("two".utf8))
+        // h3-sdk-fix-7 (class T): the wait above only records its failure; an index past the end ends the test process.
+        let sentStdin = log.stdin
+        guard sentStdin.count >= 4 else {
+            Issue.record("only \(sentStdin.count) of the 4 stdin inputs arrived (h3-sdk-fix-7: index after a wait)")
+            return
+        }
+        #expect(sentStdin[3].offset == 3, "the freed chunk is not sent again, whatever the position says")
+        #expect(sentStdin[3].bytes == Data("two".utf8))
     }
 }
 

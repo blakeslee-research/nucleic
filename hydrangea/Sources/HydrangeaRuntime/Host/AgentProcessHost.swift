@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaProtocol
 
 #if canImport(Darwin)
 import Darwin
@@ -308,7 +309,14 @@ public final class ChildProcess: ProcessHandle, @unchecked Sendable {
         stderrLines = Self.lineStream(from: stderrPipe.fileHandleForReading, activity: activity)
 
         do {
+            #if os(Linux)
+            // `Process.run()` spawns on this thread and the child takes its signal mask, which on
+            // a pool thread blocks SIGTERM and SIGINT: stop would wait out its grace and an
+            // interrupt would kill the agent instead. Empty for the spawn only.
+            try SpawnSignalMask.withEmptyMaskForSpawn { try process.run() }
+            #else
             try process.run()
+            #endif
         } catch {
             throw BackendError.spawnFailed("\(spec.executable): \(error.localizedDescription)")
         }

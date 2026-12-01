@@ -133,6 +133,7 @@ struct HydrangeaMeshViewerView: View {
                         queuedCount: queued.count, transferCount: transfers.count,
                         hydrangeaSessionCount: hydrangeaSessions.count)
                     MeshHostsSection()
+                    HydrangeaGuestsSection()
                     HydrangeaFleetGateSection()
                     HydrangeaLeasesSection()
                     HydrangeaStandbySection()
@@ -186,9 +187,11 @@ private struct MeshHealthSummaryRow: View {
 
     private var connectedPeers: Int { store.meshPeers.filter(\.connected).count }
 
-    /// Inbound phones/iPads connected right now — the mesh members the peer count misses.
+    /// Inbound phones/iPads connected right now — the mesh members the peer count misses. A guest
+    /// is not a phone whatever it declares; the Guests section counts those.
     private var connectedPhones: Int {
-        let phoneIDs = Set(store.pairedDevices.filter { !$0.kind.canOwnSessions }.map(\.deviceID))
+        let phoneIDs = Set(
+            store.pairedDevices.filter { !$0.isGuest && !$0.kind.canOwnSessions }.map(\.deviceID))
         return store.inboundConnectedDeviceIDs.intersection(phoneIDs).count
     }
 
@@ -196,7 +199,7 @@ private struct MeshHealthSummaryRow: View {
     /// 5). Derived here from the same aggregation the node's diagnostics export uses, so the
     /// window and the exported artifact can't disagree.
     private var fleetGate: HydrangeaFleetGateSummary {
-        HydrangeaFleetGateSummary(rows: store.pairedDevices.map {
+        HydrangeaFleetGateSummary(rows: store.pairedDevices.filter { !$0.isGuest }.map {
             .init(deviceID: $0.deviceID, kind: $0.kind, observation: $0.wireObservation)
         })
     }
@@ -312,7 +315,12 @@ private struct MeshHostsSection: View {
     /// The graph, minus the hosts we only know by hearsay — a peer's peer isn't a row this Mac
     /// can say anything useful about, but it *is* a node worth drawing.
     private var graph: MeshGraph { store.meshGraph }
-    private var rows: [MeshGraph.Node] { graph.nodes.filter { !$0.isIndirect } }
+    /// The host rows. Guests are left out (they have the Guests section), so a guest that declares
+    /// `mac` or `iphone` never reads as one of the user's devices here.
+    private var rows: [MeshGraph.Node] {
+        let guestIDs = Set(store.pairedDevices.filter(\.isGuest).map(\.deviceID))
+        return graph.nodes.filter { !$0.isIndirect && !guestIDs.contains($0.id) }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {

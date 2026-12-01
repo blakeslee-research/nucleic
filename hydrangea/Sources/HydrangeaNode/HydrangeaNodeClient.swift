@@ -47,6 +47,18 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
     /// Why the last redial failed while this peer is unreachable (see `PeerDialFailure`); nil when
     /// connected, and absent from an older encoding.
     public let dialFailure: PeerDialFailure?
+    /// Whether the peer's `.sessionList` has arrived on the current connection
+    /// (`PeerClient.PeerPresence.sessionListReceived`). Until it has, `sessions` is empty or held
+    /// over, and the resuscitation ledger removes nothing for this peer. Encoded only when true,
+    /// so every older encoding (and every encoding with it false) is unchanged.
+    public let sessionListReceived: Bool
+    /// Tenancy T4: whether the peer's `.dashboard` has arrived on the current connection
+    /// (`PeerClient.PeerPresence.dashboardReceived`). Until it has, `dashboard` is the previous
+    /// connection's. Local to this process: not encoded, not in the public init.
+    package var dashboardReceived: Bool = false
+    /// Tenancy T4: the peer's welcome advertised `canSyncTranscripts`, so transcript fetches are
+    /// served (`PeerClient.PeerPresence.canSyncTranscripts`). Not encoded, not in the public init.
+    package var canSyncTranscripts: Bool = false
 
     public init(
         deviceID: String,
@@ -76,7 +88,8 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
         canRouteIntelligence: Bool = false,
         hydrangeaStorage: WireHydrangeaStoragePresence? = nil,
         lastError: String? = nil,
-        dialFailure: PeerDialFailure? = nil
+        dialFailure: PeerDialFailure? = nil,
+        sessionListReceived: Bool = false
     ) {
         self.deviceID = deviceID
         self.label = label
@@ -106,6 +119,7 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
         self.hydrangeaStorage = hydrangeaStorage
         self.lastError = lastError
         self.dialFailure = dialFailure
+        self.sessionListReceived = sessionListReceived
     }
     private enum CodingKeys: String, CodingKey {
         case deviceID, label, kind, connected, transport, grantedScope, remotePeers, sessions
@@ -115,7 +129,7 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
         case canSkipToolCall, canRevertSession, canStopBackgroundWatches, canReleaseLocks
         case canServeTreeApprovals, canRouteAppMessages, canServeUnifiedProjection
         case canMaterializeProjects, canRouteIntelligence, hydrangeaStorage
-        case lastError, dialFailure
+        case lastError, dialFailure, sessionListReceived
     }
 
     public init(from decoder: Decoder) throws {
@@ -164,6 +178,8 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
             try c.decodeIfPresent(WireHydrangeaStoragePresence.self, forKey: .hydrangeaStorage)
         self.lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
         self.dialFailure = try c.decodeIfPresent(PeerDialFailure.self, forKey: .dialFailure)
+        self.sessionListReceived =
+            try c.decodeIfPresent(Bool.self, forKey: .sessionListReceived) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -202,6 +218,9 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
         try c.encodeIfPresent(hydrangeaStorage, forKey: .hydrangeaStorage)
         try c.encodeIfPresent(lastError, forKey: .lastError)
         try c.encodeIfPresent(dialFailure, forKey: .dialFailure)
+        if sessionListReceived {
+            try c.encode(true, forKey: .sessionListReceived)
+        }
     }
 
 }
@@ -270,7 +289,9 @@ public extension HydrangeaNode {
         try await joinNodeMesh(with: code)
     }
 
-    /// Tombstones session-owning peers only; phones remain paired.
+    /// Tombstones session-owning peers and guests; phones and member `headless` devices remain
+    /// paired. Each guest's live connections close, which revokes it mesh-wide once the
+    /// tombstones gossip. Returns the device IDs tombstoned, guests included.
     @discardableResult
     func leaveMesh() async -> [String] {
         await leaveNodeMesh()
@@ -287,7 +308,7 @@ public extension HydrangeaNode {
             peerDeviceID: peerDeviceID,
             options: options,
             send: { runtime in
-                await runtime.sendCommand(.startChat(request), to: peerDeviceID)
+                await runtime.sendCommand(.startChat(request), to: peerDeviceID) == .sent
             })
     }
 
@@ -306,7 +327,7 @@ public extension HydrangeaNode {
             peerDeviceID: peerDeviceID,
             options: options,
             send: { runtime in
-                await runtime.sendCommand(.startChatDirect(request), to: peerDeviceID)
+                await runtime.sendCommand(.startChatDirect(request), to: peerDeviceID) == .sent
             })
     }
 
@@ -321,7 +342,7 @@ public extension HydrangeaNode {
             peerDeviceID: peerDeviceID,
             options: options,
             send: { runtime in
-                await runtime.sendCommand(.createProject(request), to: peerDeviceID)
+                await runtime.sendCommand(.createProject(request), to: peerDeviceID) == .sent
             })
     }
 }

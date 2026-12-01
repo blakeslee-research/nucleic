@@ -91,12 +91,16 @@ public struct WireProject: Sendable, Codable, Equatable, Identifiable {
     public let rootPath: String?
     /// Schema-blind, reverse-DNS-namespaced application projection data.
     public let appFacets: [String: JSONValue]?
+    /// T4: the project's repo identity (`SharedProjectIdentity.key`). Set only in a guest's dashboard, from the host's
+    /// `guestProjectKeys()`, so a guest can narrow by the keys its grant and its connectors name. Encoded only when set.
+    public let repoKey: String?
 
     public init(
         id: ProjectID, name: String, defaultBranch: String, sessionCount: Int, activeCount: Int,
         isNucleicControlled: Bool = false, nvrsionActive: Bool = false, sandboxed: Bool = false,
         branches: [String] = [], rootPath: String? = nil,
-        appFacets: [String: JSONValue]? = nil
+        appFacets: [String: JSONValue]? = nil,
+        repoKey: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -109,12 +113,17 @@ public struct WireProject: Sendable, Codable, Equatable, Identifiable {
         self.branches = branches
         self.rootPath = rootPath
         self.appFacets = appFacets
+        self.repoKey = repoKey
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, name, defaultBranch, sessionCount, activeCount, isNucleicControlled
         case nvrsionActive, sandboxed, branches, rootPath, appFacets
+        case repoKey
     }
+
+    // `encode(to:)` is synthesized: an optional field is written with `encodeIfPresent`, so a nil `repoKey` writes no key
+    // and every other field is written exactly as before (`WireProjectRepoKeyCodingTests` pins it).
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -133,6 +142,7 @@ public struct WireProject: Sendable, Codable, Equatable, Identifiable {
         self.branches = try c.decodeIfPresent([String].self, forKey: .branches) ?? []
         self.rootPath = try c.decodeIfPresent(String.self, forKey: .rootPath)
         self.appFacets = try c.decodeIfPresent([String: JSONValue].self, forKey: .appFacets)
+        self.repoKey = try c.decodeIfPresent(String.self, forKey: .repoKey)
     }
 }
 

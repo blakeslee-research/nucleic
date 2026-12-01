@@ -74,6 +74,54 @@ public protocol ClaudeContainerModelProxyLeasing: Sendable {
     func isActive(container: String, target: TranslationTarget?) async -> Bool
     /// Release one lease; the last release stops the listener.
     func release(container: String, target: TranslationTarget?, session: SessionID?) async
+    /// ``acquire(container:socketPath:target:session:tokenProvider:)``, also returning the lease's
+    /// key (``ClaudeProxyLeaseKeys``) for the agent to present, or nil when the host issues none.
+    /// The default implementation calls `acquire` and returns no key.
+    ///
+    /// A holder re-acquiring after ``isActive(container:target:)`` said no is repairing a lease it
+    /// still holds: the host returns that lease's key again (``ClaudeProxyLeaseKeys/key(for:)``,
+    /// without adding a holder) or nil, and on nil the holder keeps the key it has.
+    func acquireKeyed(
+        container: String, socketPath: String, target: TranslationTarget?, session: SessionID?,
+        tokenProvider: @escaping ClaudeTokenProxy.TokenProvider
+    ) async -> ClaudeContainerModelProxyGrant
+}
+
+extension ClaudeContainerModelProxyLeasing {
+    public func acquireKeyed(
+        container: String, socketPath: String, target: TranslationTarget?, session: SessionID?,
+        tokenProvider: @escaping ClaudeTokenProxy.TokenProvider
+    ) async -> ClaudeContainerModelProxyGrant {
+        ClaudeContainerModelProxyGrant(
+            listening: await acquire(
+                container: container, socketPath: socketPath, target: target, session: session,
+                tokenProvider: tokenProvider),
+            leaseKey: nil)
+    }
+}
+
+/// What ``ClaudeContainerModelProxyLeasing/acquireKeyed(container:socketPath:target:session:tokenProvider:)``
+/// returns: whether the listener is serving, and the lease key the agent presents to it (nil: none,
+/// and the spawn carries no lease header). Its description never shows the key.
+public struct ClaudeContainerModelProxyGrant: Sendable, Equatable, CustomStringConvertible,
+    CustomDebugStringConvertible, CustomReflectable
+{
+    public var listening: Bool
+    public var leaseKey: String?
+
+    public init(listening: Bool, leaseKey: String? = nil) {
+        self.listening = listening
+        self.leaseKey = leaseKey
+    }
+
+    public var description: String {
+        "ClaudeContainerModelProxyGrant(listening: \(listening), leaseKey: "
+            + (leaseKey == nil ? "none" : "redacted") + ")"
+    }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror {
+        Mirror(self, children: ["listening": listening, "hasLeaseKey": leaseKey != nil])
+    }
 }
 
 /// The Claude backend's model proxy over ``ClaudeTokenProxy``: one per backend, holding the session's
@@ -93,10 +141,39 @@ public actor ClaudeModelProxy: AgentModelProxy {
     /// existing OAuth proxy path while mid-session GPT/Grok model changes select the right lane.
     private var hostTranslationTokenProxies: [TranslationTarget: ClaudeTokenProxy] = [:]
     private var hostTranslationTokenProxyBaseURLs: [TranslationTarget: String] = [:]
-    private struct ContainerTokenProxyLease: Sendable, Equatable {
+    private struct ContainerTokenProxyLease: Sendable, CustomStringConvertible,
+        CustomDebugStringConvertible, CustomReflectable
+    {
         let containerName: String
         let target: TranslationTarget?
         let session: SessionID?
+        /// The key the agent presents to the listener; nil when the host issued none. Kept across
+        /// a listener repair; a new one only with a new lease (another target or session).
+        var leaseKey: String?
+
+        /// The same lease, whatever its key.
+        func isSameLease(as other: ContainerTokenProxyLease) -> Bool {
+            containerName == other.containerName && target == other.target
+                && session == other.session
+        }
+
+        var description: String {
+            "ContainerTokenProxyLease(\(containerName), key "
+                + (leaseKey == nil ? "none" : "redacted") + ")"
+        }
+        var debugDescription: String { description }
+
+        /// A dump or reflection names whether a key is held, never the key.
+        var customMirror: Mirror {
+            Mirror(
+                self,
+                children: [
+                    "containerName": containerName,
+                    "target": target as Any,
+                    "session": session as Any,
+                    "hasLeaseKey": leaseKey != nil,
+                ], displayStyle: .struct)
+        }
     }
     /// The container + translation lane this backend leased. The host shares one physical
     /// model-dispatching listener while accounting logical leases by this pair.
@@ -166,24 +243,112 @@ public actor ClaudeModelProxy: AgentModelProxy {
             }
             applyTranslationEnvironment(target: target, to: &env)
             env["ANTHROPIC_BASE_URL"] = host.containerBaseURL
+            applyLeaseKeyHeader(to: &env)
         } else {
-            // Claude token proxy: start the host end of the relayed proxy socket and
-            // point the guest `claude` at it via `ANTHROPIC_BASE_URL`, so every request is
-            // re-bearered with a host-fresh token — fixing mid-turn expiry while the
-            // refresh token stays with the host. The genuine-Claude path is unchanged.
-            if host.tokenProxyEnabled(),
-               let proxySocket = cspec.relayedModelProxySocketPath,
-               let stagedOAuthToken = env["CLAUDE_CODE_OAUTH_TOKEN"],
-               !stagedOAuthToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-               let oauthTokenProvider = host.oauthTokenProvider,
-               await startContainerTokenProxy(
-                   containerName: name, socketPath: proxySocket, target: nil, session: session,
-                   tokenProvider: oauthTokenProvider) {
-                env["ANTHROPIC_BASE_URL"] = host.containerBaseURL
+            // Table ES (the proxied-login rules): what a genuine-Claude
+            // container spawn gets. The first row whose conditions hold decides; a login the
+            // proxy cannot serve is never handed to the container as the plain token while the
+            // lever is on.
+            //
+            // The normal proxied case is "nothing staged": the host does not stage the real token
+            // when the container is proxied, so row ES7 learns that a login is available from the
+            // provider. A token that IS staged (the lever-off or no-proxy hosts, or a mixed case)
+            // is handled by the rows below. With nothing staged, ES1 (lever off) and ES4 (no
+            // container proxy on this host) return an environment with no token at all: the turn
+            // then fails as not logged in, which is the closed direction (a missing login, never a
+            // leaked one).
+            func isBlank(_ value: String?) -> Bool {
+                value?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
             }
+            // ES1: the rollback lever is off: today's plaintext spawn.
+            guard host.tokenProxyEnabled() else {
+                if Self.onceNotices.claim(.offBySetting) {
+                    host.log.notice(
+                        "Claude container login: token proxy is off by setting; "
+                            + "containers receive the access token")
+                }
+                return env
+            }
+            // ES2: the API-key lane is not proxied, and carries no OAuth login: a staged
+            // `CLAUDE_CODE_OAUTH_TOKEN` is dropped from the environment it returns.
+            guard isBlank(env["ANTHROPIC_API_KEY"]) else {
+                env.removeValue(forKey: "CLAUDE_CODE_OAUTH_TOKEN")
+                return env
+            }
+            // L: the staged token, or, with nothing staged, one the provider answers (asked at
+            // most once per spawn).
+            let stagedOAuthToken = env["CLAUDE_CODE_OAUTH_TOKEN"]
+            var loginAvailable = !isBlank(stagedOAuthToken)
+            if !loginAvailable, let oauthTokenProvider = host.oauthTokenProvider {
+                let answered = await oauthTokenProvider()
+                loginAvailable = !isBlank(answered)
+            }
+            // ES3: no login to protect; the CLI reports it and the login-needed path runs.
+            guard loginAvailable else { return env }
+            // ES4: this host has no container proxy to hand the login to.
+            guard host.containerLeases != nil else {
+                if Self.onceNotices.claim(.noContainerProxy) {
+                    host.log.notice(
+                        "Claude container login: this host has no container credential proxy; "
+                            + "containers receive the access token")
+                }
+                return env
+            }
+            // ES5: the container was created without the relay.
+            guard let proxySocket = cspec.relayedModelProxySocketPath else {
+                host.log.notice("Claude container login: turn not started reason noRelay")
+                throw BackendError.protocolViolation(ClaudeProxiedLogin.noRelayMessage)
+            }
+            // What the proxy asks for a token on every request: the host's provider, else the
+            // staged token (a host that stages one and has no provider).
+            let tokenSource: ClaudeTokenProxy.TokenProvider
+            if let oauthTokenProvider = host.oauthTokenProvider {
+                tokenSource = oauthTokenProvider
+            } else {
+                let staged = stagedOAuthToken
+                tokenSource = { staged }
+            }
+            // ES6: the listener is not serving. Never the plain token.
+            guard await startContainerTokenProxy(
+                containerName: name, socketPath: proxySocket, target: nil, session: session,
+                tokenProvider: tokenSource)
+            else {
+                host.log.notice("Claude container login: turn not started reason notListening")
+                throw BackendError.protocolViolation(ClaudeProxiedLogin.unavailableMessage)
+            }
+            // ES7: proxied. The container holds a public stand-in, never the login: the proxy
+            // drops it and sets the broker's fresh bearer on every request.
+            for variable in ClaudeProxiedLogin.removedFromProxiedSpawn {
+                env.removeValue(forKey: variable)
+            }
+            env["CLAUDE_CODE_OAUTH_TOKEN"] = ClaudeProxiedLogin.standIn
+            env[ClaudeProxiedLogin.nonessentialTrafficVariable] = "1"
+            env["ANTHROPIC_BASE_URL"] = host.containerBaseURL
+            applyLeaseKeyHeader(to: &env)
         }
         return env
     }
+
+    /// The notices of table ES that are logged once per process (LE1-5 and LE1-6), claimed through
+    /// a lock-protected set so concurrent spawns on any backend log each at most once.
+    final class OnceNotices: @unchecked Sendable {
+        enum Notice: Hashable, Sendable { case offBySetting, noContainerProxy }
+        private let lock = NSLock()
+        private var claimed: Set<Notice> = []
+
+        /// True for the first claim of `notice` in this process, false afterwards.
+        func claim(_ notice: Notice) -> Bool {
+            lock.withLock { claimed.insert(notice).inserted }
+        }
+
+        /// Tests only: forget every claim.
+        func reset() {
+            lock.withLock { claimed.removeAll() }
+        }
+    }
+
+    /// The process-wide once-flags of table ES.
+    static let onceNotices = OnceNotices()
 
     public func shutdown() async {
         // Tear down the token proxy (its loopback TCP listener, or the relayed unix socket) if this
@@ -293,10 +458,14 @@ public actor ClaudeModelProxy: AgentModelProxy {
         tokenProvider: @escaping @Sendable () async -> String?
     ) async -> Bool {
         guard let leases = host.containerLeases else { return false }
-        let requestedLease = ContainerTokenProxyLease(
-            containerName: containerName, target: target, session: session)
-        if containerTokenProxyLease == requestedLease {
+        var requestedLease = ContainerTokenProxyLease(
+            containerName: containerName, target: target, session: session, leaseKey: nil)
+        // The key of a lease being repaired: the holder still holds it (a "no" from isActive does
+        // not release), so the listener's repair must not cost the agent its key.
+        var repairedLeaseKey: String?
+        if let held = containerTokenProxyLease, held.isSameLease(as: requestedLease) {
             if await leases.isActive(container: containerName, target: target) { return true }
+            repairedLeaseKey = held.leaseKey
             containerTokenProxyLease = nil
         }
         if let previous = containerTokenProxyLease {
@@ -305,10 +474,39 @@ public actor ClaudeModelProxy: AgentModelProxy {
                 session: previous.session)
             containerTokenProxyLease = nil
         }
-        let acquired = await leases.acquire(
+        let grant = await leases.acquireKeyed(
             container: containerName, socketPath: socketPath, target: target, session: session,
             tokenProvider: tokenProvider)
-        if acquired { containerTokenProxyLease = requestedLease }
-        return acquired
+        guard grant.listening else { return false }
+        requestedLease.leaseKey = grant.leaseKey ?? repairedLeaseKey
+        containerTokenProxyLease = requestedLease
+        return true
+    }
+
+    /// `ANTHROPIC_CUSTOM_HEADERS` (newline-separated `Name: Value` lines the agent CLI adds to its
+    /// API requests) with the lease header set to `key`: any earlier line for that header is
+    /// replaced, every other line is kept as it was, and blank lines are dropped.
+    static func mergingLeaseKeyHeader(_ key: String, into existing: String?) -> String {
+        let name = ClaudeTokenProxy.leaseKeyHeader
+        var lines = (existing ?? "")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map(String.init)
+            .filter { line in
+                guard !line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    return false
+                }
+                guard let colon = line.firstIndex(of: ":") else { return true }
+                let lineName = line[..<colon].trimmingCharacters(in: .whitespaces)
+                return lineName.caseInsensitiveCompare(name) != .orderedSame
+            }
+        lines.append("\(name): \(key)")
+        return lines.joined(separator: "\n")
+    }
+
+    /// Hand the container lease's key, when it has one, to the agent being spawned.
+    private func applyLeaseKeyHeader(to environment: inout [String: String]) {
+        guard let key = containerTokenProxyLease?.leaseKey else { return }
+        environment["ANTHROPIC_CUSTOM_HEADERS"] = Self.mergingLeaseKeyHeader(
+            key, into: environment["ANTHROPIC_CUSTOM_HEADERS"])
     }
 }

@@ -283,9 +283,20 @@ private func tempRoot() -> URL {
         }
     }
 
+    /// Waits until no backfill is in flight for `sid`. `sync` reserves the session before it
+    /// returns, so a fetch that is still running reads as in flight here. The wait is bounded in
+    /// wall-clock time, not in yields: the fetch hops between actors and writes a file, which a
+    /// loop of `Task.yield()` can outrun on a busy machine. A fetch that never finishes is
+    /// reported as a failure instead of letting the assertions after it fail confusingly.
     private func settle(_ coordinator: TranscriptSyncCoordinator, _ sid: SessionID) async {
-        var n = 0
-        while await coordinator.isFetching(sid), n < 10_000 { await Task.yield(); n += 1 }
+        let deadline = ContinuousClock.now + .seconds(10)
+        while await coordinator.isFetching(sid) {
+            if ContinuousClock.now >= deadline {
+                Issue.record("backfill for \(sid.rawValue) still in flight after 10s")
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(2))
+        }
     }
 
     @Test func backfillsGapFromOwner() async throws {

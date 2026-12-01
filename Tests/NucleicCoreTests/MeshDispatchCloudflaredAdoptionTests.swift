@@ -52,6 +52,13 @@ struct MeshDispatchCloudflaredAdoptionTests {
     func adoptsOn() async throws {
         let host = try await acceptingHost()
         defer { host.repo.cleanup() }
+        // H3 round 6h (class T; a stale set-up since round 6d, H1-5 / delta review 9 F4): a dispatch adopts the flag only
+        // onto a project that has a stored sandbox value (or a Nucleic Control project); it creates none for a project
+        // that has none. So this host's project carries one, with the tunnel off, as the two tests below do.
+        var off = host.project
+        off.sandbox = ProjectSandbox(enabled: true)
+        await host.store.updateProject(off)
+        #expect(host.current?.sandbox?.sshOverCloudflared == false)
         #expect(host.current?.effectiveSandbox?.sshOverCloudflared != true)
 
         #expect(await start(host, true, requestID: "req-on").error == nil)

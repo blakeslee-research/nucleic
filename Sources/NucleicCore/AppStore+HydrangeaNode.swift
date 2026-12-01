@@ -185,12 +185,15 @@ extension AppStore {
                 id: $0.id, name: $0.name, descriptor: descriptor(for: $0),
                 optedOut: $0.resuscitationOptOut)
         }
+        // T3 (tenancy plan §7.1.2 table F): the picker's row building leaves guests out.
+        let guestIDs = pairedGuestDeviceIDs
         var peers: [StandbyPeerFacts] = meshPeers.map { peer in
             StandbyPeerFacts.make(
                 deviceID: peer.deviceID,
                 label: peer.label.isEmpty ? meshHostLabel(peer.deviceID) : peer.label,
                 kind: peer.kind, connected: peer.connected, transport: peer.transport,
-                presence: runnerPresenceByHost[peer.deviceID], projects: pickerProjects)
+                presence: runnerPresenceByHost[peer.deviceID], projects: pickerProjects,
+                isGuest: guestIDs.contains(peer.deviceID))
         }
         // A runner that only a presence card names: its liveness is not known here, so it is
         // listed as not connected until it also shows up as a peer.
@@ -199,7 +202,8 @@ extension AppStore {
         where hostID != castOriginID && !seen.contains(hostID) {
             peers.append(StandbyPeerFacts.make(
                 deviceID: hostID, label: meshHostLabel(hostID), kind: presence.kind,
-                connected: false, transport: nil, presence: presence, projects: pickerProjects))
+                connected: false, transport: nil, presence: presence, projects: pickerProjects,
+                isGuest: guestIDs.contains(hostID)))
         }
         var standingBy: [String: Int] = [:]
         if let node = hydrangeaNode {
@@ -580,6 +584,9 @@ extension AppStore {
         // The grantor side of cross-host leases: serves the classes above out of this Mac's own
         // container and VM providers, under the live Settings (C5 §8.20).
         delegates.workspaceLeases = leaseServingDelegate()
+        // The credential vault (V2): this Mac's sealing key, store and audit cast. Nil on a
+        // `nucleicd` runner, whose sealing key is its runner vault key and which holds no entries.
+        delegates.vault = NucleicVaultHostDelegate.forHost(self)
         // The trace (C3): off unless opted in; when on, the node imports `nash_event`'s session rows
         // once through this read-only source, and the table keeps its dual-writes.
         configuration.traceEnabled = Self.hydrangeaTraceEnabled()
@@ -701,21 +708,34 @@ extension AppStore {
                     requestID: request.requestID,
                     deviceID: request.deviceID,
                     label: request.label,
-                    staticPublicKey: request.staticPublicKey)
+                    staticPublicKey: request.staticPublicKey,
+                    // T3 (tenancy plan §7.1, T3-7): every declared kind reaches the Mac's sheet,
+                    // `iphone` and unknown kinds included, with what it asked for.
+                    kind: request.kind,
+                    requestedGrants: request.requestedGrants)
                 macPairApprovalState = .awaiting(projected)
                 pendingMacPairRequest = projected
-                broadcast(.macPairRequested(WireMacPairRequest(
-                    deviceID: request.deviceID,
-                    label: request.label,
-                    requestID: request.requestID)))
+                // Phones are asked only about a Mac that requests no rights: their answer for
+                // anything else is ignored by the node (G7), and a guest-capable ask is the
+                // user's to answer on a Mac. An `iphone` joiner reaches the Mac's sheet alone.
+                if request.kind == .mac && request.requestedGrants.isEmpty {
+                    broadcast(.macPairRequested(WireMacPairRequest(
+                        deviceID: request.deviceID,
+                        label: request.label,
+                        requestID: request.requestID)))
+                }
             case .inboundPairingClosed(let requestID, let reason):
                 retireMacPairRequestID(requestID)
                 guard let request = macPairApprovalState.request,
                       request.requestID == requestID
                 else { break }
-                broadcast(.macPairResolved(
-                    deviceID: request.deviceID,
-                    approved: reason == .approved))
+                // Phones hear of a resolution only for a request they were told about: the same
+                // test the requested arm applies (the held request carries kind and grants).
+                if request.kind == .mac && request.requestedGrants.isEmpty {
+                    broadcast(.macPairResolved(
+                        deviceID: request.deviceID,
+                        approved: reason == .approved))
+                }
                 macPairApprovalState = .closed
                 pendingMacPairRequest = nil
             case .pairedDevicesChanged(let devices):
@@ -1065,7 +1085,14 @@ extension AppStore {
             tap: leaseGuestTraceTap())
         return WorkspaceLeaseServer(
             leasableClasses: classes, resolver: resolver, provider: { providers[$0] },
-            checkout: { [weak self] session in await self?.hydrangeaNode?.leaseCheckout(of: session) },
+            // H3 round 6d (delta review 9 F3): the checkout the server mounts read-write into a leased container or
+            // VM is checked link-free from its anchor and its containing folder remembered as agent-writable (the
+            // snapshot before this returns, the data root's file after); a refused checkout is nil, which the server
+            // reports as `checkoutUnavailable` and mounts nothing.
+            checkout: { [weak self] session in
+                guard let self, let tree = await self.hydrangeaNode?.leaseCheckout(of: session) else { return nil }
+                return await self.hostGitCheckedLeaseCheckout(tree)
+            },
             observe: { guest, observations in
                 HydrangeaLeaseGuestTaps.shared.tap?.ingest(observations: observations, forGuest: guest)
             })
@@ -1222,6 +1249,18 @@ extension AppStore: HydrangeaDispatchDelegate, HydrangeaSessionDiagnosticsProvid
         _ request: WireCreateProjectRequest,
         from sourceDeviceID: String
     ) async throws -> WireProjectCreated {
+        // T3 backstop (tenancy plan §7.1.2 table F, G2): materialization binds a namespace to the
+        // sender and fetches content from it, so a guest never reaches it. The gate is
+        // `ConnectionHandler` (and the node adapter's own check); this repeats it where the sender
+        // is a plain device ID. The one sender rule (`refusesGuestSender`): the pin is read from
+        // the authoritative store, which the projection trails by a fold, and a sender with no pin
+        // is refused too (logged as unknown), since materialization only ever arrives on a pinned
+        // connection.
+        if await refusesGuestSender(sourceDeviceID, verb: "createProject") {
+            throw WireError(
+                code: .unauthorized,
+                message: "Guest devices can't start projects on this build.")
+        }
         guard let materialize = request.materialize else {
             throw WireError(
                 code: .unsupported,
@@ -1592,6 +1631,7 @@ extension AppStore {
     /// stays the event consumer while the node owns the presence stream.
     func foldHydrangeaPeerSnapshot(_ snapshot: HydrangeaPeerSnapshot) async {
         let peers = snapshot.peers.map(PeerClient.PeerPresence.init)
+        logDeferredResuscitationRemovals(from: meshPeers, to: peers)
         recordMeshPeerChanges(from: meshPeers, to: peers)
         meshPeers = peers
         // Unified projection (design §10.12): every peer's rows, dashboard, capabilities and
@@ -1608,6 +1648,22 @@ extension AppStore {
         // No transcript-sync reconcile here: the node's mirror policy is reconciled from this very
         // snapshot inside the client runtime, so folding it here too would run the reconcile twice
         // over one store. The cloud-runner mirror refresh two lines above is an unrelated concept.
+    }
+
+    /// One line per connection and peer while the resuscitation ledger defers removals because
+    /// the peer's session list has not arrived (`HydrangeaResuscitationLedger.removalsDeferred`).
+    /// Edge-triggered against the previous table, so a long list does not log on every fold.
+    private func logDeferredResuscitationRemovals(
+        from previous: [PeerClient.PeerPresence], to peers: [PeerClient.PeerPresence]
+    ) {
+        let deferred = HydrangeaResuscitationLedger.removalsDeferred(
+            peers: peers.map(HydrangeaResuscitationPeerView.init(presence:)))
+        for deviceID in deferred {
+            let before = previous.first { $0.deviceID == deviceID }
+            if let before, before.connected, !before.sessionListReceived { continue }
+            meshDiag(.peer,
+                "ledger: \(deviceID.prefix(8)) connected, session list not received; removals deferred")
+        }
     }
 
     /// Idempotent UI projection of node-owned runner cards. The app remains the rendering mirror;
@@ -1895,7 +1951,21 @@ extension AppStore: HydrangeaHostDelegate {
         _ request: WireAgentLoginBegin,
         from deviceID: String
     ) async -> AsyncStream<HydrangeaAgentLoginEvent> {
-        AsyncStream { continuation in
+        // T3 backstop (tenancy plan §7.1.2 table F, G2): a provider login runs a browser flow on
+        // this Mac and, on success, converges the mesh's accounts. `ConnectionHandler` refuses a
+        // guest's `agentLoginBegin` first; this repeats the check where the sender is a plain
+        // device ID, so a later routing change cannot open it. The one sender rule
+        // (`refusesGuestSender`): only a sender the authoritative store pins as a member may start
+        // a login; a guest is logged as one (G2), a sender with no pin as unknown.
+        if await refusesGuestSender(deviceID, verb: "agentLoginBegin") {
+            return AsyncStream { continuation in
+                continuation.yield(.result(WireAgentLoginResult(
+                    requestID: request.requestID,
+                    error: "Sign-in from a guest device is not available.")))
+                continuation.finish()
+            }
+        }
+        return AsyncStream { continuation in
             Task { [weak self] in
                 await self?.beginAgentLogin(request, from: deviceID) { message in
                     switch message {
@@ -1969,7 +2039,12 @@ private extension PairedDevice {
             relayURL: device.relayURL,
             // The fleet-gate evidence the Mesh Viewer reads (`store.pairedDevices`). The memberwise
             // default is nil, so omitting this line compiles clean and reports "no evidence".
-            wireObservation: device.wireObservation)
+            wireObservation: device.wireObservation,
+            // T3 (tenancy plan §7.1, F1): the pin's trust and signed grant. Both default to nil, so
+            // omitting them compiles clean and reads every guest as a member, which turns off every
+            // `isGuest` check in the app. `AppStoreGuestFoldTests` fails if any field is dropped here.
+            trust: device.trust,
+            grant: device.grant)
     }
 }
 
@@ -2045,7 +2120,10 @@ private extension PeerClient.PeerPresence {
             canRouteIntelligence: peer.canRouteIntelligence,
             hydrangeaStorage: peer.hydrangeaStorage,
             lastError: peer.lastError,
-            dialFailure: peer.dialFailure)
+            dialFailure: peer.dialFailure,
+            // Canary 1042: without it every folded peer read as "list not received", and the
+            // resuscitation ledger never added, updated or removed a candidate.
+            sessionListReceived: peer.sessionListReceived)
     }
 }
 
@@ -2124,7 +2202,23 @@ extension AppStore: HydrangeaCredentialDelegate {
         kind: PeerKind,
         tombstones: [CredentialTombstone]
     ) async -> SealedCredentialEnvelope? {
-        await sealCredentials(
+        // T3 (Track S, G8): nothing is sealed to a requester that does not resolve to a member pin
+        // (`senderPinStanding`, the authoritative store while the server runs). Without this, a
+        // requester `projectKeyRecipient` cannot find (its pin not folded yet, or a kind mismatch)
+        // reaches `sealedEnvelope` with no recipient, which skips its guest test and seals every
+        // kind but project keys.
+        switch await senderPinStanding(deviceID) {
+        case .member:
+            break
+        case .guest:
+            meshDiag(.peer, "credentials: no seal to guest \(deviceID.prefix(8))")
+            return nil
+        case .unknown:
+            meshDiag(.peer, level: .warning,
+                "credentials: no seal to unknown requester \(deviceID.prefix(8)): no pin for it")
+            return nil
+        }
+        return await sealCredentials(
             for: need, tombstones: tombstones,
             recipient: projectKeyRecipient(for: deviceID, authenticatedAs: kind))
     }
@@ -2217,6 +2311,14 @@ extension AppStore: HydrangeaCredentialDelegate {
         kind: PeerKind,
         tombstones: [CredentialTombstone]
     ) async -> HydrangeaCredentialLandingResult {
+        // T3 backstop (Track S): a guest sender lands nothing, whatever kind it declares or was
+        // pinned with. `kind` is the pinned kind, so the Managed Git test below would let a guest
+        // pinned as `mac` push a bundle an inactive Mac adopts whatever its timestamps; the trust
+        // is read from the authoritative store (`isGuestSender`), not the projection.
+        if await isGuestSender(deviceID) {
+            noteGuestCredentialsDropped(envelope.records.count, from: deviceID)
+            return HydrangeaCredentialLandingResult(landedKinds: [])
+        }
         // The Managed Git bundle converges Mac ↔ Mac only: an inactive Mac adopts it regardless of
         // timestamps, so a runner (or any non-Mac) must not be able to push one.
         var envelope = envelope
@@ -3067,5 +3169,117 @@ struct HydrangeaNodeOwnerBackupSource: HydrangeaOwnerBackupSource {
             id: held.sessionID.rawValue, sessionID: held.sessionID, path: held.path,
             pathCount: held.pathCount, bytes: held.bytes,
             createdAt: held.newestBackupAt ?? held.since)
+    }
+}
+
+// MARK: - Credential vault host delegate (vault wave V2, W5)
+
+/// What the node asks of this Mac to run the credential vault (`HydrangeaVaultHostDelegate`, vault
+/// plan §6.1.4): where vault items are stored, this device's credential-sealing key and a box
+/// opened with it, a place to publish the `vault.audit` cast, and the Mac's recently-deleted rule.
+///
+/// A `Sendable` struct rather than an `AppStore` conformance: the app's credential work is
+/// main-actor work, and every Keychain read here has to stay off the main actor (the Settings
+/// beach-ball lesson, as `credentialNeed` does). The key is the one behind
+/// `CredentialProvider.sealingPublicKey` (`DeviceSealingKeyStore`), exactly the key this Mac's
+/// `credentialManifest` and `credentialNeeded` advertise; the delegate holds no key of its own.
+///
+/// Vault items are Keychain items that never leave the device: `SecretStores.default` is the
+/// package's store, whose access class for a service starting `hydrangea.vault` is this-device-only
+/// on add and on update (`KeychainOwnedAccess`). This delegate writes no second Keychain path.
+///
+/// The app has no vault user interface in V2. A held entry is reported to the node's own audit
+/// chain and, through `vaultPublishAudit`, to the `vault.audit` cast; the app records nothing else.
+struct NucleicVaultHostDelegate: HydrangeaVaultHostDelegate {
+    /// Publishes one `vault.audit` payload; false when nothing was published.
+    typealias AuditPublisher = @Sendable (Data) async -> Bool
+
+    /// Reads this device's sealing public key (empty when there is none). The app's reader is
+    /// `CredentialProvider`'s; a test injects its own to exercise the stability check.
+    typealias SealingKeyReader = @Sendable () -> Data
+
+    /// Only the provenance stamp `CredentialProvider` is built with; the sealing key does not
+    /// depend on it.
+    let deviceID: String
+    private let secretStore: any EnumerableSecretStore
+    private let publishAudit: AuditPublisher
+    private let sealingKeyReader: SealingKeyReader?
+
+    init(
+        deviceID: String,
+        secretStore: any EnumerableSecretStore = SecretStores.default,
+        sealingKeyReader: SealingKeyReader? = nil,
+        publishAudit: @escaping AuditPublisher
+    ) {
+        self.deviceID = deviceID
+        self.secretStore = secretStore
+        self.sealingKeyReader = sealingKeyReader
+        self.publishAudit = publishAudit
+    }
+
+    /// The app's delegate: audit events are published on `store`'s cast table as this host.
+    init(deviceID: String, store: AppStore) {
+        self.init(deviceID: deviceID, publishAudit: { [weak store] payload in
+            guard let store else { return false }
+            return await Self.publish(auditPayload: payload, on: store)
+        })
+    }
+
+    /// The delegate the node is given on this Mac, or nil on a `nucleicd` runner: a runner
+    /// advertises a different sealing key (its runner vault key), holds no vault entries in V2, and
+    /// must not advertise `canHoldVaultEntries`.
+    @MainActor
+    static func forHost(_ store: AppStore) -> NucleicVaultHostDelegate? {
+        guard store.runnerCredentialVault == nil else { return nil }
+        return NucleicVaultHostDelegate(
+            deviceID: store.syncHostID ?? store.syncHostName, store: store)
+    }
+
+    func vaultSecretStore() -> (any EnumerableSecretStore)? { secretStore }
+
+    /// The device sealing key, but only a stable one: the key is read twice and returned only when
+    /// both reads agree. Where the key cannot be saved (no Keychain entitlement, an unsigned build)
+    /// `DeviceSealingKeyStore.loadOrCreate` returns a fresh key that is never persisted, so every
+    /// read differs: the node would advertise the vault under a key the manifest and `vaultOpen`
+    /// do not share, and every record sent to it would fail to open. Nil leaves the vault off on
+    /// this device.
+    func vaultSealingPublicKey() async -> Data? {
+        let deviceID = deviceID
+        let injected = sealingKeyReader
+        let (first, second) = await Task.detached(priority: .userInitiated) { () -> (Data, Data) in
+            // Keychain reads, so off the main actor.
+            let read: SealingKeyReader = injected ?? {
+                CredentialProvider(deviceID: deviceID).sealingPublicKey
+            }
+            return (read(), read())
+        }.value
+        guard !first.isEmpty, first == second else { return nil }
+        return first
+    }
+
+    /// `openDeliveredProjectKey` is the provider's generic open with the device sealing key: it
+    /// opens any box sealed to that key with `additionalData` and returns nil on every failure.
+    func vaultOpen(_ box: SealedCredentialBox, additionalData: Data) async -> Data? {
+        let deviceID = deviceID
+        return await Task.detached(priority: .userInitiated) {
+            CredentialProvider(deviceID: deviceID)
+                .openDeliveredProjectKey(box, additionalData: additionalData)
+        }.value
+    }
+
+    func vaultPublishAudit(_ payload: Data) async -> Bool {
+        await publishAudit(payload)
+    }
+
+    /// A Mac keeps the 30-day recently-deleted copies (V2-D6); `hydrangead` deletes outright.
+    func vaultKeepsRecentlyDeleted() -> Bool { true }
+
+    /// True exactly when the cast table stored the cast: `publishCastReportingOutcome` answers
+    /// false for a missing cast table, no origin id, an oversize payload and a store failure alike,
+    /// so a failed publish is never reported to the node as published.
+    @MainActor
+    private static func publish(auditPayload payload: Data, on store: AppStore) async -> Bool {
+        await store.publishCastReportingOutcome(
+            channel: MeshCastChannel.vaultAudit, typeID: VaultAuditEvent.typeID, payload: payload)
     }
 }

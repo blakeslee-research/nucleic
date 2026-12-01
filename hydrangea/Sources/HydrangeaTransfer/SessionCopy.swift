@@ -135,9 +135,13 @@ public final class SessionHydrangeaCopy: @unchecked Sendable {
 
     public func cleanup() { try? FileManager.default.removeItem(at: stagingDir) }
 
+    /// The source (the canonical transcript, a native transcript) is a name an agent can replace:
+    /// it is opened without following a link or blocking on a FIFO, and streamed into the
+    /// staging copy (``TransferTranscriptFile/copy(from:to:)``). A refused source throws, as an
+    /// unreadable one did.
     private static func copyItem(from source: URL, to destination: URL) throws {
         try? FileManager.default.removeItem(at: destination)
-        try FileManager.default.copyItem(at: source, to: destination)
+        try TransferTranscriptFile.copy(from: source, to: destination)
     }
 
     private static func makeItem(

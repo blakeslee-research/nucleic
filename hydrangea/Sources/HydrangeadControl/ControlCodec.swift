@@ -9,8 +9,44 @@ public enum ControlCodec {
         try CBOREncoder(wireDialect: HydrangeadControlAPI.wireDialect).encode(frame)
     }
 
+    /// A `sessionEvents` reply has its events' display content bounded, and an `approvals` reply
+    /// leaves out approvals too deep to offer unaltered (`HostMsg.boundingDisplayContent` explains
+    /// both): one deep tool result used to make the whole reply unencodable, and the listener
+    /// drops a reply it cannot encode. This reply is the deepest carrier of free-form content
+    /// (`JSONValue.displayNestingLimit`). Ordinary replies are measured, not copied.
     public static func encode(_ frame: ControlReplyFrame) throws -> Data {
-        try CBOREncoder(wireDialect: HydrangeadControlAPI.wireDialect).encode(frame)
+        try CBOREncoder(wireDialect: HydrangeadControlAPI.wireDialect)
+            .encode(boundingDisplayContent(of: frame))
+    }
+
+    static func boundingDisplayContent(of frame: ControlReplyFrame) -> ControlReplyFrame {
+        switch frame.reply {
+        case .sessionEvents(let body):
+            var report = DisplayContentReport()
+            var events: [ControlSessionEvent]?
+            for index in body.events.indices {
+                let before = report
+                let bounded = body.events[index].event.boundingDisplayContent(report: &report)
+                guard report != before else { continue }
+                if events == nil { events = body.events }
+                events![index].event = bounded
+            }
+            guard let events else { return frame }
+            var bounded = body
+            bounded.events = events
+            var out = frame
+            out.reply = .sessionEvents(bounded)
+            return out
+        case .approvals(let body):
+            guard body.approvals.contains(where: { $0.isTooDeepToOffer() }) else { return frame }
+            var offered = body
+            offered.approvals.removeAll { $0.isTooDeepToOffer() }
+            var out = frame
+            out.reply = .approvals(offered)
+            return out
+        default:
+            return frame
+        }
     }
 
     public static func decodeRequest(_ payload: Data) throws -> ControlRequestFrame {

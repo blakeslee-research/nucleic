@@ -5,6 +5,7 @@ import HydrangeaConvergence
 import HydrangeaHostSensing
 import HydrangeaNode
 import HydrangeaPluginCodex
+import HydrangeaTransfer
 #if canImport(os)
 import os
 
@@ -507,6 +508,7 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
             $0.archivedAt == nil
                 && convergenceProject($0, bindings: bindings).namespaces.contains(project)
         }) else { return nil }
+        guard hostGitAcceptLaneBase(containing: HydrangeaLanePlacement.path(worktreeBase: local.resolvedWorktreeBase, session: session), of: local) else { return nil }  // H3 6d (review 9 F3): the lanes base is checked link-free and stays agent-writable
         return HydrangeaLanePlacement.path(
             worktreeBase: local.resolvedWorktreeBase, session: session)
     }
@@ -572,9 +574,13 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
         let slug = branch.flatMap {
             $0.hasPrefix("nucleic/") ? String($0.dropFirst("nucleic/".count)) : nil
         } ?? session.rawValue
-        guard Self.isStagingPathComponent(slug) else { return nil }
+        // H3 (h3-lane-fix-1, review S3-2): the slug comes from the peer's branch name and becomes a folder beside this
+        // Mac's own worktrees and lanes: the transfer's rule for a peer-chosen name (no leading `.` or `-`, so never
+        // `.lanes`; letters, digits, `-`, `_` and `.` only; no `..`), as a transferred session's branch is checked.
+        guard SessionTransferImporter.isSafePathComponent(slug) else { return nil }
         let worktree = URL(fileURLWithPath: local.resolvedWorktreeBase, isDirectory: true)
             .appendingPathComponent(slug, isDirectory: true).path
+        guard hostGitAcceptLaneBase(containing: worktree, of: local) else { return nil }  // H3 6d (review 9 F3): the base holding the staged lane is checked link-free and stays agent-writable
         let sandboxed = ContainerServiceSettings.serviceEnabled && local.effectiveSandbox != nil
         let claudeProjects = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
             .appendingPathComponent(".claude/projects", isDirectory: true)
@@ -582,19 +588,39 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
                 SessionController.claudeProjectDirName(GitWorktreeManager.canonical(worktree)),
                 isDirectory: true)
         let codexHome = Self.codexHome()
+        // Round 6g (review RD, RD6f-8; H3-D146): a standby placement replaces an existing rollout only where this process
+        // placed that very path for this very session (`CodexStandbyRollouts`); this device's row of `session` decides
+        // nothing and is not read (round 6f, RC-1).
         return HydrangeaStandbyStaging(worktreePath: worktree, nativePlacement: { relative in
             guard !sandboxed else { return nil }
-            if let rollout = CodexAppServerBackend.stagedRolloutPlacement(
-                relativePath: relative, codexHome: codexHome)
-            {
-                return HydrangeaStagedNativePlacement(url: rollout.url, backendSessionID: rollout.threadID)
+            // H3 6d (byte review 10, S1-1): the relative path is the owner's (a peer's). Only exactly a rollout path
+            // Codex writes is placed, decided on its bytes (`CodexAppServerBackend.stagedRolloutPlacement` cut it at
+            // `Character`s); its folders are made through descriptors opened without following a link, and a link or a
+            // non-regular file in the way refuses the placement (nothing falls through to the Claude rule below).
+            // Round 6g (review RD, RD6f-8; H3-D146): the node asks again on every lane change (`stageNative`), so the
+            // copy this process placed for this session may be refreshed: an existing regular file at the path is
+            // replaced only when `CodexStandbyRollouts` holds that path for `session`; any other existing entry refuses
+            // the placement (round 6f, RC-1), and a placement that succeeds is recorded.
+            if let shape = CodexRolloutPath.parse(relative) {
+                let url = CodexRolloutPath.url(codexHome: codexHome, shape: shape)
+                let replacing = CodexStandbyRollouts.shared.placed(path: url.path, session: session)
+                guard CodexRolloutFiles.prepareDestination(
+                    codexHome: codexHome, shape: shape, replacingExisting: replacing)
+                else { return nil }
+                CodexStandbyRollouts.shared.record(path: url.path, session: session)
+                return HydrangeaStagedNativePlacement(url: url, backendSessionID: shape.threadID)
             }
             // Claude: `projects/<dir>/<id>.jsonl`, re-homed under this path's project directory.
-            let parts = relative.split(separator: "/")
-            guard parts.count == 3, parts[0] == "projects", parts[2].hasSuffix(".jsonl") else {
+            // H3 6d (byte review 10): cut at the byte 0x2F (a `Character` cut does not see a `/` that a combining mark
+            // follows or a prepended-class code point precedes), the suffix and the first piece compared as bytes.
+            let parts = HostPathBytes.components(relative, omittingEmpty: true)
+            let suffix = Array(".jsonl".utf8)
+            guard parts.count == 3, HostPathBytes.same(parts[0], "projects"),
+                  Array(parts[2].utf8.suffix(suffix.count)) == suffix
+            else {
                 return nil
             }
-            let id = String(parts[2].dropLast(".jsonl".count))
+            let id = String(decoding: Array(parts[2].utf8.dropLast(suffix.count)), as: UTF8.self)
             guard Self.isStagingPathComponent(id) else { return nil }
             return HydrangeaStagedNativePlacement(
                 url: claudeProjects.appendingPathComponent("\(id).jsonl"), backendSessionID: id)
@@ -605,8 +631,9 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
 
     /// One plain path component: no separator, not `.` or `..`, not empty.
     nonisolated static func isStagingPathComponent(_ value: String) -> Bool {
-        !value.isEmpty && value != "." && value != ".." && !value.contains("/")
-            && !value.contains("\0")
+        // H3 6d (byte review 10): by bytes (`HostPathBytes.isComponent`): `String.contains("/")` is false for a slash
+        // that a combining mark follows, and `a\u{600}/..` is one `Character` piece. Answers for ordinary ids unchanged.
+        HostPathBytes.isComponent(value)
     }
 
     /// Two spellings of one directory (symlinks and trailing slashes aside).
@@ -655,7 +682,7 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
     public func nativeTranscript(_ id: SessionID) async -> HydrangeaNativeTranscriptLocation? {
         guard let native = await hydrangeaLaneNativeTranscript(id) else { return nil }
         if let rollout = CodexAppServerBackend.laneRolloutRelativePath(native.url.path),
-            CodexAppServerBackend.stagedRolloutPlacement(relativePath: rollout, codexHome: "/") != nil
+            CodexRolloutPath.parse(rollout) != nil  // H3 6d (byte review 10): the byte-exact shape, not the plugin's `Character` cut
         {
             return HydrangeaNativeTranscriptLocation(
                 url: native.url, backendSessionID: native.backendSessionID, relativePath: rollout)

@@ -513,11 +513,13 @@ private struct PairingEndToEndPeerRuntime: HydrangeaPeerClientRuntime {
     func closeRemoteSession() async { await client.closeRemoteSession() }
     func sendRemoteInput(
         _ input: AgentInput, to sessionID: SessionID, on deviceID: String
-    ) async { await client.sendRemoteInput(input, to: sessionID, on: deviceID) }
+    ) async -> SyncClient.SendResult {
+        await client.sendRemoteInput(input, to: sessionID, on: deviceID)
+    }
     func respondRemoteApproval(
         _ id: ApprovalID, _ decision: Decision, on deviceID: String
-    ) async { await client.respondRemoteApproval(id, decision, on: deviceID) }
-    func sendCommand(_ message: ClientMsg, to deviceID: String) async -> Bool {
+    ) async -> SyncClient.SendResult { await client.respondRemoteApproval(id, decision, on: deviceID) }
+    func sendCommand(_ message: ClientMsg, to deviceID: String) async -> SyncClient.SendResult {
         await client.sendCommand(message, to: deviceID)
     }
     func fetchTranscript(

@@ -18,6 +18,19 @@ final class NucleicLiveViewService: HydrangeaLiveViewDelegate {
         _ request: HydrangeaLiveViewRequest, sink: HydrangeaLiveViewSink
     ) async throws -> any HydrangeaLiveViewProducer {
         guard let store else { throw LiveViewTerminated(reason: .ownerGone) }
+        // T3 backstop (tenancy plan §7.1.2 table D, G2): no app view is admitted to a guest, and a
+        // terminal is a shell on this Mac. `ConnectionHandler` refuses first and the node adapter
+        // checks again; this resolves the pin from `request.peer.deviceID` (trust arrives through
+        // the paired-device fold, never through the scope, which a guest holding `mesh.dispatch`
+        // reaches at control) so a later routing change cannot open it. Fail closed: a peer this
+        // store has no pin for is refused too, since only a paired device ever reaches here. The
+        // pin is read from the authoritative store (`AppStore.senderPinStanding`), and the refusal
+        // is logged there: G2 for a guest, "unknown sender" for a peer with no pin.
+        guard await store.liveViewPeerMayOpenViews(
+            deviceID: request.peer.deviceID, namespace: request.namespace)
+        else {
+            throw LiveViewTerminated(reason: .forbidden)
+        }
         switch request.namespace {
         case NucleicLiveViewNamespace.shell:
             let sessionID = try servedSession(request, floor: .view, in: store)

@@ -289,4 +289,132 @@ import FoundationNetworking
         #expect(env["TERM_PROGRAM_VERSION"] != "3.5")
         #expect(env["NUCLEIC_AGENT_HOOK_PASSTHROUGH"] == "1")
     }
+
+    // MARK: - Stripping under a home the container can write (E1, round 3)
+
+    /// A confirm closure that answers true except at its `failing`-th call (1-based; nil: never
+    /// fails), counting its calls.
+    private final class ConfirmCounter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var calls = 0
+        private let failing: Int?
+        init(failing: Int?) { self.failing = failing }
+        func confirm() -> Bool {
+            lock.withLock {
+                calls += 1
+                return calls != failing
+            }
+        }
+        var count: Int { lock.withLock { calls } }
+    }
+
+    private static let withHooks = #"{"model":"opus","hooks":{"Stop":[]}}"#
+
+    private func hasHooks(_ path: String) throws -> Bool {
+        let object = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: path)))
+        return (object as? [String: Any])?["hooks"] != nil
+    }
+
+    @Test func theDefaultStillStripsAndReportsCompletion() throws {
+        let home = try temporaryHome()
+        defer { try? FileManager.default.removeItem(atPath: home) }
+        try write(Self.withHooks, to: home + "/settings.json")
+        try write(Self.withHooks, to: home + "/settings.local.json")
+
+        #expect(AgentHookPassthrough.stripUserHooks(fromSessionHome: home, agent: .claude))
+
+        #expect(try !hasHooks(home + "/settings.json"))
+        #expect(try !hasHooks(home + "/settings.local.json"))
+    }
+
+    #if !os(Windows)
+    @Test func aLinkIsSkippedUntouchedAndTheOtherFileIsStillStripped() throws {
+        let home = try temporaryHome()
+        let elsewhere = try temporaryHome()
+        defer {
+            try? FileManager.default.removeItem(atPath: home)
+            try? FileManager.default.removeItem(atPath: elsewhere)
+        }
+        let sentinel = "SENT-host-settings-\(UUID().uuidString)"
+        let target = elsewhere + "/host-settings.json"
+        try write(#"{"env":{"K":"\#(sentinel)"},"hooks":{"Stop":[]}}"#, to: target)
+        let before = try Data(contentsOf: URL(fileURLWithPath: target))
+        try FileManager.default.createSymbolicLink(
+            atPath: home + "/settings.json", withDestinationPath: target)
+        try write(Self.withHooks, to: home + "/settings.local.json")
+
+        #expect(AgentHookPassthrough.stripUserHooks(fromSessionHome: home, agent: .claude))
+
+        // The target is byte-identical and the link is left for the scrub that runs afterwards.
+        #expect(try Data(contentsOf: URL(fileURLWithPath: target)) == before)
+        #expect(ClaudeSessionHomeScrub.entryKind(atPath: home + "/settings.json") == .symlink)
+        #expect(try !hasHooks(home + "/settings.local.json"))
+    }
+
+    @Test func aLinkedCodexDirectoryIsNeverReadThrough() throws {
+        let home = try temporaryHome()
+        let elsewhere = try temporaryHome()
+        defer {
+            try? FileManager.default.removeItem(atPath: home)
+            try? FileManager.default.removeItem(atPath: elsewhere)
+        }
+        // `.codex` itself is a link to a directory of the host's, holding a hooks file.
+        try FileManager.default.removeItem(atPath: home + "/.codex")
+        let target = elsewhere + "/hooks.json"
+        try write(Self.withHooks, to: target)
+        let before = try Data(contentsOf: URL(fileURLWithPath: target))
+        try FileManager.default.createSymbolicLink(
+            atPath: home + "/.codex", withDestinationPath: elsewhere)
+
+        #expect(AgentHookPassthrough.stripUserHooks(fromSessionHome: home, agent: .codex))
+
+        #expect(try Data(contentsOf: URL(fileURLWithPath: target)) == before)
+        #expect(ClaudeSessionHomeScrub.entryKind(atPath: home + "/.codex") == .symlink)
+    }
+
+    @Test("A FIFO at a settings name is skipped without being opened: the call returns",
+          .timeLimit(.minutes(1)))
+    func aFifoIsSkippedWithoutBeingOpened() throws {
+        let home = try temporaryHome()
+        defer { try? FileManager.default.removeItem(atPath: home) }
+        #expect(mkfifo(home + "/settings.json", 0o600) == 0)
+        try write(Self.withHooks, to: home + "/settings.local.json")
+
+        #expect(AgentHookPassthrough.stripUserHooks(fromSessionHome: home, agent: .claude))
+
+        #expect(ClaudeSessionHomeScrub.entryKind(atPath: home + "/settings.json") == .other)
+        #expect(try !hasHooks(home + "/settings.local.json"))
+    }
+    #endif
+
+    @Test("A confirm that answers false stops the strip with no further effect: before the first read, before the first write, before the second file's read; the call reports it did not complete")
+    func aFailedConfirmStopsTheStrip() throws {
+        // The calls of a run that is never refused: read and write of each of the two files.
+        let counted = try temporaryHome()
+        defer { try? FileManager.default.removeItem(atPath: counted) }
+        try write(Self.withHooks, to: counted + "/settings.json")
+        try write(Self.withHooks, to: counted + "/settings.local.json")
+        let all = ConfirmCounter(failing: nil)
+        #expect(AgentHookPassthrough.stripUserHooks(
+            fromSessionHome: counted, agent: .claude, confirm: all.confirm))
+        #expect(all.count == 4)
+
+        for failing in 1...4 {
+            let home = try temporaryHome()
+            defer { try? FileManager.default.removeItem(atPath: home) }
+            try write(Self.withHooks, to: home + "/settings.json")
+            try write(Self.withHooks, to: home + "/settings.local.json")
+            let stopper = ConfirmCounter(failing: failing)
+
+            let completed = AgentHookPassthrough.stripUserHooks(
+                fromSessionHome: home, agent: .claude, confirm: stopper.confirm)
+
+            #expect(!completed, "failing at \(failing)")
+            #expect(stopper.count == failing, "failing at \(failing)")
+            // The first file is rewritten only once its write was confirmed (the second check); the
+            // second file is never touched, because its own checks come after.
+            #expect(try hasHooks(home + "/settings.json") == (failing <= 2), "failing at \(failing)")
+            #expect(try hasHooks(home + "/settings.local.json"), "failing at \(failing)")
+        }
+    }
 }

@@ -14,7 +14,7 @@ import HydrangeaProtocol
 /// stage-identical (porcelain=v2 equality) from local shards, thin packs complete on a
 /// receiver holding only the origin objects, and the producer provably never mutates
 /// user-visible git state.
-@Suite("Hydrangea snapshot + restore", .serialized)
+@Suite("Hydrangea snapshot + restore", .serialized, .localGitTransport)
 struct HydrangeaSnapshotRestoreTests {
     private let projectUUID = UUID(uuidString: "D1E2F3A4-B5C6-4789-8ABC-DEF012345678")!
     private let key = try! HydrangeaCrypto.ProjectKey(bytes: Data((0..<32).map { UInt8($0) }))
@@ -65,7 +65,7 @@ struct HydrangeaSnapshotRestoreTests {
         try f.write("README.md", "hello hydrangea\n", in: f.repoA)
         try f.write("doomed.txt", "this file will be deleted\n", in: f.repoA)
         try await f.sh(["add", "-A"], in: f.repoA)
-        try await f.sh(["commit", "-m", "init"], in: f.repoA)
+        try await f.sh(["commit", "--allow-empty", "-m", "init"], in: f.repoA)
         return f
     }
 
@@ -94,7 +94,7 @@ struct HydrangeaSnapshotRestoreTests {
             ["worktree", "add", f.sessionWT, "-b", "nucleic/test-session", "main"], in: f.repoA)
         try f.write("committed.txt", "landed on the session branch\n", in: f.sessionWT)
         try await f.sh(["add", "committed.txt"], in: f.sessionWT)
-        try await f.sh(["commit", "-m", "session work"], in: f.sessionWT)
+        try await f.sh(["commit", "--allow-empty", "-m", "session work"], in: f.sessionWT)
 
         try f.write("staged.txt", "staged but uncommitted\n", in: f.sessionWT)
         try await f.sh(["add", "staged.txt"], in: f.sessionWT)
@@ -222,7 +222,7 @@ struct HydrangeaSnapshotRestoreTests {
 
         // Fully committed + clean ⇒ .clean.
         try await f.sh(["add", "-A"], in: f.sessionWT)
-        try await f.sh(["commit", "-m", "land everything"], in: f.sessionWT)
+        try await f.sh(["commit", "--allow-empty", "-m", "land everything"], in: f.sessionWT)
         #expect(try await snapshotter.snapshotWorktree(ctx) == .clean)
     }
 
@@ -236,14 +236,16 @@ struct HydrangeaSnapshotRestoreTests {
             newScratchIndexNameActivated: false)
         let (baseSHA, ctx) = try await populateSession(f)
 
-        // The persistent scratch index (and any stale lock) lives in the worktree's own git
-        // dir — invisible to porcelain, reclaimed with the worktree. One file per session,
-        // reused across ticks so `add -A` only re-hashes what changed since the last tick.
+        // The persistent scratch index (and any stale lock) is the package's own file for the
+        // worktree's git dir (H3, review MF1), never one under it — invisible to porcelain. One
+        // file per session, reused across ticks so `add -A` only re-hashes what changed since
+        // the last tick.
         let gitDir = try await f.sh(["rev-parse", "--absolute-git-dir"], in: f.sessionWT)
-        let scratch = (gitDir as NSString).appendingPathComponent("nucleic-carbon-index")
+        let scratch = try #require(HostGitSDKProfile.scratchIndexPath(gitDirectory: gitDir, purpose: "snapshot"))
 
         _ = try await produce(f, ctx, baseSHA: baseSHA, snapshotter: snapshotter)
         #expect(FileManager.default.fileExists(atPath: scratch))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: gitDir).filter { $0.hasPrefix("nucleic-") }.isEmpty)
 
         // A killed tick can leave `index.lock` behind (SIGKILL skips git's cleanup); the next
         // tick must sweep it and still capture the new state through the reused index.
@@ -294,16 +296,17 @@ struct HydrangeaSnapshotRestoreTests {
 
         _ = try await produce(f, ctx, baseSHA: baseSHA, snapshotter: snapshotter)
         let gitDir = try await f.sh(["rev-parse", "--absolute-git-dir"], in: f.sessionWT)
-        let legacyScratch = (gitDir as NSString).appendingPathComponent("nucleic-carbon-index")
-        let currentScratch = (gitDir as NSString).appendingPathComponent(
-            "nucleic-hydrangea-index")
+        // H3 (review MF1): whatever the name switch says, the scratch index is the package's
+        // file; nothing is ever written under the git directory by a scratch name.
+        let packageScratch = try #require(
+            HostGitSDKProfile.scratchIndexPath(gitDirectory: gitDir, purpose: "snapshot"))
 
         #expect(try await refValue(legacyWT, in: f.sessionWT, git: f.git) != nil)
         #expect(try await refValue(legacyIDX, in: f.sessionWT, git: f.git) != nil)
         #expect(try await refValue(currentWT, in: f.sessionWT, git: f.git) == baseSHA)
         #expect(try await refValue(currentIDX, in: f.sessionWT, git: f.git) == nil)
-        #expect(FileManager.default.fileExists(atPath: legacyScratch))
-        #expect(FileManager.default.fileExists(atPath: currentScratch) == false)
+        #expect(FileManager.default.fileExists(atPath: packageScratch))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: gitDir).filter { $0.hasPrefix("nucleic-") }.isEmpty)
 
         await snapshotter.dropAnchorRefs(sessionID: ctx.sessionID, repoPath: f.sessionWT)
         #expect(try await refValue(legacyWT, in: f.sessionWT, git: f.git) == nil)
@@ -471,24 +474,29 @@ struct HydrangeaSnapshotRestoreTests {
             newScratchIndexNameActivated: true)
         let (baseSHA, ctx) = try await populateSession(f)
         let gitDir = try await f.sh(["rev-parse", "--absolute-git-dir"], in: f.sessionWT)
+        // H3 (review MF1): an earlier version's scratch files in the git directory are never
+        // read, written or removed again; the scratch index is the package's file.
         let legacy = (gitDir as NSString).appendingPathComponent("nucleic-carbon-index")
-        let current = (gitDir as NSString).appendingPathComponent("nucleic-hydrangea-index")
         _ = FileManager.default.createFile(atPath: legacy, contents: Data("old".utf8))
         _ = FileManager.default.createFile(atPath: legacy + ".lock", contents: Data())
+        func scratchNames() throws -> [String] {
+            try FileManager.default.contentsOfDirectory(atPath: gitDir).filter { $0.hasPrefix("nucleic-") }.sorted()
+        }
+        let namesBefore = try scratchNames()
+        let current = try #require(HostGitSDKProfile.scratchIndexPath(gitDirectory: gitDir, purpose: "snapshot"))
 
         _ = try await produce(f, ctx, baseSHA: baseSHA, snapshotter: snapshotter)
 
-        #expect(FileManager.default.fileExists(atPath: legacy) == false)
-        #expect(FileManager.default.fileExists(atPath: legacy + ".lock") == false)
+        #expect(try scratchNames() == namesBefore)
+        #expect(FileManager.default.contents(atPath: legacy) == Data("old".utf8))
         #expect(FileManager.default.fileExists(atPath: current))
-        _ = FileManager.default.createFile(atPath: legacy, contents: Data())
-        _ = FileManager.default.createFile(atPath: legacy + ".lock", contents: Data())
         _ = FileManager.default.createFile(atPath: current + ".lock", contents: Data())
 
         await snapshotter.dropAnchorRefs(sessionID: ctx.sessionID, repoPath: f.sessionWT)
-        for path in [legacy, legacy + ".lock", current, current + ".lock"] {
+        for path in [current, current + ".lock"] {
             #expect(FileManager.default.fileExists(atPath: path) == false)
         }
+        #expect(try scratchNames() == namesBefore)
     }
 
     @Test func refAndScratchActivationsAreIndependent() async throws {
@@ -507,11 +515,12 @@ struct HydrangeaSnapshotRestoreTests {
         #expect(try await refValue(
             anchorRef(current: true, sessionID: refsContext.sessionID, leaf: .wt),
             in: refsFixture.sessionWT, git: refsFixture.git) != nil)
+        // H3 (review MF1): the scratch index is the package's file under either name switch;
+        // nothing is written under the git directory by a scratch name.
         #expect(FileManager.default.fileExists(
-            atPath: (refsGitDir as NSString).appendingPathComponent("nucleic-carbon-index")))
-        #expect(FileManager.default.fileExists(
-            atPath: (refsGitDir as NSString).appendingPathComponent(
-                "nucleic-hydrangea-index")) == false)
+            atPath: try #require(HostGitSDKProfile.scratchIndexPath(gitDirectory: refsGitDir, purpose: "snapshot"))))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: refsGitDir)
+            .filter { $0.hasPrefix("nucleic-") }.isEmpty)
 
         let scratchFixture = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: scratchFixture.root) }
@@ -533,11 +542,9 @@ struct HydrangeaSnapshotRestoreTests {
             anchorRef(current: true, sessionID: scratchContext.sessionID, leaf: .wt),
             in: scratchFixture.sessionWT, git: scratchFixture.git) == nil)
         #expect(FileManager.default.fileExists(
-            atPath: (scratchGitDir as NSString).appendingPathComponent(
-                "nucleic-hydrangea-index")))
-        #expect(FileManager.default.fileExists(
-            atPath: (scratchGitDir as NSString).appendingPathComponent(
-                "nucleic-carbon-index")) == false)
+            atPath: try #require(HostGitSDKProfile.scratchIndexPath(gitDirectory: scratchGitDir, purpose: "snapshot"))))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: scratchGitDir)
+            .filter { $0.hasPrefix("nucleic-") }.isEmpty)
     }
 
     @Test func hiddenAnchorRefsSurviveGC() async throws {
@@ -566,9 +573,9 @@ struct HydrangeaSnapshotRestoreTests {
         // Land the dirty state so a conflicting merge is possible, then manufacture a
         // conflict: main and the session branch both rewrite README.
         try await f.sh(["add", "-A"], in: f.sessionWT)
-        try await f.sh(["commit", "-m", "land"], in: f.sessionWT)
+        try await f.sh(["commit", "--allow-empty", "-m", "land"], in: f.sessionWT)
         try f.write("README.md", "main's divergent take\n", in: f.repoA)
-        try await f.sh(["commit", "-am", "diverge main"], in: f.repoA)
+        try await f.sh(["commit", "--allow-empty", "-am", "diverge main"], in: f.repoA)
         _ = try await f.git.run(["merge", "main"], in: f.sessionWT)  // exits 1: conflict
 
         guard case .snapshotted(let id) = try await snapshotter.snapshotWorktree(ctx) else {
@@ -637,7 +644,7 @@ struct HydrangeaSnapshotRestoreTests {
         try put("node_modules/vendored.js", "v1\n")
         try put("App/App.csproj", "<Project/>\n")
         try await f.sh(["add", "-A"], in: f.repoA)
-        try await f.sh(["commit", "-m", "tracked"], in: f.repoA)
+        try await f.sh(["commit", "--allow-empty", "-m", "tracked"], in: f.repoA)
         try put("node_modules/vendored.js", "v2\n")
 
         try put("Sources/new.swift")                      // new source: staged
@@ -650,11 +657,16 @@ struct HydrangeaSnapshotRestoreTests {
         try put("App/obj/project.assets.json")
         try put("web/node_modules/dep/index.js")          // generated, one level down
 
-        let skipped = try await GeneratedOutputGuard.stageAll(in: f.repoA, git: f.git)
+        // H3 (review MF2): staging takes an index outside the repository, never the repository's own.
+        let index = f.root.appendingPathComponent("staging.index").path
+        try fm.copyItem(atPath: f.repoA + "/.git/index", toPath: index)
+        let skipped = try await GeneratedOutputGuard.stageAll(
+            in: f.repoA, git: f.git, env: ["GIT_INDEX_FILE": index])
         #expect(Set(skipped) == [
             ".build", ".linux-verify/spm", "App/bin", "App/obj", "web/node_modules",
         ])
-        let staged = try await f.sh(["diff", "--cached", "--name-only"], in: f.repoA)
+        let staged = try await f.git.checked(
+            ["diff", "--cached", "--name-only"], in: f.repoA, env: ["GIT_INDEX_FILE": index])
         #expect(Set(staged.split(separator: "\n").map(String.init)) == [
             "node_modules/vendored.js", "Sources/new.swift", "bin/tool.sh",
             ".linux-verify/notes.txt",
@@ -680,9 +692,14 @@ struct HydrangeaSnapshotRestoreTests {
         try put("third_party/Kit/Package.swift")
         try put("third_party/Kit/node_modules/dep/index.js")  // not ignored: still skipped
 
-        let skipped = try await GeneratedOutputGuard.stageAll(in: f.repoA, git: f.git)
+        // H3 (review MF2): staging takes an index outside the repository, never the repository's own.
+        let index = f.root.appendingPathComponent("staging.index").path
+        try fm.copyItem(atPath: f.repoA + "/.git/index", toPath: index)
+        let skipped = try await GeneratedOutputGuard.stageAll(
+            in: f.repoA, git: f.git, env: ["GIT_INDEX_FILE": index])
         #expect(skipped == ["third_party/Kit/node_modules"])
-        let staged = try await f.sh(["diff", "--cached", "--name-only"], in: f.repoA)
+        let staged = try await f.git.checked(
+            ["diff", "--cached", "--name-only"], in: f.repoA, env: ["GIT_INDEX_FILE": index])
         #expect(Set(staged.split(separator: "\n").map(String.init)) == [
             "third_party/Kit/.gitignore", "third_party/Kit/Package.swift",
         ])
@@ -711,7 +728,7 @@ struct HydrangeaSnapshotRestoreTests {
 
         // Another commit ⇒ chain extends with only the delta.
         try await f.sh(["add", "-A"], in: f.sessionWT)
-        try await f.sh(["commit", "-m", "more work"], in: f.sessionWT)
+        try await f.sh(["commit", "--allow-empty", "-m", "more work"], in: f.sessionWT)
         let second = try await snapshotter.snapshotHistory(
             project: projectRef(), sessionID: ctx.sessionID, repoPath: f.sessionWT,
             ref: "refs/heads/\(ctx.branch)", baseSHA: baseSHA, originSafeSHA: baseSHA,
@@ -743,7 +760,7 @@ struct HydrangeaSnapshotRestoreTests {
 
         try f.write("second.txt", "writer A moves\n", in: f.repoA)
         try await f.sh(["add", "second.txt"], in: f.repoA)
-        try await f.sh(["commit", "-m", "writer A second"], in: f.repoA)
+        try await f.sh(["commit", "--allow-empty", "-m", "writer A second"], in: f.repoA)
         let second = try #require(try await snapshotter.snapshotHistory(
             project: projectRef(), sessionID: nil, repoPath: f.repoA,
             ref: "refs/heads/main", originSafeSHA: nil,
@@ -770,7 +787,7 @@ struct HydrangeaSnapshotRestoreTests {
         try Data((0..<262_144).map { _ in UInt8.random(in: 0...255) }).write(
             to: URL(fileURLWithPath: f.repoA).appendingPathComponent("blob.bin"))
         try await f.sh(["add", "blob.bin"], in: f.repoA)
-        try await f.sh(["commit", "-m", "large history"], in: f.repoA)
+        try await f.sh(["commit", "--allow-empty", "-m", "large history"], in: f.repoA)
         let lane = try #require(try await snapshotter.snapshotHistory(
             project: projectRef(), sessionID: nil, repoPath: f.repoA,
             ref: "refs/heads/main", originSafeSHA: nil,
@@ -851,7 +868,7 @@ struct HydrangeaSnapshotRestoreTests {
         try Data((0..<262_144).map { _ in UInt8.random(in: 0...255) }).write(
             to: URL(fileURLWithPath: f.repoA).appendingPathComponent("blob.bin"))
         try await f.sh(["add", "blob.bin"], in: f.repoA)
-        try await f.sh(["commit", "-m", "large history"], in: f.repoA)
+        try await f.sh(["commit", "--allow-empty", "-m", "large history"], in: f.repoA)
         let (baseSHA, ctx) = try await populateSession(f)
         let sessionRef = "refs/heads/\(ctx.branch)"
         _ = try #require(try await snapshotter.snapshotHistory(
@@ -864,7 +881,7 @@ struct HydrangeaSnapshotRestoreTests {
             ownerDeviceID: "host-A", ownerGeneration: 1))
         let rewoundTip = try await f.sh(["rev-parse", sessionRef], in: f.sessionWT)
         try await f.sh(["reset", "--soft", "HEAD~1"], in: f.sessionWT)
-        try await f.sh(["commit", "-m", "session work, reworded"], in: f.sessionWT)
+        try await f.sh(["commit", "--allow-empty", "-m", "session work, reworded"], in: f.sessionWT)
         _ = try #require(try await snapshotter.snapshotHistory(
             project: projectRef(), sessionID: ctx.sessionID, repoPath: f.sessionWT,
             ref: sessionRef, baseSHA: baseSHA, originSafeSHA: nil,
@@ -1005,7 +1022,7 @@ struct HydrangeaSnapshotRestoreTests {
         try words.withUnsafeBytes { Data($0) }.write(
             to: URL(fileURLWithPath: f.repoA).appendingPathComponent("blob.bin"))
         try await f.sh(["add", "blob.bin"], in: f.repoA)
-        try await f.sh(["commit", "-m", "large history"], in: f.repoA)
+        try await f.sh(["commit", "--allow-empty", "-m", "large history"], in: f.repoA)
         let (baseSHA, ctx) = try await populateSession(f)
         try await HydrangeaChunker.$fixedSizeForTesting.withValue(true) {
             _ = try #require(try await snapshotter.snapshotHistory(
@@ -1199,7 +1216,7 @@ struct HydrangeaSnapshotRestoreTests {
         // ...until the chain advances past the judged head, which is judged afresh.
         try f.write("later.txt", "more work after the decline\n", in: f.sessionWT)
         try await f.sh(["add", "later.txt"], in: f.sessionWT)
-        try await f.sh(["commit", "-m", "later"], in: f.sessionWT)
+        try await f.sh(["commit", "--allow-empty", "-m", "later"], in: f.sessionWT)
         let advanced = try #require(try await first.snapshotHistory(
             project: projectRef(), sessionID: ctx.sessionID, repoPath: f.sessionWT,
             ref: "refs/heads/\(ctx.branch)", baseSHA: try await f.sh(["rev-parse", "main"], in: f.repoA),
@@ -1456,7 +1473,8 @@ struct HydrangeaSnapshotRestoreTests {
         let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
         let (baseSHA, ctx) = try await populateSession(f)
         let gitDir = try await f.sh(["rev-parse", "--absolute-git-dir"], in: f.sessionWT)
-        let scratch = (gitDir as NSString).appendingPathComponent("nucleic-carbon-index")
+        // H3 (review MF1): the session's scratch index is the package's file for its git dir.
+        let scratch = try #require(HostGitSDKProfile.scratchIndexPath(gitDirectory: gitDir, purpose: "snapshot"))
 
         // Never produced: nothing to drop, and nothing may throw.
         await snapshotter.dropAnchorRefs(sessionID: ctx.sessionID, repoPath: f.sessionWT)
@@ -1817,11 +1835,13 @@ struct HydrangeaSnapshotRestoreTests {
 
         await snapshotter.dropAnchorRefs(sessionID: ctx.sessionID, repoPath: f.sessionWT)
         let gitDir = try await f.sh(["rev-parse", "--absolute-git-dir"], in: f.sessionWT)
-        for name in ["nucleic-carbon-index", "nucleic-hydrangea-index"] {
-            #expect(
-                FileManager.default.fileExists(
-                    atPath: (gitDir as NSString).appendingPathComponent(name)) == false)
-        }
+        // H3 (review MF1): the archive removed the package's scratch file; nothing under the
+        // git directory carries a scratch name.
+        #expect(FileManager.default.fileExists(
+            atPath: try #require(HostGitSDKProfile.scratchIndexPath(gitDirectory: gitDir, purpose: "snapshot")))
+            == false)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: gitDir)
+            .filter { $0.hasPrefix("nucleic-") }.isEmpty)
 
         try f.write("README.md", "activated retire then resume\n", in: f.sessionWT)
         guard case .snapshotted = try await snapshotter.snapshotWorktree(ctx) else {
@@ -1895,7 +1915,7 @@ struct HydrangeaSnapshotRestoreTests {
         }
         // Nothing left for a dirty check to find: only the unknown chain can trigger this.
         try await f.sh(["add", "-A"], in: f.sessionWT)
-        try await f.sh(["commit", "-m", "land everything"], in: f.sessionWT)
+        try await f.sh(["commit", "--allow-empty", "-m", "land everything"], in: f.sessionWT)
 
         let store = await makeStore(f)
         let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
@@ -2876,7 +2896,7 @@ struct HydrangeaSnapshotRestoreTests {
                 to: URL(fileURLWithPath: f.repoA).appendingPathComponent("\(prefix)-\(index).bin"))
         }
         try await f.sh(["add", "-A"], in: f.repoA)
-        try await f.sh(["commit", "-m", message], in: f.repoA)
+        try await f.sh(["commit", "--allow-empty", "-m", message], in: f.repoA)
     }
 
     private func snapshotter(_ store: HydrangeaShardStore) -> HydrangeaSnapshotter {
@@ -3039,7 +3059,7 @@ struct HydrangeaSnapshotRestoreTests {
         try await f.sh(["checkout", "-q", "-b", "work"], in: f.repoA)
         try f.write("work.txt", "branch-only\n", in: f.repoA)
         try await f.sh(["add", "work.txt"], in: f.repoA)
-        try await f.sh(["commit", "-m", "work"], in: f.repoA)
+        try await f.sh(["commit", "--allow-empty", "-m", "work"], in: f.repoA)
         let refs = ["refs/heads/main", "refs/heads/work"]
 
         let measuringStore = HydrangeaShardStore(
@@ -4443,14 +4463,14 @@ struct HydrangeaSnapshotRestoreTests {
     private func forkConflictingBranches(_ f: Fixture) async throws -> String {
         try f.write("c.txt", "base\n", in: f.repoA)
         try await f.sh(["add", "-A"], in: f.repoA)
-        try await f.sh(["commit", "-m", "conflict base"], in: f.repoA)
+        try await f.sh(["commit", "--allow-empty", "-m", "conflict base"], in: f.repoA)
         let base = try await f.sh(["rev-parse", "HEAD"], in: f.repoA)
         try await f.sh(["switch", "-q", "-c", "other"], in: f.repoA)
         try f.write("c.txt", "theirs\n", in: f.repoA)
-        try await f.sh(["commit", "-qam", "theirs"], in: f.repoA)
+        try await f.sh(["commit", "--allow-empty", "-qam", "theirs"], in: f.repoA)
         try await f.sh(["switch", "-q", "main"], in: f.repoA)
         try f.write("c.txt", "ours\n", in: f.repoA)
-        try await f.sh(["commit", "-qam", "ours"], in: f.repoA)
+        try await f.sh(["commit", "--allow-empty", "-qam", "ours"], in: f.repoA)
         return base
     }
 
@@ -4613,7 +4633,19 @@ struct HydrangeaSnapshotRestoreTests {
     /// input therefore leaves the status bytes, the real index file and its tree all identical
     /// across two passes while the working tree's own tree changes underneath. Only the second,
     /// independently built worktree tree can see it, and seeing it must throw the capture away.
+    ///
+    /// Seam T6 (H3, section 3.12.7): the repository-local filter is carried into the SDK's profile for the whole test.
     @Test func aContentChangeInvisibleToPorcelainIsCaughtByTheIndependentTreeBuild() async throws {
+        #if DEBUG
+        try await HostGitHardening.$testCarriesRepositoryFilters.withValue(true) {
+            try await aContentChangeInvisibleToPorcelainIsCaughtByTheIndependentTreeBuildBody()
+        }
+        #else
+        try await aContentChangeInvisibleToPorcelainIsCaughtByTheIndependentTreeBuildBody()
+        #endif
+    }
+
+    private func aContentChangeInvisibleToPorcelainIsCaughtByTheIndependentTreeBuildBody() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
         let store = await makeStore(f)
@@ -4624,8 +4656,15 @@ struct HydrangeaSnapshotRestoreTests {
         try f.write(".gitattributes", "flaky.txt filter=nonce\n", in: f.repoA)
         try f.write("flaky.txt", "settled\n", in: f.repoA)
         try await f.sh(["add", ".gitattributes", "flaky.txt"], in: f.repoA)
-        try await f.sh(["commit", "-m", "a file whose clean filter is not a function"], in: f.repoA)
-        try await f.sh(["config", "filter.nonce.clean", filter.path], in: f.repoA)
+        try await f.sh(["commit", "--allow-empty", "-m", "a file whose clean filter is not a function"], in: f.repoA)
+        // The filter goes into the repository's own config, as a user's own git would write it. Not through the SDK
+        // runner: there `git config filter.nonce.clean` writes the profile's `S/config` only, the replay never copies a
+        // `filter.**` key into `<C>/config` (never carried), and the next refresh rebuilds `S/config` from `<C>/config`
+        // without it, seam T6 or not (integration finding I5).
+        let config = try FileHandle(forWritingTo: URL(fileURLWithPath: f.repoA).appendingPathComponent(".git/config"))
+        try config.seekToEnd()
+        try config.write(contentsOf: Data("[filter \"nonce\"]\n\tclean = \"\(filter.path)\"\n".utf8))
+        try config.close()
         // A stat-cache hit would serve the entry without re-running the filter, which is the one
         // way this fixture could accidentally be stable.
         try FileManager.default.setAttributes(

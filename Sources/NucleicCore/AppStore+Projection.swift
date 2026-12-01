@@ -1,6 +1,7 @@
 import Foundation
 import HydrangeaProjectionStore
 import NucleicProjection
+import NucleicLiveViews
 import HydrangeaProtocol
 import HydrangeaMesh
 import HydrangeaNode
@@ -601,7 +602,15 @@ extension AppStore {
         guard inputs != projectionLastFoldInputs else { return .unchanged }
         projectionLastFoldInputs = inputs
         projectionFoldCount += 1
+        // The assignment below drops the store's reference to the old tree; when that is the last
+        // one, the whole tree is freed right there, on the main thread (63 of 355 main-thread
+        // samples in a 1042 hang report). Park the old value in a box first and let a utility
+        // queue clear the box: the box, not this frame, is what holds the last reference, so the
+        // free happens there whichever side drops its box reference last. The box is built
+        // straight from the getter's value (no named local that could outlive the assignment).
+        let retiring = ProjectionRetireBox.holding(projection)
         projection = result.projection
+        if let retiring { ProjectionRetirer.retire(retiring) }
         // The sidebar's snapshot moves in the same turn as `projection`, and is assigned only if
         // it differs: a fold that changed nothing a sidebar row draws invalidates no sidebar view.
         refreshSidebarPresentation()
@@ -1632,6 +1641,41 @@ extension AppStore {
 
     // MARK: Mesh-wide lock fold
 
+    /// The ids of the projects `refreshMeshLockFold` folds: exactly the Nucleic-controlled ones of
+    /// `sidebarProjects`, without building and sorting a `ProjectSummary` for every project to get
+    /// them (that was 2.5% of a 1042 hang report's main-thread samples, most of it
+    /// `ProjectCloner.controlBase`'s home lookup per summary).
+    ///
+    /// Why this is the same set. `sidebarProjects` is `projects` (every local project) plus, per
+    /// connected peer: (a) each dashboard project with no local counterpart
+    /// (`localProjectID(forPeerProject:…) == nil`), carrying the wire's `isNucleicControlled`;
+    /// (b) a header synthesized from a session row for a project the dashboard didn't list, built
+    /// with `ProjectSummary`'s default `isNucleicControlled = false`. Then it sorts, which only
+    /// reorders. So the controlled ones are: local projects with `isNucleicControlled` (the
+    /// summary copies `project.isNucleicControlled`), plus (a) filtered on the wire flag. (b) never
+    /// passes the filter and is skipped outright; the session-header guards only decide which (b)
+    /// rows exist. The fold consumes nothing but `project.id` and accumulates into sets and a
+    /// dictionary of sets by insertion, so neither the order nor a repeated id (two peers both
+    /// listing a project we don't hold) changes the result; ids are de-duplicated here, first
+    /// occurrence first.
+    func meshLockFoldProjectIDs() -> [ProjectID] {
+        var ids: [ProjectID] = []
+        var seen: Set<ProjectID> = []
+        for project in projects where project.isNucleicControlled {
+            if seen.insert(project.id).inserted { ids.append(project.id) }
+        }
+        for peer in meshPeers where peer.connected {
+            for wire in peer.dashboard?.projects ?? [] where wire.isNucleicControlled {
+                guard
+                    localProjectID(forPeerProject: wire.id, on: peer.deviceID, named: wire.name)
+                        == nil
+                else { continue }
+                if seen.insert(wire.id).inserted { ids.append(wire.id) }
+            }
+        }
+        return ids
+    }
+
     /// Fold every Nucleic-controlled project's shared lock ledger — the same fold
     /// `lockQueueSnapshot` reads — into the two published sets, so a chat blocked behind a lock
     /// held on *another* Mac shows its waiting indicator here too.
@@ -1640,8 +1684,8 @@ extension AppStore {
         // The wait-for graph, mesh-wide: waiter → each session holding a path it wants.
         var waitsFor: [SessionID: Set<SessionID>] = [:]
 
-        for project in sidebarProjects where project.isNucleicControlled {
-            guard let fold = await hydrangeaLockFold(projectID: project.id) else { continue }
+        for projectID in meshLockFoldProjectIDs() {
+            guard let fold = await hydrangeaLockFold(projectID: projectID) else { continue }
             for (_, domain) in fold.domains {
                 for waiter in domain.waiters {
                     let waiterID = SessionID(rawValue: waiter.sessionID)
@@ -1771,7 +1815,8 @@ public enum NucleicOwnerRouteOutcome: Sendable, Equatable {
     case app(hostID: String, terminal: NucleicAppEventKind)
     /// The owner doesn't advertise the capability this verb needs.
     case unsupported(hostID: String)
-    /// The owner isn't reachable right now; nothing was changed.
+    /// Nothing was sent: this Mac isn't connected to the owner right now, or the message could
+    /// not be sent as it is (it was refused). `AppStore.lastError` says which.
     case unreachable(hostID: String)
 
     public var delivered: Bool {
@@ -1853,8 +1898,11 @@ public struct NucleicOwnerRouter {
                 return .unsupported(hostID: hostID)
             }
         }
-        guard await store.projectionSendPeerCommand(message, to: hostID) else {
-            store.lastError = Self.unreachableMessage(title)
+        let result = await store.projectionSendPeerCommand(message, to: hostID)
+        guard result == .sent else {
+            store.lastError = Self.sendFailureMessage(
+                result, isApprovalAnswer: Self.isApprovalAnswer(message),
+                host: store.peerSendFailureHostLabel(hostID))
             return .unreachable(hostID: hostID)
         }
         if converge {
@@ -1863,9 +1911,18 @@ public struct NucleicOwnerRouter {
         return .sent(hostID: hostID)
     }
 
-    static func unreachableMessage(_ title: String?) -> String {
-        let what = title.map { "“\($0)”" } ?? "That chat"
-        return "\(what)’s Mac isn’t reachable right now — nothing was changed."
+    /// The user-facing reason a message to a peer Mac was not sent (nil for `.sent`).
+    static func sendFailureMessage(
+        _ result: SyncClient.SendResult, isApprovalAnswer: Bool, host: String
+    ) -> String? {
+        PeerSendFailureMessage.message(
+            for: result, subject: isApprovalAnswer ? .approvalAnswer : .command,
+            host: host, device: .mac)
+    }
+
+    static func isApprovalAnswer(_ message: ClientMsg) -> Bool {
+        if case .approvalRespond = message { return true }
+        return false
     }
 
     static func unsupportedMessage(_ title: String?, _ host: String) -> String {
@@ -2115,15 +2172,12 @@ public struct NucleicOwnerRouter {
                 }
             }
             defer { pump.cancel() }
-            let peer = SyncAppMessagePeer(
-                deviceID: store.projectionLocalHostID,
-                deviceName: store.projectionLocalHostLabel,
-                grantedScope: .control)
             do {
                 let body = try request.jsonValue()
-                try await store.handleAppRequest(
-                    SyncAppMessage(namespace: NucleicFacetNamespace.command, body: body),
-                    from: peer)
+                // This Mac's own command, not a peer's: the local entry, which runs it as this
+                // Mac at `control` without the sender backstop (this Mac never pins itself).
+                try store.handleLocalAppRequest(
+                    SyncAppMessage(namespace: NucleicFacetNamespace.command, body: body))
                 return try await completedAppOutcome(
                     correlation, hostID: hostID)
             } catch {
@@ -2142,11 +2196,13 @@ public struct NucleicOwnerRouter {
             store.lastError = Self.unsupportedMessage(nil, store.meshHostLabel(hostID))
             return .unsupported(hostID: hostID)
         }
-        guard await store.projectionSendAppRequest(request, to: hostID) else {
+        let sendResult = await store.projectionSendAppRequest(request, to: hostID)
+        guard sendResult == .sent else {
             await store.projectionAppRequestCorrelator.cancel(
                 hostID: hostID, requestID: requestID,
                 error: NucleicAppRequestCorrelationError.disconnected(hostID: hostID))
-            store.lastError = Self.unreachableMessage(nil)
+            store.lastError = Self.sendFailureMessage(
+                sendResult, isApprovalAnswer: false, host: store.peerSendFailureHostLabel(hostID))
             return .unreachable(hostID: hostID)
         }
         do {
@@ -2245,20 +2301,35 @@ extension AppStore {
     }
 
     /// Peer transport, behind a test seam. Production sends over the node's client lease.
-    func projectionSendPeerCommand(_ message: ClientMsg, to hostID: String) async -> Bool {
+    func projectionSendPeerCommand(
+        _ message: ClientMsg, to hostID: String
+    ) async -> SyncClient.SendResult {
         if let sender = projectionPeerCommandSender {
             return await sender(message, hostID)
         }
-        return await hydrangeaNodeClientLease?.sendCommand(message, to: hostID) == true
+        guard let lease = hydrangeaNodeClientLease else { return .noSession }
+        return await lease.sendCommand(message, to: hostID)
     }
 
-    func projectionSendAppRequest(_ request: NucleicAppRequest, to hostID: String) async -> Bool {
+    func projectionSendAppRequest(
+        _ request: NucleicAppRequest, to hostID: String
+    ) async -> SyncClient.SendResult {
         if let sender = projectionAppRequestSender {
             return await sender(request, hostID)
         }
-        guard let body = try? request.jsonValue() else { return false }
+        // A request that cannot be turned into a body cannot be sent as it is. The words for
+        // `.refused` name no cause, because this is one of several ways a send can be refused.
+        guard let body = try? request.jsonValue() else { return .refused }
         return await projectionSendPeerCommand(
             .appRequest(namespace: NucleicFacetNamespace.command, body: body), to: hostID)
+    }
+
+    /// The name of `hostID` in a "couldn't be sent" message. `meshHostLabel` falls back to the
+    /// first characters of the host id when nothing names the host, which reads as noise in a
+    /// sentence ("connected to 3fa9c1e2"); that fallback becomes "the other Mac".
+    func peerSendFailureHostLabel(_ hostID: String) -> String {
+        let label = meshHostLabel(hostID)
+        return label.isEmpty || label == String(hostID.prefix(8)) ? "the other Mac" : label
     }
 }
 
@@ -2324,4 +2395,79 @@ struct ProjectionOverlayCacheKey: Equatable {
     let summariesGeneration: UInt64
     let overlayGeneration: UInt64
     let localHostID: String
+}
+
+/// A published projection the store has just replaced, waiting to be freed off the main actor.
+///
+/// `NucleicProjection` is a large value tree (every session row, project, worker tree and open
+/// session across the mesh), so the release of the last reference to it is expensive. Handing the
+/// bare value to a background closure is not enough: the main actor's own copy may outlive the
+/// closure, and then the last release — the free — lands on the main thread after all. The box
+/// makes the free deterministic: it is the only holder besides the store's storage (which the
+/// assignment drops first), and its content is cleared on the retire queue, so the tree's buffers
+/// are released there whichever side drops its reference to the box last. The tree is never read
+/// on the queue.
+///
+/// `@unchecked Sendable`: the content is only touched under `lock`.
+final class ProjectionRetireBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var projection: NucleicProjection?
+    /// The retired projection's revision, kept outside the tree so a test seam can name it
+    /// without reading the tree.
+    let revision: UInt64
+
+    private init(_ projection: NucleicProjection) {
+        self.projection = projection
+        self.revision = projection.revision
+    }
+
+    /// A box holding `projection`, or nil when it is the empty placeholder the store starts with
+    /// (nothing to free, so the first accepted fold hands nothing off).
+    static func holding(_ projection: NucleicProjection) -> ProjectionRetireBox? {
+        guard
+            !(projection.hosts.isEmpty && projection.projects.isEmpty
+                && projection.sessionRows.isEmpty)
+        else { return nil }
+        return ProjectionRetireBox(projection)
+    }
+
+    /// Drop the content. The projection's last reference is released here, on the caller.
+    func clear() {
+        lock.withLock { projection = nil }
+    }
+
+    /// Whether the content has been released (test visibility).
+    var isCleared: Bool { lock.withLock { projection == nil } }
+}
+
+/// Where the old projection's memory is released: one low-priority serial queue, one hand-off per
+/// accepted fold, so a burst of folds never fans out into a pile of concurrent tasks — the queue
+/// frees them one after another on a single utility thread.
+enum ProjectionRetirer {
+    /// Test seam, scoped to the task that accepts the fold (a task-local, so concurrent stores in
+    /// other tests never see each other's retirements). Called on the retire queue after the box
+    /// is cleared, with the retired projection's revision and whether that queue's thread is the
+    /// main thread. Nil in production.
+    typealias Observer = @Sendable (_ revision: UInt64, _ clearedOnMainThread: Bool) -> Void
+    @TaskLocal static var observer: Observer?
+
+    private static let queue = DispatchQueue(
+        label: "com.nucleic.projection-retire", qos: .utility)
+
+    /// Hand `box` to the retire queue. The caller must not read the projection afterwards (it
+    /// cannot: the box exposes no accessor).
+    static func retire(_ box: ProjectionRetireBox) {
+        let observer = Self.observer
+        let revision = box.revision
+        queue.async {
+            box.clear()
+            observer?(revision, Thread.isMainThread)
+        }
+    }
+
+    /// Returns once every hand-off queued so far has been cleared (test visibility: a
+    /// deterministic wait in place of a sleep). Blocks the caller, so never call it in production.
+    static func drain() {
+        queue.sync {}
+    }
 }

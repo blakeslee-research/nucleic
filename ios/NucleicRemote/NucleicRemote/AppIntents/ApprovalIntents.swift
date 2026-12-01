@@ -128,8 +128,18 @@ struct AnswerApprovalIntent: AppIntent {
         }
 
         guard await store.awaitLiveConnection() else { throw IntentError.macUnreachable }
-        store.respondToApproval(id: approvalID, sessionID: sessionID, decision: decision.decision())
-        return .result(dialog: decision.isAllow ? "Allowed." : "Denied.")
+        // "Allowed." when a Mac took the answer, and also when it is held for the Mac that owns the
+        // approval to come back (`.queued`: it goes out within 30 s, so it is not a failure). Only
+        // an answer that was not sent, and is not held, throws, with the reason in plain words
+        // (the approval is still waiting).
+        switch await store.respondToApproval(
+            id: approvalID, sessionID: sessionID, decision: decision.decision())
+        {
+        case .sent, .queued:
+            return .result(dialog: decision.isAllow ? "Allowed." : "Denied.")
+        case .notSent(let reason):
+            throw IntentError.notSent(reason)
+        }
     }
 
     static var parameterSummary: some ParameterSummary {

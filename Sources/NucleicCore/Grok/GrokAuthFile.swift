@@ -6,7 +6,11 @@ import HydrangeaPluginGrok
 #if canImport(Darwin)
 import Darwin
 #else
+#if canImport(Musl)
+import Musl
+#elseif canImport(Glibc)
 import Glibc
+#endif
 #endif
 
 /// Keeps a containerized Grok login coherent with the host's `~/.grok/auth.json` — the Grok
@@ -51,12 +55,96 @@ public enum GrokAuthFile {
     /// (container → host). Best-effort; a no-op when the source is missing/invalid or the
     /// destination is already at least as new. Preserves foreign scopes at `to` and `0600` on the
     /// written file.
+    ///
+    /// Both paths are read and written as the user's own files, links included. A path under a
+    /// session home is a name the container can make anything of, so it never goes through here:
+    /// the session-home side uses ``pushToSessionHome(from:to:)`` and
+    /// ``adoptFromSessionHome(at:into:)``.
     public static func copyIfNewer(from: String, to: String) {
         guard !disabled else { return }
         guard let source = try? String(contentsOfFile: from, encoding: .utf8),
             isValidLogin(source)
         else { return }
         write(source, to: URL(fileURLWithPath: to))
+    }
+
+    /// Host → session home, at turn start: the user's login at `hostPath` (the user's own file,
+    /// read as before) lands at `homePath`, merged into what is there, unless what is there is
+    /// newer. This is ``write(_:to:force:)`` for a name the container can rewrite; see
+    /// ``writeToSessionHome(_:to:)``.
+    public static func pushToSessionHome(from hostPath: String, to homePath: String) {
+        guard !disabled else { return }
+        guard let source = try? String(contentsOfFile: hostPath, encoding: .utf8),
+            isValidLogin(source)
+        else { return }
+        writeToSessionHome(source, to: URL(fileURLWithPath: homePath))
+    }
+
+    /// Session home → host, after a turn: the login the container left at `homePath` goes to
+    /// `hostPath` through ``write(_:to:force:)`` (merged into the user's file, newest-wins, under
+    /// the user's own `auth.json.lock`) when it is a valid login. The read of the home side is the
+    /// no-follow, non-blocking, bounded one (``AgentHomeLogin/readLogin(atPath:)``): a link,
+    /// FIFO, directory or oversized file adopts nothing. The adoption rule itself is unchanged.
+    public static func adoptFromSessionHome(at homePath: String, into hostPath: String) {
+        guard !disabled else { return }
+        guard let source = AgentHomeLogin.readLogin(atPath: homePath), isValidLogin(source)
+        else { return }
+        write(source, to: URL(fileURLWithPath: hostPath))
+    }
+
+    /// ``write(_:to:force:)`` for a login file under a session home, where the container can
+    /// replace any name with a link, a FIFO or a directory:
+    ///
+    /// - The agent directory is not created by a call that follows a link or `chmod`s by path: it
+    ///   must be a real directory (`lstat`), or absent and then made with `mkdir`, mode 0700.
+    /// - The lock file is opened without following a link and must be a regular file
+    ///   (``AdvisoryFileLock/init(sessionHomePath:)``); the wait stays bounded at 5 seconds, so a
+    ///   container that holds the lock costs one turn setup at most 5 seconds, and a link, FIFO or
+    ///   directory at its name costs nothing (the write goes on without a lock, as it does for a
+    ///   lock that cannot be taken).
+    /// - What is there now is read without following a link, without blocking and within 1 MiB,
+    ///   so a link to a file of the user's reads as nothing and none of its keys can be merged in.
+    ///   The merge therefore carries only the container's own regular file (its other scopes, and
+    ///   a newer login of its own, which the newest-wins rule then keeps by not writing at all).
+    /// - The write replaces the directory entry (`SecretFile.write`) and sets the mode on the
+    ///   descriptor; no `chmod` by path follows.
+    ///
+    /// What this closes is a link (or FIFO or directory) already at `.grok`, at `auth.json`, at
+    /// `auth.json.lock` or at the temporary name. What it does NOT close is a swap of `.grok` (or,
+    /// in the shared container, of the session home) between the `lstat` and a later step, since
+    /// every step resolves the directory by path again: the host can then merge or install the
+    /// login in the swap's target, which can be the user's own `~/.codex` (the other login's
+    /// file). A container can attempt that once per turn. It is left for the slice that makes
+    /// these steps relative to an open directory descriptor (see ``AgentHomeLogin``).
+    @discardableResult
+    static func writeToSessionHome(_ json: String, to url: URL) -> Bool {
+        guard !disabled else { return false }
+        let dir = url.deletingLastPathComponent()
+        guard ensureSessionHomeDirectory(atPath: dir.path) else { return false }
+
+        let lock = AdvisoryFileLock(
+            sessionHomePath: dir.appendingPathComponent("auth.json.lock").path)
+        lock?.acquire(timeout: 5)
+        defer { lock?.release() }
+
+        let current = AgentHomeLogin.readLogin(atPath: url.path)
+        guard shouldReplace(candidate: json, current: current) else { return false }
+        guard let merged = GrokCredentialFormat.merge(candidate: json, into: current) else {
+            return false
+        }
+        return AgentHomeLogin.replaceFile(atPath: url.path, with: Data(merged.utf8))
+    }
+
+    /// The agent directory under a session home is, afterwards, a real directory: true when it
+    /// already was (`lstat`) or was just made by `mkdir`, which does not follow a link at the final
+    /// name (a swap of the directory after this check is not covered, see ``AgentHomeLogin``).
+    /// Only the last component is made (the session home above it is the verified one).
+    private static func ensureSessionHomeDirectory(atPath path: String) -> Bool {
+        if AgentHomeLogin.isRealDirectory(atPath: path) { return true }
+        guard ClaudeSessionHomeScrub.entryKind(atPath: path) == .absent,
+            mkdir(path, 0o700) == 0
+        else { return false }
+        return AgentHomeLogin.isRealDirectory(atPath: path)
     }
 
     /// Merge `json`'s scopes into the file at `url` under the CLI's `auth.json.lock`, but only when
@@ -169,6 +257,21 @@ final class AdvisoryFileLock {
             usleep(50_000)
         } while Date() < deadline
         return false
+    }
+
+    /// The lock file under a session home, where the container can make any name a link, a FIFO or
+    /// a directory: opened without following a link and without blocking, and required to be a
+    /// regular file, else nil (the caller then goes on without a lock, as for a lock it cannot
+    /// take). A link is never opened, so `O_CREAT` creates nothing through one.
+    init?(sessionHomePath path: String) {
+        let fd = open(path, O_CREAT | O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return nil }
+        var status = stat()
+        guard fstat(fd, &status) == 0, status.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else {
+            close(fd)
+            return nil
+        }
+        descriptor = fd
     }
 
     func release() {

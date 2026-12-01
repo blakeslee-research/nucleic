@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaProtocol
 
 /// Pre-images of a lane's paths since its last accepted step checkpoint (B5 §3.6), so promotion
 /// can roll the lane back to the cut the backend resumes from, and an aborted adoption can put
@@ -32,7 +33,10 @@ public final class LaneUndoJournal: @unchecked Sendable {
 
     public let directory: URL
     private var index: Index
-    private var touched = Set<String>()
+    /// h3-sdk-fix-4-p1 (review 2, S2-A): keyed by BYTES (`HydrangeaPathBytes.PathKey`): a precomposed and a
+    /// decomposed name are two paths here, as on ext4 and for git. A `String` set merged them, so the second
+    /// spelling's pre-image was never saved and a rollback left it as written after the checkpoint.
+    private var touched = Set<HydrangeaPathBytes.PathKey>()
 
     public init(directory: URL) {
         self.directory = directory
@@ -44,7 +48,7 @@ public final class LaneUndoJournal: @unchecked Sendable {
         } else {
             index = Index()
         }
-        touched = Set(index.records.filter { $0.segment == index.segment }.map(\.path))
+        touched = Set(index.records.filter { $0.segment == index.segment }.map { HydrangeaPathBytes.PathKey($0.path) })
     }
 
     /// The segment new touches land in.
@@ -62,18 +66,30 @@ public final class LaneUndoJournal: @unchecked Sendable {
     }
 
     /// Saves what `path` holds under `root` now, unless this segment already saved it.
+    ///
+    /// NOT SAFE FOR A PATH A PEER OR AN AGENT SUPPLIES (h3-sdk-fix-5-q1, review sdk-2 S5): the bytes are read BY PATH
+    /// (`FileManager.contents(atPath:)`), so a link at any folder of `<root>/<path>`, or at the path itself, is
+    /// followed, and whatever it points at (inside the tree or not) is copied into the journal. Kept only because it
+    /// is public surface. Nothing in the package calls it (its only caller is `LaneAdoptionTests`, with names the test
+    /// writes itself): `LaneReplica` saves pre-images with `preserve(_:entry:bytes:)`, the bytes read through its tree
+    /// gate (a descriptor walk that follows no link). New code must use that form.
     public func preserve(_ path: String, entry: LaneEntry?, root: URL) {
-        guard !touched.contains(path) else { return }
-        touched.insert(path)
+        preserve(path, entry: entry, bytes: {
+            FileManager.default.contents(atPath: root.appendingPathComponent(path).path)
+        })
+    }
+
+    /// H3 (lane-replica containment): `preserve(_:entry:root:)` with the pre-image's bytes taken from `read` (the
+    /// replica's tree gate: a descriptor walk that follows no link), never read by path. Same bookkeeping; `read` is
+    /// called only for a file entry with chunks, as the path form reads only then.
+    func preserve(_ path: String, entry: LaneEntry?, bytes read: () -> Data?) {
+        guard touched.insert(HydrangeaPathBytes.PathKey(path)).inserted else { return }
         var record = Record(segment: index.segment, path: path, entry: entry)
-        if let entry, entry.kind == .file, entry.chunks != nil {
-            let source = root.appendingPathComponent(path)
-            if let data = FileManager.default.contents(atPath: source.path) {
-                index.nextBlob += 1
-                let name = "blob-\(index.nextBlob)"
-                if (try? data.write(to: directory.appendingPathComponent(name))) != nil {
-                    record.blob = name
-                }
+        if let entry, entry.kind == .file, entry.chunks != nil, let data = read() {
+            index.nextBlob += 1
+            let name = "blob-\(index.nextBlob)"
+            if (try? data.write(to: directory.appendingPathComponent(name))) != nil {
+                record.blob = name
             }
         }
         index.records.append(record)
@@ -94,9 +110,11 @@ public final class LaneUndoJournal: @unchecked Sendable {
     /// the oldest record of each path in or after `segment` (what it held just before the first
     /// touch since then).
     public func restorePlan(to segment: UInt64) -> [Record] {
-        var plan: [String: Record] = [:]
+        // h3-sdk-fix-4-p1 (S2-A): one record per path BYTES (two spellings of a name are two paths); sorted as before.
+        var plan: [HydrangeaPathBytes.PathKey: Record] = [:]
         for record in index.records where record.segment >= segment {
-            if plan[record.path] == nil { plan[record.path] = record }
+            let key = HydrangeaPathBytes.PathKey(record.path)
+            if plan[key] == nil { plan[key] = record }
         }
         return plan.values.sorted { $0.path < $1.path }
     }

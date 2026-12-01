@@ -41,6 +41,7 @@ public enum AttachmentMaterializer {
         _ attachments: [PendingAttachment], intoWorktree worktree: String
     ) throws -> [String] {
         guard !attachments.isEmpty else { return [] }
+        #if os(Windows)
         let baseURL = URL(fileURLWithPath: worktree, isDirectory: true)
             .appendingPathComponent(directory, isDirectory: true)
         try FileManager.default.createDirectory(at: baseURL, withIntermediateDirectories: true)
@@ -55,7 +56,85 @@ public enum AttachmentMaterializer {
             relativePaths.append("\(directory)/\(storedName)")
         }
         return relativePaths
+        #else
+        // Round 6i (K-6): the worktree is opened link-free from `/` and held, `.nucleic` and `attachments` are opened (or
+        // made) no-follow inside it, and every file is created exclusively inside the held folder: a link an agent put at
+        // either folder name is refused, never followed, so the user's files never land in a folder of the agent's choice.
+        // Round 6j (K2-6; j-attach-worktree): a refusal of the FIRST open is about the working folder itself (a link
+        // below an agent-writable root, a relative path), not about `.nucleic` or `attachments`: it says so (M92).
+        let tree: HostGitHeldDirectory
+        do {
+            tree = try HeldFolders.open(worktree, creatingMode: nil)
+        } catch HostFileFailure.notPlain {
+            throw MaterializeError.worktreeNotPlain
+        } catch {
+            throw materializeError(error)
+        }
+        let folder: HostGitHeldDirectory
+        do {
+            let nucleic = try HeldFolders.openOrMakeChild(named: ".nucleic", in: tree)
+            folder = try HeldFolders.openOrMakeChild(named: "attachments", in: nucleic)
+        } catch {
+            throw materializeError(error)
+        }
+
+        var relativePaths: [String] = []
+        for attachment in attachments {
+            let safeName = sanitizeFilename(attachment.filename)
+            var created: String?
+            // A taken name (an astronomically rare token collision, or an entry an agent put there) gets a new token.
+            for _ in 0..<3 {
+                let token = String(UUID().uuidString.prefix(8)).lowercased()
+                let candidate = "\(token)-\(safeName)"
+                do {
+                    try HeldFolderFiles.createExclusive(
+                        named: candidate, in: folder, contents: attachment.data, mode: 0o644)
+                    created = candidate
+                    break
+                } catch HostFileFailure.exists {
+                    continue
+                } catch {
+                    throw materializeError(error)
+                }
+            }
+            guard let storedName = created else { throw MaterializeError.writeFailed(HostWriteTexts.attachmentNameTaken) }
+            relativePaths.append("\(directory)/\(storedName)")
+        }
+        return relativePaths
+        #endif
     }
+
+    /// Why `materialize` did not write the attachments.
+    public enum MaterializeError: LocalizedError, Equatable {
+        /// `.nucleic` or `attachments` is not a plain folder (a link, a file or a pipe): M62.
+        case folderNotPlain
+        /// The chat's working folder itself cannot be opened as the plain folder Nucleic set up (round 6j, K2-6): M92.
+        case worktreeNotPlain
+        /// Anything else: the system's reason.
+        case writeFailed(String)
+
+        public var errorDescription: String? {
+            switch self {
+            case .folderNotPlain: return HostWriteTexts.attachmentFolderNotPlain
+            case .worktreeNotPlain: return HostWriteTexts.attachmentWorktreeNotPlain
+            case .writeFailed(let message): return "Could not write the attachment: \(message)"
+            }
+        }
+    }
+
+    #if !os(Windows)
+    /// A helper's `HostFileFailure` as the error `materialize` throws; a cancelled task stays a cancellation.
+    private static func materializeError(_ error: Error) -> Error {
+        guard let failure = error as? HostFileFailure else { return error }
+        switch failure {
+        case .notPlain: return MaterializeError.folderNotPlain
+        case .missing: return MaterializeError.writeFailed(HostWriteTexts.attachmentWorkingFolderMissing)
+        case .failed(let code): return MaterializeError.writeFailed(String(cString: strerror(code)))
+        case .cancelled: return CancellationError()
+        case .exists, .notRegular, .tooLarge: return MaterializeError.writeFailed(HostWriteTexts.attachmentNotCreated)
+        }
+    }
+    #endif
 
     /// Fold the attachment references into the user's message so the agent sees what was
     /// attached and where to read it. Appended after the user's own text (or standing alone
