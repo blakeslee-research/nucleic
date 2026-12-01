@@ -9,5 +9,5 @@
 #
 #   NUCLEIC_MARKETING_VERSION  semantic version -> CFBundleShortVersionString
 #   NUCLEIC_BUILD_NUMBER       monotonic build  -> CFBundleVersion (always +1 per release)
-NUCLEIC_MARKETING_VERSION=0.10.24
-NUCLEIC_BUILD_NUMBER=1044
+NUCLEIC_MARKETING_VERSION=0.10.25
+NUCLEIC_BUILD_NUMBER=1045
