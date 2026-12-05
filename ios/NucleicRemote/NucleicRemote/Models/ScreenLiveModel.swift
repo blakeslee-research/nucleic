@@ -37,11 +37,34 @@ final class ScreenLiveModel {
 
     /// The screen's stage is now this many device pixels. Zooming in doesn't count: the Mac
     /// never sends more than the tier this size maps to, whatever the pinch.
+    ///
+    /// Debounced: a fold / unfold, a Split View drag or a rotation animates the stage through a
+    /// dozen sizes, and each one used to send the Mac a display resize. The first reading goes out
+    /// at once (it replaces the phone-sized guess before much is sent); later ones wait for the
+    /// size to hold still, so an animation costs the Mac ONE resize, and an unchanged size none.
     func resize(pixelWidth: Int, pixelHeight: Int) {
         guard pixelWidth > 0, pixelHeight > 0 else { return }
+        let size = SIMD2<Int>(pixelWidth, pixelHeight)
+        guard size != requestedSize else { return }
+        requestedSize = size
+        resizeTask?.cancel()
         let receiver = receiver
-        Task { await receiver.resize(pixelWidth: pixelWidth, pixelHeight: pixelHeight) }
+        let settle: Duration? = hasSentResize ? Self.resizeSettle : nil
+        hasSentResize = true
+        resizeTask = Task {
+            if let settle {
+                try? await Task.sleep(for: settle)
+                guard !Task.isCancelled else { return }
+            }
+            await receiver.resize(pixelWidth: pixelWidth, pixelHeight: pixelHeight)
+        }
     }
+
+    /// How long the stage's size must hold still before a later resize is sent to the Mac.
+    static let resizeSettle: Duration = .milliseconds(300)
+    @ObservationIgnored private var requestedSize: SIMD2<Int>?
+    @ObservationIgnored private var hasSentResize = false
+    @ObservationIgnored private var resizeTask: Task<Void, Never>?
 
     /// Hold the view open until the calling task is cancelled, reopening across drops.
     func run() async {

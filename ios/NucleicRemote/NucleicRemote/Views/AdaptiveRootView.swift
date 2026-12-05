@@ -1,26 +1,45 @@
 import SwiftUI
 import HydrangeaProtocol
 
-/// Chooses the navigation shell by width so one universal binary serves both idioms:
-///   • **compact** (iPhone, and iPad in Slide Over / narrow split) → the five-tab `TabView`.
-///   • **regular** (iPad full-screen / Stage Manager) → the Mac's sidebar + detail split.
+/// Chooses the navigation shell by width so one universal binary serves every idiom:
+///   • **compact** (iPhone, a closed iPhone Duo, and iPad in Slide Over / narrow split) → the
+///     four-tab `TabView`.
+///   • **regular** (iPad full-screen / Stage Manager, an open iPhone Duo) → the Mac's sidebar +
+///     detail split.
 ///
 /// Both render the SAME `RemoteStore` projection — the iPad is a third renderer of the one host
-/// authority (UX_MACOS §8), not a fork. The store holds all real state, so a size-class flip
-/// (e.g. resizing a Stage Manager window) only swaps chrome; sessions, connection, and the open
-/// transcript survive it.
+/// authority (UX_MACOS §8), not a fork. The store holds all real state, and every piece of
+/// *navigation* state lives in the shared `NavigationModel` that both shells bind to, so a
+/// size-class flip — resizing a Stage Manager window, or folding / unfolding an iPhone Duo, which
+/// flips the width class on the SAME scene — only swaps chrome. The selected tab / sidebar row, the
+/// pushed chat, the open composer and the sidebar visibility map from one shell to the other
+/// (`NavigationModel.setShell`), and the open chat's transcript and subscription are never dropped
+/// (`NavigationModel.sessionDidDisappear`).
+///
+/// The shell decision is debounced (~0.15 s): width-class readings can pass through transient
+/// values mid-fold, and each swap remounts a whole shell, so a flicker must not reach it. The very
+/// first reading applies immediately.
 struct AdaptiveRootView: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
     @EnvironmentObject var store: RemoteStore
+    @EnvironmentObject var nav: NavigationModel
+    @Environment(\.reservedLayout) private var layout
+    /// The shell actually on screen; nil only until the first reading is taken.
+    @State private var shell: ShellKind?
+    @State private var pendingFlip: Task<Void, Never>?
+
+    /// What the size class asks for right now.
+    private var wanted: ShellKind { sizeClass == .regular ? .regular : .compact }
 
     var body: some View {
+        let current = shell ?? wanted
         Group {
-            if sizeClass == .regular {
-                SplitRootView()
-            } else {
-                CompactRootView()
+            switch current {
+            case .regular: SplitRootView()
+            case .compact: CompactRootView()
             }
         }
+        .environment(\.shellKind, current)
         // Remote agent sign-in rides one root-level sheet so every entry point — Settings ▸
         // Agent Accounts and the in-chat auth-failure banner — presents the same flow.
         .sheet(isPresented: Binding(
@@ -29,10 +48,121 @@ struct AdaptiveRootView: View {
         ) {
             AgentLoginSheet()
         }
+        .onChange(of: wanted, initial: true) { _, new in settle(on: new) }
+        .onChange(of: layout.size, initial: true) { _, size in nav.updateContainerSize(size) }
+        // A notification / Live Activity tap routes to its session in whichever shell is up.
+        // Consumed here (not by a tab) so it works the same wherever the user was, and still lands
+        // when the request was posted before any view mounted (cold launch).
+        .onChange(of: store.pendingRoute, initial: true) { _, route in
+            guard let route else { return }
+            store.pendingRoute = nil
+            nav.open(session: route)
+        }
+        // A Live Activity tap with work running but nothing waiting: surface the sessions list.
+        .onChange(of: store.pendingSessionsList, initial: true) { _, show in
+            guard show else { return }
+            store.pendingSessionsList = false
+            nav.showSessionsList()
+        }
+    }
+
+    /// Adopt `new` as the shell: immediately the first time, otherwise once the size class has held
+    /// that value for the debounce window. The navigation state is re-expressed for the incoming
+    /// shell and the shells swap in ONE transaction, so the new shell's first render is already right.
+    private func settle(on new: ShellKind) {
+        pendingFlip?.cancel()
+        guard let shown = shell else {
+            nav.setShell(new)
+            shell = new
+            return
+        }
+        guard new != shown else { return }
+        pendingFlip = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled else { return }
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                nav.setShell(new)
+                shell = new
+            }
+            // The swap removes the view that presented any open sheet, but UIKit keeps that sheet on
+            // screen — orphaned, phone-sized after an unfold, its owner gone. Take it down; a chat's
+            // panel is model state (`NavigationModel.presentedPanels`), so the chat in the new shell
+            // presents it again, as a sheet or beside the transcript.
+            Self.dismissOrphanedModals()
+        }
+    }
+
+    /// Dismisses whatever is presented over the app's windows, without animation.
+    private static func dismissOrphanedModals() {
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            for window in windowScene.windows {
+                window.rootViewController?.presentedViewController?.dismiss(animated: false)
+            }
+        }
     }
 }
 
-// MARK: - Compact (iPhone / narrow multitasking)
+// MARK: - Compact (iPhone / closed Duo / narrow multitasking)
+
+/// Where the compact shell's tab bar lives. THE one switch for the iPhone Duo's closed pose.
+enum DuoBarStrategy {
+    /// Keep our own `NucleicTabBar` (and "+") and lay it out vertically in the column the system
+    /// reserves on the side edge, clear of the camera.
+    case customVerticalBar
+    /// On that pose, hide the custom bar and let the system's tab bar (which goes vertical by
+    /// itself) carry navigation; "new chat" falls back to the per-page "+" discs.
+    case systemTabBar
+}
+
+/// The compact shell's bar placement for the current window.
+enum CompactBarMode: Equatable {
+    /// Ordinary iPhone: our floating glass capsule at the bottom (unchanged look).
+    case bottom
+    /// Bars are vertical (closed Duo, either orientation): our custom bar in the side column.
+    case side(HorizontalEdge)
+    /// Bars are vertical and the system tab bar carries navigation (`DuoBarStrategy.systemTabBar`).
+    case system
+
+    /// **The switch.** Change this one constant to `.systemTabBar` to hand the closed-Duo pose over
+    /// to the system tab bar if the custom vertical bar proves not to be robust on the simulator.
+    static let duoStrategy: DuoBarStrategy = .customVerticalBar
+
+    static func resolve(verticalEdge: HorizontalEdge?) -> CompactBarMode {
+        guard let verticalEdge else { return .bottom }
+        switch duoStrategy {
+        case .customVerticalBar: return .side(verticalEdge)
+        case .systemTabBar: return .system
+        }
+    }
+}
+
+/// Geometry of the compact shell's custom bar, in one place.
+private enum BarMetrics {
+    /// The horizontal bar never grows past this — on a wide window it stays a pill, not a ribbon.
+    static let maxBottomWidth: CGFloat = 460
+    /// Gap between a side bar and the edges of the column the system reserves for its own bars.
+    static let sideMargin: CGFloat = 8
+    /// Room for the glass bar's drop shadow, so a hidden bar is wholly off screen.
+    static let shadowBleed: CGFloat = 24
+}
+
+/// The "+" on a page (iPad / system-bar fallback) versus the shell's one shared "+" beside the tab
+/// bar (compact). Set by each shell; read by Home and a project page.
+private struct ShowsPageNewChatButtonKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    /// Whether pages draw their own floating "+" (and host the composer). False in the ordinary
+    /// compact shell, which carries one shared "+" in its bar.
+    var showsPageNewChatButton: Bool {
+        get { self[ShowsPageNewChatButtonKey.self] }
+        set { self[ShowsPageNewChatButtonKey.self] = newValue }
+    }
+}
 
 /// The iPhone shell: a four-tab `TabView` whose *system* tab bar is suppressed in favour of our
 /// own `NucleicTabBar` (below). We draw the bar ourselves because SwiftUI's per-navigation
@@ -46,86 +176,190 @@ struct AdaptiveRootView: View {
 /// beside the tabs, which the native bar can't host. `NucleicTabBar` draws its own animated
 /// selection "bubble" so we keep the native look the experiment was after.
 ///
-/// A notification tap routes to the Sessions tab, where `SessionsView` consumes `pendingRoute`
-/// and pushes the detail.
+/// **Closed iPhone Duo.** There the system's bars go vertical on one side edge
+/// (`\.verticalBarEdge`), and a custom bar the system doesn't know about would be left at the
+/// bottom while content avoided an empty side column. So when the bars are vertical this shell lays
+/// the same bar out vertically in that column, centred in the room the camera leaves (see
+/// `floatingControl`), and reserves the content inset on that edge instead of the bottom. See
+/// `CompactBarMode` for the switch that hands that pose to the system tab bar instead.
+///
+/// A notification tap routes to the Sessions tab; `AdaptiveRootView` consumes `pendingRoute` and
+/// `NavigationModel` pushes the chat.
 struct CompactRootView: View {
     @EnvironmentObject var store: RemoteStore
+    @EnvironmentObject var nav: NavigationModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    // Initial tab; overridable via NUCLEIC_TAB for offline UI previews.
-    @State private var tab = Int(ProcessInfo.processInfo.environment["NUCLEIC_TAB"] ?? "") ?? 0
-    /// The shared "+" beside the tab bar opens the project-picker composer (the per-page discs are
-    /// gone on compact — this one bar owns "new chat").
-    @State private var showNewChat = false
-    /// Measured height of the floating bar, fed back into the bottom inset so tab content lays out
-    /// exactly above it (no guessing, no overlap).
-    @State private var barHeight: CGFloat = 72
+    @Environment(\.verticalBarEdge) private var verticalEdge
+    @Environment(\.reservedLayout) private var layout
+    @Environment(\.layoutDirection) private var layoutDirection
+    /// Measured size of the floating bottom bar (including its padding), fed back into the content
+    /// inset so tab content lays out exactly clear of it (no guessing, no overlap). Kept apart from
+    /// `sideBarSize` so a fold never lays content out against the other pose's measurement.
+    @State private var bottomBarSize = CGSize(width: 0, height: 72)
+    /// Measured size of the vertical bar in a side column.
+    @State private var sideBarSize = CGSize(width: 68, height: 0)
+    /// Whether the vertical bar sits on the physical right of the window (measured, see `sideBar`).
+    @State private var sideBarOnRight: Bool?
 
-    /// The bar owns the bottom edge on the top-level tabs, but yields it to a pushed session's
-    /// floating glass chat bar (`compactDetailPresented`) and to the new-chat composer while it's up
-    /// (`showNewChat`) — both slide it out, so the composer doesn't just stack on top of a lingering
-    /// tab bar. `compactDetailPresented` is driven by the session lifecycle (`RemoteStore.open`/
-    /// `closeOpen`), so the bar hides whenever a session view opens — no matter which tab launched
-    /// it, not only the Sessions list. `SessionsView` additionally clears it the instant a
-    /// back-swipe begins (the path empties before `onDisappear` fires) for a snappy re-show.
-    private var showsTabBar: Bool { !store.compactDetailPresented && !showNewChat }
+    private var mode: CompactBarMode { .resolve(verticalEdge: verticalEdge) }
+
+    /// The bar owns its edge on the top-level tabs, but yields it to a pushed chat's floating glass
+    /// chat bar and to the new-chat composer while it's up — both slide it out, so the composer
+    /// doesn't just stack on top of a lingering tab bar. Derived from the shared navigation stacks
+    /// (not `store.compactDetailPresented`), so it flips the instant a back-swipe begins.
+    private var showsBar: Bool { !nav.compactChatPresented && nav.newChat == nil }
 
     /// The "+" is inert without control scope or a project to start in, so it's shown only when a
     /// chat could actually be kicked off (mirrors `NewChatAffordance.canStart`).
     private var canStartChat: Bool { store.canControl && !store.dashboard.projects.isEmpty }
 
-    /// Height reserved under each tab's content for the floating bar — the measured bar height when
-    /// it's up, nothing when a session or the composer hides it (so those run full-bleed).
-    private var contentInset: CGFloat { showsTabBar ? barHeight : 0 }
+    /// The column a side bar occupies: its width plus a margin each side.
+    private var sideColumnWidth: CGFloat { sideBarSize.width + 2 * BarMetrics.sideMargin }
+
+    /// Room reserved under / beside each tab's scroll content for the floating bar — zero when a
+    /// chat or the composer hides it (so those run full-bleed) or when the system bar is in use.
+    private var contentInsets: EdgeInsets {
+        guard showsBar else { return EdgeInsets() }
+        switch mode {
+        case .bottom:
+            return EdgeInsets(top: 0, leading: 0, bottom: bottomBarSize.height, trailing: 0)
+        case .side(let edge):
+            // The system already reserves a side column for its own bars; only the part of our bar
+            // that does not fit inside it needs extra room.
+            let extra = max(0, sideColumnWidth - layout.safeInsets.value(on: edge))
+            return edge == .leading
+                ? EdgeInsets(top: 0, leading: extra, bottom: 0, trailing: 0)
+                : EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: extra)
+        case .system:
+            return EdgeInsets()
+        }
+    }
+
+    private var usesSystemTabBar: Bool { mode == .system }
+
+    private var newChatBinding: Binding<Bool> {
+        Binding(
+            get: { nav.newChat != nil },
+            set: { on in
+                if on { if nav.newChat == nil { nav.newChat = NewChatRequest() } } else { nav.newChat = nil }
+            })
+    }
+
+    private var newChatProject: WireProject? {
+        guard let id = nav.newChat?.project else { return nil }
+        return store.dashboard.projects.first { $0.id == id }
+    }
 
     var body: some View {
-        TabView(selection: $tab) {
-            HomeView().toolbar(.hidden, for: .tabBar).tag(0)
-            SessionsView().toolbar(.hidden, for: .tabBar).tag(1)
-            ProjectsView().toolbar(.hidden, for: .tabBar).tag(2)
-            SettingsView().toolbar(.hidden, for: .tabBar).tag(3)
+        TabView(selection: Binding(get: { nav.tabIndex }, set: { nav.tabIndex = $0 })) {
+            HomeView().tabBarVisibility(systemBar: usesSystemTabBar, hiddenByChat: nav.compactChatPresented)
+                .tabItem { Label("Home", systemImage: "house") }.tag(0)
+            SessionsView().tabBarVisibility(systemBar: usesSystemTabBar, hiddenByChat: nav.compactChatPresented)
+                .tabItem { Label("Sessions", systemImage: "square.stack.3d.up") }
+                .badge(store.needsYouCount).tag(1)
+            ProjectsView().tabBarVisibility(systemBar: usesSystemTabBar, hiddenByChat: nav.compactChatPresented)
+                .tabItem { Label("Projects", systemImage: "folder") }.tag(2)
+            SettingsView().tabBarVisibility(systemBar: usesSystemTabBar, hiddenByChat: nav.compactChatPresented)
+                .tabItem { Label("Settings", systemImage: "gearshape") }.tag(3)
         }
         // Each tab's scroll view reads this and reserves room for the floating bar directly on
         // itself (via `.compactTabBarInset()`). Neither a `safeAreaInset` nor `contentMargins` on
         // the tab root reaches the pages' scroll content through the `TabView`, so it must be applied
         // to the `List`/`ScrollView` itself. Zero (its default) on iPad, which has no bar.
-        .environment(\.compactTabBarInset, contentInset)
-        // The bar itself lives in an always-mounted overlay and slides on `offset`, so it travels
-        // continuously off the bottom of the screen (a fixed distance past the home-indicator curve)
-        // instead of a transition that removes it mid-descent and makes it pop.
+        .environment(\.barContentInsets, contentInsets)
+        .environment(\.showsPageNewChatButton, usesSystemTabBar)
+        // The bottom bar lives in an always-mounted overlay and slides on `offset`, so it travels
+        // continuously off the bottom of the screen (its own measured height past the home-indicator
+        // inset) instead of a transition that removes it mid-descent and makes it pop.
         .overlay(alignment: .bottom) {
-            bottomBar
-                .background(
-                    GeometryReader { geo in
-                        Color.clear.preference(key: BarHeightKey.self, value: geo.size.height)
-                    })
-                .onPreferenceChange(BarHeightKey.self) { barHeight = $0 }
-                .offset(y: showsTabBar ? 0 : barHeight + 120)
+            if mode == .bottom {
+                bottomBar
+                    .measuredSize($bottomBarSize)
+                    .offset(y: showsBar ? 0 : bottomBarSize.height + layout.safeInsets.bottom + BarMetrics.shadowBleed)
+            }
+        }
+        // The vertical bar of a closed Duo: a floating control pinned to the side edge, living in the
+        // column the system reserves there (so it ignores that safe area) and nudged clear of the
+        // camera. It slides out toward its own edge.
+        .floatingControl(
+            alignment: sideEdge.alignment, safeAreaEdges: .horizontal
+        ) {
+            if case .side(let edge) = mode {
+                sideBar(edge: edge)
+            }
         }
         .animation(reduceMotion ? nil : .spring(response: 0.38, dampingFraction: 0.9),
-                   value: showsTabBar)
-        // The project-picker composer, presented for the shared "+" (no per-page disc on compact).
-        .newChatAffordance(isPresented: $showNewChat, showsButton: false)
-        // A notification tap routes to its session by jumping to the Sessions tab.
-        .onChange(of: store.pendingRoute) { _, route in
-            if route != nil { tab = 1 }
-        }
-        // A Live Activity tap with work running but nothing waiting: show the Sessions list.
-        .onChange(of: store.pendingSessionsList) { _, show in
-            if show { tab = 1; store.pendingSessionsList = false }
-        }
+                   value: showsBar)
+        // The project-picker (or project-locked) composer, presented for the shared "+" (no per-page
+        // disc on compact). Its open/closed state is the shared model's, so it survives a fold.
+        .newChatAffordance(project: newChatProject, isPresented: newChatBinding,
+                           showsButton: false, enabled: !usesSystemTabBar)
+        // Floating UI outside the shell (the error bubble) keeps clear of the bar.
+        .onChange(of: contentInsets, initial: true) { _, insets in nav.chromeInsets = insets }
     }
 
-    /// The floating bottom bar: the tab capsule, with the "+" disc riding to its right in the width
-    /// freed by dropping the To-dos tab (the iOS 26 tab-bar-plus-accessory shape).
+    private var sideEdge: HorizontalEdge {
+        if case .side(let edge) = mode { return edge }
+        return .trailing
+    }
+
+    /// The bottom bar: the tab capsule, with the "+" disc riding to its right in the width freed by
+    /// dropping the To-dos tab (the iOS 26 tab-bar-plus-accessory shape). Capped in width so it
+    /// stays a pill on a wide window.
     private var bottomBar: some View {
-        HStack(spacing: 10) {
-            NucleicTabBar(selection: $tab, needsYou: store.needsYouCount)
+        barContent(axis: .horizontal, showsLabels: true)
+            .frame(maxWidth: BarMetrics.maxBottomWidth)
+            .padding(.horizontal, 16)
+            .padding(.bottom, 4)
+    }
+
+    /// The vertical bar for a closed Duo: the same items stacked, falling back to icon-only (then a
+    /// scrolling strip) when the room the camera leaves is short — closed landscape is Compact × Compact.
+    private func sideBar(edge: HorizontalEdge) -> some View {
+        ViewThatFits(in: .vertical) {
+            barContent(axis: .vertical, showsLabels: true)
+            barContent(axis: .vertical, showsLabels: false)
+            ScrollView(.vertical) { barContent(axis: .vertical, showsLabels: false) }
+                .scrollIndicators(.hidden)
+        }
+        .measuredSize($sideBarSize)
+        .frame(width: max(sideColumnWidth, layout.safeInsets.value(on: edge)))
+        .padding(.vertical, BarMetrics.sideMargin)
+        // Which physical side of the window the bar is really on, read from where it IS (before the
+        // hiding offset below, which only pushes it further the same way). Deriving it from the edge
+        // and the layout direction hid the bar toward the wrong side — across the chat — in a
+        // right-to-left layout.
+        .onGeometryChange(for: Bool.self) { [windowWidth = layout.size.width] proxy in
+            windowWidth > 0 && proxy.frame(in: .global).midX > windowWidth / 2
+        } action: { sideBarOnRight = $0 }
+        .offset(x: showsBar ? 0 : hiddenSideOffset(edge: edge))
+    }
+
+    /// How far a hidden side bar travels: its whole column plus the shadow, toward its own edge.
+    private func hiddenSideOffset(edge: HorizontalEdge) -> CGFloat {
+        let distance = max(sideColumnWidth, layout.safeInsets.value(on: edge)) + BarMetrics.shadowBleed
+        let physicalRight = sideBarOnRight
+            ?? ((edge == .trailing) == (layoutDirection == .leftToRight))
+        // A horizontal `.offset` follows the layout direction on iOS (measured on a right-to-left
+        // run: a positive offset moved the bar toward the physical LEFT), so convert the physical
+        // direction we want into offset space.
+        let toward = physicalRight ? distance : -distance
+        return layoutDirection == .rightToLeft ? -toward : toward
+    }
+
+    private func barContent(axis: Axis, showsLabels: Bool) -> some View {
+        let arrangement = axis == .horizontal
+            ? AnyLayout(HStackLayout(spacing: 10))
+            : AnyLayout(VStackLayout(spacing: 10))
+        return arrangement {
+            NucleicTabBar(selection: Binding(get: { nav.tabIndex }, set: { nav.tabIndex = $0 }),
+                          needsYou: store.needsYouCount, axis: axis, showsLabels: showsLabels)
             if canStartChat {
-                Button { showNewChat = true } label: {
+                Button { nav.beginNewChat() } label: {
                     Image(systemName: "plus")
                         .font(.system(size: 22, weight: .semibold))
                         .foregroundStyle(Palette.accent)
-                        .frame(width: 56, height: 56)
+                        .frame(width: showsLabels ? 56 : 48, height: showsLabels ? 56 : 48)
                         .contentShape(Circle())
                         .glassCircle()
                 }
@@ -133,59 +367,74 @@ struct CompactRootView: View {
                 .accessibilityLabel("New chat")
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.bottom, 4)
     }
 }
 
-/// A preference carrying the floating bar's measured height up to `CompactRootView`, which feeds it
-/// back into each tab's bottom inset so content sits exactly above the bar.
-private struct BarHeightKey: PreferenceKey {
-    static var defaultValue: CGFloat = 72
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+private extension View {
+    /// Report the view's size in whole points (rounded so sub-point churn never re-lays-out).
+    func measuredSize(_ size: Binding<CGSize>) -> some View {
+        onGeometryChange(for: CGSize.self) {
+            CGSize(width: $0.size.width.rounded(), height: $0.size.height.rounded())
+        } action: { size.wrappedValue = $0 }
+    }
+
+    /// Our own bar replaces the system tab bar everywhere except when `systemBar` hands the closed
+    /// Duo over to it — and even then the system bar yields to a pushed chat.
+    func tabBarVisibility(systemBar: Bool, hiddenByChat: Bool) -> some View {
+        toolbar(systemBar && !hiddenByChat ? .visible : .hidden, for: .tabBar)
+    }
 }
 
-/// Height the compact shell's floating tab bar wants reserved at the bottom of a tab's scroll
-/// content, published down the environment by `CompactRootView`. Zero on iPad (no bar).
-private struct CompactTabBarInsetKey: EnvironmentKey {
-    static let defaultValue: CGFloat = 0
+/// Insets the compact shell's floating bar wants reserved around a tab's scroll content, published
+/// down the environment by `CompactRootView`: the bar's height at the bottom on an ordinary iPhone,
+/// the part of its width that overflows the system's side column on a closed Duo, zero on iPad.
+private struct BarContentInsetsKey: EnvironmentKey {
+    static let defaultValue = EdgeInsets()
 }
 
 extension EnvironmentValues {
-    var compactTabBarInset: CGFloat {
-        get { self[CompactTabBarInsetKey.self] }
-        set { self[CompactTabBarInsetKey.self] = newValue }
+    var barContentInsets: EdgeInsets {
+        get { self[BarContentInsetsKey.self] }
+        set { self[BarContentInsetsKey.self] = newValue }
     }
 }
 
 extension View {
-    /// Reserve room for the compact shell's floating tab bar at the bottom of a scroll view, so its
-    /// content clears the bar when scrolled to the end. Apply this directly to the `List`/`ScrollView`
-    /// inside a tab — a bottom `safeAreaInset` on the scroll view itself reliably insets its content,
-    /// unlike one on the tab root, which the `TabView` doesn't forward. A no-op at regular width
-    /// (iPad), where the environment inset is 0.
-    func compactTabBarInset() -> some View { modifier(CompactTabBarInsetReader()) }
+    /// Reserve room for the compact shell's floating tab bar around a scroll view, so its content
+    /// clears the bar when scrolled to the end — on whichever edge the bar is on (bottom, or the
+    /// side column of a closed Duo). Apply this directly to the `List`/`ScrollView` inside a tab — a
+    /// `safeAreaInset` on the scroll view itself reliably insets its content, unlike one on the tab
+    /// root, which the `TabView` doesn't forward. A no-op at regular width (iPad), where the
+    /// environment inset is zero. All three edges are always applied (zero when unused), so the
+    /// scroll view keeps its identity — and its scroll position — when the bar changes edge.
+    func compactTabBarInset() -> some View { modifier(BarContentInsetsReader()) }
 }
 
-private struct CompactTabBarInsetReader: ViewModifier {
-    @Environment(\.compactTabBarInset) private var inset
+private struct BarContentInsetsReader: ViewModifier {
+    @Environment(\.barContentInsets) private var insets
     func body(content: Content) -> some View {
-        content.safeAreaInset(edge: .bottom, spacing: 0) {
-            Color.clear.frame(height: inset)
-        }
+        content
+            .safeAreaInset(edge: .bottom, spacing: 0) { Color.clear.frame(height: insets.bottom) }
+            .safeAreaInset(edge: .leading, spacing: 0) { Color.clear.frame(width: insets.leading) }
+            .safeAreaInset(edge: .trailing, spacing: 0) { Color.clear.frame(width: insets.trailing) }
     }
 }
 
-/// Our own bottom tab bar for the compact shell — a floating Liquid Glass capsule of four items
+/// Our own tab bar for the compact shell — a floating Liquid Glass capsule of four items
 /// (Home, Sessions, Projects, Settings), standing in for the system tab bar so `CompactRootView`
 /// can animate its visibility itself (see that view for why) while keeping the iOS 26 floating-glass
 /// look. Real `glassEffect` on iOS 26; an ultra-thin material capsule with a hairline edge + soft
 /// shadow on earlier systems, matching the app's `glassSurface`/`glassCircle`. The Sessions item
-/// carries the "needs you" badge the system tab item used to.
+/// carries the "needs you" badge the system tab item used to. `axis: .vertical` stacks the items for
+/// the side column of a closed iPhone Duo.
 struct NucleicTabBar: View {
     @Binding var selection: Int
     /// Sessions blocking on a human — the red badge on the Sessions item (was the tab item badge).
     var needsYou: Int
+    /// `.horizontal` along the bottom edge; `.vertical` in a side column.
+    var axis: Axis = .horizontal
+    /// Titles under the symbols. Dropped (symbols only) when a vertical bar is short on room.
+    var showsLabels = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// Ties every item's selected-capsule to one shared geometry, so the "bubble" interpolates its
     /// frame from the old tab to the new one instead of cross-fading — the native bar's slide.
@@ -200,13 +449,16 @@ struct NucleicTabBar: View {
     ]
 
     var body: some View {
-        HStack(spacing: 0) {
+        let arrangement = axis == .horizontal
+            ? AnyLayout(HStackLayout(spacing: 0))
+            : AnyLayout(VStackLayout(spacing: 0))
+        arrangement {
             ForEach(items, id: \.index) { item in
                 itemButton(item)
             }
         }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 5)
+        .padding(.horizontal, axis == .horizontal ? 6 : 5)
+        .padding(.vertical, axis == .horizontal ? 5 : 6)
         .glassBar()
         // Drive the bubble's slide (and the label/tint crossfade) off the selection itself, so any
         // change — tap here or a programmatic jump from a notification — springs across.
@@ -234,10 +486,13 @@ struct NucleicTabBar: View {
                                 .fixedSize()
                         }
                     }
-                Text(item.title).font(.system(size: 10, weight: .medium))
+                if showsLabels {
+                    Text(item.title).font(.system(size: 10, weight: .medium))
+                }
             }
             .foregroundStyle(selected ? Palette.accent : Color.secondary)
-            .frame(maxWidth: .infinity)
+            .frame(maxWidth: axis == .horizontal ? .infinity : nil)
+            .frame(width: axis == .vertical ? (showsLabels ? 58 : 48) : nil)
             .padding(.vertical, 8)
             // The selected item rides a soft accent-tinted capsule that slides between tabs — only
             // the selected item mounts it, and the shared `bubble` geometry makes the single capsule
@@ -273,59 +528,54 @@ private extension View {
     }
 }
 
-// MARK: - Regular (iPad sidebar + detail)
-
-/// What the sidebar can select. Mirrors the Mac sidebar: a few global destinations plus the
-/// live sessions themselves (grouped by project). Projects are reached through the `projects`
-/// destination (`ProjectsView`), which also hosts the scoped "start a chat here" composer.
-enum SidebarItem: Hashable {
-    case home
-    case projects
-    case todos
-    case settings
-    case session(SessionID)
-}
+// MARK: - Regular (iPad sidebar + detail, open Duo)
 
 /// The Mac's information architecture on iPad: a two-column `NavigationSplitView` whose leading
 /// column carries the destinations + the project→session tree, and whose detail is the selected
-/// session (or a destination view). Selection lives here and binds the same `openSessionID`
-/// lifecycle the iPhone push/pop path uses — the detail is keyed by session id so switching one
-/// session for another fires `open`/`closeOpen` exactly as a push/pop would.
+/// session (or a destination view). Selection, the Sessions stack and the column visibility live in
+/// the shared `NavigationModel` — the detail is keyed by session id so switching one session for
+/// another fires `open`/`closeOpen` exactly as a push/pop would, and a flip from the compact shell
+/// lands here on the SAME chat (the model's `sidebarSelection`), not on Home.
+///
+/// The sidebar is user-collapsible (the system's sidebar button), and a chat's side pane can ask
+/// the model to collapse it (`NavigationModel.openSidePane`) so the arrangement is sidebar + chat
+/// OR chat + pane, never three.
 struct SplitRootView: View {
     @EnvironmentObject var store: RemoteStore
-    @State private var selection: SidebarItem? = .home
-    @State private var columnVisibility: NavigationSplitViewVisibility = .all
-    /// One-shot: a Cmd+N sets this, the Home composer consumes it to grab focus.
-    @State private var focusNewChat = false
+    @EnvironmentObject var nav: NavigationModel
+
+    /// The detail column's width, to tell a docked sidebar (the detail is narrower than the
+    /// window) from an overlaid one (the detail spans the window — an open Duo in portrait).
+    @State private var detailWidth: CGFloat = 0
+
+    private var sidebarIsOverlay: Bool {
+        detailWidth > 0 && nav.containerSize.width > 0
+            && detailWidth > nav.containerSize.width - 200
+    }
 
     var body: some View {
-        NavigationSplitView(columnVisibility: $columnVisibility) {
-            SplitSidebar(selection: $selection, focusNewChat: $focusNewChat)
+        NavigationSplitView(columnVisibility: $nav.sidebarVisibility) {
+            SplitSidebar(selection: $nav.sidebarSelection)
+                .navigationSplitViewColumnWidth(min: 240, ideal: 300, max: 380)
         } detail: {
-            SplitDetail(selection: selection, focusNewChat: $focusNewChat)
+            SplitDetail()
+                .onGeometryChange(for: CGFloat.self) { $0.size.width.rounded() } action: {
+                    detailWidth = $0
+                }
         }
         .navigationSplitViewStyle(.balanced)
-        .background { keyboardShortcuts }
-        // Notification tap → select its session directly (the regular-width analogue of the
-        // compact path's jump-to-Sessions-tab). Then clear the request so it isn't re-consumed.
-        .onChange(of: store.pendingRoute) { _, route in
-            guard let route else { return }
-            selection = .session(route)
-            store.pendingRoute = nil
-        }
-        // A Live Activity tap with work running but nothing waiting: reveal the sidebar, which
-        // always lists the live sessions (the regular-width analogue of the Sessions tab).
-        .onChange(of: store.pendingSessionsList) { _, show in
-            guard show else { return }
-            columnVisibility = .all
-            store.pendingSessionsList = false
-        }
-        .onAppear {
-            // Offline UI previews (NUCLEIC_DEMO): open straight into one session.
-            if let raw = ProcessInfo.processInfo.environment["NUCLEIC_DEMO_SESSION"], !raw.isEmpty {
-                selection = .session(SessionID(rawValue: raw))
+        // A sidebar that overlays the detail (rather than docking beside it) should get out of the
+        // way once a destination is picked — the system only does that for its own selection
+        // handling, and here it stayed up over the page the user had just chosen.
+        .onChange(of: nav.sidebarSelection) { _, _ in
+            if sidebarIsOverlay, nav.sidebarVisibility != .detailOnly {
+                nav.sidebarVisibility = .detailOnly
             }
         }
+        // Pages draw their own floating "+" here — there is no tab bar to carry a shared one.
+        .environment(\.showsPageNewChatButton, true)
+        .background { keyboardShortcuts }
+        .onAppear { nav.chromeInsets = EdgeInsets() }
     }
 
     /// Hardware-keyboard shortcuts (Magic Keyboard on iPad), the remote's echo of the Mac's menu
@@ -333,12 +583,12 @@ struct SplitRootView: View {
     /// SwiftUI still routes a shortcut to a zero-opacity button that's in the hierarchy.
     private var keyboardShortcuts: some View {
         Group {
-            Button("New chat") { selection = .home; focusNewChat = true }
+            Button("New chat") { nav.beginNewChat() }
                 .keyboardShortcut("n", modifiers: .command)
-            Button("Home") { selection = .home }.keyboardShortcut("1", modifiers: .command)
-            Button("Projects") { selection = .projects }.keyboardShortcut("2", modifiers: .command)
-            Button("To-dos") { selection = .todos }.keyboardShortcut("3", modifiers: .command)
-            Button("Settings") { selection = .settings }.keyboardShortcut("4", modifiers: .command)
+            Button("Home") { nav.section = .home }.keyboardShortcut("1", modifiers: .command)
+            Button("Projects") { nav.section = .projects }.keyboardShortcut("2", modifiers: .command)
+            Button("To-dos") { nav.section = .todos }.keyboardShortcut("3", modifiers: .command)
+            Button("Settings") { nav.section = .settings }.keyboardShortcut("4", modifiers: .command)
             Button("Refresh") { store.refreshSessions() }.keyboardShortcut("r", modifiers: .command)
         }
         .opacity(0)
@@ -351,8 +601,8 @@ struct SplitRootView: View {
 /// connection status sits in the footer — one home for it, versus the phone's per-tab inset.
 private struct SplitSidebar: View {
     @EnvironmentObject var store: RemoteStore
+    @EnvironmentObject var nav: NavigationModel
     @Binding var selection: SidebarItem?
-    var focusNewChat: Binding<Bool> = .constant(false)
 
     /// Live sessions grouped under their project (dashboard order), with anything whose project
     /// isn't in the dashboard collected into a trailing "Other" group. Attention-first sort.
@@ -431,19 +681,21 @@ private struct SplitSidebar: View {
         // misrepresent it — title it for the app.
         .navigationTitle("Nucleic")
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
+            // Every item is a Label with a title AND a symbol (text-only items never go vertical),
+            // and the primary action is pinned so it is the last thing the overflow menu takes.
+            ToolbarItem(placement: .primaryPinned) {
                 Button {
-                    selection = .home
-                    focusNewChat.wrappedValue = true
+                    nav.beginNewChat()
                 } label: {
-                    Image(systemName: "square.and.pencil")
+                    Label("New Chat", systemImage: "square.and.pencil")
                 }
                 .help("New chat (⌘N)")
                 .disabled(!store.canControl)
             }
+            .primaryActionPriority()
             ToolbarItem(placement: .primaryAction) {
                 Button { store.refreshSessions() } label: {
-                    Image(systemName: "arrow.clockwise")
+                    Label("Refresh", systemImage: "arrow.clockwise")
                 }
                 .help("Refresh (⌘R)")
             }
@@ -455,14 +707,27 @@ private struct SplitSidebar: View {
 /// (it owns its own subscribe/unsubscribe on appear/disappear); it's keyed `.id(sessionID)` so
 /// switching sessions remounts and drives that lifecycle. The destination views already embed
 /// their own `NavigationStack`, so they're shown directly.
+///
+/// In landscape, with the sidebar showing, the detail's content is inset from the sidebar edge a
+/// comfortable margin (`safeAreaPadding`, so backgrounds stay full-bleed and only content moves).
 private struct SplitDetail: View {
-    let selection: SidebarItem?
-    var focusNewChat: Binding<Bool> = .constant(false)
+    @EnvironmentObject var nav: NavigationModel
+
+    private var leadingGap: CGFloat {
+        let landscape = nav.containerSize.width > nav.containerSize.height
+        return landscape && nav.sidebarVisibility != .detailOnly ? 16 : 0
+    }
 
     var body: some View {
-        switch selection {
-        case .home, .none:
-            HomeView(focusNewChat: focusNewChat)
+        content
+            .safeAreaPadding(.leading, leadingGap)
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        switch nav.sidebarSelection {
+        case .home:
+            HomeView()
         case .projects:
             ProjectsView()
         case .todos:
@@ -474,6 +739,14 @@ private struct SplitDetail: View {
                 SessionDetailView(sessionID: id)
             }
             .id(id)
+        case .none:
+            // Sessions tab on compact, nothing picked yet: the list is in the sidebar.
+            NavigationStack {
+                ContentUnavailableView(
+                    "Select a chat", systemImage: "bubble.left.and.bubble.right",
+                    description: Text("Pick a session from the sidebar, or start a new chat."))
+                    .navigationBarTitleDisplayMode(.inline)
+            }
         }
     }
 }

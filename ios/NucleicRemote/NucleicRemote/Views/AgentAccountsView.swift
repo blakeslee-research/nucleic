@@ -241,23 +241,30 @@ private struct APIKeyEntrySheet: View {
             .navigationTitle("\(target.providerName) API key")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                // Labels (title + symbol) so the items can move into a vertical bar.
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(sent ? "Done" : "Cancel") { dismiss() }
+                    Button { dismiss() } label: {
+                        Label(sent ? "Done" : "Cancel", systemImage: sent ? "checkmark" : "xmark")
+                    }
                 }
                 if !sent {
                     ToolbarItem(placement: .confirmationAction) {
-                        Button("Save") {
+                        Button {
                             let ok = store.submitAPIKey(
                                 key, provider: target.provider, toHost: target.hostID)
                             sent = ok
                             failed = !ok
+                        } label: {
+                            Label("Save", systemImage: "checkmark")
                         }
                         .disabled(key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 }
             }
         }
-        .presentationDetents([.medium])
+        // `.large` too: a medium sheet is only half of a closed Duo's landscape height, which the
+        // keyboard then covers.
+        .presentationDetents([.medium, .large])
     }
 }
 
@@ -285,10 +292,13 @@ struct AgentLoginSheet: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
-                        Button(isDone ? "Done" : "Cancel") { store.cancelAgentLogin() }
+                        Button { store.cancelAgentLogin() } label: {
+                            Label(isDone ? "Done" : "Cancel", systemImage: isDone ? "checkmark" : "xmark")
+                        }
                     }
                 }
         }
+        .singleActionSheetToolbar()
         .interactiveDismissDisabled(!isDone)
     }
 

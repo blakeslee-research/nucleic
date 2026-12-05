@@ -27,6 +27,7 @@ struct MeshInfoView: View {
         }
         .navigationTitle("Mesh info")
         .navigationBarTitleDisplayMode(.inline)
+        .readableScrollContent()
     }
 
     // MARK: Status

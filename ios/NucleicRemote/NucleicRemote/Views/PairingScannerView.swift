@@ -37,9 +37,14 @@ struct PairingScannerView: View {
                 VStack {
                     Spacer()
                     if cameraState == .scanning {
+                        // Up to 240 pt square, shrinking when the window is short (closed Duo in
+                        // landscape) rather than pushing the status banner off screen. It lives in
+                        // the safe area, so the camera cut-out column never overlaps it; a sheet
+                        // is placed clear of an active fold by the system.
                         RoundedRectangle(cornerRadius: 16)
                             .stroke(.white.opacity(0.8), lineWidth: 3)
-                            .frame(width: 240, height: 240)
+                            .aspectRatio(1, contentMode: .fit)
+                            .frame(maxWidth: 240, maxHeight: 240)
                     }
                     Spacer()
                     statusBanner
@@ -49,8 +54,13 @@ struct PairingScannerView: View {
             }
             .navigationTitle("Scan to pair")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button { dismiss() } label: { Label("Cancel", systemImage: "xmark") }
+                }
+            }
         }
+        .singleActionSheetToolbar()
     }
 
     @ViewBuilder

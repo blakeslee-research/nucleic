@@ -19,14 +19,33 @@ struct AskUserQuestionCardView: View {
     /// Deny / Back / Next / Submit buttons out of reach. 0 until measured.
     var availableHeight: CGFloat = 0
 
+    // The four pieces of wizard state below are mirrored into `ChatViewStateStore` (keyed by the
+    // approval), so a fold / unfold that remounts the chat does not throw away half-answered
+    // questions; the card reads them back when it is rebuilt.
+
     /// Selected option labels per question text.
-    @State private var selected: [String: Set<String>] = [:]
+    @State private var selected: [String: Set<String>]
     /// Whether the free-text "Other" answer is active per question text.
-    @State private var otherActive: [String: Bool] = [:]
+    @State private var otherActive: [String: Bool]
     /// The free-text "Other" answer per question text.
-    @State private var otherText: [String: String] = [:]
+    @State private var otherText: [String: String]
     /// Index of the question currently shown (the wizard step).
-    @State private var step = 0
+    @State private var step: Int
+
+    init(approval: ApprovalRequest, questions: [AskUserQuestion.Question], availableHeight: CGFloat = 0) {
+        self.approval = approval
+        self.questions = questions
+        self.availableHeight = availableHeight
+        let saved = ChatViewStateStore.shared.questionAnswers(for: approval)
+        _selected = State(initialValue: saved.selected)
+        _otherActive = State(initialValue: saved.otherActive)
+        _otherText = State(initialValue: saved.otherText)
+        _step = State(initialValue: min(saved.step, max(0, questions.count - 1)))
+    }
+
+    private var savedAnswers: ChatViewStateStore.QuestionAnswers {
+        .init(selected: selected, otherActive: otherActive, otherText: otherText, step: step)
+    }
 
     private var submitEnabled: Bool { store.connectivity.isLive }
 
@@ -98,6 +117,9 @@ struct AskUserQuestionCardView: View {
         // A hard ceiling on the whole card so it can never exceed the screen; `nil` (before the
         // height is measured) leaves it unconstrained.
         .frame(maxHeight: availableHeight > 0 ? availableHeight - 12 : nil, alignment: .bottom)
+        .onChange(of: savedAnswers) { _, new in
+            ChatViewStateStore.shared.setQuestionAnswers(new, for: approval)
+        }
     }
 
     /// The height the scrolling question region may take before it starts scrolling — the screen
@@ -105,7 +127,9 @@ struct AskUserQuestionCardView: View {
     /// a roomy default before the height is measured.
     private var middleMaxHeight: CGFloat {
         let base = availableHeight > 0 ? availableHeight - 12 : 640
-        return max(160, base - 170)
+        // A small floor: in a very short window (a closed Duo in landscape) the card must shrink its
+        // scroll region to stay inside the screen, not push Back / Next / Submit off the bottom.
+        return max(72, base - 170)
     }
 
     // MARK: - Wizard state

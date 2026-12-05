@@ -9,29 +9,46 @@ import HydrangeaProtocol
 struct FilesLiveSheet: View {
     let files: RemoteWorktreeFiles
     let hostName: String?
-    @Environment(\.dismiss) private var dismiss
+    /// The chat the files belong to — keys the hoisted folder path and unsaved edits, so moving
+    /// between the sheet and the side pane (a fold / unfold) reopens in place.
+    let sessionID: SessionID?
+    /// A sheet carries its own Done; the side pane's header has Close instead.
+    let showsDone: Bool
+    @State private var path: [FilesRoute]
+
+    init(files: RemoteWorktreeFiles, hostName: String?, sessionID: SessionID? = nil, showsDone: Bool = true) {
+        self.files = files
+        self.hostName = hostName
+        self.sessionID = sessionID
+        self.showsDone = showsDone
+        _path = State(initialValue: sessionID.map { ChatViewStateStore.shared.chat($0).filesPath } ?? [])
+    }
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             FilesDirectoryView(files: files, path: "", hostName: hostName)
                 .navigationDestination(for: FilesRoute.self) { route in
                     switch route {
                     case .directory(let path):
                         FilesDirectoryView(files: files, path: path, hostName: hostName)
                     case .file(let path):
-                        FileDocumentView(files: files, path: path, hostName: hostName)
+                        FileDocumentView(files: files, path: path, hostName: hostName, sessionID: sessionID)
                     }
                 }
                 .toolbar {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button("Done") { dismiss() }
+                    if showsDone {
+                        ToolbarItem(placement: .primaryPinned) { PanelDoneButton() }
+                            .primaryActionPriority()
                     }
                 }
+        }
+        .onChange(of: path) { _, new in
+            if let sessionID { ChatViewStateStore.shared.chat(sessionID).filesPath = new }
         }
     }
 }
 
-private enum FilesRoute: Hashable {
+enum FilesRoute: Hashable {
     case directory(String)
     case file(String)
 }
@@ -123,11 +140,20 @@ private struct FileDocumentView: View {
     @State private var saving = false
     @State private var saveError: String?
     @Environment(\.scenePhase) private var scenePhase
+    /// The chat the file belongs to: unsaved edits are parked in `ChatViewStateStore` under it, so
+    /// the editor survives the sheet ⇄ side-pane move (and a fold / unfold remount).
+    private let sessionID: SessionID?
+    /// Edits carried in from a previous mount, applied once over the first copy the Mac sends.
+    @State private var carriedEdit: String?
 
-    init(files: RemoteWorktreeFiles, path: String, hostName: String?) {
+    init(files: RemoteWorktreeFiles, path: String, hostName: String?, sessionID: SessionID? = nil) {
         self.path = path
         self.hostName = hostName
+        self.sessionID = sessionID
         _document = State(initialValue: files.document(path, maxBytes: FilesViewParams.maxBytesCeiling))
+        _carriedEdit = State(initialValue: sessionID.flatMap {
+            ChatViewStateStore.shared.chat($0).fileEdits[path]
+        })
     }
 
     private var host: String { hostName ?? "the Mac" }
@@ -139,15 +165,21 @@ private struct FileDocumentView: View {
             .navigationTitle(WorktreeRelativePath.name(of: path))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .primaryPinned) {
                     if saving {
                         ProgressView()
                     } else if document.header?.writable == true {
-                        Button("Save") { Task { await save(force: false) } }
-                            .disabled(!canSave)
+                        Button { Task { await save(force: false) } } label: {
+                            Label("Save", systemImage: "square.and.arrow.down")
+                        }
+                        .disabled(!canSave)
                     }
                 }
+                .primaryActionPriority()
             }
+            // Park unsaved edits so a presentation change doesn't lose them.
+            .onChange(of: text) { _, _ in rememberEdit() }
+            .onChange(of: original) { _, _ in rememberEdit() }
             .task(id: scenePhase == .active) {
                 guard scenePhase == .active else { return }
                 await document.run()
@@ -245,6 +277,18 @@ private struct FileDocumentView: View {
         base = header.missing == true ? nil : header.sha256
         remoteChanged = false
         loaded = true
+        // Edits carried from a previous mount of this file's editor (once): the buffer comes back
+        // dirty against the Mac's current copy, exactly as the user left it.
+        if let carried = carriedEdit {
+            carriedEdit = nil
+            if carried != latest, header.writable == true { text = carried }
+        }
+    }
+
+    private func rememberEdit() {
+        guard let sessionID, loaded else { return }
+        let chat = ChatViewStateStore.shared.chat(sessionID)
+        if isDirty { chat.fileEdits[path] = text } else { chat.fileEdits[path] = nil }
     }
 
     private func reload() {

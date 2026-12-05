@@ -5,6 +5,10 @@ struct NucleicRemoteApp: App {
     // Bind to the shared instance so the background push handler (which runs with no mounted scene)
     // and the UI drive the same store.
     @StateObject private var store = RemoteStore.shared
+    // All navigation state — selected tab / sidebar row, pushed chats, the open composer, sidebar
+    // visibility — lives in one shared model both navigation shells bind to, so folding or
+    // unfolding (a width-class flip on the same scene) never loses the user's place.
+    @StateObject private var nav = NavigationModel.shared
     @Environment(\.scenePhase) private var scenePhase
     @UIApplicationDelegateAdaptor(PushAppDelegate.self) private var pushDelegate
 
@@ -12,6 +16,7 @@ struct NucleicRemoteApp: App {
         WindowGroup {
             RootView()
                 .environmentObject(store)
+                .environmentObject(nav)
                 // A Live Activity tap arrives as a `nucleic://` deep link: open the waiting
                 // session, or surface the sessions list when work is only running.
                 .onOpenURL { store.handleDeepLink($0) }
@@ -75,13 +80,36 @@ struct RootView: View {
                 }
             }
         }
-        .overlay(alignment: .bottom) { ErrorBubble() }
+        .modifier(ErrorBubbleHost())
+        // Measure the window (size, safe insets, camera / fold regions) once, for everything below —
+        // after the overlay above, so the error bubble reads it too.
+        .reservedLayoutTracking()
         .tint(Palette.accent)
         .preferredColorScheme((AppAppearance(rawValue: appearanceRaw) ?? .system).colorScheme)
         .dynamicTypeSize((AppTextSize(rawValue: textSizeRaw) ?? .medium).dynamicTypeSize)
         // The palette resolves against the stored color-vision mode at render time; rebuild
         // the hierarchy when it changes so every cached view picks up the remapped colors.
         .id(colorVisionRaw)
+    }
+}
+
+/// Floats the error bubble over the app at the bottom edge. It rests above whatever the compact
+/// shell's bar currently occupies (`NavigationModel.chromeInsets` — measured, so there is no
+/// magic "clear the tab bar" number), beside the side column on a closed Duo, and is nudged clear
+/// of the camera / fold crease by `floatingControl`.
+private struct ErrorBubbleHost: ViewModifier {
+    @EnvironmentObject var nav: NavigationModel
+
+    func body(content: Content) -> some View {
+        let chrome = nav.chromeInsets
+        content.floatingControl(
+            alignment: .bottom,
+            padding: EdgeInsets(
+                top: 0, leading: 16 + chrome.leading, bottom: 12 + chrome.bottom,
+                trailing: 16 + chrome.trailing)
+        ) {
+            ErrorBubble()
+        }
     }
 }
 
@@ -104,8 +132,7 @@ private struct ErrorBubble: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
             .background(Palette.danger, in: RoundedRectangle(cornerRadius: 12))
-            .padding(.horizontal, 16)
-            .padding(.bottom, 58)  // clear the tab bar
+            .frame(maxWidth: ReadableWidth.composer)
             .onTapGesture { store.dismissError() }
             .transition(.move(edge: .bottom).combined(with: .opacity))
             .animation(.easeInOut(duration: 0.2), value: store.lastError)

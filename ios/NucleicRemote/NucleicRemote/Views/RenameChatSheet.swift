@@ -9,6 +9,10 @@ struct RenameChatSheet: View {
     @State private var draft: String
     @State private var selection: TextSelection?
     @FocusState private var focused: Bool
+    @State private var detent: PresentationDetent = .height(220)
+    @Environment(\.reservedLayout) private var layout
+    /// Below this window height the compact sheet can't hold the field above the keyboard.
+    private static let shortWindow: CGFloat = 560
 
     init(initialTitle: String, onRename: @escaping (String) -> Void) {
         self.onRename = onRename
@@ -27,14 +31,21 @@ struct RenameChatSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    Button { dismiss() } label: { Label("Cancel", systemImage: "xmark") }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Rename", action: commit)
+                    Button(action: commit) { Label("Rename", systemImage: "checkmark") }
                 }
             }
         }
-        .presentationDetents([.height(220)])
+        // A short sheet on a tall window; the full height when the window is too short for the
+        // field AND the keyboard (a closed Duo in landscape is Compact × Compact and ~460 pt tall).
+        // Re-applied whenever the window's height changes, because a sheet opened on one pose can
+        // keep its old size after a fold.
+        .presentationDetents([.height(220), .large], selection: $detent)
+        .onChange(of: layout.size.height, initial: true) { _, height in
+            detent = height > 0 && height < Self.shortWindow ? .large : .height(220)
+        }
         .task {
             focused = true
             selection = TextSelection(range: draft.startIndex..<draft.endIndex)

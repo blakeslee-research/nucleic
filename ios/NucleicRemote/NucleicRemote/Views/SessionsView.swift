@@ -6,10 +6,12 @@ import HydrangeaProtocol
 /// you" from "done".
 struct SessionsView: View {
     @EnvironmentObject var store: RemoteStore
+    // The push path lives in the shared navigation model (typed, not `NavigationPath`, so
+    // `NavigationModel.open(session:)` can see what's already pushed — a deep link to the chat on
+    // top must land on it, not stack a duplicate detail over it). Hoisted so the pushed chat
+    // survives a fold / unfold, and so the tab bar can hide off the same state.
+    @EnvironmentObject var nav: NavigationModel
     @State private var archivedExpanded = false
-    // Typed (not `NavigationPath`) so `consumeRoute` can see what's already pushed — a deep link
-    // to the session on top must land on it, not stack a duplicate detail over it.
-    @State private var path: [SessionID] = []
 
     private var grouped: [(title: String, rows: [WireSessionSummary])] {
         let pool = store.liveSessions
@@ -35,7 +37,7 @@ struct SessionsView: View {
     }
 
     var body: some View {
-        NavigationStack(path: $path) {
+        NavigationStack(path: $nav.sessionsPath) {
             Group {
                 if store.liveSessions.isEmpty && archivedSessions.isEmpty {
                     ContentUnavailableView(
@@ -104,27 +106,10 @@ struct SessionsView: View {
             .navigationDestination(for: SessionID.self) { id in
                 SessionDetailView(sessionID: id)
             }
-            // Offline UI previews (with NUCLEIC_DEMO): jump straight into one session.
-            .onAppear {
-                if let raw = ProcessInfo.processInfo.environment["NUCLEIC_DEMO_SESSION"],
-                    !raw.isEmpty, path.isEmpty {
-                    path.append(SessionID(rawValue: raw))
-                }
-                consumeRoute()
-                // Sync the shell's tab-bar visibility to the current push depth on (re)appear —
-                // `onChange` alone won't fire for a path restored across a remount.
-                store.compactDetailPresented = !path.isEmpty
-            }
-            // A notification tap while this tab is already up.
-            .onChange(of: store.pendingRoute) { consumeRoute() }
-            // The tab bar's visibility is owned by the session lifecycle (`RemoteStore.open`/
-            // `closeOpen`), so it hides/shows no matter which tab a chat opens from. This handler is
-            // just the responsiveness refinement for *this* tab: the path empties the instant a
-            // back-swipe/tap begins, so clearing here slides the bar back in immediately instead of
-            // waiting for `SessionDetailView.onDisappear` (which fires only at the end of the pop).
-            .onChange(of: path) { _, newPath in
-                if newPath.isEmpty { store.compactDetailPresented = false }
-            }
+            // Offline UI previews (NUCLEIC_DEMO_SESSION) and notification / Live Activity routes are
+            // applied by `NavigationModel` / `AdaptiveRootView`, which also own the tab bar's
+            // visibility: it is derived from the stacks' push depth, so it hides and re-shows the
+            // instant a push or back-swipe begins, no matter which tab a chat opened from.
         }
     }
 
@@ -166,17 +151,6 @@ struct SessionsView: View {
                       systemImage: summary.archived ? "tray.and.arrow.up" : "archivebox")
             }.tint(.gray)
         }
-    }
-
-    /// Push the session a notification tap asked for, then clear the request.
-    private func consumeRoute() {
-        guard let route = store.pendingRoute else { return }
-        store.pendingRoute = nil
-        // Already showing this session (the app was backgrounded with the chat open and a Live
-        // Activity tap deep-linked back to it): pushing again would mount a duplicate detail whose
-        // eventual teardown races the visible one's state. The open chat is the destination.
-        guard path.last != route else { return }
-        path.append(route)
     }
 }
 

@@ -49,6 +49,64 @@ Or open `NucleicRemote.xcodeproj` in Xcode and run. To pair, start the sync serv
 (Nucleic ▸ Settings ▸ Add iPhone shows the QR), then scan it. Pairing over LAN needs both devices
 on the same Wi‑Fi; the QR can also carry a tailnet or relay hint, which work from anywhere.
 
+## iPhone Duo (foldable) — build, run, test
+
+The app lays itself out from the window it actually has (size, safe area, the system's reserved
+regions), never from the device, idiom, orientation or hinge angle — so one layout covers the closed
+outer display, the open inner display, half-folded poses and Split View. See `Views/Layout.swift`
+(shared helpers), `Models/NavigationModel.swift` (one navigation state that survives a fold) and
+`Views/SessionSidePane.swift` (the chat's side pane). Rules in force: no `UIScreen.main`, no
+`horizontalSizeClass` override, no orientation lock, no `ignoresSafeArea` on interactive content,
+toolbar items are `Label`s, and biometric copy is never hard-coded (the Duo has Touch ID).
+
+**Needs Xcode 27.1+ and the iOS 27.1 simulator runtime** (`xcodebuild -downloadPlatform iOS`; the 27.1
+runtime only offers the iPhone Duo device type, so regression runs on other iPhones / iPads use the
+iOS 27.0 runtime).
+
+```sh
+# Build for the simulator from a scratch copy: building inside the repo rewrites
+# xcshareddata/swiftpm/Package.resolved. Keep the relative layout (the project references ../..).
+rsync -a --delete --exclude .git --exclude ios/NucleicRemote/build --exclude website --exclude video \
+  --exclude cloud --exclude node_modules --exclude windows --exclude ml ./ /tmp/nr-build/
+cd /tmp/nr-build/ios/NucleicRemote
+xcodebuild -project NucleicRemote.xcodeproj -scheme NucleicRemote \
+  -destination 'generic/platform=iOS Simulator' -configuration Debug \
+  -derivedDataPath /tmp/dd CODE_SIGNING_ALLOWED=NO build
+
+xcrun simctl create "iPhone Duo" com.apple.CoreSimulator.SimDeviceType.iPhone-Duo \
+  com.apple.CoreSimulator.SimRuntime.iOS-27-1          # or use the one Xcode already made
+xcrun simctl boot "iPhone Duo"
+open /Applications/Xcode.app/Contents/Applications/DeviceHub.app   # open / close / rotate / fold
+xcrun simctl install booted /tmp/dd/Build/Products/Debug-iphonesimulator/NucleicRemote.app
+# Demo mode needs no Mac. NUCLEIC_TAB=<n>, NUCLEIC_DEMO_SESSION=<id>, NUCLEIC_DETAIL_TAB=1 are optional.
+SIMCTL_CHILD_NUCLEIC_DEMO=1 xcrun simctl launch booted xyz.blakeslee.nucleic-remote
+```
+
+Simulator notes: the first boot / launch can take minutes; most app extensions don't run; the inactive
+display is black. Device Hub's bottom bar has Closed / Half-folded / Open and a rotate button; screenshot
+a display with `xcrun simctl io <device> screenshot --display=<n>` (`simctl io <device> enumerate` lists
+them). **Bugs show up DURING a fold transition, not on a cold launch**, so every row below includes
+fold / unfold. Reachability and tap-target feel cannot be judged in the simulator — check on hardware.
+
+Driving it: for the **on-screen keyboard**, untick Device Hub's Device ▸ Keyboard ▸ *Simulate Hardware
+Keyboard* (while it is ticked, focusing a field shows no keyboard). Half-folded *portrait* gives a
+horizontal crease; half-folded *landscape* a vertical one (and the keyboard splits around it). Toggling
+Keyboard Capture (⌘K) sends the Mac's keys to the device — click its toolbar button again to release it.
+A scripted pointer's scroll wheel / quick drag does not scroll the simulated screen, so content below the
+fold (Settings past Mesh info, long transcripts) needs a real trackpad or a hand drag. Settings' *Agent
+accounts* section only appears with a paired host (`agentAccountHosts`), so it is not in demo mode.
+
+**Duo test matrix.** Poses: closed portrait, closed landscape, open portrait, open landscape, half-folded
+book (vertical crease) and laptop (horizontal crease), Split View with another app on each side. In each:
+Home, Sessions, Projects + a project, Settings + pairing screens, an open chat (transcript, composer with the
+keyboard up, an approval card, a question card), the new-chat composer, the diff / files / plan / workers
+panels, the rename sheet, the status sheet. Transitions (fold ⇄ unfold) with: mid-typing and the keyboard
+up; a panel open; a sheet open; each tab; repeated and quick; the sidebar collapsed. After each, check the
+same chat is open with its transcript (not re-fetched), draft / scroll / selection / half-answered cards are
+intact, composer and keyboard are placed correctly, nothing is under the camera or on an active crease, the
+bars are on the right edge, and nothing is stretched or clipped. Also run an ordinary iPhone and an iPad (the
+look there must be unchanged), plus a large Dynamic Type size and a right-to-left locale on the chat flow.
+
 ## Status
 
 Shipped. The pair → list → subscribe → approve → reconnect path, the control-scope verbs, all
