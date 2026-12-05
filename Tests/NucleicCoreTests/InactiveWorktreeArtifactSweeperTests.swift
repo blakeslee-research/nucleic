@@ -453,3 +453,215 @@ extension InactiveWorktreeArtifactSweeperTests {
         #expect(InactiveWorktreeArtifactSweeper.isAbsent(base + "/gone/worktrees/x"))
     }
 }
+
+// MARK: - H3 hot fix: no sweep before the app has published its project list
+
+/// At launch the sweeper's first pass ran before `loadProjects()` published the project list to the host-git trust
+/// (`HostGitTrust.isPublished`). In that state a healthy chat folder inside the Control folder is refused by the hardened
+/// `git clean` as `pointer-mismatch` (its repository is "not recorded"), with the "Nucleic stopped running git" banner.
+/// The sweep now waits: no session is visited, no git runs, no watermark or skip record is made, and one log line says so.
+///
+/// How the state is made real: the repository is a `GitTestRepo(controlled: true)`, so it lies under the (redirected)
+/// control base, which is an agent-writable root in every snapshot, and no snapshot records it: no override, no test
+/// prefixes in the scope of the sweeps (the `.hostGitTestTrust` trait is not on this suite; only the setup binds the
+/// prefix), and no owner of this test published it before the sweep. What a test
+/// cannot control is the process-wide list of live owners (parallel tests hold AppStores), so the start-up state is
+/// reached through the seam `HostGitTrust.testStartUpUnpublished`, which makes `isPublished` false and nothing else.
+extension InactiveWorktreeArtifactSweeperTests {
+    /// The fixtures are made under the `.hostGitTestTrust` prefix (`setUp`): the hardened `git config`, `add`, `commit` and
+    /// `worktree add` of the setup refuse a folder inside a root whose repository nobody records, which is the very
+    /// refusal under test. The sweeps run outside that scope (no test prefix), so the repository is unrecorded for them
+    /// until `publish()` records it with a live owner, as the store's `loadProjects()` does.
+    private final class StartUpLab {
+        let repo: GitTestRepo
+        let database: GRDBMetadataStore
+        let manager = GitWorktreeManager()
+        let project: Project
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        private var owner: StartUpTrustOwner?
+
+        private init(repo: GitTestRepo, database: GRDBMetadataStore, project: Project) {
+            self.repo = repo
+            self.database = database
+            self.project = project
+        }
+
+        static func setUp<T>(_ body: () async throws -> T) async rethrows -> T {
+            try await HostGitTrust.$testTrustedPrefixes.withValue([TestProcessGuards.trustedControlPrefix]) {
+                try await body()
+            }
+        }
+
+        static func make() async throws -> StartUpLab {
+            try await setUp {
+                let repo = try await GitTestRepo(controlled: true)
+                do {
+                    try repo.write(".gitignore", ".build/\n")
+                    try await repo.run(["add", ".gitignore"])
+                    try await repo.run(["commit", "-m", "ignore build output"])
+                    let database = try GRDBMetadataStore(path: nil)
+                    let project = repo.project()
+                    try await database.saveProject(project)
+                    return StartUpLab(repo: repo, database: database, project: project)
+                } catch {
+                    repo.cleanup()
+                    throw error
+                }
+            }
+        }
+
+        /// Records the project in the trust with a live owner (the lab's), outside any test prefix.
+        func publish() {
+            let fresh = StartUpTrustOwner()
+            HostGitTrust.merge(projects: [project], by: fresh)
+            owner = fresh
+        }
+
+        /// A healthy chat folder with a generated `.build/debug/large.o` in it and its inactive session.
+        func chat(_ slug: String) async throws -> Worktree {
+            try await Self.setUp {
+                let id = SessionID.generate()
+                let worktree = try await manager.create(for: id, in: project, base: "main", slug: slug)
+                try await database.saveSession(Session(
+                    id: id, projectID: project.id, backend: .codex, title: slug,
+                    status: .awaitingInput, worktreePath: worktree.path, branch: worktree.branch,
+                    baseSHA: worktree.baseSHA, transcriptPath: "/tmp/\(slug).jsonl",
+                    createdAt: t0, updatedAt: t0))
+                try repo.write(".build/debug/large.o", "large", in: worktree.path)
+                return worktree
+            }
+        }
+
+        func sweeper() -> InactiveWorktreeArtifactSweeper {
+            InactiveWorktreeArtifactSweeper(database: database, worktrees: manager, interval: .seconds(60))
+        }
+
+        func artifactExists(in worktree: Worktree) -> Bool {
+            FileManager.default.fileExists(
+                atPath: (worktree.path as NSString).appendingPathComponent(".build/debug/large.o"))
+        }
+
+        /// One sweep with host-git logging and notices captured instead of delivered; `startUp` binds the seam.
+        func sweep(_ sweeper: InactiveWorktreeArtifactSweeper, _ capture: HostGitLogCapture, startUp: Bool) async {
+            await HostGitTrust.$testStartUpUnpublished.withValue(startUp) {
+                await HostGitNotices.$testCapture.withValue(capture) { await sweeper.sweep() }
+            }
+        }
+    }
+
+    private static func startUpRefusals(_ capture: HostGitLogCapture) -> [String] {
+        capture.lines.map(\.line).filter { $0.hasPrefix("hostgit.location.refused") }
+    }
+
+    /// (a) The defect's condition and the fix. The chat folder is healthy, inside a root, its repository is recorded by
+    /// nobody: the resolver itself says `pointer-mismatch` for it (the precondition, checked first). A sweep while the
+    /// list is not published (three of them) runs no git: no refusal line, no notice, the artifact is still there, and
+    /// the deferral is named in the log once.
+    /// Revert (proof): the `guard HostGitTrust.isPublished` block at the top of `sweep()` removed: the folder is
+    /// cleaned through the hardened call, which refuses it (`hostgit.location.refused repo=- verb=clean
+    /// reason=pointer-mismatch`) and posts the `locationRefused` notice.
+    @Test func aSweepBeforeTheProjectListIsPublishedRunsNoGitAndRaisesNoNotice() async throws {
+        let lab = try await StartUpLab.make()
+        defer { lab.repo.cleanup() }
+        let chat = try await lab.chat("startup")
+
+        // The real state: nothing recorded, inside the control base's root.
+        #expect(HostGitTrust.override == nil)
+        #expect(HostGitTrust.testTrustedPrefixes.isEmpty)
+        let location = HostGitLocationResolver.checkWorkTree(chat.path, trust: HostGitTrust.current)
+        guard case .failure(let reason) = location else {
+            Issue.record("the chat folder was accepted before its project was published: \(location)")
+            return
+        }
+        #expect(reason == .pointerMismatch)
+        #expect(HostGitTrust.$testStartUpUnpublished.withValue(true) { !HostGitTrust.isPublished })
+
+        let sweeper = lab.sweeper()
+        let capture = HostGitLogCapture()
+        await lab.sweep(sweeper, capture, startUp: true)
+        await lab.sweep(sweeper, capture, startUp: true)
+        await lab.sweep(sweeper, capture, startUp: true)
+
+        #expect(lab.artifactExists(in: chat), "git ran in the chat folder before the list was published")
+        #expect(capture.notices.isEmpty)
+        #expect(Self.startUpRefusals(capture).isEmpty)
+        // (c) One log line for the three deferred passes.
+        #expect(await sweeper.deferLogLines == 1)
+        #expect(await sweeper.skipLogLines == 0)
+    }
+
+    /// (b) Nothing was recorded by the deferred passes: once the list is published (the project recorded the way the
+    /// store's `loadProjects()` does, by `HostGitTrust.merge(projects:by:)`, the owner alive), the very next sweep cleans
+    /// the same folder, the session unchanged (a watermark left by a deferred pass would have kept it), with no notice
+    /// and no further log line about a deferral.
+    /// Revert (proof): the guard removed (the first part of (a) fails); a watermark set in the deferred branch (this
+    /// fails: the folder is not cleaned).
+    @Test func theNextSweepAfterThePublishCleansTheSameFolder() async throws {
+        let lab = try await StartUpLab.make()
+        defer { lab.repo.cleanup() }
+        let chat = try await lab.chat("published-later")
+        let sweeper = lab.sweeper()
+        let capture = HostGitLogCapture()
+
+        await lab.sweep(sweeper, capture, startUp: true)
+        #expect(lab.artifactExists(in: chat))
+
+        lab.publish()
+        let accepted = HostGitLocationResolver.checkWorkTree(chat.path, trust: HostGitTrust.current)
+        guard case .success = accepted else {
+            Issue.record("the folder is still refused after the project was published: \(accepted)")
+            return
+        }
+        await lab.sweep(sweeper, capture, startUp: false)
+
+        #expect(!lab.artifactExists(in: chat), "the folder was not cleaned by the first sweep after the publish")
+        #expect(capture.notices.isEmpty)
+        #expect(Self.startUpRefusals(capture).isEmpty)
+        #expect(await sweeper.deferLogLines == 1)
+    }
+
+    /// (d) Control: with the list published from the start nothing changes. The existing tests of this file are that
+    /// control: they sweep with no seam bound in a test process (`isPublished` is true there), and their expectations
+    /// (cleaned after the turn ends, kept while it runs, refusals and notices of the orphan rules) are untouched. Here
+    /// one more, with the list really published before the first sweep: cleaned, no deferral line.
+    @Test func withTheListPublishedFromTheStartTheFirstSweepCleans() async throws {
+        let lab = try await StartUpLab.make()
+        defer { lab.repo.cleanup() }
+        let chat = try await lab.chat("published-first")
+        lab.publish()
+        let sweeper = lab.sweeper()
+        let capture = HostGitLogCapture()
+
+        await lab.sweep(sweeper, capture, startUp: false)
+
+        #expect(!lab.artifactExists(in: chat))
+        #expect(capture.notices.isEmpty)
+        #expect(await sweeper.deferLogLines == 0)
+    }
+
+    /// The property itself. Release: `isPublished` is exactly `HostGitTrust.override != nil ||
+    /// HostGitTrustOwners.shared.liveUnion() != nil`; that cannot be run here, because a debug test run adds the test
+    /// clauses (a test process, test prefixes). What this runs: the seam wins over everything that is true, and without
+    /// the seam a test process counts as published.
+    @Test func isPublishedFollowsItsRuleAndTheSeamWinsOverEverything() {
+        TestProcessGuards.install()
+        #expect(HostGitTrust.isPublished, "a test process that never publishes must not be held back")
+        let base = HostGitTrustSnapshot.initial(
+            controlBase: ProjectCloner.controlBase, sessionsRoot: NucleicPaths.storageLocations.sessions.path)
+        #expect(HostGitTrust.$override.withValue(base) { HostGitTrust.isPublished })
+        HostGitTrust.$testStartUpUnpublished.withValue(true) {
+            #expect(!HostGitTrust.isPublished)
+            HostGitTrust.$override.withValue(base) {
+                HostGitTrust.$testTrustedPrefixes.withValue([ProjectCloner.controlBase + "/nucleic-tests-"]) {
+                    #expect(!HostGitTrust.isPublished, "an override and test prefixes still count as start-up under the seam")
+                }
+            }
+            let owner = StartUpTrustOwner()
+            HostGitTrust.publish(base, by: owner)
+            withExtendedLifetime(owner) { #expect(!HostGitTrust.isPublished, "a live owner still counts as start-up under the seam") }
+        }
+        #expect(HostGitTrust.isPublished)
+    }
+}
+
+private final class StartUpTrustOwner: Sendable {}

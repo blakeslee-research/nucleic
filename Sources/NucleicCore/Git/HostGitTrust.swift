@@ -18,6 +18,32 @@ enum HostGitTrust {
         return union
     }
 
+    /// Whether the snapshot `current` would answer right now is a published one, not the empty start-up default
+    /// (`HostGitTrustOwners.baseSnapshot()`: the base roots and no recorded project). The app publishes its project list
+    /// when `loadProjects()` assigns `projects`; before that, a call inside an agent-writable root is refused as a
+    /// changed pointer because its repository is "not recorded" yet, which is an artifact of start-up, not a finding
+    /// about the folder. A background job nobody asked for (the artifact sweep) waits for this instead of being refused.
+    ///
+    /// Release: exactly "an override is set, or some live owner has published" (the two ways `current` is not the
+    /// default). DEBUG adds only test clauses: a test binds `testStartUpUnpublished` to see the start-up state whatever
+    /// else is true; otherwise a test host process or a scope with test prefixes counts as published, so a test that
+    /// never publishes is not held back by the guard.
+    static var isPublished: Bool {
+        let published = HostGitTrust.override != nil || HostGitTrustOwners.shared.liveUnion() != nil
+        #if DEBUG
+        if testStartUpUnpublished { return false }
+        if published || !testTrustedPrefixes.isEmpty { return true }
+        // The test-host check the proxy health log and the Hydrangea node claim use (`swift test` runs under `xctest` or
+        // `swiftpm-testing-helper`); the app itself, debug or not, is neither.
+        let environment = ProcessInfo.processInfo.environment
+        let processName = ProcessInfo.processInfo.processName
+        return environment["XCTestConfigurationFilePath"] != nil || environment["XCTestBundlePath"] != nil
+            || processName.hasSuffix("xctest") || processName.contains("swiftpm-testing-helper")
+        #else
+        return published
+        #endif
+    }
+
     /// Replaces `owner`'s snapshot (an `AppStore`; section 3.2). An owner that has been deallocated drops out.
     static func publish(_ snapshot: HostGitTrustSnapshot, by owner: any AnyObject & Sendable) {
         HostGitTrustOwners.shared.update(owner) { _ in snapshot }
@@ -70,6 +96,10 @@ enum HostGitTrust {
     /// Tests only (seam T1, section 5.3): a common directory whose canonical path starts with one of these prefixes counts
     /// as recorded. Set by the `.hostGitTestTrust` trait to `<canonical control base>/nucleic-tests-`.
     @TaskLocal static var testTrustedPrefixes: [String] = []
+
+    /// Tests only: while true, `isPublished` is false whatever is published or set (the start-up state of the app, before
+    /// `loadProjects()`), so a test can reach it although other tests of the process hold live owners.
+    @TaskLocal static var testStartUpUnpublished = false
 
     /// Tests only (integration round 5a, assigned item b): how many times this process computed the live owners' union
     /// (a read served from the cache does not count).
