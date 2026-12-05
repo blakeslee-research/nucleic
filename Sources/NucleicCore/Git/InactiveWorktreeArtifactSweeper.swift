@@ -78,6 +78,12 @@ public actor InactiveWorktreeArtifactSweeper {
     /// the UI permits archiving a turn before it stops. Worktree-less/Nvrsion sessions are skipped:
     /// their checkout is the shared project trunk, where another session may build concurrently.
     func sweep() async {
+        // Nobody asked for this pass: a refusal of its git is logged and kept in the list of recent git notices, not
+        // shown as a red bubble (`HostGitCallOrigin`).
+        await HostGitCallOrigin.background { await sweepPass() }
+    }
+
+    private func sweepPass() async {
         // Start-up: until the app has published its project list (`loadProjects()`), the host-git trust knows no
         // project, and the hardened `git clean` below would refuse a healthy chat folder inside the Control folder as a
         // changed pointer, with the "Nucleic stopped running git" banner. Nothing is visited, run or recorded (no

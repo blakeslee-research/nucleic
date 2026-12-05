@@ -2129,6 +2129,10 @@ private struct ProfileContent {
     var objectFormat = "sha1"
     /// Round 6d (item 10a): `repository` or `global` when git outside the app would run hooks here; nil when none.
     var hooksDetail: String?
+    /// The value of the `core.hooksPath` that makes `hooksDetail` (the repository's, or the user's global one); "" when
+    /// it is a hooks folder of the repository; nil when `hooksDetail` is nil. Only for the once-only memory of the hooks
+    /// notice (`HostGitHooksNoticeMemory`), which stores a hash of it and never the value.
+    var hooksSetting: String?
     /// Round 6d (item 10b): set when the user's global config file was dropped because it lies inside (or is reached
     /// through a link into) an agent-writable root: the common directory of the recorded project that holds it, or ""
     /// when none is known.
@@ -2666,6 +2670,8 @@ private enum ProfileBuilder {
         // modes only (never content), for the once-per-repository notice the builder posts after a build.
         content.hooksDetail = hooksDetail(
             location: location, identity: identity, repository: repositorySources, users: users)
+        content.hooksSetting = hooksSetting(
+            detail: content.hooksDetail, repository: repositorySources, users: users)
         // `<C>/info/exclude`, copied so a FIFO swapped in cannot block git, through C's checked descriptor with no link
         // followed below it; one that cannot be read is left out (the agent can empty it anyway).
         var ignored: [ProfileNamedStamp] = []
@@ -3020,6 +3026,21 @@ private enum ProfileBuilder {
         return nil
     }
 
+    /// The `core.hooksPath` value behind `detail` (`repository`: the repository's own entry, "" for a hooks folder;
+    /// `global`: the user's), nil when there is no detail. Read from the same entries `hooksDetail` read.
+    private static func hooksSetting(
+        detail: String?, repository: [HostGitKeyValue], users: [HostGitKeyValue]
+    ) -> String? {
+        func value(_ entries: [HostGitKeyValue]) -> String? {
+            entries.last(where: { ProfileKey($0.key)?.normalized == "core.hookspath" })?.value
+        }
+        switch detail {
+        case "repository": return value(repository) ?? ""
+        case "global": return value(users) ?? ""
+        default: return nil
+        }
+    }
+
     /// Round 6d (item 10a, honest-use review H1-1): `repository` when git outside the app would run a hook of this
     /// repository, `global` when it would run the user's global `core.hooksPath`, nil when neither. In git's order: a
     /// `core.hooksPath` in the repository's own config (husky, lefthook: a value, never read further) wins; else the
@@ -3075,7 +3096,12 @@ private enum ProfileBuilder {
     /// global config ignored (`globalConfigIgnored`, once per run; the enclosing project's common directory when known).
     /// Posted through `HostGitNotices.post`, as every other notice of the runner and the index guard.
     private static func postOnceNotices(_ content: ProfileContent, location: HostGitLocation) {
-        if let detail = content.hooksDetail {
+        // Told once per repository and hooks setting, remembered across launches (`HostGitHooksNoticeMemory`).
+        if let detail = content.hooksDetail,
+           HostGitHooksNoticeMemory.shouldPost(
+               commonDirectory: location.commonDirectory, workTree: location.workTree, detail: detail,
+               setting: content.hooksSetting ?? "")
+        {
             HostGitNotices.post(HostGitNotice(
                 kind: .hooksSkipped, commonDirectory: location.commonDirectory, workTree: location.workTree,
                 redactedKeys: [], verb: "commit", detail: detail))

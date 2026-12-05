@@ -1188,6 +1188,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// Reset to false whenever `lastError` changes, so it never leaks onto the next real error;
     /// set it *after* assigning `lastError`.
     public internal(set) var lastErrorIsBenign: Bool = false
+    /// The last 20 host-git notices, kept after the red bubble of `lastError` is gone (`presentHostGitNotice`). In memory
+    /// only; the strip and the list of recent git notices read it (`HostGitNoticeList.swift`).
+    package let hostGitNoticeHistory = HostGitNoticeHistory()
     /// The conflict currently shown to the user (head of `conflictQueue`), or nil. The
     /// asking agent is blocked until `resolveConflict` answers it.
     public private(set) var pendingConflict: ConflictPrompt?
@@ -3715,7 +3718,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         guard githubPollTask == nil, githubService != nil else { return }
         githubPollTask = Task { [weak self] in
             while !Task.isCancelled {
-                await self?.refreshGitHubSnapshots()
+                // The poll is the app's own pass over every project (a local git probe per project): background.
+                await HostGitCallOrigin.background { await self?.refreshGitHubSnapshots() }
                 try? await Task.sleep(for: .seconds(AppStore.githubPollInterval))
             }
         }
@@ -5765,6 +5769,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             Task { [weak self] in await self?.scanSessionStorageIntegrity() }
             // Interrupted Git operations (stranded autoship stashes, stopped merges), from the
             // projects' repositories rather than hydrated sessions; off this task likewise.
+            // (`recoverInterruptedGitOperations` runs under the background origin itself, and carries it into its two
+            // detached tasks: `AppStore+GitRecovery.swift`.)
             Task { [weak self] in await self?.recoverInterruptedGitOperations() }
             let allSessions = (try? await self.database.loadAllSessions()) ?? []
             await self.sweepOrphanedOrchestraWorkers(in: allSessions)
@@ -12163,7 +12169,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                             sessionID, paths: nil, requiredHeads: [])
                     } else if session.status == .awaitingInput
                         && session.lastTurnDisposition == .completed {
-                        await self.releaseCompletedSessionLocks(sessionID)
+                        // The retry poll's own check (background origin, as the local lock poll).
+                        await HostGitCallOrigin.background { await self.releaseCompletedSessionLocks(sessionID) }
                     }
                 }
             }
@@ -12386,12 +12393,33 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// reconstructed, so no stale lock survives a restart. Queue order is transient (a restart's
     /// agents are gone; they re-acquire on their next edit).
     public func reconstructLocks() async {
+        // A launch pass nobody asked for: a refusal of its git is logged and listed, not shown as a bubble.
+        await HostGitCallOrigin.background { await reconstructLocksPass() }
+    }
+
+    /// Sessions whose chat folder was found gone (or whose `.git` pointer names a missing admin folder) by
+    /// `reconstructLocks`, so the one log line per session is written once per process.
+    @ObservationIgnored private var lockRebuildSkippedDeadFolders: Set<SessionID> = []
+
+    private func reconstructLocksPass() async {
         var locks: [PersistedLock] = []
         for (sid, controller) in controllers {
             let session = await controller.snapshot.session
             guard !session.status.isTerminal, !session.archived,
                   await controller.hasWorktree, let domain = lockDomain(for: session)
             else { continue }
+            // A chat whose folder is gone, or whose `.git` pointer names an admin folder that is gone, has no unmerged
+            // files to hold locks for: skipped without running git (the hardened call would refuse it as a changed
+            // pointer, and the launch would say so). The same check the artifact sweeper makes.
+            if let path = session.worktreePath, !path.isEmpty,
+               !FileManager.default.fileExists(atPath: path)
+                || InactiveWorktreeArtifactSweeper.missingAdminFolder(ofWorktreeAt: path) != nil
+            {
+                if lockRebuildSkippedDeadFolders.insert(sid).inserted {
+                    lockLog.notice("lock rebuild skipped a chat whose folder or git pointer is gone")
+                }
+                continue
+            }
             // A remotely-authored domain's locks live at its authority (§17.3) — never seed
             // them into the local manager; the session re-acquires through the wire proxy on
             // its next edit (the LOCKING §6.2 restart argument, spanning hosts).
@@ -13212,7 +13240,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                     try? await Task.sleep(for: interval)
                     if Task.isCancelled { return }
                     guard let self else { return }
-                    await self.reconcileLocks()
+                    // The backstop poll is the app's own check, not an action of the user: a refusal of its git is
+                    // logged and listed, not shown as a bubble (`takeOverLocks` and `observeGitOp` stay `user`).
+                    await HostGitCallOrigin.background { await self.reconcileLocks() }
                 }
                 // Idle — park until the next acquire signals activity. A signal raised between the
                 // `isIdle()` check above and here is buffered (newest-1), so it is never lost.
@@ -21442,7 +21472,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // nvrsion session (no worktree) this measures its per-session trunk contribution instead.
             switch event.kind {
             case .turnCompleted, .runFinished:
-                await refreshDiffStat(sessionID, controller)
+                // A status refresh the app makes by itself: background origin. The git the ship path runs at a turn's
+                // end (autoship) stays `user`.
+                await HostGitCallOrigin.background { await refreshDiffStat(sessionID, controller) }
             default:
                 break
             }
