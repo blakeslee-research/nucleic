@@ -34355,13 +34355,19 @@ extension AppStore: SyncHostBridge {
         switch await hydrangeaNode.dispatch(chat: chat, progress: { [weak self] progress in
             guard let self else { return }
             await MainActor.run {
+                // A retry against another host starts its bar over. Reset *before* the mutation
+                // below, never inside it: that closure runs while `pendingHydrangeaDispatches` is
+                // held for modify, and writing another observed property there can re-render a view
+                // that reads the list mid-access — a fatal exclusivity conflict (see
+                // `HydrashellEventLog.withRing`).
+                if case .acquiring = progress {
+                    self.hydrangeaMaterializationProgress[project.id] = nil
+                }
                 self.mutatePendingHydrangea(provisionalID) { pending in
                     switch progress {
                     case .acquiring(let hostID, let acquisition):
                         pending.phase = acquisition == .cloned ? .cloning : .materializing
                         pending.hostName = self.meshHostLabel(hostID)
-                        // A retry against another host starts its bar over.
-                        self.hydrangeaMaterializationProgress[project.id] = nil
                     case .starting(let hostID):
                         pending.phase = .starting
                         pending.hostName = self.meshHostLabel(hostID)
@@ -34677,6 +34683,8 @@ extension AppStore: SyncHostBridge {
         removePendingHydrangea(recordID: id)
     }
 
+    /// `body` runs while `pendingHydrangeaDispatches[idx]` is held for modify, so it must write only
+    /// the dispatch it is handed — never another observed property (see `HydrashellEventLog.withRing`).
     private func mutatePendingHydrangea(_ id: String, _ body: (inout PendingHydrangeaDispatch) -> Void) {
         if let idx = pendingHydrangeaDispatches.firstIndex(where: { $0.id == id }) {
             body(&pendingHydrangeaDispatches[idx])
