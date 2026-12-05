@@ -209,7 +209,13 @@ public final class LeaseGuestTraceTap: @unchecked Sendable {
         let accepted = await sink(item.hosted.leaseID, events)
         lock.withLock {
             if accepted {
-                if environment != nil { announced.insert(item.hosted.leaseID) }
+                // Announce only the environment that went out. One that replaced it while the sink call
+                // was in flight (`ingest(environment:forContainer:)` cleared `announced` for it) has not
+                // gone out yet, so the lease stays unannounced and the report that newer one queued
+                // (or the next) sends it.
+                if let sent = environment, let current = environments[item.name], current == sent {
+                    announced.insert(item.hosted.leaseID)
+                }
             } else if hosted[item.name]?.leaseID == item.hosted.leaseID {
                 // Not live (yet): nothing was kept, so the environment goes out again with the
                 // next report. A lease that has ended is dropped by `forget`.

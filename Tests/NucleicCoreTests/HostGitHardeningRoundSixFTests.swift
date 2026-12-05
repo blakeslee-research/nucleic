@@ -31,7 +31,8 @@ struct RoundSixFRuleTests {
     /// `.profileUnavailable(.unreadableConfig)` (M11); reads, pushes and calls with no location still run; with the probe
     /// answered, a commit runs. Fails with `prepare`'s probe-failed guard off (`if false`): the commit is prepared with
     /// `commit.gpgSign=false`. Protects `HostGitHardening.prepare` and `HostGitCommitVerbs`.
-    @Test func aFailedProbeRefusesCommitMakingCalls() throws {
+    // Landing 1b, class T: the subject is other machinery, so the origin pin is ignored here (the inside-root counterpart is in the report).
+    @Test(.pinIgnored) func aFailedProbeRefusesCommitMakingCalls() throws {
         var failed = HostGitUserPrograms.none
         failed.probeFailed = true
         let hash = HostGitNotices.repositoryHash(commonDirectory: w2Common)
@@ -284,7 +285,8 @@ struct RoundSixFRuleTests {
     /// scanned (with `fetch`'s table), and `worktree add` whose branch name would start with `-` is refused; the other
     /// verbs still stop at the marker. Fails with `forwardsPastMarkers` → false (the eight forwarded rows) and with
     /// `forwardedBranchName` → nil (the four `worktree add` rows). Protects `HostGitHardening.refusedUndoingOption`.
-    @Test func optionsAfterAMarkerThatGitForwardsAreScanned() {
+    // Landing 1b, class T: the subject is other machinery, so the origin pin is ignored here (the inside-root counterpart is in the report).
+    @Test(.pinIgnored) func optionsAfterAMarkerThatGitForwardsAreScanned() {
         // Round 6g (review RB, RB-T1): every row asserts the refusal's own argument (the option scanned past the
         // marker, as `refusedUndoingOption` names it), so a row refused by another rule no longer passes.
         let refused: [([String], String)] = [

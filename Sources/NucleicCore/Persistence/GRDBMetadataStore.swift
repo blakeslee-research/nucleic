@@ -1337,6 +1337,31 @@ public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPer
                 ON cast_event(channel, origin_host_id, cast_seq);
                 """)
         }
+        migrator.registerMigration("v58-project-remote-pin") { db in
+            // H3 landing 1b (the origin pin, pin rule P-1): where the app pushes and fetches for a project whose
+            // repository an agent can write. Read and written only by the app on this Mac; never synced, never in the
+            // repository. `ON DELETE CASCADE`: a deleted project loses its pins. One `push-and-fetch` row per project
+            // (the partial unique index); `fetch-only` rows are admitted for later. Additive: an older build ignores
+            // an extra table, so no data-root format bump.
+            try db.execute(sql: """
+                CREATE TABLE project_remote_pin (
+                    project_id TEXT NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+                    name TEXT NOT NULL,
+                    role TEXT NOT NULL CHECK (role IN ('push-and-fetch', 'fetch-only')),
+                    fetch_url TEXT NOT NULL,
+                    push_url TEXT,
+                    lfs_url TEXT,
+                    lfs_push_url TEXT,
+                    source TEXT NOT NULL,
+                    source_device_id TEXT,
+                    confirmed_at DOUBLE NOT NULL,
+                    confirmed_on_device_id TEXT NOT NULL,
+                    PRIMARY KEY (project_id, name)
+                );
+                CREATE UNIQUE INDEX idx_project_remote_pin_push
+                ON project_remote_pin(project_id) WHERE role = 'push-and-fetch';
+                """)
+        }
         return migrator
     }
 

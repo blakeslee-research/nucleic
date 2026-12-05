@@ -467,6 +467,48 @@ public enum HostGitSettingsCaption {
     public static let sandbox = HostGitNoticeTexts.sandboxSettingsCaption
     /// Round 6g (M48): the Remotes card's note, from the one source `HostGitNoticeTexts.repositoryRoutesCaption`.
     public static let repositoryRoutes = HostGitNoticeTexts.repositoryRoutesCaption
+
+    // H3 landing 1b (the origin pin): the texts the app target shows (M100 to M109), each from its one source in
+    // `HostGitNoticeTexts`. Every address passes through `HostGitOriginPinRules.shownForm`: never a raw URL.
+    public static func originPinSheetTitle(project: String) -> String { HostGitNoticeTexts.pinSheetTitle(project: project) }
+    public static let originPinSheetMessage = HostGitNoticeTexts.pinSheetMessage
+    /// `address` is the address the repository's own settings name (nil: none) and `remoteName` that remote's `name` (already shown, quoted).
+    public static func originPinRepositoryNames(address: String?, remoteName: String?) -> String {
+        HostGitNoticeTexts.pinRepositoryNames(address: address, remoteName: remoteName)
+    }
+    public static func originPinUsersRewrite(host: String) -> String { HostGitNoticeTexts.pinUsersRewrite(host: host) }
+    /// M100c: `address` is the shown form of the Git LFS address the checkbox stores (no password), host in bold.
+    public static func originPinLFSCheckbox(address: String) -> String { HostGitNoticeTexts.pinLFSCheckbox(address: address) }
+    /// M111: shown under the checkbox when the file also names a different upload server, which Nucleic will not use.
+    public static let originPinLFSOtherUploadServer = HostGitNoticeTexts.pinLFSOtherUploadServer
+    /// M112: the card's note when the repository's `.lfsconfig` names a Git LFS address and the pin stores none.
+    public static let originPinLFSNotStored = HostGitNoticeTexts.pinLFSNotStored
+    /// M115: the note for a `.lfsconfig` Git LFS server that cannot be offered, with `reason`.
+    public static func originPinLFSCannotBeUsed(reason: String) -> String { HostGitNoticeTexts.pinLFSCannotBeUsed(reason: reason) }
+    /// M116: the sheet's "keep" control for the Git LFS address the pin already stores (`address`: its shown form).
+    public static func originPinLFSKeepStored(address: String) -> String { HostGitNoticeTexts.pinLFSKeepStored(address: address) }
+    /// M113: Publish to GitHub's refusal for a project that has an address confirmed.
+    public static let originPinPublishRefused = HostGitNoticeTexts.pinPublishRefused
+    public static func originPinRequired(project: String, action: HostGitOriginPinRequired.Action) -> String {
+        HostGitNoticeTexts.pinRequired(project: project, action: action)
+    }
+    public static func originPinDiffers(remoteName: String, repositoryAddress: String, pinnedAddress: String) -> String {
+        HostGitNoticeTexts.pinDiffers(
+            remoteName: remoteName, repositoryAddress: repositoryAddress, pinnedAddress: pinnedAddress)
+    }
+    public static let originPinRepositoryRemoteRow = HostGitNoticeTexts.pinRepositoryRemoteRow
+    public static let originPinRemotesReadOnly = HostGitNoticeTexts.pinRemotesReadOnly
+    public static func originPinProblem(_ problem: HostGitPinnedURLProblem, withoutPassword: String? = nil) -> String {
+        HostGitNoticeTexts.pinProblem(problem, withoutPassword: withoutPassword)
+    }
+    /// M106: the card's note, true with and without an address, and about the Git LFS server that is used.
+    public static func originPinCardNote(hasPin: Bool, lfsServerStored: Bool) -> String {
+        HostGitNoticeTexts.pinCardNote(hasPin: hasPin, lfsServerStored: lfsServerStored)
+    }
+    public static func originPinCloneUnconfirmed(project: String, device: String) -> String {
+        HostGitNoticeTexts.pinCloneUnconfirmed(project: project, device: device)
+    }
+    public static func originPinPublishNote(address: String) -> String { HostGitNoticeTexts.pinPublishNote(address: address) }
 }
 
 extension HostGitNoticeTexts {
@@ -825,5 +867,202 @@ private enum HostGitDedupe {
         }
         table[key] = now
         return true
+    }
+}
+
+// MARK: - The origin pin's texts (H3 landing 1b; M100 to M109, one source each)
+
+extension HostGitNoticeTexts {
+    /// A project name as the pin's texts show it: every control character a space, trimmed, at most 80 characters (then
+    /// `…`); "this project" when nothing is left. The texts quote it in “ ”.
+    static func pinProjectName(_ name: String) -> String {
+        var cleaned = String.UnicodeScalarView()
+        for scalar in name.unicodeScalars {
+            let control = scalar.value < 0x20 || (0x7F...0x9F).contains(scalar.value)
+                || scalar.value == 0x2028 || scalar.value == 0x2029
+            cleaned.append(control ? Unicode.Scalar(UInt8(0x20)) : scalar)
+        }
+        let trimmed = String(cleaned).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "this project" }
+        let bounded = trimmed.count > 80 ? String(trimmed.prefix(80)) + "…" : trimmed
+        return "\u{201C}\(bounded)\u{201D}"
+    }
+
+    /// `text` with every character Markdown reads as syntax escaped, so an address, a remote's name or a project name drawn
+    /// as Markdown is never read as emphasis, code, a link, an image or an entity reference (`&sol;`): `\ ` * _ [ ] ( ) < > ! ~ &`. Only the markers
+    /// `pinBoldHost` and the callers write themselves are Markdown; everything an agent can influence goes through here.
+    static func pinMarkdownEscaped(_ text: String) -> String {
+        var result = ""
+        for character in text {
+            if "\\`*_[]()<>!~&".contains(character) { result.append("\\") }
+            result.append(character)
+        }
+        return result
+    }
+
+    /// `shown` (an address in its shown form) with its host in bold (`**host**`) as Markdown, everything escaped
+    /// (`pinMarkdownEscaped`); the whole address, escaped, when the host cannot be found in it.
+    static func pinBoldHost(in shown: String) -> String {
+        guard let host = HostGitOriginPinRules.shownHost(shown),
+              let range = shown.range(of: host, options: .caseInsensitive)
+        else { return pinMarkdownEscaped(shown) }
+        return pinMarkdownEscaped(String(shown[shown.startIndex..<range.lowerBound])) + "**"
+            + pinMarkdownEscaped(String(shown[range])) + "**" + pinMarkdownEscaped(String(shown[range.upperBound...]))
+    }
+
+    /// M100, the sheet's title.
+    static func pinSheetTitle(project: String) -> String {
+        "Where does \(pinProjectName(project)) live?"
+    }
+
+    /// M100, the sheet's message.
+    static let pinSheetMessage = "Nucleic pushes this project's work, fetches for it and opens its pull requests only at the "
+        + "address you confirm here. Agents in this project can change its git settings, so check that this is the address "
+        + "you expect."
+
+    /// M100, the line under the message: the address the repository's own settings name (`address` as given; only its shown
+    /// form is used), with the remote's name; or that they name none.
+    /// The sheet builds it from the very address that is in its field (`OriginPinProposal.suggested`) and the remote that
+    /// address came from, never from a separately chosen remote. An address that is not usable (a folder, a look-alike
+    /// host) is "an address Nucleic can't use", never drawn.
+    static func pinRepositoryNames(address: String?, remoteName: String?) -> String {
+        guard let address else { return "The project's git settings name no address." }
+        let name = remoteName.map { " (remote \(pinMarkdownEscaped($0)))" } ?? ""
+        let shown = HostGitOriginPinRules.shownForm(address)
+        guard shown != "this address" else {
+            return "The project's git settings name an address Nucleic can't use\(name)."
+        }
+        return "The project's git settings name: \(pinBoldHost(in: shown))\(name)."
+    }
+
+    /// M100b: the user's own rewrite rules send the address elsewhere.
+    static func pinUsersRewrite(host: String) -> String {
+        "Your own git settings send this address to **\(pinMarkdownEscaped(host))**."
+    }
+
+    /// M100c: the checkbox for the `.lfsconfig` server: the whole address that will be stored (its shown form, no
+    /// password), host in bold.
+    static func pinLFSCheckbox(address: String) -> String {
+        "Use the Git LFS server this project's .lfsconfig file names (\(pinBoldHost(in: HostGitOriginPinRules.shownForm(address)))) "
+            + "for its large files"
+    }
+
+    /// M111: under the checkbox, when the file's `lfs.pushurl` names another server than its `lfs.url`. True whether the box is
+    /// ticked or not: Nucleic never uses the file's upload server.
+    static let pinLFSOtherUploadServer = "The repository also names a different Git LFS upload server. Nucleic never uses it."
+
+    /// M112: the card's note, when `.lfsconfig` names a Git LFS address that can be offered and the pin stores none.
+    static let pinLFSNotStored = "This project's .lfsconfig file names a Git LFS server, but no Git LFS address is stored here, "
+        + "so large files go to the Git LFS server of the address above. Choose Change… to use the one the file names."
+
+    /// M115: the card's and the sheet's note, when `.lfsconfig` names a Git LFS server that cannot be offered (a kind Nucleic
+    /// can't use, or an address too long to be shown whole): no checkbox, and why. `reason` is the usual reason text.
+    static func pinLFSCannotBeUsed(reason: String) -> String {
+        "This project's .lfsconfig file names a Git LFS server that Nucleic can't use, so large files go to the Git LFS "
+            + "server of the address above. \(reason)"
+    }
+
+    /// M116: the sheet's control for an LFS address the pin already stores when it is not the one the file offers: kept unless
+    /// the user unticks it. `address` is the shown form, host in bold.
+    static func pinLFSKeepStored(address: String) -> String {
+        "Keep the Git LFS server stored for this project (\(pinBoldHost(in: HostGitOriginPinRules.shownForm(address))))"
+    }
+
+    /// The reason shown for a Git LFS address that is too long to be drawn whole (M115's reason).
+    static let pinLFSTooLong = "Its address is too long to be shown here in full."
+
+    /// M113: Publish to GitHub refuses for a project whose address is confirmed.
+    static let pinPublishRefused = "This project already has a confirmed address, and Publish to GitHub would replace it. "
+        + "To use another repository, choose Change… on the Remotes card in Project Settings."
+
+    /// M101: what was not done for want of a pin. The banner, the chat's note and `lastError`.
+    static func pinRequired(project: String, action: HostGitOriginPinRequired.Action) -> String {
+        let what: String
+        switch action {
+        case .push: what = "push this chat's work"
+        case .fetch: what = "fetch"
+        case .pullRequest: what = "open the pull request"
+        case .restore: what = "restore the chat's branch"
+        case .tunnel: what = "set up the SSH tunnel"
+        }
+        return "Nucleic didn't \(what) for \(pinProjectName(project)): you haven't confirmed where this project lives yet. "
+            + "Choose Confirm Address…, then try again."
+    }
+
+    /// M102: the repository's settings name another address than the pin.
+    static func pinDiffers(remoteName: String, repositoryAddress: String, pinnedAddress: String) -> String {
+        let pinnedHost = HostGitOriginPinRules.shownHost(pinnedAddress) ?? HostGitOriginPinRules.shownForm(pinnedAddress)
+        // `remoteName` is `HostGitRepositoryRemote.name`: already shown (escaped, bounded, in curly quotation marks).
+        return "The project's git settings name another address for \(pinMarkdownEscaped(remoteName)): "
+            + "\(pinBoldHost(in: HostGitOriginPinRules.shownForm(repositoryAddress))). Nucleic keeps using "
+            + "**\(pinMarkdownEscaped(pinnedHost))** until you change it here."
+    }
+
+    /// M103: a repository remote's row on the card.
+    static let pinRepositoryRemoteRow = "In the project's git settings. Nucleic doesn't use it."
+
+    /// M103b (Q3 a): the reason the card's edit controls and `AppStore`'s remote editing refuse in a project that has a pin.
+    static let pinRemotesReadOnly = "This project's own git remotes are not used by Nucleic here, so Nucleic doesn't edit them. "
+        + "Change them in Terminal with `git remote …`."
+
+    /// M104 and M105: why the sheet's field cannot be used.
+    static func pinProblem(_ problem: HostGitPinnedURLProblem, withoutPassword: String? = nil) -> String {
+        switch problem {
+        case .localPath, .fileScheme:
+            return "Nucleic pushes and fetches only over https, ssh or http, not to a folder on this Mac."
+        case .gitProtocol:
+            return "Addresses that start with git: are unencrypted and unauthenticated. Use an https or ssh address."
+        case .remoteHelper:
+            return "Nucleic doesn't use git's remote helpers (addresses with \u{201C}::\u{201D})."
+        case .carriesQueryOrFragment:
+            return "Remove the part after \u{201C}?\u{201D} or \u{201C}#\u{201D}."
+        case .carriesPassword:
+            guard let withoutPassword else {
+                return "This address includes a password or token. Nucleic doesn't keep passwords in its project settings: "
+                    + "sign in through Managed Git or your git credential helper instead."
+            }
+            return "This address includes a password or token. Nucleic doesn't keep passwords in its project settings: it "
+                + "will use \u{201C}\(HostGitOriginPinRules.shownForm(withoutPassword))\u{201D} and sign in through Managed Git "
+                + "or your git credential helper."
+        case .notPlainCharacters:
+            // M110 (S5): the shown form of an address is plain ASCII, always.
+            return "Write the host in its ASCII form (an \u{201C}xn--\u{201D} name) and use only plain characters in the address."
+        case .hostNotPlain:
+            // M114 (A4): a client decodes a `%` in the host, so the host as written is not the host that is contacted.
+            return "Write the host plainly: letters, digits, dots and hyphens, with no \u{201C}%\u{201D} in it."
+        case .empty, .startsWithDash, .controlCharacter, .unsupportedScheme:
+            return pinCannotBeUsed
+        }
+    }
+
+    /// The reason text for an address that cannot be used at all (M104's generic case). Also the reason shown for a Git LFS
+    /// address that cannot be offered (M115).
+    static let pinCannotBeUsed = "Nucleic can't use this kind of address. Use an https or ssh address."
+
+    /// M106: the Remotes card's note (replaces M48 for a project the pin governs). True with and without an address, and
+    /// about the Git LFS server that is used: the one of the pinned address, or the stored one when `.lfsconfig`'s was chosen.
+    static func pinCardNote(hasPin: Bool, lfsServerStored: Bool) -> String {
+        let only = hasPin ? "only at the address below" : "only at an address you confirm"
+        var text = "Nucleic pushes, fetches and opens pull requests for this project \(only). Agents can change the "
+            + "project's own git settings, so Nucleic doesn't use the addresses there; your global git settings (such as "
+            + "insteadOf rules) still apply."
+        if hasPin {
+            text += lfsServerStored ? " Git LFS files go to the Git LFS server stored below."
+                : " Git LFS files go to the Git LFS server of that address."
+        }
+        return text
+    }
+
+    /// M107: the requesting Mac's error when the sending device has no confirmed address for the project.
+    static func pinCloneUnconfirmed(project: String, device: String) -> String {
+        "\(pinProjectName(project)) can't be cloned onto this Mac: its address isn't confirmed on "
+            + "\(HostGitRefusal.shownName(device, limit: 60)) yet. Confirm it there in the project's Remotes "
+            + "settings, then try again."
+    }
+
+    /// M109: Publish to GitHub's note (Q3 a).
+    static func pinPublishNote(address: String) -> String {
+        "Nucleic didn't add this address to the repository's own git settings. For your own git in Terminal, run: "
+            + "git remote add origin \(HostGitOriginPinRules.shownForm(address))"
     }
 }

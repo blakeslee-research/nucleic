@@ -215,7 +215,10 @@ struct AppStoreRoundSixFRestoreTests {
     @Test func aPushedBranchIsRestoredIntoANewWorktree() async throws {
         let repo = try await GitTestRepo(controlled: true)
         defer { repo.cleanup() }
-        try await repo.addBareRemote()
+        let bare = try await repo.addBareRemote()
+        // Landing 1b, class T (setup only): the project is governed by the origin pin, so its pin is the bare remote.
+        let pinned = try pinRegisterForExistingRepository(root: repo.root, address: "file://" + bare)
+        defer { HostGitOriginPinRegistry.shared.remove(projectID: pinned) }
         #expect(try await repo.plain(["push", "-q", "origin", "main:refs/heads/w5-resumed"]) == 0)
         let head = try await repo.revParse("HEAD")
         let worktree = URL(fileURLWithPath: repo.root + "/.nucleic/worktrees/w5-resumed", isDirectory: true)

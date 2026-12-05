@@ -15,9 +15,10 @@ enum HostGitHardening {
     /// cap: fixed pins 60 (a1 to a21 with a14's fixed part; a21 is round 6d's), a14's aliases 16 (8 helpers), hook
     /// switches 48, c1 2, c2 16 (8 helpers), d1 10 and d2 8 (d2 is 6 when the user has no key: H1-3), d3 8, row e 48
     /// (`maxReemittedEntries`, now enforced: R6-7), row g 32 (16 names), row f's reserve 128 (empty in landing 1), verb
-    /// flags 6: 382, a margin of 2. Row f's 128 are reserved, not used, so the largest prefix an app call can get today is
-    /// 254.
-    static let maxPrefixCount = 384
+    /// flags 6, landing 1b's a22 (the two Git LFS endpoint pins `lfs.url` and `lfs.pushurl`, 4) and a23 (the pin's
+    /// promisor remote of a partial clone: `url`, `promisor` and `partialclonefilter`, 6): 392, a margin of 2.
+    /// Row f's 128 are reserved, not used, so the largest prefix an app call can get today is 264.
+    static let maxPrefixCount = 394
     /// Round 6d (delta review 6, R6-7): the caller's `GIT_CONFIG_COUNT` entries `prepare` re-emits as `-c` (row e) are at
     /// most this many; above it the call is refused (`verbRefusedInProfile`), so `maxPrefixCount`'s arithmetic holds.
     static let maxReemittedEntries = 24
@@ -352,6 +353,25 @@ enum HostGitHardening {
         var fixed = fixedPairs(throughRow: 13)
         fixed += aliasPairs(helpers: request.userPrograms.credentialHelpers)
         fixed += fixedPairs(fromRow: 15)
+        // a22 (H3 landing 1b, the origin pin, C4 and D-6/D-7): the Git LFS endpoints of a pinned call, fixed so
+        // neither the repository, `.lfsconfig` nor a caller's own `lfs.url` or `lfs.pushurl` (refused as fixed keys
+        // below) chooses the server. They land among the leading `-c` arguments, which `HostGitLFS.pushCommand` forwards
+        // to git-lfs unchanged. Only a non-exempt location's push and staging calls carry them (the runner decides).
+        if let endpoints = request.originLFSEndpoints {
+            fixed.append((key: "lfs.url", value: endpoints.url))
+            fixed.append((key: "lfs.pushurl", value: endpoints.pushURL))
+        }
+        // a23 (S3): the one promisor remote the app supplies for a pinned partial clone. Its name is the app's own, its
+        // `url` the pin's fetch address and its filter the repository's only when it is a valid filter spec; nothing of
+        // the repository's own promisor remote reaches the profile. git hands these `-c` entries to the lazy fetch it
+        // starts (`GIT_CONFIG_PARAMETERS`), so a missing object comes from the pin and from nowhere else.
+        if let promisor = request.originPromisor {
+            fixed.append((key: "remote.\(HostGitPromisorPin.remoteName).url", value: promisor.url))
+            fixed.append((key: "remote.\(HostGitPromisorPin.remoteName).promisor", value: "true"))
+            if let filter = promisor.filter {
+                fixed.append((key: "remote.\(HostGitPromisorPin.remoteName).partialclonefilter", value: filter))
+            }
+        }
         if request.executable.hookPolicy == .pinEventSwitches {
             fixed += hookEvents.map { event -> Pair in (key: "hook.\(event).enabled", value: "false") }
         }
@@ -450,6 +470,17 @@ enum HostGitHardening {
         // Review 1, MF2: git keeps the last occurrence of an option, so a caller's own option that undoes an inserted
         // flag or overrides a pin is refused (nothing after `--` or `--end-of-options` is an option).
         if let verb, let refused = refusedUndoingOption(verb: verb, rest: rest) {
+            return .failure(.verbRefusedInProfile(argument: refused))
+        }
+        // H3 landing 1b (the origin pin rule): in a location that is not exempt the repository does not say where a
+        // network call goes, so a call that names a remote, sets an upstream or runs `remote update` is refused here: a
+        // call site that was missed fails with a refusal and never goes where the repository says.
+        // "Where the repository does not say" = a location inside an agent-writable root and not exempt: the same question
+        // the call sites ask (`AgentWritableFolders.contains`) and the profile builder's drop of the routing keys answers.
+        if let location = request.location,
+           HostGitOriginPinRules.governs(location: location, keepsRepositoryPrograms: exempt, trust: request.trust),
+           let verb, let refused = originRefusal(verb: verb, rest: rest, isBundle: isBundle)
+        {
             return .failure(.verbRefusedInProfile(argument: refused))
         }
 
@@ -1026,8 +1057,10 @@ enum HostGitHardening {
         if section.utf8.contains(where: { $0 >= 0x80 }) || bytes[nameStart...].contains(where: { $0 >= 0x80 }) {
             return "-c invalid key"
         }
+        // H3 landing 1b (C3): a `remote.*` entry (a `remote.<URL>.pushurl` for the very address a pinned call names, F10;
+        // `remote.pushDefault`) is refused for every location: no app caller passes one.
         for (name, refusal) in [("alias", "-c alias"), ("include", "-c include"), ("includeif", "-c includeIf"),
-                                ("hook", "-c hook")] where HostPathBytes.same(section, name) {
+                                ("hook", "-c hook"), ("remote", "-c remote")] where HostPathBytes.same(section, name) {
             return refusal
         }
         guard fixedKeys.contains(where: { HostPathBytes.same($0, normalized) }) else { return nil }
@@ -1382,6 +1415,51 @@ enum HostGitHardening {
         return nil
     }
 
+    /// H3 landing 1b (the origin pin rule; plan D-10): the fixed refusal text for a call in a location that is not
+    /// exempt that would let the repository, not the app, decide where a network call goes; nil when none. Never the
+    /// caller's spelling (H3-D119).
+    /// - `push` with `-u`, `--set-upstream` (or a prefix git accepts as it) or a short cluster holding `u`, before the
+    ///   marker: `--set-upstream` (a pinned push writes no `branch.*` key into the repository).
+    /// - `push`, `fetch`, `ls-remote` and `pull` whose repository operand, the argument right after `--end-of-options`, is
+    ///   missing or is not an address (`HostGitOriginPinRules.isURLShaped`): `remote name`. A call with no marker is
+    ///   refused too (the repository operand cannot then be told from an option's value). A bundle fetch is not a network
+    ///   call (`bundleSourceQualifies`) and is never refused here.
+    /// - `remote update` (it fetches every remote the repository names): `remote update`.
+    private static func originRefusal(verb: String, rest: [String], isBundle: Bool) -> String? {
+        switch verb {
+        case "push", "fetch", "ls-remote", "pull":
+            if verb == "push" {
+                let marker = rest.firstIndex(of: "--end-of-options") ?? rest.firstIndex(of: "--") ?? rest.endIndex
+                for argument in rest[..<marker] {
+                    if argument == "-u" || argument == "--set-upstream" { return "--set-upstream" }
+                    let bytes = Array(argument.utf8)
+                    if bytes.count >= 4, bytes.starts(with: Array("--".utf8)), "--set-upstream".hasPrefix(argument) {
+                        return "--set-upstream"
+                    }
+                    if bytes.count > 1, bytes[0] == UInt8(ascii: "-"), bytes[1] != UInt8(ascii: "-"),
+                       bytes.dropFirst().contains(UInt8(ascii: "u"))
+                    {
+                        return "--set-upstream"
+                    }
+                }
+            }
+            if isBundle { return nil }
+            guard let marker = rest.firstIndex(of: "--end-of-options"), marker + 1 < rest.count,
+                  HostGitOriginPinRules.isURLShaped(rest[marker + 1])
+            else { return "remote name" }
+            return nil
+        case "remote":
+            if let subcommand = rest.first(where: { !HostPathBytes.startsWithDash($0) }),
+               HostPathBytes.same(subcommand, "update")
+            {
+                return "remote update"
+            }
+            return nil
+        default:
+            return nil
+        }
+    }
+
     /// Round 6f (D-2; the package's `forwardsPastMarkers`, HostGitHardening.swift:1071 in `hydrangea/`): the forms that
     /// hand the arguments after `--` or `--end-of-options` to a second git command as options, measured with a marker
     /// program as `--upload-pack` (2.47.3; also 2.39.5, 2.43.7, 2.44.4, 2.45.4, 2.56.1 for `pull` and `remote update`):
@@ -1703,7 +1781,9 @@ enum HostGitHardening {
                 locked.merge(trace2Disabled) { _, new in new }
             }
         }
-        if request.profileKind == .inertQuery {
+        if request.profileKind == .inertQuery || request.originLazyFetchOff {
+            // S3: also every profiled call in a location the pin governs that has no pin: no repository-written address
+            // is ever contacted for a missing object.
             locked["GIT_NO_LAZY_FETCH"] = "1"
         } else {
             removed.append("GIT_NO_LAZY_FETCH")

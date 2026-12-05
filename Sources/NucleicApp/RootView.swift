@@ -279,6 +279,7 @@ struct RootView: View {
                 // relaunches), and interrupted git operations awaiting the user (with the list behind "Review").
                 RememberedRootsDamagedStrip()
                 GitRecoveryStrip()
+                OriginPinStrip()
                 // The pane's page switch reads the selection and, for a project page, the project
                 // lookups (`projectSummary` walks the projection and the peers). It is its own
                 // view so those reads re-run only it, not this whole window.
@@ -329,6 +330,7 @@ struct RootView: View {
             .sheet(isPresented: $store.quickTodoPresented) { QuickTodoSheet() }
             .sheet(item: $store.editingTodoID) { EditTodoSheet(todoID: $0) }
             .sheet(item: $convertingProject) { ConvertToControlSheet(project: $0) }
+            .sheet(item: OriginPinText.binding(store, presenter: .window)) { OriginPinSheet(request: $0) }
         }
         // The floating ⌘N/⌘⇧N composer — an in-window overlay, deliberately not a sheet (see
         // `NewChatComposerOverlay` for why the sheet presentations kept failing). Attached to

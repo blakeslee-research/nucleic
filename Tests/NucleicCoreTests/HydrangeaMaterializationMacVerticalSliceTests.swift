@@ -250,14 +250,21 @@ struct HydrangeaMaterializationMacVerticalSliceTests {
         let fixture = try await HydrangeaMaterializationMacFixture()
         defer { Task { await fixture.stop() } }
         let bare = try await fixture.a.repo.addBareRemote()
-        try await fixture.a.repo.git.checked(["push", "-u", "origin", "main"], in: fixture.a.repo.root)
+        // Landing 1b, class T (setup only): these calls are the user's own git, so they run as plain git.
+        guard try await fixture.a.repo.plain(["push", "-u", "origin", "main"]) == 0 else {
+            throw PinPlainError(description: "setup push failed")
+        }
         let shallow = (fixture.a.repo.container as NSString).appendingPathComponent("shallow")
         try await fixture.a.repo.git.checked(
             ["clone", "--depth", "1", "file://\(bare)", shallow], in: fixture.a.repo.container)
-        try await fixture.a.repo.git.checked(
-            ["remote", "set-url", "origin", "https://example.invalid/shallow.git"], in: shallow)
+        guard try await fixture.a.repo.plain(
+            ["remote", "set-url", "origin", "https://example.invalid/shallow.git"], in: shallow) == 0
+        else { throw PinPlainError(description: "setup remote set-url failed") }
         let project = try #require(await fixture.a.store.addProject(
             name: "Shallow", rootPath: shallow, defaultBranch: "main"))
+        // Landing 1b, class T (setup only): the address another device clones this project from is its pin.
+        _ = await fixture.a.store.confirmOriginPin(
+            projectID: project.id, address: "https://example.invalid/shallow.git", lfsOffer: nil)
         let service = try #require(await hydrangeaMaterializationService(in: fixture.a.store))
         let input = HydrangeaService.ProjectInput(
             uuid: UUID(uuidString: project.id.rawValue)
@@ -406,7 +413,10 @@ struct HydrangeaMaterializationMacVerticalSliceTests {
         let fixture = try await HydrangeaMaterializationMacFixture()
         defer { Task { await fixture.stop() } }
         let bare = try await fixture.a.repo.addBareRemote()
-        try await fixture.a.repo.git.checked(["push", "-u", "origin", "main"], in: fixture.a.repo.root)
+        // Landing 1b, class T (setup only): these calls are the user's own git, so they run as plain git.
+        guard try await fixture.a.repo.plain(["push", "-u", "origin", "main"]) == 0 else {
+            throw PinPlainError(description: "setup push failed")
+        }
         let checkout = (fixture.a.repo.container as NSString).appendingPathComponent("shaped")
         switch shape {
         case "partial clone":
@@ -420,10 +430,14 @@ struct HydrangeaMaterializationMacVerticalSliceTests {
                 to: URL(fileURLWithPath: checkout).appendingPathComponent(".gitattributes"),
                 options: .atomic)
         }
-        try await fixture.a.repo.git.checked(
-            ["remote", "set-url", "origin", "https://example.invalid/shaped.git"], in: checkout)
+        guard try await fixture.a.repo.plain(
+            ["remote", "set-url", "origin", "https://example.invalid/shaped.git"], in: checkout) == 0
+        else { throw PinPlainError(description: "setup remote set-url failed") }
         let project = try #require(await fixture.a.store.addProject(
             name: "Shaped \(shape)", rootPath: checkout, defaultBranch: "main"))
+        // Landing 1b, class T (setup only): the address another device clones this project from is its pin.
+        _ = await fixture.a.store.confirmOriginPin(
+            projectID: project.id, address: "https://example.invalid/shaped.git", lfsOffer: nil)
         let service = try #require(await hydrangeaMaterializationService(in: fixture.a.store))
         let input = HydrangeaService.ProjectInput(
             uuid: UUID(uuidString: project.id.rawValue)
@@ -682,8 +696,11 @@ private final class HydrangeaMaterializationMacFixture {
         let defaultTip = try await a.repo.revParse("main")
         let headTip = try await a.repo.revParse("HEAD")
         if let bareOriginPath {
-            try await a.repo.git.checked(
-                ["push", "origin", "main", headBranch], in: a.repo.root)
+            // Landing 1b, class T (setup only): the user's own push, as plain git (the app's runner pushes a governed
+            // project to its pin only).
+            guard try await a.repo.plain(["push", "origin", "main", headBranch]) == 0 else {
+                throw PinPlainError(description: "setup push failed")
+            }
             aEndpoint.injectLoopbackCloneSource(barePath: bareOriginPath)
         }
 
@@ -704,10 +721,18 @@ private final class HydrangeaMaterializationMacFixture {
             atPath: symlink.path, withDestinationPath: "staged.txt")
         try a.repo.write("untracked.txt", "not ignored and not staged\n")
         if let originURL {
-            try await a.repo.git.checked(["remote", "set-url", "origin", originURL], in: a.repo.root)
+            // Landing 1b, class T (setup only): the user's own `remote set-url` as plain git.
+            guard try await a.repo.plain(["remote", "set-url", "origin", originURL]) == 0 else {
+                throw PinPlainError(description: "setup remote set-url failed")
+            }
         }
         let project = try #require(await a.store.addProject(
             name: "No Remote Project", rootPath: a.repo.root, defaultBranch: "main"))
+        if let originURL {
+            // Landing 1b, class T (setup only): the project's address, confirmed as the user does (the address this
+            // project is cloned from by another device is its pin, never its repository's own `origin`).
+            _ = await a.store.confirmOriginPin(projectID: project.id, address: originURL, lfsOffer: nil)
+        }
         let uuid = UUID(uuidString: project.id.rawValue)
             ?? HydrangeaService.derivedUUID(fromLegacyID: project.id.rawValue)
         return PreparedProject(

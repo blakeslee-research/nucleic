@@ -198,11 +198,13 @@ struct HostGitProfileRoundSixGTests {
 
     // MARK: RC6f-6 (H3-D145): the first `remote.<n>.url`, the LFS push keys
 
-    /// A repository inside a root whose `origin` has two `url` values (git pushes to every one when there is no
-    /// `pushurl`): only the first reaches `S/config`, and profiled git lists exactly one push URL for `origin`. The same
-    /// repository exempt keeps both (pin). Fails with the first-url pass off (HostGitReadRepository.swift, `makeContent`,
-    /// `if !keepsRepositoryPrograms` → `if false`): `S/config` holds both values and git lists two push URLs.
-    @Test(.timeLimit(.minutes(1))) func onlyTheFirstRemoteURLIsCarried() async throws {
+    /// Landing 1b, class P (the supervisor approved it; it replaces round 6g's `onlyTheFirstRemoteURLIsCarried`, which
+    /// pinned H3-D145's first-URL rule). The origin pin rule supersedes that rule for a non-exempt location: a repository
+    /// inside a root whose `origin` has two `url` values and a `fetch` refspec carries NO `remote.*` key into `S/config`
+    /// (so a `[remote "<pinned URL>"]` section cannot apply, fact F10), and profiled git finds no remote at all. The same
+    /// repository exempt keeps both `url` values (pin). Fails with the drop off (HostGitReadRepository.swift, `makeContent`,
+    /// `isRoutingKeyFromRepository` → `return false`): `S/config` holds the values and git lists the remote.
+    @Test(.timeLimit(.minutes(1))) func noRepositoryRemoteKeyIsCarriedAndAnExemptOneKeepsEveryURL() async throws {
         let scratch = try G6PScratch()
         defer { scratch.remove() }
         let layout = try G6PLayout(scratch)
@@ -218,12 +220,11 @@ struct HostGitProfileRoundSixGTests {
             dataRoot: layout.dataRoot, probe: probe
         ).get()
         let config = try g6pListing(built.commonDirectory + "/config")
-        #expect(config["remote.origin.url"] == [first])
-        #expect(config["remote.origin.fetch"] == ["+refs/heads/*:refs/remotes/origin/*"])
-        let pushes = try G6PGit.output(
-            ["remote", "get-url", "--push", "--all", "origin"], in: layout.repo, global: built.globalConfigPath,
-            extra: g6pProfiledEnvironment(layout, built))
-        #expect(pushes.split(separator: "\n").map(String.init) == [first])
+        #expect(config["remote.origin.url"] == nil)
+        #expect(config["remote.origin.fetch"] == nil)
+        let remotes = try G6PGit.output(
+            ["remote"], in: layout.repo, global: built.globalConfigPath, extra: g6pProfiledEnvironment(layout, built))
+        #expect(remotes.isEmpty, "profiled git lists a remote of the repository")
 
         let exempt = try await HostGitReadRepository.readLocation(
             for: layout.main, userPrograms: .none, trust: layout.exemptTrust, keepsRepositoryPrograms: true,
@@ -262,7 +263,8 @@ struct HostGitProfileRoundSixGTests {
         let config = try g6pListing(built.commonDirectory + "/config")
         #expect(config["lfs.pushurl"] == nil, "\(config.keys.sorted())")
         #expect(config["remote.origin.lfspushurl"] == nil, "\(config.keys.sorted())")
-        #expect(config["remote.origin.url"] == ["https://example.invalid/r.git"])
+        // Landing 1b, class P (pre-approved shape): the repository's own remote.<n>.url no longer reaches S inside a root.
+        #expect(config["remote.origin.url"] == nil)
         let global = try g6pListing(built.globalConfigPath)
         #expect(global["lfs.pushurl"] == ["https://user-lfs.example.invalid/one"])
         #expect(global["remote.origin.lfspushurl"] == ["https://user-lfs.example.invalid/origin"])
@@ -365,7 +367,8 @@ struct HostGitProfileRoundSixGTests {
             dataRoot: layout.dataRoot, probe: g6pProbe(global: "/dev/null")
         ).get()
         let config = try g6pListing(built.commonDirectory + "/config")
-        #expect(config["remote.origin.url"] == ["https://example.invalid/r.git"])
+        // Landing 1b, class P (pre-approved shape): the repository's own remote.<n>.url no longer reaches S inside a root.
+        #expect(config["remote.origin.url"] == nil)
         #expect(!config.keys.contains { $0.hasPrefix("remote.-x.") }, "\(config.keys.sorted())")
     }
 

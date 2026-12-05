@@ -2341,6 +2341,19 @@ public actor SessionController {
     /// Remotes card or by hand) moves the tunnel with it instead of leaving a stanza for the old host.
     private func cloudflaredSSHHost() async -> String? {
         guard let project, project.effectiveSandbox?.sshOverCloudflared == true else { return nil }
+        // H3 landing 1b (the origin pin): for a project whose repository an agent can write, the tunnel follows the address
+        // the user pinned (the repository's own `origin` says nothing to Nucleic there); none pinned, no tunnel.
+        if HostGitOriginPinRules.governs(root: project.rootPath) {
+            guard let pin = HostGitOriginPinRegistry.shared.pushPin(forProject: project.id)
+                ?? HostGitOriginPinRegistry.shared.pushPin(forRoot: project.rootPath)
+            else {
+                // F6: no pin, so no tunnel; said once per project on the banner (action `tunnel`), not silently.
+                HostGitOriginPinRegistry.shared.notifyRequiredOnce(
+                    HostGitOriginPinRequired(projectID: project.id, action: .tunnel))
+                return nil
+            }
+            return CloudflaredSSH.sshHost(fromRemoteURL: pin.fetchURL)
+        }
         guard let url = try? await GitRunner().checked(
             ["remote", "get-url", "origin"], in: project.rootPath)
         else { return nil }
@@ -4210,10 +4223,14 @@ public actor SessionController {
         onKeptOut: (@Sendable ([String]) async -> Void)? = nil
     ) async throws -> PushOutcome {
         let (manager, worktree) = try gitContext()
+        // H3 landing 1b (the origin pin): asked BEFORE the commit step, so a push that cannot run (a project whose
+        // repository an agent can write and that has no pin: `HostGitOriginPinRequired`) commits nothing. nil: the
+        // project is exempt and pushes to `origin` as before.
+        let pin = try project.flatMap { try HostGitOriginPinRules.requiredPin(for: $0, action: .push) }
         let target = project.map(shipTarget) ?? GitRef(worktree.baseSHA)
         try await finalize(manager, worktree, commit: commit, against: target,
                            onCommit: onCommit, onKeptOut: onKeptOut)
-        return try await manager.push(worktree)
+        return try await manager.push(worktree, pin: pin)
     }
 
     /// The commit step `integrate` and `pushUpstream` share: autoship's filtered commit when the
@@ -4239,7 +4256,10 @@ public actor SessionController {
     /// a branch that push mode never merges into). `false` for a worktree-less session.
     public func hasUnpushedWork() async throws -> Bool {
         guard let worktreeManager, let worktree else { return false }
-        return try await worktreeManager.hasUnpushedWork(worktree)
+        // H3 landing 1b (the origin pin): a project that needs a pin and has none throws, which the caller reads as
+        // "unknown" (its existing fail-open path).
+        let pin = try project.flatMap { try HostGitOriginPinRules.requiredPin(for: $0, action: .push) }
+        return try await worktreeManager.hasUnpushedWork(worktree, pin: pin)
     }
 
     /// `"<ref>:<path>"` → the parent-side blob sha this session was last re-grounded on. Makes the

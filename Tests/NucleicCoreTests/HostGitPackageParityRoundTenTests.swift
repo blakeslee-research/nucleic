@@ -158,7 +158,9 @@ struct HostGitPackageParityRoundTenTests {
     /// `(["-o", "--server-option", "--upload-pack", "--sort", "-b"], flags)`;
     /// package: hydrangea/Sources/HydrangeaCore/Support/HostGitHardening.swift, in `isBundleSource`, replace
     /// `sourceArgument(verb: verb, rest: rest)` by `positionalArguments(rest, valued: sourceOptionsWithValue).first`.
-    @Test(.timeLimit(.minutes(5))) func p3LsRemoteBranchesKeepsTheUploadPackPinForBoth() async throws {
+    // Landing 1b, class T: the parity of the shared hardening pins is the subject; the app side runs where the origin pin does
+    // not govern (the same as a trust without roots). The declared difference inside a root is the next test.
+    @Test(.pinIgnored, .timeLimit(.minutes(5))) func p3LsRemoteBranchesKeepsTheUploadPackPinForBoth() async throws {
         let pair = try R10Pair()
         defer { pair.cleanup() }
         try pair.eachFixture {
@@ -192,6 +194,23 @@ struct HostGitPackageParityRoundTenTests {
             #expect(!call.args.contains("--upload-pack="), "\(label): a bundle source was pinned: \(call.args)")
             #expect(call.allowsFile, "\(label): a bundle source got no file transport: \(call.proto)")
         }
+    }
+
+    // Landing 1b, class P (the supervisor approved it): a DECLARED DIFFERENCE. The hydrangea package is unchanged by the origin
+    // pin and runs `ls-remote` by remote name; the app, for a location inside an agent-writable root that is not exempt (the
+    // fixtures of this suite), refuses a by-name `ls-remote` before git starts (the address the pin names is the only
+    // destination of the app's own network calls there). Old expectation (the test above, without the pin): both runners
+    // run the call; new: the app refuses (`refused`), the package runs it (`ran`).
+    @Test(.timeLimit(.minutes(5))) func p3aByNameLsRemoteIsRefusedByTheAppInsideARootNotByThePackage() async throws {
+        let pair = try R10Pair()
+        defer { pair.cleanup() }
+        try pair.eachFixture {
+            try $0.makeRepository()
+            try $0.addOrigin()
+        }
+        let results = await pair.drive({ ["ls-remote", "-b", "origin", $0.bundle] }, token: "ls-remote")
+        #expect(results.app.kind == .refused, "app: \(results.app.summary)")
+        #expect(results.sdk.kind == .ran, "package: \(results.sdk.summary)")
     }
 
     // MARK: P4: state files git reads whole

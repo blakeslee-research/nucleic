@@ -583,7 +583,7 @@ struct ProjectSettingsSheet: View {
             }
 
             ProjectRemotesSection(
-                root: project.rootPath, sshOverCloudflared: $sshOverCloudflared,
+                project: project, root: project.rootPath, sshOverCloudflared: $sshOverCloudflared,
                 cloudflaredAvailable: sandboxEnabled || controlled,
                 repositoryRoutesIgnored: routesIgnored)
                 .task(id: project.rootPath) { routesIgnored = store.hostGitIgnoresRepositoryRoutes(root: project.rootPath) }
@@ -641,13 +641,25 @@ struct ProjectSettingsSheet: View {
             }
         }
         .padding(20)
-        .task { canPublishToGitHub = !(await store.githubHasOrigin(root: project.rootPath)) }
+        // Re-asked whenever a pin is saved or changed: Publish to GitHub is offered only for a project without a pin whose
+        // repository data shows no GitHub remote (H3 landing 1b, F3).
+        .task(id: store.originPinRevision) { canPublishToGitHub = !(await store.githubHasOrigin(root: project.rootPath)) }
         .task { automaticFailover = store.projectAutomaticFailover(project.id) }
         .task { automaticEvacuation = store.automaticEvacuationEnabled }
         .sheet(isPresented: $showMove) { MoveProjectSheet(project: project) }
         .sheet(isPresented: $showingPublish) {
             PublishToGitHubSheet(project: project) { canPublishToGitHub = false }
         }
+        // The origin pin's confirmation sheet for a request that starts in the Remotes card above (H3 landing 1b, F4):
+        // presented from here, as Move and Publish are, because this sheet's own window cannot show a second one from the
+        // window's. Only this project's requests of this presenter; RootView presents every other.
+        .sheet(item: OriginPinText.binding(store, presenter: .projectSettings, projectID: project.id)) {
+            OriginPinSheet(request: $0)
+        }
+        // A `.projectSettings` request can only be made while this sheet is on screen (the store keeps the sheets that are
+        // up, `projectSettingsSheetAppeared`) and is dropped the moment it goes away, including one made just after it closed.
+        .onAppear { store.projectSettingsSheetAppeared(project.id) }
+        .onDisappear { store.projectSettingsSheetDisappeared(project.id) }
         .confirmationDialog(
             "Convert “\(project.name)” to Nucleic Control?",
             isPresented: $confirmingConvert, titleVisibility: .visible

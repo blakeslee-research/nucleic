@@ -560,7 +560,7 @@ struct HostGitPushRoundSixFTests {
         try PlumbingGit.plain(["config", "branch.\(wt.branch).remote", "origin"], in: repo.root)
         try PlumbingGit.plain(["config", "branch.\(wt.branch).merge", "refs/heads/main"], in: repo.root)
 
-        let outcome = try await manager.push(wt)
+        let outcome = try await manager.push(wt, pin: nil)
         guard case .pushed(_, let branch, let commit) = outcome else {
             Issue.record("expected a push, got \(outcome)")
             return
@@ -589,7 +589,7 @@ struct HostGitPushRoundSixFTests {
         try PlumbingGit.plain(["push", "-q", "origin", "\(wt.branch):refs/heads/main"], in: repo.root)
         try PlumbingGit.plain(["config", "branch.\(wt.branch).remote", "origin"], in: repo.root)
         try PlumbingGit.plain(["config", "branch.\(wt.branch).merge", "refs/heads/main"], in: repo.root)
-        #expect(try await manager.hasUnpushedWork(wt) == true)
+        #expect(try await manager.hasUnpushedWork(wt, pin: nil) == true)
     }
 }
 

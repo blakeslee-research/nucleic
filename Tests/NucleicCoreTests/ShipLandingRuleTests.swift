@@ -680,7 +680,7 @@ struct ShipLandingRuleTests {
 
         try repo.write("fixtures/x/hooks.log", "made up\n", in: wt.path)
 
-        #expect(try await manager.hasUnpushedWork(wt))
+        #expect(try await manager.hasUnpushedWork(wt, pin: nil))
     }
 
     /// The control of the push gate: an untracked file named like a log that no rule covers and no history holds is
@@ -694,7 +694,7 @@ struct ShipLandingRuleTests {
 
         try repo.write("debug.log", "noise\n", in: wt.path)
 
-        #expect(try await manager.hasUnpushedWork(wt) == false)
+        #expect(try await manager.hasUnpushedWork(wt, pin: nil) == false)
     }
 
     /// Names git would quote (a tab, a line feed) are read whole from the NUL-separated records of `check-ignore`: both
@@ -859,7 +859,7 @@ struct ShipLandingRuleTests {
 
         try repo.write(".ENV", "PLACEHOLDER=1\n", in: wt.path)
 
-        #expect(try await manager.hasUnpushedWork(wt) == false)
+        #expect(try await manager.hasUnpushedWork(wt, pin: nil) == false)
     }
 
     /// A template in capitals (`.ENV.EXAMPLE`) is not a credential and still lands.

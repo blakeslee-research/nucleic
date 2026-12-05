@@ -160,7 +160,8 @@ struct HostGitHardeningRoundSixJTests {
     /// Revert (proof, row j-pulljobs): HostGitHardening.swift `sourceOptions(verb:)`, `case "pull"`, the subtraction
     /// `transferValues.subtracting(jobs)` → `transferValues` (and `jobs` not unioned into the flags): the first row reads
     /// `<file>` as the source and the call is a bundle call.
-    @Test func pullJobsTakesNoSeparateValue() throws {
+    // Landing 1b, class T: the subject is other machinery, so the origin pin is ignored here (the inside-root counterpart is in the report).
+    @Test(.pinIgnored) func pullJobsTakesNoSeparateValue() throws {
         let tag = String(UUID().uuidString.lowercased().filter { $0 != "-" }.prefix(8))
         let scratch = (NSTemporaryDirectory() as NSString).appendingPathComponent("nucleic-tests-6j1-\(tag)")
         try FileManager.default.createDirectory(atPath: scratch, withIntermediateDirectories: true)

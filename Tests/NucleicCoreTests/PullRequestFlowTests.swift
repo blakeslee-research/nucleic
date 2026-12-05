@@ -43,7 +43,7 @@ struct PullRequestFlowTests {
 
         await #expect(throws: GitHubAPIError.self) {
             _ = try await manager.openPullRequest(
-                wt, draft: PullRequestDraft(title: "t", body: "b", base: "main"))
+                wt, draft: PullRequestDraft(title: "t", body: "b", base: "main"), pin: nil)
         }
         // Remote validation precedes the push, so nothing may have landed on the origin.
         let onOrigin = try await GitRunner().run(
@@ -99,7 +99,7 @@ struct PullRequestFlowTests {
 
         let opened = try await manager.openPullRequest(
             wt, draft: PullRequestDraft(title: "Ship it", body: "why", base: "main"),
-            githubClient: client)
+            githubClient: client, pin: nil)
 
         #expect(opened.number == 42)
         #expect(opened.url.absoluteString == "https://github.com/acme/widgets/pull/42")

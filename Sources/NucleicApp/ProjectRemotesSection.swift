@@ -15,9 +15,16 @@ import SwiftUI
 ///
 /// Also home to "SSH over cloudflared" (``CloudflaredSSH``), because the host it tunnels to *is* the
 /// origin URL shown here — the setting is unreadable anywhere else.
+///
+/// H3 landing 1b (the origin pin, owner answer Q3 "Card edits only the pin"): for a project whose repository an agent can
+/// write (`AppStore.originPinApplies(to:)`) the card shows and edits the pin — the one address Nucleic pushes, fetches
+/// and opens pull requests at — and lists the repository's own remotes read-only. Every other project (an exempt one)
+/// sees the card exactly as described above.
 struct ProjectRemotesSection: View {
     @Environment(AppStore.self) private var store
 
+    /// The project whose remotes these are (the pin belongs to it).
+    let project: Project
     let root: String
     /// The project's "SSH over cloudflared" flag. Bound rather than applied inline like the remote
     /// edits above: it's a field of the project record, so it lands with the sheet's Save.
@@ -49,6 +56,16 @@ struct ProjectRemotesSection: View {
     @State private var addingRemote = false
     @State private var newName = ""
     @State private var newURL = ""
+    /// Whether the card shows the pin (a non-exempt project) instead of the repository's remotes. Set by `reload()`; false
+    /// until then, and the card shows only its spinner while `loaded` is false.
+    @State private var governed = false
+    /// The project's pinned address, when `governed` and one is confirmed.
+    @State private var pin: HostGitOriginPin?
+    /// The repository's own remotes as shown data, when `governed` (listed read-only, M103).
+    @State private var repositoryRemotes: [HostGitRepositoryRemote] = []
+    /// F10: the repository's `.lfsconfig` names a Git LFS address and the pin stores none: M112 when "Change…" can offer it,
+    /// M115 (with the reason) when it cannot, so "Choose Change…" is said only where a checkbox will be there.
+    @State private var lfsNote: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -56,6 +73,8 @@ struct ProjectRemotesSection: View {
 
             if !loaded {
                 ProgressView().controlSize(.small)
+            } else if governed {
+                pinnedCard
             } else if remotes.isEmpty {
                 Text("This repo has no remotes. Add one to fetch from it — name it `origin` to "
                     + "let Nucleic push, open pull requests, and autoship there.")
@@ -69,7 +88,8 @@ struct ProjectRemotesSection: View {
                 rows
             }
 
-            if repositoryRoutesIgnored {
+            // M48 is for a project the pin does not govern; a governed one shows M106 in `pinnedCard`.
+            if repositoryRoutesIgnored && !governed && loaded {
                 Text(HostGitSettingsCaption.repositoryRoutes)
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -82,14 +102,22 @@ struct ProjectRemotesSection: View {
             }
 
             Divider()
-            addSection
-            Divider()
+            // The add / rename / edit / remove controls edit the repository's own remotes, which a governed project's
+            // card never does (Q3): they are not shown there.
+            if !governed {
+                addSection
+                Divider()
+            }
             cloudflaredSection
         }
         .padding(14)
         .background(AppTheme.surface, in: .rect(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(AppTheme.hairline, lineWidth: 1))
         .task { await reload() }
+        // The pin sheet is presented by the settings sheet around this card (F4); re-read the pin when it closes, and
+        // whenever a pin is saved, replaced or dropped by any path (the sheet, Publish to GitHub, Convert).
+        .onChange(of: store.originPinRequest?.id) { Task { await reload() } }
+        .onChange(of: store.originPinRevision) { Task { await reload() } }
         .confirmationDialog(
             "Remove the remote “\(removeTarget?.name ?? "")”?",
             isPresented: Binding(get: { removeTarget != nil },
@@ -278,6 +306,8 @@ struct ProjectRemotesSection: View {
     /// The ssh host of `origin`, when it has one — what the generated `Host` stanza matches, and
     /// `nil` for an https/local origin (which nothing can tunnel).
     private var originSSHHost: String? {
+        // A governed project's `origin` is the pin: the address Nucleic uses (the repository's own is not listed in `remotes`).
+        if governed { return pin.flatMap { CloudflaredSSH.sshHost(fromRemoteURL: $0.fetchURL) } }
         guard let origin = remotes.first(where: { $0.name == "origin" }) else { return nil }
         return CloudflaredSSH.sshHost(fromRemoteURL: origin.fetchURL)
     }
@@ -321,10 +351,188 @@ struct ProjectRemotesSection: View {
         }
     }
 
+    // MARK: - The pin (a governed project)
+
+    /// The card of a project the pin governs: M106's note, the pin (or the way to confirm one), M102 when the repository
+    /// names another address, and the repository's own remotes read-only (M103). Driven by `pin`, `repositoryRemotes`.
+    private var pinnedCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(HostGitSettingsCaption.originPinCardNote(hasPin: pin != nil, lfsServerStored: pin?.lfsURL != nil))
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if let pin {
+                pinRow(pin)
+                if let difference = repositoryDifference(from: pin) {
+                    differenceNote(difference, pinned: pin)
+                }
+            } else {
+                noPinRow
+            }
+
+            if !repositoryRemotes.isEmpty {
+                Divider()
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(repositoryRemotes, id: \.name) { remote in
+                        repositoryRemoteRow(remote)
+                    }
+                }
+            }
+        }
+    }
+
+    /// No address confirmed yet: the card says so and offers the sheet.
+    private var noPinRow: some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text("No address confirmed yet.").font(.callout)
+            Spacer()
+            Button("Confirm Address…") { presentSheet(prefill: .repository) }
+        }
+    }
+
+    /// The pin: its name, the address as shown (never with a password, query or fragment), where it came from and when,
+    /// and its two actions: Fetch (from the pin) and Change… (the sheet).
+    private func pinRow(_ pin: HostGitOriginPin) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Text(pin.name).font(.callout).bold()
+                Text("Nucleic pushes here")
+                    .font(.caption2)
+                    .padding(.horizontal, 6).padding(.vertical, 1)
+                    .background(AppTheme.hairline, in: .capsule)
+                Spacer()
+                if busy == pin.name {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Button("Fetch") { Task { await fetchPin(pin) } }
+                    // "Change…" opens with the CURRENT pin, never with the repository's address (F5).
+                    Button("Change…") { presentSheet(prefill: .currentPin) }
+                }
+            }
+            Text(HostGitOriginPinRules.shownForm(pin.fetchURL))
+                .font(.caption).foregroundStyle(.secondary)
+                .lineLimit(1).truncationMode(.middle)
+                .textSelection(.enabled)
+            if let push = pin.pushURL, push != pin.fetchURL {
+                Text("pushes to \(HostGitOriginPinRules.shownForm(push))")
+                    .font(.caption2).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle)
+            }
+            if let lfs = pin.lfsURL {
+                // The Git LFS address the user chose in the sheet (M106 says large files go there).
+                Text("Git LFS: \(HostGitOriginPinRules.shownForm(lfs))")
+                    .font(.caption2).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle)
+            } else if let lfsNote {
+                Text(lfsNote)
+                    .font(.caption2).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Text(sourceLine(pin))
+                .font(.caption2).foregroundStyle(.secondary)
+        }
+    }
+
+    /// "Confirmed 2 Dec 2026: <how the address got here>". A pin from a paired device (Q4) names the device when its name is
+    /// known, else says "another of your devices": the sender may have taken the address from its repository or from a typed
+    /// address, so the line never claims where it was confirmed.
+    private func sourceLine(_ pin: HostGitOriginPin) -> String {
+        let how: String
+        switch pin.source {
+        case .clone: how = "the address you entered when you added the project"
+        case .published: how = "the repository you created with Publish to GitHub…"
+        case .confirmed: how = "confirmed in the address sheet"
+        case .edited: how = "changed in the address sheet"
+        case .converted: how = "copied from the project this one was converted from"
+        case .peer: how = "received from \(store.originPinSourceDeviceName(pin) ?? "another of your devices")"
+        }
+        return "Confirmed \(pin.confirmedAt.formatted(date: .abbreviated, time: .omitted)): \(how)."
+    }
+
+    /// The repository's remote that M102 compares with the pin: the one that HAS the pin's name (`origin` for a first pin),
+    /// compared by its plain name (`name` is the quoted display form); nil when the repository has no such remote (the card
+    /// then says nothing) or names the same address.
+    private func repositoryDifference(from pin: HostGitOriginPin) -> HostGitRepositoryRemote? {
+        guard let chosen = repositoryRemotes.first(where: { $0.isNamed(pin.name) }),
+              chosen.shownFetchURL != HostGitOriginPinRules.shownForm(pin.fetchURL)
+        else { return nil }
+        return chosen
+    }
+
+    /// M102 with "Use the New Address…": a difference never changes the pin; the button opens the sheet, prefilled with
+    /// the repository's address.
+    private func differenceNote(_ remote: HostGitRepositoryRemote, pinned pin: HostGitOriginPin) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            OriginPinText.text(
+                HostGitSettingsCaption.originPinDiffers(
+                    remoteName: remote.name, repositoryAddress: remote.shownFetchURL, pinnedAddress: pin.fetchURL))
+                .font(.caption).foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Button("Use the New Address…") { presentSheet(prefill: .repository) }
+                Spacer()
+            }
+        }
+    }
+
+    /// One of the repository's own remotes, greyed, with M103: shown, not used, not editable here.
+    private func repositoryRemoteRow(_ remote: HostGitRepositoryRemote) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(remote.name).font(.callout).bold()
+            Text(remote.shownFetchURL)
+                .font(.caption)
+                .lineLimit(1).truncationMode(.middle)
+                .textSelection(.enabled)
+            if let push = remote.shownPushURL, push != remote.shownFetchURL {
+                Text("pushes to \(push)")
+                    .font(.caption2)
+                    .lineLimit(1).truncationMode(.middle)
+            }
+            Text(HostGitSettingsCaption.originPinRepositoryRemoteRow)
+                .font(.caption2)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .foregroundStyle(.tertiary)
+    }
+
+    /// Opens the confirmation sheet from the card (no action: it was not asked for by a held-back one). The card sits inside
+    /// Project Settings, so the request is presented by the settings sheet (F4); `prefill` says what the field holds (F5).
+    private func presentSheet(prefill: OriginPinPrefill) {
+        error = nil
+        Task {
+            await store.presentOriginPinSheet(
+                for: project, action: nil, prefill: prefill, presenter: .projectSettings)
+        }
+    }
+
+    /// Fetch from the pin. `fetchGitRemote` fetches at the pinned address, whatever name the row has; with none it asks.
+    private func fetchPin(_ pin: HostGitOriginPin) async {
+        await perform(pin.name) { await store.fetchGitRemote(root: root, name: pin.name) }
+    }
+
     // MARK: - Actions
 
     private func reload() async {
-        remotes = await store.gitRemotes(root: root)
+        if store.originPinApplies(to: project) {
+            // Q3: a governed project's card shows the pin and the repository's own remotes (read-only, shown forms).
+            pin = store.originPin(for: project)
+            lfsNote = nil
+            if pin != nil, pin?.lfsURL == nil {
+                switch store.lfsConfig(for: project) {
+                case .none: break
+                case .offer: lfsNote = HostGitSettingsCaption.originPinLFSNotStored
+                case .unusable(let reason): lfsNote = HostGitSettingsCaption.originPinLFSCannotBeUsed(reason: reason)
+                }
+            }
+            repositoryRemotes = await store.repositoryRemotes(root: root)
+            remotes = []
+            governed = true
+        } else {
+            governed = false
+            pin = nil
+            repositoryRemotes = []
+            remotes = await store.gitRemotes(root: root)
+        }
         loaded = true
     }
 

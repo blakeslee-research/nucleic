@@ -1239,6 +1239,55 @@ struct HostGitReadLocation: Sendable, Equatable {
     let partialCloneFetchMatchesPlainGit: Bool
     /// `.excludesOutsideRepository` when the staging verbs are unavailable here (M11b); nil otherwise.
     let stagingUnavailable: HostGitProfileFailure?
+    /// H3 landing 1b (the origin pin): the repository's own remotes as shown data (at most 16, shown forms only), for the
+    /// Remotes card and the confirmation sheet. Never carried into `S`.
+    var repositoryRemotes: [HostGitRepositoryRemote] = []
+    /// H3 landing 1b (S3): the repository marks itself a partial clone (`extensions.partialclone`, or a
+    /// `remote.<n>.promisor = true` as git 2.54 writes it). Nothing of the repository's own promisor remote is carried;
+    /// for a location with a registered pin the runner supplies one promisor remote of its own making (`originPromisor`).
+    var repositoryMarksPartialClone: Bool = false
+    /// The repository's `partialclonefilter`, only when it parses as one of git's filter specs
+    /// (`HostGitReadRepository.validFilterSpec`); nil otherwise.
+    var partialCloneFilterSpec: String? = nil
+}
+
+/// One of the repository's own remotes, as data for the card and the sheet (H3 landing 1b). The raw address is never kept:
+/// the shown forms hold no user-info, query or fragment; `suggestable` holds the first address without its password, for
+/// the sheet's prefill only (never logged, never put into a text).
+public struct HostGitRepositoryRemote: Sendable, Equatable {
+    /// Shown through `HostGitRefusal.shownName`: escaped, bounded, and already in curly quotation marks (“origin”).
+    /// For display only: ask `isNamed(_:)` whether this is the remote called so.
+    public let name: String
+    public let shownFetchURL: String
+    public let shownPushURL: String?
+    let suggestable: String?
+    /// What `HostGitOriginPinRules.problem(with:)` said about the raw first address (nil: it can be pinned as it is);
+    /// `.carriesPassword` with a non-nil `suggestable` means the sheet offers the address without its password.
+    let suggestProblem: HostGitPinnedURLProblem?
+    /// The remote's name as the repository spells it; internal, never shown, never logged (an agent chose it).
+    let plainName: String
+    /// The first address with its password and a token-shaped user name taken out, whatever its kind (a folder and
+    /// `file://` included): what Convert writes into the new clone's own `origin` as repository data. Never shown,
+    /// never logged, never a pin.
+    let dataAddress: String?
+
+    init(
+        name: String, shownFetchURL: String, shownPushURL: String?, suggestable: String?,
+        suggestProblem: HostGitPinnedURLProblem? = nil, plainName: String = "", dataAddress: String? = nil
+    ) {
+        self.plainName = plainName
+        self.name = name
+        self.shownFetchURL = shownFetchURL
+        self.shownPushURL = shownPushURL
+        self.suggestable = suggestable
+        self.suggestProblem = suggestProblem
+        self.dataAddress = dataAddress
+    }
+
+    /// Whether the repository calls this remote `plain` (compared by the repository's own spelling, never the shown,
+    /// quoted `name`): the one test everything that asks "is this `origin`" or "is this the pin's remote" uses.
+    public func isNamed(_ plain: String) -> Bool { plainName == plain }
+    public var isNamedOrigin: Bool { plainName == "origin" }
 }
 
 /// One carried key's new values after a profiled call (section 3.12.4, the config replay). Empty `values` means unset;
@@ -1345,6 +1394,33 @@ struct HostGitSpawnRequest: Sendable {
     /// Section 3.6.6: set by the app runner from `trust.keepsRepositoryPrograms(commonDirectory:)`; when true, `prepare`
     /// omits rows c1, c2, d1 and d2 and the snapshot's `GIT_SSH_COMMAND`, and keeps `GIT_SSH`.
     let keepsRepositoryPrograms: Bool
+    /// H3 landing 1b (the origin pin, C4): the Git LFS endpoints this call pins as fixed `-c` entries (`lfs.url` and
+    /// `lfs.pushurl`); nil when the call has none. Set by the runner for a non-exempt location's push and staging calls.
+    var originLFSEndpoints: HostGitLFSEndpointPin? = nil
+    /// H3 landing 1b (S3): for a call in a location the pin governs that HAS a registered pin and whose repository marks
+    /// itself a partial clone, the ONE promisor remote of the app's own making (a fixed name, the pin's fetch address as
+    /// its `url`, the repository's `partialclonefilter` only when it is a valid filter spec). Emitted as fixed `-c`
+    /// entries, which git hands to the lazy fetch it starts; nothing of the repository's own promisor remote is carried.
+    var originPromisor: HostGitPromisorPin? = nil
+    /// H3 landing 1b (S3): true for a call in a location the pin governs that has NO registered pin: lazy fetching is
+    /// switched off (`GIT_NO_LAZY_FETCH=1`), so no repository-written address is ever contacted. A call that needs a
+    /// missing object then fails with git's own error; the confirmation sheet (the Remotes card's "Confirm Address…")
+    /// is the way out, after which lazy fetches go to the pin.
+    var originLazyFetchOff: Bool = false
+}
+
+/// The promisor remote the app supplies for a pinned partial clone (S3).
+struct HostGitPromisorPin: Sendable, Equatable {
+    /// Fixed, chosen by the app, never taken from the repository.
+    static let remoteName = "nucleic-pin"
+    let url: String
+    let filter: String?
+}
+
+/// The two Git LFS endpoints of a pinned call: where objects are downloaded from and where they are pushed to.
+struct HostGitLFSEndpointPin: Sendable, Equatable {
+    let url: String
+    let pushURL: String
 }
 
 /// The argv and environment `HostGitHardening.prepare` gives the runner to spawn (section 3.1).

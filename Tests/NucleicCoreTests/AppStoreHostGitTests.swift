@@ -228,8 +228,32 @@ struct AppStoreHostGitTests {
         defer { if let control { try? FileManager.default.removeItem(atPath: control.rootPath) } }
         #expect(store.lastError == nil)
         let converted = try #require(control)
-        let origin = try await NucleicCore.GitRunner().checked(["remote", "get-url", "origin"], in: converted.rootPath)
+        // Landing 1b, class T (the observation only): the converted clone lives in the control base, where the app-owned
+        // profile shows no remote of the repository, so its `origin` is read with plain git from the clone's own config.
+        let origin = try PinPlain.run(["config", "--get", "remote.origin.url"], in: converted.rootPath).stdout
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         #expect(origin == upstream)
+        // S6 (the converted project gets a pin only when its source has one): this source had none, so neither has the
+        // converted project (its first network action asks, with the clone's own `origin` as the suggestion).
+        #expect(store.originPin(for: converted) == nil, "an address nobody confirmed became a pin")
+        HostGitOriginPinRegistry.shared.remove(projectID: converted.id)
+
+        // A source that HAS a pin: the pin is copied, source `converted`, whatever its `origin` says.
+        let pinnedSource = scratch.path("j-pinned-upstream-\(scratch.tag)")
+        try await jMakeRepository(at: pinnedSource)
+        try await NucleicCore.GitRunner().checked(["remote", "add", "origin", upstream], in: pinnedSource)
+        let pinnedProject = try #require(
+            await store.addProject(name: "J pinned upstream", rootPath: pinnedSource, defaultBranch: "main"))
+        let confirmed = "https://example.invalid/j-confirmed.git"
+        _ = try #require(await store.recordOriginPin(
+            projectID: pinnedProject.id, address: confirmed, source: .confirmed, sourceDeviceID: nil))
+        let pinnedControl = await store.cloneProjectIntoControl(pinnedProject.id)
+        defer { if let pinnedControl { try? FileManager.default.removeItem(atPath: pinnedControl.rootPath) } }
+        let convertedPinned = try #require(pinnedControl)
+        let copied = try #require(store.originPin(for: convertedPinned))
+        #expect(copied.fetchURL == confirmed && copied.source == .converted)
+        HostGitOriginPinRegistry.shared.remove(projectID: convertedPinned.id)
+        HostGitOriginPinRegistry.shared.remove(projectID: pinnedProject.id)
     }
     #endif
 

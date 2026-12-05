@@ -324,7 +324,12 @@ struct Nucleicd {
     private static func seedProjects(_ list: String, into store: AppStore) async {
         let urls = list.split(whereSeparator: { $0 == "," || $0.isWhitespace }).map(String.init)
         for url in urls {
-            if let existing = await store.projectMatching(remote: url) {
+            // The other seeds of this list (another address) whose folder name could be this one's: the gate that gives a
+            // matched project the address it was sent needs them (a second repository with the same last path component).
+            let normalized = TransferGitProbe.normalizeRemote(url)
+            let otherFolders = urls.filter { TransferGitProbe.normalizeRemote($0) != normalized }
+                .map { ProjectCloner.repoFolderName(fromGitURL: $0) }
+            if let existing = await store.projectMatching(remote: url, otherSeedFolders: otherFolders) {
                 log("project seed: \(url) already registered as “\(existing.name)”")
                 continue
             }

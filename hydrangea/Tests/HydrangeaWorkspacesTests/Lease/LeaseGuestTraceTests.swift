@@ -308,4 +308,89 @@ struct LeaseGuestTraceTests {
             try await Task.sleep(for: .milliseconds(10))
         }
     }
+
+    // MARK: An environment that changes while the feed is taking the previous one
+
+    /// Runs its action on the first call only. The sink of the race tests calls it from inside its
+    /// own first delivery, so the change lands exactly while the sink call is in flight.
+    private final class FirstCall: @unchecked Sendable {
+        private let lock = NSLock()
+        private var done = false
+        private var action: (@Sendable () -> Void)?
+        func set(_ action: @escaping @Sendable () -> Void) { lock.withLock { self.action = action } }
+        func run() {
+            let first: (@Sendable () -> Void)? = lock.withLock {
+                defer { done = true }
+                return done ? nil : action
+            }
+            first?()
+        }
+    }
+
+    private func declared(_ gate: String) -> HydrangeaTraceEnvironment {
+        HydrangeaTraceEnvironment(
+            environment: HydrangeaTraceEnvironmentRef(.container, id: "x"),
+            coverage: HydrangeaTraceCoverage([.processExec, .fileWrites]), gate: gate)
+    }
+
+    /// Each event as one word: `environment:<gate text>` or its body's case name.
+    private func words(_ events: [HydrangeaTraceEvent]) -> [String] {
+        events.map { event in
+            switch event.body {
+            case .environment(let environment): return "environment:\(environment.gate)"
+            case .processExec: return "processExec"
+            default: return "other"
+            }
+        }
+    }
+
+    @Test("an environment that replaces the one being delivered goes out in a later delivery, once")
+    func environmentChangedWhileDelivering() async throws {
+        let recorder = Recorder()
+        let hook = FirstCall()
+        let tap = LeaseGuestTraceTap(host: { "grantor" }, sink: { id, events in
+            let accepted = recorder.record(id, events)
+            hook.run()
+            return accepted
+        })
+        tap.host(container: "lease-owner-box", as: LeaseHostedWorkspace(
+            leaseID: leaseID, owner: owner, workspaceClass: .scratchContainer, guestWorktree: "/work/tree"))
+        let newer = declared("gate: second")
+        // Inside the first delivery, after it has read "gate: first" and before the feed accepts it.
+        hook.set { [unowned tap] in
+            #expect(tap.ingest(environment: newer, forContainer: "lease-owner-box"))
+        }
+        #expect(tap.ingest(environment: declared("gate: first"), forContainer: "lease-owner-box"))
+        try await waitFor { recorder.count >= 2 }
+        #expect(words(recorder.all) == ["environment:gate: first", "environment:gate: second"],
+                "the newer environment must not be taken for announced: \(words(recorder.all))")
+
+        // Nothing is repeated afterwards: the follow-up batch carries only its own event, and its
+        // arrival (the tap delivers in order) shows the earlier reports have all been dealt with.
+        _ = tap.ingest(gateEvents: [gate(.exec, "/bin/ls")])
+        try await waitFor { recorder.count >= 3 }
+        _ = tap.ingest(gateEvents: [gate(.exec, "/bin/true", seq: 2)])
+        try await waitFor { recorder.count >= 4 }
+        #expect(words(recorder.all) == [
+            "environment:gate: first", "environment:gate: second", "processExec", "processExec",
+        ], "each environment goes out once: \(words(recorder.all))")
+        #expect(recorder.count == 4)
+    }
+
+    @Test("with nothing changing during the delivery, the environment is announced once and not re-sent")
+    func environmentAnnouncedOnce() async throws {
+        let recorder = Recorder()
+        let tap = LeaseGuestTraceTap(host: { "grantor" }, sink: { id, events in recorder.record(id, events) })
+        tap.host(container: "lease-owner-box", as: LeaseHostedWorkspace(
+            leaseID: leaseID, owner: owner, workspaceClass: .scratchContainer, guestWorktree: "/work/tree"))
+        #expect(tap.ingest(environment: declared("gate: only"), forContainer: "lease-owner-box"))
+        try await waitFor { recorder.count >= 1 }
+        _ = tap.ingest(gateEvents: [gate(.exec, "/bin/ls")])
+        try await waitFor { recorder.count >= 2 }
+        _ = tap.ingest(gateEvents: [gate(.exec, "/bin/true", seq: 2)])
+        try await waitFor { recorder.count >= 3 }
+        #expect(words(recorder.all) == ["environment:gate: only", "processExec", "processExec"],
+                "the accepted environment is announced once: \(words(recorder.all))")
+        #expect(recorder.count == 3)
+    }
 }

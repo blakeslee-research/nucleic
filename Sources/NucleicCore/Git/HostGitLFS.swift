@@ -34,7 +34,12 @@ enum HostGitLFS {
     /// <sha>:refs/heads/<b>`); before, it was an unknown option, so every push in an LFS repository was refused as
     /// "git-lfs missing". The operands are checked as before (`isPlainRemoteName`, `pushSource`): git-lfs is started
     /// with `push <remote> <sources…>` and no end-of-options marker, so none of them may start with `-`.
-    static func pushSources(fromPushArgs args: [String]) -> (remote: String, sources: [String])? {
+    /// H3 landing 1b (the origin pin): `allowingAddress` accepts an address (`HostGitOriginPinRules.isURLShaped`) as the
+    /// repository operand too, which is what every push of a non-exempt location names; `false` (the default) keeps
+    /// the plain-name rule above.
+    static func pushSources(
+        fromPushArgs args: [String], allowingAddress: Bool = false
+    ) -> (remote: String, sources: [String])? {
         guard let verb = verbIndex(of: args), HostPathBytes.same(args[verb], "push") else { return nil }
         var positionals: [String] = []
         var afterDoubleDash = false
@@ -50,7 +55,9 @@ enum HostGitLFS {
                 positionals.append(argument)
             }
         }
-        guard positionals.count >= 2, isPlainRemoteName(positionals[0]) else { return nil }
+        guard positionals.count >= 2,
+              isPlainRemoteName(positionals[0]) || (allowingAddress && HostGitOriginPinRules.isURLShaped(positionals[0]))
+        else { return nil }
         var sources: [String] = []
         for form in positionals.dropFirst() {
             guard let source = pushSource(ofForm: form) else { return nil }
@@ -201,6 +208,8 @@ enum HostGitLFS {
     private static let pushOptions: Set<String> = [
         "-u", "--set-upstream", "-q", "--quiet", "-v", "--verbose", "-f", "--force", "--force-with-lease",
         "--no-verify", "--progress", "--no-progress",
+        // Landing 1b (S7): every push the app makes at a pin carries it (it changes which refs go, never what an LFS push needs).
+        "--no-follow-tags",
     ]
 
     /// Global options of git that take their value as the next argument (as `GitCredentialPolicy.subcommand` has it).
@@ -357,13 +366,18 @@ extension HostGitLFS {
     /// Checks the LFS endpoints a push to `remote` would use (the tree's `.lfsconfig` and the carried URL keys of the
     /// app-owned directory): each must use `https`, `ssh` or `http`. Throws `HostGitRefusal.gitLFSMissing` after writing
     /// LOG9 with `reason=endpoint` and posting `.lfsMissing` with `detail: "endpoint"`. Starts no process.
+    /// H3 landing 1b (the origin pin, C4): with `pinned` set, the URLs checked are exactly the two the call pins
+    /// (`lfs.url` and `lfs.pushurl`); the carried keys and `.lfsconfig` no longer choose anything. Nil: today's reading.
     static func checkEndpoints(
-        location: HostGitLocation, readLocation: HostGitReadLocation, remote: String, trust: HostGitTrustSnapshot
+        location: HostGitLocation, readLocation: HostGitReadLocation, remote: String, trust: HostGitTrustSnapshot,
+        pinned: HostGitLFSEndpointPin? = nil
     ) throws {
         // Round 6e (review A2, A2-2): inside a root (or a location found inside one earlier in this run) the forms git-lfs
         // may take as a local path once something exists there are refused too (`HostGitLFSEndpoints.isAllowed`).
         let insideRoot = HostGitLocationResolver.appliesInsideRootChecks(to: location, trust: trust)
-        guard let urls = endpointURLs(location: location, readLocation: readLocation, remote: remote, trust: trust),
+        let checked: [String]? = pinned.map { [$0.url, $0.pushURL] }
+            ?? endpointURLs(location: location, readLocation: readLocation, remote: remote, trust: trust)
+        guard let urls = checked,
               endpointSchemesAllowed(urls, insideRoot: insideRoot)
         else {
             // The line and the notice carry the short repository hash and the fixed code, never a URL, host or path.
@@ -374,6 +388,21 @@ extension HostGitLFS {
                 redactedKeys: [], verb: "push", detail: "endpoint"))
             throw HostGitRefusal.gitLFSMissing
         }
+    }
+
+    /// H3 landing 1b (D-6): the Git LFS server the work tree's `.lfsconfig` names (`lfs.url`, and `lfs.pushurl` when it has
+    /// one), read as data (no link followed, at most 64 KiB, as git config text); nil when the file is missing,
+    /// unreadable, malformed or names no `lfs.url`. The values are the file's own and may hold a password: callers pass
+    /// them through `HostGitOriginPinRules` before they store or show anything.
+    static func lfsConfigServer(workTree: String) -> (url: String, pushURL: String?)? {
+        guard let data = try? SessionFileOpen.readRegularFile(
+                  HostGitLFSPaths.join(workTree, ".lfsconfig"), limit: 64 * 1024),
+              let entries = try? HostGitLFSConfigParser.parse(data)
+        else { return nil }
+        let urls = entries.filter { $0.section == "lfs" && $0.subsection == nil && $0.name == "url" }
+        let pushURLs = entries.filter { $0.section == "lfs" && $0.subsection == nil && $0.name == "pushurl" }
+        guard let url = urls.last?.value, !url.isEmpty else { return nil }
+        return (url, pushURLs.last?.value.flatMap { $0.isEmpty ? nil : $0 })
     }
 
     /// True when every URL uses `https`, `ssh` (also the `host:path` form) or `http`; with `insideRoot`, none is a form
