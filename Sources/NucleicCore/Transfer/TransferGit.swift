@@ -84,7 +84,23 @@ public struct TransferGitProbe: Sendable {
         // Multiple root commits (merged histories) — take the first, deterministically.
         let rootSHA = root?.split(whereSeparator: \.isNewline).map(String.init).sorted().first
 
+        // H3 landing 1b (the origin pin): a project with a pin is identified by the pin's address, so a sandboxed project's
+        // identity does not go blank when its profile carries no remote (identity only, never a destination).
         var remote: String?
+        if let pin = HostGitOriginPinRegistry.shared.pushPin(forRoot: rootPath) {
+            return (rootSHA, Self.normalizedRemote(pin.fetchURL))
+        }
+        // A project the pin governs that has none yet: the repository's own `origin`, read as DATA (the profile builder's
+        // capture, the plain name `origin`, its password dropped), for IDENTITY ONLY: matching a seed or a peer's request
+        // to this project (`AppStore.projectMatching(remote:)`), never a destination of any network call. The profile
+        // itself shows such a location no remote, so `remote get-url` would answer nothing.
+        if HostGitOriginPinRules.governs(root: rootPath) {
+            let remotes = await HostGitReadRepository.repositoryRemotes(root: rootPath, trust: HostGitTrust.current)
+            if let address = remotes.first(where: { $0.isNamedOrigin })?.dataAddress, !address.isEmpty {
+                return (rootSHA, Self.normalizedRemote(address))
+            }
+            return (rootSHA, nil)
+        }
         if let url = try? await git.run(["remote", "get-url", "origin"], in: rootPath), url.ok {
             let trimmed = url.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
             // Round 6f (D-1, the package's h3-sdk-fix-6-r2 F-1): a URL that cannot be normalised without the risk of

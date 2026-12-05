@@ -740,6 +740,18 @@ public protocol SessionMetadataStore:
         localProjectID: ProjectID, sourceProjectUUID: UUID, sourceDeviceID: String,
         historyManifestID: String, rootCheckoutManifestID: String
     ) async throws
+
+    // MARK: - The origin pin (H3 landing 1b)
+
+    /// The pins of one project (at most one per remote name). Defaulted (empty) for test doubles.
+    func remotePins(projectID: ProjectID) async throws -> [HostGitOriginPin]
+    /// Every project's pins. Defaulted (empty) for test doubles.
+    func allRemotePins() async throws -> [HostGitOriginPin]
+    /// Upserts by (project, name); a `push-and-fetch` save first removes the project's other `push-and-fetch` row, in
+    /// one transaction. Defaulted (no-op) for test doubles.
+    func saveRemotePin(_ pin: HostGitOriginPin) async throws
+    /// Removes every pin of the project. Defaulted (no-op) for test doubles.
+    func deleteRemotePins(projectID: ProjectID) async throws
 }
 
 extension SessionMetadataStore {
@@ -807,4 +819,10 @@ extension SessionMetadataStore {
     ) async throws -> [SessionTranscriptPathRepair.Row] {
         []
     }
+
+    /// A store that keeps no pins has none to report (the origin pin, H3 landing 1b).
+    public func remotePins(projectID: ProjectID) async throws -> [HostGitOriginPin] { [] }
+    public func allRemotePins() async throws -> [HostGitOriginPin] { [] }
+    public func saveRemotePin(_ pin: HostGitOriginPin) async throws {}
+    public func deleteRemotePins(projectID: ProjectID) async throws {}
 }

@@ -641,7 +641,8 @@ struct RoundSixDRunnerTests {
     /// T10: a fetch from a `git:` remote is refused by git (`GIT_ALLOW_PROTOCOL`) and posts M28 (`gitProtocolRemote`, the
     /// remote's name) and LOG7 `reason=git-protocol`. Before this round only the `file` transport was told. Protects
     /// `mapRefusedFileTransport`.
-    @Test func gitProtocolRemoteIsTold() async throws {
+    // Landing 1b, class T: the subject is other machinery, so the origin pin is ignored here (the inside-root counterpart is in the report).
+    @Test(.pinIgnored) func gitProtocolRemoteIsTold() async throws {
         let f = try SixDFixture()
         defer { f.cleanup() }
         try f.plain(["remote", "add", "origin", "git://example.invalid/x.git"])
@@ -982,11 +983,26 @@ struct RoundSixDWiringTests {
         let f = setup.fixture
         defer { f.cleanup() }
         let hash = HostGitNotices.repositoryHash(commonDirectory: f.common)
+        // Landing 1b (TEST-1): the configuration production reaches. The repository lies inside an agent-writable root, so
+        // the pin governs it: a pin is registered and the push names ITS address (a governed location refuses a push that
+        // names a remote), which is what git-lfs is then started with.
+        let address = "ssh://lfs.example.invalid/team/repo.git"
+        let pin = HostGitOriginPin(
+            projectID: ProjectID.generate(), fetchURL: address, source: .confirmed, confirmedOnDeviceID: "pin-tests")
+        HostGitOriginPinRegistry.shared.set(pin, canonicalRoot: GitWorktreeManager.canonical(f.repo), commonDirectory: f.common)
+        defer { HostGitOriginPinRegistry.shared.remove(projectID: pin.projectID) }
+        func runPush(_ setup: LFSPushSetup, capture: HostGitLogCapture? = nil) async throws -> GitCommandResult {
+            try await HostGitLFS.$testSearchPath.withValue([setup.lfsBin]) {
+                try await f.scope(trust: setup.trust, capture: capture) {
+                    try await f.runner.run(HostGitOriginPinArguments.push(pin, source: "HEAD", branch: "main"), in: f.repo)
+                }
+            }
+        }
 
         // Control: no link; the stand-in runs, fails with 7, and that is the call's result (git's push does not run).
         let control = try await runPush(setup)
         #expect(control.status == 7, "\(control.stderr)")
-        #expect(setup.recorded() == ["argv:push origin HEAD"])
+        #expect(setup.recorded() == ["argv:push \(address) HEAD"])
         #expect(f.calls(verb: "push").isEmpty)
 
         // A link two levels down, where git-lfs keeps its objects: `lfs/objects/aa` -> a folder elsewhere.
@@ -1003,7 +1019,7 @@ struct RoundSixDWiringTests {
             thrown = refusal
         }
         #expect(thrown == .location(.linkBelowRoot, repositoryHash: hash))
-        #expect(setup.recorded() == ["argv:push origin HEAD"], "git-lfs was started again")
+        #expect(setup.recorded() == ["argv:push \(address) HEAD"], "git-lfs was started again")
         #expect(f.calls(verb: "push").isEmpty, "git's own push ran")
         #expect(capture.lines.contains { $0.line.hasSuffix("reason=link-below-root") })
         #expect(capture.notices.contains { $0.kind == .locationRefused && $0.detail == "link-below-root" })
@@ -1043,6 +1059,21 @@ struct RoundSixDWiringTests {
         let f = setup.fixture
         defer { f.cleanup() }
         let hash = HostGitNotices.repositoryHash(commonDirectory: f.common)
+        // Landing 1b (TEST-1): the configuration production reaches. The repository lies inside an agent-writable root, so
+        // the pin governs it: a pin is registered and the push names ITS address (a governed location refuses a push that
+        // names a remote), which is what git-lfs is then started with.
+        let address = "ssh://lfs.example.invalid/team/repo.git"
+        let pin = HostGitOriginPin(
+            projectID: ProjectID.generate(), fetchURL: address, source: .confirmed, confirmedOnDeviceID: "pin-tests")
+        HostGitOriginPinRegistry.shared.set(pin, canonicalRoot: GitWorktreeManager.canonical(f.repo), commonDirectory: f.common)
+        defer { HostGitOriginPinRegistry.shared.remove(projectID: pin.projectID) }
+        func runPush(_ setup: LFSPushSetup, capture: HostGitLogCapture? = nil) async throws -> GitCommandResult {
+            try await HostGitLFS.$testSearchPath.withValue([setup.lfsBin]) {
+                try await f.scope(trust: setup.trust, capture: capture) {
+                    try await f.runner.run(HostGitOriginPinArguments.push(pin, source: "HEAD", branch: "main"), in: f.repo)
+                }
+            }
+        }
         let capture = HostGitLogCapture()
         var thrown: HostGitRefusal?
         do {
@@ -1052,7 +1083,7 @@ struct RoundSixDWiringTests {
             thrown = refusal
         }
         #expect(thrown == .quarantined(repositoryHash: hash))
-        #expect(setup.recorded() == ["argv:push origin HEAD"])
+        #expect(setup.recorded() == ["argv:push \(address) HEAD"])
         #expect(f.calls(verb: "push").isEmpty, "git's own push ran after the finding")
         #expect(capture.lines.contains { $0.line.hasPrefix("hostgit.lfs.after ") && $0.line.hasSuffix("links=found") })
         #expect(capture.lines.contains { $0.line.hasPrefix("hostgit.quarantine ") })

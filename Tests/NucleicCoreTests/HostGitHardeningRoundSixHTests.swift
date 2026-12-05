@@ -102,7 +102,8 @@ struct HostGitHardeningRoundSixHTests {
     /// The file as the real source is still a bundle (pin).
     /// Revert (proof): HostGitHardening.swift `sourceArgument`, `index += valued(argument) ? 2 : 1` → `index +=
     /// takesValue.contains(argument) ? 2 : 1` (both rows read as bundle fetches).
-    @Test func anAbbreviatedValueIsNeverTakenForTheBundle() throws {
+    // Landing 1b, class T: the subject is other machinery, so the origin pin is ignored here (the inside-root counterpart is in the report).
+    @Test(.pinIgnored) func anAbbreviatedValueIsNeverTakenForTheBundle() throws {
         let file = FileManager.default.temporaryDirectory
             .appendingPathComponent("nucleic-tests-6h2-bundle-\(UUID().uuidString)").path
         try Data("x".utf8).write(to: URL(fileURLWithPath: file))

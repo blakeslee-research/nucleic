@@ -192,6 +192,22 @@ public struct GitRemoteManager: Sendable {
         return result.stderr.isEmpty ? result.stdout : result.stderr
     }
 
+    /// H3 landing 1b (the origin pin): the fetch of a project whose repository is not exempt. It names the pinned address,
+    /// never a remote name, and brings the pin's branches into `refs/remotes/<pin name>/*` (the argv is
+    /// `HostGitOriginPinArguments.fetchAll`). The failure text names the pin's name, never the address.
+    @discardableResult
+    public func fetch(pin: HostGitOriginPin, prune: Bool = true, in root: String) async throws -> String {
+        let args = HostGitOriginPinArguments.fetchAll(pin, prune: prune)
+        let result = try await git.run(args, in: root, timeout: GitRunner.defaultTimeout)
+        guard result.ok else {
+            throw GitError.commandFailed(
+                command: "git fetch" + (prune ? " --prune " : " ") + pin.name,
+                status: result.status,
+                stderr: result.stderr.isEmpty ? result.stdout : result.stderr)
+        }
+        return result.stderr.isEmpty ? result.stdout : result.stderr
+    }
+
     // MARK: - Internals
 
     /// Refuse an argv-unsafe value before it reaches `git`. The UI validates as you type; this is

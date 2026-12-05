@@ -197,7 +197,9 @@ struct GitRunnerHardeningTests {
         }
     }
 
-    @Test func localRemoteRefusedOutsideTrait() async throws {
+    // Landing 1b, class T: the subject is other machinery, so the origin pin is ignored here (the inside-root counterpart is in the report).
+
+    @Test(.pinIgnored) func localRemoteRefusedOutsideTrait() async throws {
         let f = try Fixture()
         defer { f.cleanup() }
         let bare = try f.bareRemote()
@@ -213,7 +215,8 @@ struct GitRunnerHardeningTests {
     }
 
     /// Runs concurrently with the test above (S3): the trait's task-local reaches only this task.
-    @Test func localRemoteAllowedInsideTrait() async throws {
+    // Landing 1b, class T: the subject is other machinery, so the origin pin is ignored here (the inside-root counterpart is in the report).
+    @Test(.pinIgnored) func localRemoteAllowedInsideTrait() async throws {
         let f = try Fixture()
         defer { f.cleanup() }
         _ = try f.bareRemote()
@@ -224,7 +227,8 @@ struct GitRunnerHardeningTests {
     }
 
     /// 3.11: the git-lfs step runs before git's own push, against `S`.
-    @Test func lfsStepRunsBeforePush() async throws {
+    // Landing 1b, class T: the subject is other machinery, so the origin pin is ignored here (the inside-root counterpart is in the report).
+    @Test(.pinIgnored) func lfsStepRunsBeforePush() async throws {
         let f = try Fixture()
         defer { f.cleanup() }
         try f.plain(["config", "filter.lfs.clean", "git-lfs clean -- %f"])
@@ -721,7 +725,8 @@ struct GitRunnerHardeningTests {
     /// S3(a): `worktree add <path> <branch>` without `-b`, where only `origin/<branch>` exists, makes git create the branch
     /// and write its upstream into `S/config`; the call is journaled before the spawn and its upstream replayed. Protects
     /// `HostGitArgs.isConfigWriting`'s `worktree add` (every form).
-    @Test func worktreeAddGuessIsJournaledAndReplayed() async throws {
+    // Landing 1b, class T: the subject is other machinery, so the origin pin is ignored here (the inside-root counterpart is in the report).
+    @Test(.pinIgnored) func worktreeAddGuessIsJournaledAndReplayed() async throws {
         let f = try Fixture()
         defer { f.cleanup() }
         try f.plain(["remote", "add", "origin", "https://example.invalid/repo.git"])
@@ -1332,7 +1337,8 @@ struct GitRunnerHardeningTests {
     /// git-lfs is spawned (here placed by the DEBUG hook at its second call for this push: in the fixed runner, the one
     /// inside the LFS step; before the fix, the one after the step, when git-lfs had already run) spawns no git-lfs and no
     /// git; the call is quarantined. Protects `lfsPushStep`'s `checkBeforeSpawn` right before `collect`.
-    @Test func swapBeforeTheGitLFSSpawnSpawnsNoGitLFS() async throws {
+    // Landing 1b, class T: the subject is other machinery, so the origin pin is ignored here (the inside-root counterpart is in the report).
+    @Test(.pinIgnored) func swapBeforeTheGitLFSSpawnSpawnsNoGitLFS() async throws {
         let f = try Fixture()
         defer { f.cleanup() }
         try f.plain(["config", "filter.lfs.clean", "git-lfs clean -- %f"])
@@ -1638,7 +1644,8 @@ struct GitRunnerHardeningTests {
     /// takes it from there. Protects the runner's held lock taking `P/.lock` (`HostGitHeldRepositoryLock.acquire`) and the
     /// builder's slow path taking it (`buildOrRefresh`). Before round 4a the render ran at once and wiped the upstream
     /// (LOG18 `none`, lost).
-    @Test func renderByAnotherProcessWaitsForAJournaledCallsReplay() async throws {
+    // Landing 1b, class T: the subject is other machinery, so the origin pin is ignored here (the inside-root counterpart is in the report).
+    @Test(.pinIgnored) func renderByAnotherProcessWaitsForAJournaledCallsReplay() async throws {
         let f = try Fixture()
         defer { f.cleanup() }
         try f.plain(["branch", "other"])
@@ -2211,7 +2218,8 @@ struct GitRunnerGhWorkTreeTests {
     /// gh starts in the app's empty directory with `GIT_WORK_TREE` naming it, `GIT_DIR` the location's: its status runs
     /// no submodule program, and its remote and config reads still answer. Protects the gh lines of `GitRunner.run` (the
     /// working directory) and of `HostGitHardening.prepare` (`GIT_WORK_TREE`).
-    @Test func ghStatusChildStartsNoSubmoduleGit() async throws {
+    // Landing 1b, class T: the subject is other machinery, so the origin pin is ignored here (the inside-root counterpart is in the report).
+    @Test(.pinIgnored) func ghStatusChildStartsNoSubmoduleGit() async throws {
         let f = try Fixture()
         defer { f.cleanup() }
         let ghBin = f.scratch + "/gh-bin"

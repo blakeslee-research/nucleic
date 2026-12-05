@@ -270,14 +270,17 @@ public protocol WorktreeManaging: Sendable {
         onCommit: (@Sendable () async -> Void)?
     ) async throws -> [String]
     func integrate(_ worktree: Worktree, in project: Project, into target: GitRef, strategy: IntegrationStrategy, message: String?, onStash: (@Sendable () async -> Void)?, onSync: (@Sendable () async -> Void)?, onSigned: (@Sendable (String) async -> Void)?) async throws -> IntegrationResult
-    func openPullRequest(_ worktree: Worktree, draft: PullRequestDraft, githubClient: GitHubAPIClient?) async throws -> OpenedPullRequest
+    /// H3 landing 1b (the origin pin): `pin` is the project's pinned address (nil: the project is exempt and the
+    /// repository's own `origin` is used, as before). The three network requirements below take it; the forms without it
+    /// (the protocol extension at the end of this file) pass nil.
+    func openPullRequest(_ worktree: Worktree, draft: PullRequestDraft, githubClient: GitHubAPIClient?, pin: HostGitOriginPin?) async throws -> OpenedPullRequest
     /// Publish `worktree.branch` to its default upstream — the push ship destination
     /// (`ShipDestination.push`). Merges nothing.
-    func push(_ worktree: Worktree) async throws -> PushOutcome
+    func push(_ worktree: Worktree, pin: HostGitOriginPin?) async throws -> PushOutcome
     /// Whether this worktree holds work the remote doesn't have yet — the push-mode counterpart
     /// of the `unmergedFiles` footprint, and the gate that keeps a purely conversational turn
     /// from re-pushing an unchanged branch.
-    func hasUnpushedWork(_ worktree: Worktree) async throws -> Bool
+    func hasUnpushedWork(_ worktree: Worktree, pin: HostGitOriginPin?) async throws -> Bool
     func discard(_ worktree: Worktree, in project: Project, force: Bool) async throws
     func reconcile(_ project: Project, expected: [Worktree]) async throws -> [Orphan]
     /// Remove ignored, generated build/dependency output from an idle linked checkout while
@@ -315,6 +318,9 @@ extension WorktreeManaging {
     ) async throws -> Worktree {
         try await create(for: session, in: project, base: base, slug: slug, baseSHA: nil)
     }
+    // H3 landing 1b (the origin pin): there are NO forms of `openPullRequest`, `push` and `hasUnpushedWork` without a pin.
+    // Every caller states its pin (`nil` only where the caller has established that the project is not governed: the
+    // repository's own `origin` is then the user's), so a caller that forgot its pin does not compile.
 }
 
 // MARK: - Implementation
@@ -417,15 +423,23 @@ public actor GitWorktreeManager: WorktreeManaging {
         let baseName = try Self.operand(base.value)
         var baseResult = try await git.run(
             ["rev-parse", "--verify", "--end-of-options", "\(baseName)^{commit}"], in: root)
+        // H3 landing 1b (the origin pin): a project whose repository an agent can write has no `remote.*` or `branch.*`
+        // key in its profile, so the remote list is empty there and a tracking branch would write keys the profile no
+        // longer carries: the pin's own name is tried first and the new branch tracks nothing (`--no-track`).
+        let sandboxedProject = HostGitOriginPinRules.governs(root: root)
+        let pinName = sandboxedProject ? HostGitOriginPinRegistry.shared.pushPin(forRoot: root)?.name : nil
         if !baseResult.ok, !base.value.contains("/"),
-           let remoteRef = await remoteTrackingRef(for: base.value, in: root) {
+           let remoteRef = await remoteTrackingRef(
+               for: base.value, in: root, sandboxed: sandboxedProject, pinName: pinName) {
             // The base exists only as a remote-tracking branch — a fresh clone (e.g. a Nucleic
             // Control repo) has just its checked-out default branch as a local ref; every other
             // branch is only `origin/<name>`. Materialize a local branch tracking the remote so
             // this worktree's base resolves AND a later merge/autoship into the same branch
             // (also a local-ref op) works. Best-effort: re-resolve regardless of the result, so
             // a concurrent create that already made the branch still proceeds.
-            _ = try? await git.run(["branch", "--track", "--end-of-options", baseName, remoteRef], in: root)
+            _ = try? await git.run(
+                ["branch", sandboxedProject ? "--no-track" : "--track", "--end-of-options", baseName, remoteRef],
+                in: root)
             baseResult = try await git.run(
                 ["rev-parse", "--verify", "--end-of-options", "\(baseName)^{commit}"], in: root)
         }
@@ -438,9 +452,15 @@ public actor GitWorktreeManager: WorktreeManaging {
     /// The remote-tracking ref (e.g. `origin/dev`) for a bare branch `name`, or nil if no remote
     /// has it. Tries `origin` first (the usual case for a clone), then any other remote. Used to
     /// recover a base branch that exists only remotely in a fresh clone.
-    private func remoteTrackingRef(for name: String, in root: String) async -> String? {
-        var remotes = ["origin"]
-        if let listed = try? await git.run(["remote"], in: root), listed.ok {
+    /// H3 landing 1b: for a `sandboxed` project (the repository is not exempt) the pin's name, when it has one, is tried
+    /// first, then `origin` (a clone's own tracking refs), and the profile's remote list is not asked (it holds none).
+    private func remoteTrackingRef(
+        for name: String, in root: String, sandboxed: Bool = false, pinName: String? = nil
+    ) async -> String? {
+        var remotes: [String] = []
+        if let pinName { remotes.append(pinName) }
+        if !remotes.contains("origin") { remotes.append("origin") }
+        if !sandboxed, let listed = try? await git.run(["remote"], in: root), listed.ok {
             for r in listed.stdout.split(whereSeparator: \.isNewline).map(String.init)
             where !r.isEmpty && !remotes.contains(r) && GitRemoteManager.validateName(r) == nil {
                 remotes.append(r)
@@ -1646,8 +1666,13 @@ public actor GitWorktreeManager: WorktreeManaging {
     ///
     /// `githubClient` lets tests inject a fake transport; production callers pass `nil` to get a
     /// live `GitHubAPIClient()`.
+    ///
+    /// H3 landing 1b (the origin pin): with a `pin` (the project's repository is not exempt) the repository identity comes
+    /// from the pin's address and the push goes to it by address (`HostGitOriginPinArguments.push`, no upstream written);
+    /// `gh pr create` is told its repository with `--repo`, since the profile shows it no remote. Without a pin (an exempt
+    /// project) this is the `origin` flow it always was.
     public func openPullRequest(
-        _ worktree: Worktree, draft: PullRequestDraft, githubClient: GitHubAPIClient? = nil
+        _ worktree: Worktree, draft: PullRequestDraft, githubClient: GitHubAPIClient? = nil, pin: HostGitOriginPin?
     ) async throws -> OpenedPullRequest {
         // Pin the push to the app's configured Managed Git credential (e.g. the Nucleic-managed key)
         // so the host's ssh uses it instead of falling back to — or prompting the keychain for — the
@@ -1655,8 +1680,13 @@ public actor GitWorktreeManager: WorktreeManaging {
         // is the one git identity. A no-op when no Managed Git credential is configured.
         let (pushEnv, cleanup) = GitHubCredentialProvisioner.provisionHost()
         defer { cleanup() }
-        let remoteURL = (try? await git.checked(["remote", "get-url", "origin"], in: worktree.path, env: pushEnv))?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let remoteURL: String
+        if let pin {
+            remoteURL = pin.fetchURL
+        } else {
+            remoteURL = (try? await git.checked(["remote", "get-url", "origin"], in: worktree.path, env: pushEnv))?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        }
         guard let repoID = GitHubRepoID.from(remoteURL: remoteURL),
               repoID.kind.supportsGitHubAPI
         else {
@@ -1670,9 +1700,23 @@ public actor GitWorktreeManager: WorktreeManaging {
             throw GitHubAPIError.invalidRepoRemote(ProjectDescriptor.publishableCloneURL(remoteURL) ?? "origin")
         }
         // Network push: allow honest slowness (large pack, slow link) beyond the local-op bound.
-        try await git.checked(
-            ["push", "-u", "--end-of-options", "origin", try Self.operand(worktree.branch)],
-            in: worktree.path, env: pushEnv, timeout: 600)
+        if let pin {
+            let branch = try Self.operand(worktree.branch)
+            let result = try await git.run(
+                HostGitOriginPinArguments.push(pin, source: branch, branch: branch),
+                in: worktree.path, env: pushEnv, timeout: 600)
+            guard result.ok else {
+                // The command names the pin's name, never its address.
+                throw GitError.commandFailed(
+                    command: "git push \(pin.name) \(worktree.branch)", status: result.status,
+                    stderr: result.stderr.isEmpty ? result.stdout : result.stderr)
+            }
+            await recordPushedRef(branch: branch, commit: "HEAD", in: worktree)
+        } else {
+            try await git.checked(
+                ["push", "-u", "--end-of-options", "origin", try Self.operand(worktree.branch)],
+                in: worktree.path, env: pushEnv, timeout: 600)
+        }
 
         if GitHubCredentialStore.loadToken() != nil {
             let client = githubClient ?? GitHubAPIClient()
@@ -1700,6 +1744,9 @@ public actor GitWorktreeManager: WorktreeManaging {
         var args = ["pr", "create", "--base", draft.base.value, "--head", worktree.branch,
                     "--title", draft.title, "--body", draft.body]
         if draft.draft { args.append("--draft") }
+        // The profile shows `gh` no remote for a project that is not exempt, so the repository comes from the pin
+        // (`repoID`'s host is github.com here: `supportsGitHubAPI` was checked above).
+        if pin != nil { args += ["--repo", repoID.fullName] }
         let out = try await gh.checked(args, in: worktree.path, env: ghEnv)
         guard let url = out.split(separator: "\n").compactMap({ URL(string: String($0)) }).last else {
             throw GitError.commandFailed(command: "gh pr create", status: 0, stderr: "no URL in gh output: \(out)")
@@ -1725,11 +1772,37 @@ public actor GitWorktreeManager: WorktreeManaging {
     /// A rejected push is returned, never worked around: a non-fast-forward means the remote branch
     /// moved (another machine, a rewritten history), and force-pushing that away is not a decision
     /// autoship gets to make silently.
-    public func push(_ worktree: Worktree) async throws -> PushOutcome {
+    ///
+    /// H3 landing 1b (the origin pin): with a `pin` (the project's repository is not exempt) nothing of this comes from
+    /// the repository: the push goes to the pin's address by address (`HostGitOriginPinArguments.push`, to the chat's own
+    /// branch name, never with `-u`), "already published" is asked of the same address, and the tracking ref
+    /// `refs/remotes/<pin name>/<branch>` is written by `update-ref` after a successful push (the only upstream record
+    /// there is, D-9). The outcome and the error command name the pin's name, never its address.
+    public func push(_ worktree: Worktree, pin: HostGitOriginPin?) async throws -> PushOutcome {
         let (pushEnv, cleanup) = GitHubCredentialProvisioner.provisionHost()
         defer { cleanup() }
 
         let head = try await git.checked(["rev-parse", "HEAD"], in: worktree.path)
+        if let pin {
+            let branch = try Self.operand(worktree.branch)
+            if let published = try await remoteSHA(of: branch, pin: pin, in: worktree, env: pushEnv), published == head {
+                await recordPushedRef(branch: branch, commit: head, in: worktree)
+                return .upToDate(remote: pin.name, branch: branch, commit: head)
+            }
+            let result = try await git.run(
+                HostGitOriginPinArguments.push(pin, source: "HEAD", branch: branch),
+                in: worktree.path, env: pushEnv, timeout: 600)
+            guard result.ok else {
+                let stderr = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                let combined = stderr.isEmpty ? result.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : stderr
+                let lowered = combined.lowercased()
+                if lowered.contains("rejected") || lowered.contains("non-fast-forward") { return .rejected(combined) }
+                throw GitError.commandFailed(
+                    command: "git push \(pin.name) \(worktree.branch)", status: result.status, stderr: combined)
+            }
+            await recordPushedRef(branch: branch, commit: head, in: worktree)
+            return .pushed(remote: pin.name, branch: branch, commit: head)
+        }
         let upstream = try await configuredUpstream(of: worktree, env: pushEnv)
         let remote = upstream?.remote ?? "origin"
         // Round 6f (RC-2 (a)): never `upstream?.branch`: the destination is the chat's own branch name, by bytes.
@@ -1776,6 +1849,10 @@ public actor GitWorktreeManager: WorktreeManaging {
         return .pushed(remote: remote, branch: remoteBranch, commit: head)
     }
 
+    /// B5: the branch tips (`<worktree path> <branch> <commit>`) the pin's `ls-remote` was already asked for by
+    /// `hasUnpushedWork`, in memory (the app has one manager): the same tip is not asked about twice.
+    private var pinTipsAsked: Set<String> = []
+
     /// Whether the session has anything the remote doesn't already have: uncommitted work
     /// (which ship would commit), or committed work not yet on the upstream.
     ///
@@ -1783,7 +1860,17 @@ public actor GitWorktreeManager: WorktreeManaging {
     /// against `baseSHA` when it doesn't (an unpublished branch with commits on it has unpushed
     /// work by definition; round 6f, RC-2 (a): an upstream naming another branch counts as none). Deliberately cheap
     /// and local — no fetch — matching `unmergedFiles`, which this stands in for on the push path.
-    public func hasUnpushedWork(_ worktree: Worktree) async throws -> Bool {
+    ///
+    /// H3 landing 1b (the origin pin, F8): with a `pin` the comparison is with the app's own record
+    /// `refs/nucleic/pin-pushed/<branch>` (written by this app after its own successful push or pinned fetch; never by the
+    /// repository's own remotes, so the repository's `origin` moving `refs/remotes/origin/<branch>` cannot make a branch look
+    /// pushed). A branch with no such record (pushed before this change) asks the pin once (`ls-remote`) and records the
+    /// answer when the commit is here; when the pin cannot be reached the comparison is with `baseSHA`. The repository's
+    /// `branch.*` keys say nothing for a project that is not exempt.
+    ///
+    /// B5: that `ls-remote` is asked at most once per branch tip (`pinTipsAsked`), so a branch the pin does not have (and so
+    /// gets no record) is not asked again at every turn while pushes fail or are held back.
+    public func hasUnpushedWork(_ worktree: Worktree, pin: HostGitOriginPin?) async throws -> Bool {
         let tracked = try await git.checked(
             ["status", "--porcelain", "--untracked-files=no"], in: worktree.path)
         if !tracked.isEmpty { return true }
@@ -1798,6 +1885,28 @@ public actor GitWorktreeManager: WorktreeManaging {
         }
 
         let head = try await git.checked(["rev-parse", "HEAD"], in: worktree.path)
+        if let pin {
+            let branch = try Self.operand(worktree.branch)
+            let ref = HostGitOriginPinArguments.pushedRef(branch: branch)
+            let found = try await git.run(
+                ["rev-parse", "--verify", "--quiet", "--end-of-options", "\(ref)^{commit}"], in: worktree.path)
+            let recorded = found.ok ? found.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            if !recorded.isEmpty { return recorded != head }
+            // Nothing committed since the fork point: nothing to push, and nothing to ask.
+            if head == worktree.baseSHA { return false }
+            // No record of the app's own: ask the pin, once per branch tip (B5); what it says is recorded when that commit is
+            // in this checkout. A tip that was asked about already is not asked again: it counts as unpushed.
+            guard pinTipsAsked.insert("\(worktree.path) \(branch) \(head)").inserted else { return true }
+            let (env, cleanup) = GitHubCredentialProvisioner.provisionHost()
+            defer { cleanup() }
+            guard let published = try await remoteSHA(of: branch, pin: pin, in: worktree, env: env) else {
+                return head != worktree.baseSHA
+            }
+            let here = try await git.run(
+                ["rev-parse", "--verify", "--quiet", "--end-of-options", "\(published)^{commit}"], in: worktree.path)
+            if here.ok { await recordPushedRef(branch: branch, commit: published, in: worktree) }
+            return published != head
+        }
         // Round 6f (review RC, RC-2 (a)): only an upstream whose branch IS the chat's own counts as where this work was
         // published (`push` writes that branch and no other); an upstream naming another branch (the repository's config,
         // which the agent writes) says nothing about it, and the comparison is with `baseSHA`, as for no upstream.
@@ -1905,6 +2014,27 @@ public actor GitWorktreeManager: WorktreeManaging {
     /// The remote's current tip for `branch`, read straight from the remote (`ls-remote`) so the
     /// answer doesn't depend on how stale our remote-tracking refs are. `nil` when the remote has
     /// no such branch, or when it can't be reached — both mean "don't claim it's up to date".
+    /// H3 landing 1b (the origin pin): the same question asked of the pinned address (`HostGitOriginPinArguments.lsRemoteHead`).
+    private func remoteSHA(
+        of branch: String, pin: HostGitOriginPin, in worktree: Worktree, env: [String: String]
+    ) async throws -> String? {
+        let result = try await git.run(
+            HostGitOriginPinArguments.lsRemoteHead(pin, branch: try Self.operand(branch)),
+            in: worktree.path, env: env, timeout: 600)
+        guard result.ok else { return nil }
+        guard let line = result.stdout.split(separator: "\n").first else { return nil }
+        let sha = line.split(whereSeparator: { $0 == "\t" || $0 == " " }).first.map(String.init)
+        return sha?.isEmpty == false ? sha : nil
+    }
+
+    /// H3 landing 1b (F8): the app's own record `refs/nucleic/pin-pushed/<branch>` set to `commit` after a push, a confirmed
+    /// "already published" or an answer of the pin's `ls-remote`; best-effort (the next push repeats it), never a reason
+    /// to fail the push. An agent can still write any ref: this keeps the record apart from the repository's own `origin`,
+    /// it is not protection against tampering (the ship-time `ls-remote` of the pin stays the truth).
+    private func recordPushedRef(branch: String, commit: String, in worktree: Worktree) async {
+        _ = try? await git.run(HostGitOriginPinArguments.updatePushedRef(branch: branch, commit: commit), in: worktree.path)
+    }
+
     private func remoteSHA(
         of branch: String, remote: String, in worktree: Worktree, env: [String: String]
     ) async throws -> String? {

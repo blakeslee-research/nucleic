@@ -1434,10 +1434,23 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             (try? AppStore.hostGitOperand(branch)) != nil
         else { return nil }
         let git = GitRunner()
-        let remote = "refs/remotes/origin/\(branch)"
-        guard (try? await git.checked(
-            ["fetch", "--end-of-options", "origin", "+refs/heads/\(branch):\(remote)"],
-            in: root.path)) != nil
+        // H3 landing 1b (the origin pin): a project whose repository an agent can write fetches from the address the user
+        // pinned, into the pin's own tracking ref; with no pin it restores nothing (the caller's "not restorable") and says
+        // why in the log. Every other project keeps `origin`.
+        let remote: String
+        let fetchArguments: [String]
+        if HostGitOriginPinRules.governs(root: root.path) {
+            guard let pin = HostGitOriginPinRegistry.shared.pushPin(forRoot: root.path) else {
+                HostGitNotices.log("hostgit.pin.required project=- action=restore", dedupeKey: nil)
+                return nil
+            }
+            remote = HostGitOriginPinArguments.trackingRef(pin, branch: branch)
+            fetchArguments = HostGitOriginPinArguments.fetchBranch(pin, branch: branch)
+        } else {
+            remote = "refs/remotes/origin/\(branch)"
+            fetchArguments = ["fetch", "--end-of-options", "origin", "+refs/heads/\(branch):\(remote)"]
+        }
+        guard (try? await git.checked(fetchArguments, in: root.path)) != nil
         else { return nil }
         let added = try await WorktreeFolders.addWorktree(
             git: git, root: root.path, path: worktree.path, options: ["-b", branch], commitish: [remote])
@@ -1455,6 +1468,25 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// A clone-and-register (Add Project from a git URL) is in flight — drives the add
     /// sheet's spinner and guards against re-entrancy. See `addClonedProject`.
     public private(set) var cloning = false
+
+    /// H3 landing 1b (the origin pin): the confirmation sheet's item (settable by the view to dismiss it). Set only by
+    /// `presentOriginPinSheet`; never by the wire, MCP or the projection.
+    public var originPinRequest: OriginPinRequest?
+    /// H3 landing 1b: the projects whose automatic action (autoship at a turn's end, the resuscitation fallback) was held
+    /// back for want of a pin, and which action: the banner's state (M101). Cleared by `confirmOriginPin`.
+    public internal(set) var originPinNotices: [ProjectID: HostGitOriginPinRequired.Action] = [:]
+    /// H3 landing 1b (F7): the chats whose automatic push was held back for want of a pin, per project; the confirmation
+    /// runs the ship check of each again (`rerunHeldBackShips`), through the entry point autoship uses at a turn's end.
+    var originPinHeldBack: [ProjectID: Set<SessionID>] = [:]
+    /// H3 landing 1b (F12): the text this feature last put into `lastError` (a manual action's M101, a refusal), so the
+    /// sheet and `confirmOriginPin` clear only their own message and never an unrelated one.
+    var originPinLastMessage: String?
+    /// H3 landing 1b (F12): bumped whenever a pin is saved, replaced or dropped (and the registry refreshed), so the
+    /// Remotes card re-reads after Publish to GitHub and Convert as well as after the sheet.
+    public internal(set) var originPinRevision = 0
+    /// H3 landing 1b (B3): the projects whose Project Settings sheet is on screen, counted (`projectSettingsSheetAppeared`
+    /// and `…Disappeared`). A `.projectSettings` pin request is made only while its project's sheet is in here.
+    var originPinSettingsSheets: [ProjectID: Int] = [:]
 
     /// Soft-AI provider for summaries + auto-naming (the app swaps in Apple
     /// Foundation Models; defaults to a local heuristic for tests / when off).
@@ -4421,6 +4453,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// view uses to decide whether to offer "Publish to GitHub…". `false` (not an error) when
     /// GitHub isn't configured in this build, same as an unresolvable origin.
     public func githubHasOrigin(root: String) async -> Bool {
+        // H3 landing 1b (F3): a project the pin governs is offered Publish to GitHub only without a pin and when its
+        // repository's own data shows no GitHub remote (`publishRefusalUnderPin`).
+        if await publishRefusalUnderPin(root: root) != nil { return true }
         guard let service = githubService else { return false }
         return await service.hasGitHubOrigin(root: root)
     }
@@ -4434,6 +4469,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     ) async -> GitHubRepository? {
         guard let service = githubService else {
             lastError = "GitHub isn't configured in this build."
+            return nil
+        }
+        // H3 landing 1b (F3): the pin decides for a project the pin governs (M113 points to Change… on the Remotes card).
+        if let refusal = await publishRefusalUnderPin(root: root) {
+            lastError = refusal
             return nil
         }
         if await service.hasGitHubOrigin(root: root) {
@@ -4472,21 +4512,41 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
 
         let (env, cleanup) = GitHubCredentialProvisioner.provisionHost()
         defer { cleanup() }
+        // H3 landing 1b (the origin pin; Q3 a): a project whose repository an agent can write records GitHub's clone URL as
+        // its pin (source `published`) and pushes to it by address; nothing is written into the repository's own git
+        // settings (M109 says so). Every other project keeps `origin`.
+        let pinsThisProject = originPinApplies(toRoot: root)
+        var publishedNote: String?
         do {
-            let hasOrigin = (try? await git.checked(
-                ["remote", "get-url", "origin"], in: root, timeout: 30)) != nil
-            if hasOrigin {
+            if pinsThisProject {
+                guard let projectID = originPinProjectID(forRoot: root) else {
+                    lastError = "Publishing needs this folder to be a project in Nucleic."
+                    return nil
+                }
+                guard let pin = await recordOriginPin(
+                    projectID: projectID, address: cloneURL, source: .published, sourceDeviceID: nil)
+                else { return nil }
                 try await git.checked(
-                    ["remote", "set-url", "--end-of-options", "origin", try Self.hostGitOperand(cloneURL)],
-                    in: root, env: env, timeout: 30)
+                    HostGitOriginPinArguments.push(pin, source: try Self.hostGitOperand(branchName), branch: branchName),
+                    in: root, env: env, timeout: 600)
+                await recordPushedRef(branch: branchName, root: root, source: "HEAD")
+                publishedNote = HostGitNoticeTexts.pinPublishNote(address: pin.fetchURL)
             } else {
+                let hasOrigin = (try? await git.checked(
+                    ["remote", "get-url", "origin"], in: root, timeout: 30)) != nil
+                if hasOrigin {
+                    try await git.checked(
+                        ["remote", "set-url", "--end-of-options", "origin", try Self.hostGitOperand(cloneURL)],
+                        in: root, env: env, timeout: 30)
+                } else {
+                    try await git.checked(
+                        ["remote", "add", "--end-of-options", "origin", try Self.hostGitOperand(cloneURL)],
+                        in: root, env: env, timeout: 30)
+                }
                 try await git.checked(
-                    ["remote", "add", "--end-of-options", "origin", try Self.hostGitOperand(cloneURL)],
-                    in: root, env: env, timeout: 30)
+                    ["push", "-u", "--end-of-options", "origin", try Self.hostGitOperand(branchName)],
+                    in: root, env: env, timeout: 600)
             }
-            try await git.checked(
-                ["push", "-u", "--end-of-options", "origin", try Self.hostGitOperand(branchName)],
-                in: root, env: env, timeout: 600)
         } catch {
             githubRecordInterceptorEvent(root: root, argv: ["repo", "create", name], exitCode: 1)
             lastError = "Push failed: \(error)"
@@ -4499,6 +4559,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             githubSetSnapshot(snapshot, for: root)
         }
         await noteHydrangeaProjectActivity(root: root)
+        if let publishedNote {
+            lastError = publishedNote
+            lastErrorIsBenign = true
+        }
         return repository
     }
 
@@ -4515,28 +4579,33 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// `git remote add`. `false` with `lastError` set on failure (a duplicate name, an
     /// argv-unsafe value), matching `githubPublishProject`'s convention.
     public func addGitRemote(root: String, name: String, url: String) async -> Bool {
-        await gitRemoteMutation(root: root, failure: "Couldn’t add the remote") {
+        // H3 landing 1b (Q3 a): in a project whose repository an agent can write the card edits the pin only.
+        if originPinApplies(toRoot: root) { return refuseRemoteEditUnderPin() }
+        return await gitRemoteMutation(root: root, failure: "Couldn’t add the remote") {
             try await GitRemoteManager().add(name: name, url: url, in: root)
         }
     }
 
     /// `git remote rename` — also rewrites the tracking refs and any branch that tracked it.
     public func renameGitRemote(root: String, from old: String, to new: String) async -> Bool {
-        await gitRemoteMutation(root: root, failure: "Couldn’t rename the remote") {
+        if originPinApplies(toRoot: root) { return refuseRemoteEditUnderPin() }
+        return await gitRemoteMutation(root: root, failure: "Couldn’t rename the remote") {
             try await GitRemoteManager().rename(old, to: new, in: root)
         }
     }
 
     /// `git remote set-url` — repoint an existing remote.
     public func setGitRemoteURL(root: String, name: String, url: String) async -> Bool {
-        await gitRemoteMutation(root: root, failure: "Couldn’t change the remote URL") {
+        if originPinApplies(toRoot: root) { return refuseRemoteEditUnderPin() }
+        return await gitRemoteMutation(root: root, failure: "Couldn’t change the remote URL") {
             try await GitRemoteManager().setURL(name, url: url, in: root)
         }
     }
 
     /// `git remote remove`, dropping the remote's tracking refs with it.
     public func removeGitRemote(root: String, name: String) async -> Bool {
-        await gitRemoteMutation(root: root, failure: "Couldn’t remove the remote") {
+        if originPinApplies(toRoot: root) { return refuseRemoteEditUnderPin() }
+        return await gitRemoteMutation(root: root, failure: "Couldn’t remove the remote") {
             try await GitRemoteManager().remove(name, in: root)
         }
     }
@@ -4546,6 +4615,26 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// cache invalidation.
     public func fetchGitRemote(root: String, name: String) async -> Bool {
         do {
+            // H3 landing 1b: a project whose repository an agent can write fetches from its pin (the name is the card's
+            // row, not an address); with no pin the user is asked (a manual action: the sheet).
+            if originPinApplies(toRoot: root) {
+                guard let project = originPinProject(forRoot: root) else {
+                    lastError = "Couldn’t fetch: this folder is not a project in Nucleic."
+                    return false
+                }
+                let pin: HostGitOriginPin
+                do {
+                    guard let found = try requireOriginPin(for: project, action: .fetch) else { return false }
+                    pin = found
+                } catch let required as HostGitOriginPinRequired {
+                    // Only the Remotes card (inside Project Settings) fetches by remote row: its sheet is presented by the
+                    // settings sheet (F4).
+                    await noteOriginPinRequired(required, manual: true, presenter: .projectSettings)
+                    return false
+                }
+                try await GitRemoteManager().fetch(pin: pin, in: root)
+                return true
+            }
             try await GitRemoteManager().fetch(name, in: root)
             return true
         } catch {
@@ -4572,11 +4661,26 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             lastError = "\(failure): \(AppStore.gitRemoteErrorMessage(error))"
             return false
         }
+        await refreshAfterRemoteChange(root: root)
+        return true
+    }
+
+    /// What follows a change of where a project's repository points: forget the GitHub identity (a cached "not GitHub"
+    /// answer included), drop the snapshot, refresh the panel and poke the durable-project cache. Run after any git
+    /// remote mutation and, H3 landing 1b (F3), after any origin pin is saved or changed.
+    func refreshAfterRemoteChange(root: String) async {
         await githubService?.forget(root: root)
         githubSnapshots[root] = nil
         await refreshGitHub(root: root)
         await noteHydrangeaProjectActivity(root: root)
-        return true
+    }
+
+    /// H3 landing 1b (F7): after a pin is confirmed, the held-back ship check of each chat that was waiting for it, through
+    /// `shipIfCompleted` (the entry point autoship uses at a turn's end, which re-reads the settled state and the
+    /// unpushed-work gate before it enqueues anything).
+    func rerunHeldBackShips(for projectID: ProjectID) async {
+        let waiting = originPinHeldBack.removeValue(forKey: projectID) ?? []
+        for sessionID in waiting.sorted(by: { $0.rawValue < $1.rawValue }) { await shipIfCompleted(sessionID) }
     }
 
     /// Poke the durable-project cache for whatever project lives at `root`, so a stale descriptor
@@ -5136,6 +5240,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         refreshSidebarProjectOrder()
         // Keep the background image-update checker running across reloads (idempotent).
         startImageUpdateChecksIfNeeded()
+        // H3 landing 1b (the origin pin): the registry the runner and the nonisolated call sites read follows the project
+        // list (a move, a deletion, a conversion), and a deleted project's pins went with it (the cascade).
+        await reloadOriginPins()
         // First load of the launch: settle any materialization that a crash left mid-flight,
         // before a fresh dispatch can collide with its staging directory or its journal row.
         if !didRecoverHydrangeaAcquisitions {
@@ -6645,7 +6752,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     @discardableResult
     public func addClonedProject(
         name: String, gitURL: String, nucleicControl: Bool, destinationParent: String?,
-        branch: GitRef? = nil
+        branch: GitRef? = nil, pinSource: HostGitOriginPin.Source = .clone, pinSourceDeviceID: String? = nil
     ) async -> Project? {
         guard !cloning else { return nil }
         let url = gitURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -6737,6 +6844,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             #endif
             try await database.saveProject(project)
             await loadProjects()
+            // H3 landing 1b (the origin pin): the address the user typed (or, from another device, the one the sender
+            // pinned) is the project's pin from its first moment, when the project is not exempt.
+            await recordPinOfClonedProject(project, address: url, source: pinSource, sourceDeviceID: pinSourceDeviceID)
             await noteHydrangeaProjectActivity(root: project.rootPath)
             return project
         } catch {
@@ -8954,6 +9064,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         do {
             try await database.saveProject(control)
             await loadProjects()
+            // H3 landing 1b (the origin pin): the source project's pin, if it has one, is the converted project's (source
+            // `converted`): the user already confirmed it there.
+            await copyOriginPin(from: project.id, to: control)
             log.line("registered control project at \(destination)")
             return control
         } catch {
@@ -11254,6 +11367,14 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 return .failed(
                     "the remote rejected the push (it has commits this chat doesn't): \(reason)")
             }
+        } catch let required as HostGitOriginPinRequired {
+            // H3 landing 1b (Q1 a, D-5): an automatic push for a project that has no pin does not run (nothing was
+            // committed: `pushUpstream` asks first); the banner offers "Confirm Address…" and the chat's note says why.
+            // The chat is remembered (F7): confirming the address runs its ship check again.
+            let waitingSession = await controller.snapshot.session.id
+            originPinHeldBack[required.projectID, default: []].insert(waitingSession)
+            await noteOriginPinRequired(required, manual: false)
+            return .failed(originPinRequiredText(required))
         } catch {
             return .failed("\(error)")
         }
@@ -31007,12 +31128,16 @@ extension AppStore: SyncHostBridge {
                         node: node, root: root, projectUUID: projectUUID, sessionID: sessionID,
                         worktree: worktree)
                 },
-                restoreFromRemote: { root, branch, worktree in
+                restoreFromRemote: { [weak self] root, branch, worktree in
                     // Decision 3's fallback: committed and pushed work only. Round 6f (review RC-6): the body is
                     // `restoreBranchFromRemote` (the worktree added through descriptors, never by path).
-                    try await AppStore.restoreBranchFromRemote(
+                    let restored = try await AppStore.restoreBranchFromRemote(
                         root: root, branch: branch, worktree: worktree,
                         defaultBranch: defaultBranches[root.path] ?? "main")
+                    // H3 landing 1b (F6): a project the pin governs that has no pin restores nothing; the banner (action
+                    // `restore`) tells the user that confirming the address would.
+                    if restored == nil { await self?.noteRestoreNeedsPin(root: root.path) }
+                    return restored
                 },
                 restoreNativeTranscript: { projectUUID, sessionID, file in
                     try await node.restoreDurabilityNativeTranscript(
@@ -31677,6 +31802,13 @@ extension AppStore: SyncHostBridge {
         case (.acquired(let projectID), _):
             targetProjectID = projectID
         case (.unavailable(let reason), nil), (.failed(let reason), nil):
+            // H3 landing 1b (Q4 a, M107): a project whose repository an agent can write and whose address this device's
+            // user never confirmed has no address to send; say that, not "no origin".
+            if originPinApplies(to: project), originPin(for: project) == nil {
+                return WireChatStarted(
+                    requestID: requestID,
+                    error: HostGitNoticeTexts.pinCloneUnconfirmed(project: project.name, device: syncHostName))
+            }
             return WireChatStarted(requestID: requestID, error: reason)
         case (_, let cloneURL?):
             switch await cloneOnRequestingDevice(
@@ -32553,7 +32685,8 @@ extension AppStore: SyncHostBridge {
             return WireProjectCreated(
                 requestID: request.requestID, error: "not available to guests on this build")
         }
-        return try await createProject(request)
+        // H3 landing 1b (F12): the authenticated sender is the peer pin's device.
+        return try await createProject(request, senderDeviceID: sourceDeviceID)
     }
 
     /// Remote project creation (`ClientMsg.createProject`, CLOUD_RUNTIME §4.3): clone the URL
@@ -32561,6 +32694,14 @@ extension AppStore: SyncHostBridge {
     /// runner. Idempotent for a retrying device: a project whose `origin` already matches the
     /// URL is success (answered with the existing project), not a second clone.
     public func createProject(_ request: WireCreateProjectRequest) async throws -> WireProjectCreated {
+        try await createProject(request, senderDeviceID: nil)
+    }
+
+    /// `createProject(_:)` with the sender's device id when the node adapter knows it (H3 landing 1b: the id a peer pin
+    /// records). A project that matches the address SENT and has no pin takes that address as its pin (source `peer`).
+    func createProject(
+        _ request: WireCreateProjectRequest, senderDeviceID: String?
+    ) async throws -> WireProjectCreated {
         let rawURL = request.gitURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !rawURL.isEmpty else {
             throw WireError(code: .malformed, message: "createProject: empty git URL")
@@ -32568,7 +32709,7 @@ extension AppStore: SyncHostBridge {
         guard let url = ProjectDescriptor.receiverCloneURL(rawURL) else {
             throw WireError(code: .malformed, message: "createProject: unsupported git URL")
         }
-        if let existing = await projectMatching(remote: url) {
+        if let existing = await projectMatching(remote: url, pinSource: .peer, pinSourceDeviceID: senderDeviceID) {
             await pushDashboard()  // the retrying client still gets the project it asked for
             return WireProjectCreated(
                 requestID: request.requestID, projectID: existing.id, name: existing.name)
@@ -32580,7 +32721,10 @@ extension AppStore: SyncHostBridge {
         await waitForGitCredential()
         guard let created = await addClonedProject(
             name: request.name ?? "", gitURL: url, nucleicControl: true,
-            destinationParent: nil, branch: request.branch.map { GitRef($0) })
+            destinationParent: nil, branch: request.branch.map { GitRef($0) },
+            // H3 landing 1b (Q4 a): the address a paired device sent is the one its user confirmed; it becomes this
+            // device's pin (source `peer`, with the sender's device id when the node adapter gave one).
+            pinSource: .peer, pinSourceDeviceID: senderDeviceID)
         else {
             var message = lastError ?? "createProject: clone failed"
             if runnerCredentialVault != nil, !GitHubCredentialConfig.current().isActive {
@@ -32612,17 +32756,39 @@ extension AppStore: SyncHostBridge {
     /// The registered project whose `origin` remote matches `gitURL` (normalized, so the
     /// https/ssh spellings of one repo compare equal) — the idempotency probe for remote- and
     /// boot-seeded clones.
-    public func projectMatching(remote gitURL: String) async -> Project? {
+    ///
+    /// H3 landing 1b (F2, A2): a project the pin governs is identified by its pin; one that has none by its repository's own
+    /// `origin` read as DATA (identity only, never a destination: `TransferGitProbe.repoIdentity`). MATCHING and ADOPTING
+    /// are separate: a project that matches is always returned (so a retrying seed or device does not clone a second
+    /// copy), but the address SENT (`gitURL`) becomes its pin (`pinSource`: `clone` for a seed, `peer` for a wire request)
+    /// only under the gates of `adoptSentAddressAsPin`: a headless runner, a project without a pin, exactly ONE match, and
+    /// a folder name that fits the address, and no other project or seed in the same name family. The first match by name is
+    /// never picked for adoption among several.
+    ///
+    /// Which project is returned when several match: the one identified by its PIN (a pin equal to the sent address is the
+    /// project that was asked for, whatever an agent wrote into another project's `origin`); else the one unpinned project
+    /// that matches, if it is the only one; else (several unpinned matches and none by pin) the first by name, with nothing
+    /// adopted. `otherSeedFolders` are the folder names of the OTHER seeds of the same list (those with another address).
+    public func projectMatching(
+        remote gitURL: String, pinSource: HostGitOriginPin.Source = .clone, pinSourceDeviceID: String? = nil,
+        otherSeedFolders: [String] = []
+    ) async -> Project? {
         let want = TransferGitProbe.normalizeRemote(gitURL)
         guard !want.isEmpty else { return nil }
         let probe = TransferGitProbe()
+        var unpinned: [Project] = []
         for project in projects {
-            if let identity = try? await probe.repoIdentity(rootPath: project.rootPath),
-               identity.normalizedRemote == want {
-                return project
-            }
+            guard let identity = try? await probe.repoIdentity(rootPath: project.rootPath),
+                  identity.normalizedRemote == want
+            else { continue }
+            if originPin(for: project) != nil { return project }
+            unpinned.append(project)
         }
-        return nil
+        guard let first = unpinned.first else { return nil }
+        await adoptSentAddressAsPin(
+            first, address: gitURL, source: pinSource, sourceDeviceID: pinSourceDeviceID, uniqueMatch: unpinned.count == 1,
+            otherSeedFolders: otherSeedFolders)
+        return first
     }
 
     public func respondToApproval(_ id: ApprovalID, _ decision: Decision, by responder: String) async throws {
@@ -34034,6 +34200,10 @@ extension AppStore: SyncHostBridge {
     /// no longer reaches it), and a value `GitRemoteManager.validateURL` refuses (an option-like `-…`, a control
     /// character) is treated as no origin. Nothing here logs the value.
     func projectCloneURL(_ project: Project) async -> String? {
+        // H3 landing 1b (the origin pin; Q4 a): for a project whose repository an agent can write, the only address ever
+        // sent to another device is this device's own pin (the one its user confirmed), or none; never what the
+        // repository's own `origin` says.
+        if originPinApplies(to: project) { return originPin(for: project)?.fetchURL }
         let url = try? await GitRunner().checked(["remote", "get-url", "origin"], in: project.rootPath)
         let trimmed = url?.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let trimmed, !trimmed.isEmpty, GitRemoteManager.validateURL(trimmed) == nil else { return nil }
@@ -35578,8 +35748,23 @@ extension AppStore {
         let draftSpec = PullRequestDraft(
             title: resolvedTitle, body: resolvedBody, base: resolvedBase, draft: draft)
 
+        // H3 landing 1b (F1): a project the pin governs opens its pull request at the pinned address (the repository
+        // identity, the push and `gh`'s `--repo` all come from it); with no pin the user is asked, before anything is pushed
+        // (a manual action: the sheet). `nil` is the answer only for a project that is not governed (the repository's own
+        // `origin` is the user's there).
+        let pin: HostGitOriginPin?
         do {
-            let opened = try await worktrees.openPullRequest(worktree, draft: draftSpec, githubClient: nil)
+            pin = try requireOriginPin(for: project, action: .pullRequest)
+        } catch let required as HostGitOriginPinRequired {
+            await noteOriginPinRequired(required, manual: true)
+            return nil
+        } catch {
+            lastError = "Could not resolve this project's address: \(error)"
+            return nil
+        }
+
+        do {
+            let opened = try await worktrees.openPullRequest(worktree, draft: draftSpec, githubClient: nil, pin: pin)
             await mutateSession(sessionID) { controller in
                 await controller.setPullRequestInfo(
                     url: opened.url.absoluteString, number: opened.number, base: resolvedBase.value)
@@ -35627,7 +35812,24 @@ extension AppStore {
         // The head branch may have been pushed since the last poll, so the ref this chat is about
         // to be cut from can easily be newer than anything on disk. Best-effort: a fetch that fails
         // (offline, no credentials) still leaves whatever the checkout already had.
-        _ = try? await GitRemoteManager().fetch("origin", in: root)
+        // H3 landing 1b (the origin pin; F6): a project whose repository an agent can write fetches from its pin; with no pin
+        // the user is asked (a manual action: the sheet) and nothing is started, since a head pushed since the last poll
+        // is not local and the chat would be cut from the wrong place.
+        if originPinApplies(to: project) {
+            do {
+                if let pin = try requireOriginPin(for: project, action: .fetch) {
+                    _ = try? await GitRemoteManager().fetch(pin: pin, in: root)
+                }
+            } catch let required as HostGitOriginPinRequired {
+                await noteOriginPinRequired(required, manual: true)
+                return nil
+            } catch {
+                lastError = "Could not resolve this project's address: \(error)"
+                return nil
+            }
+        } else {
+            _ = try? await GitRemoteManager().fetch("origin", in: root)
+        }
 
         // A pull request from a fork has a head ref that is not on this repo's remote at all, so
         // there is nothing local to branch from. Rather than fail, stand the chat on the base
@@ -35710,7 +35912,21 @@ extension AppStore {
             lastError = "Chat not found."
             return nil
         }
-        guard let remoteURL = await projectCloneURL(project),
+        // H3 landing 1b (the origin pin): a project whose repository an agent can write opens its pull request at the
+        // address the user pinned; with none the user is asked, before anything is promoted or pushed (a manual action).
+        let pin: HostGitOriginPin?
+        do {
+            pin = try requireOriginPin(for: project, action: .pullRequest)
+        } catch let required as HostGitOriginPinRequired {
+            await noteOriginPinRequired(required, manual: true)
+            return nil
+        } catch {
+            lastError = "Could not resolve this project's address: \(error)"
+            return nil
+        }
+        let projectAddress: String?
+        if let pin { projectAddress = pin.fetchURL } else { projectAddress = await projectCloneURL(project) }
+        guard let remoteURL = projectAddress,
               let repoID = GitHubRepoID.from(remoteURL: remoteURL)
         else {
             lastError = "Could not resolve a repository from this project's origin remote."
@@ -35751,7 +35967,8 @@ extension AppStore {
         do {
             // H3 round 6d (F7): the refspec starts with a commit id, so no injection; the marker for uniformity.
             try await GitRunner().checked(
-                ["push", "-u", "--end-of-options", "origin", "\(sha):refs/heads/\(branchName)"],
+                pin.map { HostGitOriginPinArguments.push($0, source: sha, branch: branchName) }
+                    ?? ["push", "-u", "--end-of-options", "origin", "\(sha):refs/heads/\(branchName)"],
                 in: project.rootPath, env: pushEnv, timeout: 600)
         } catch {
             lastError = "Push failed: \(error)"

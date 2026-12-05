@@ -595,7 +595,19 @@ public struct GitRunner: Sendable {
             inheritedEnvironment: inherited, cwd: cwd, location: location, profileKind: profileKind,
             readLocation: readLocation, noLocationGlobalConfigPath: globalPath, userPrograms: userPrograms,
             gitLFSPath: gitLFSPath, policy: HostGitSpawnPolicy.effective, trust: trust, extraPins: [],
-            keepsRepositoryPrograms: keepsRepositoryPrograms)
+            keepsRepositoryPrograms: keepsRepositoryPrograms,
+            originLFSEndpoints: isGit && profileKind == .appOwned
+                ? Self.originLFSEndpoints(
+                    location: location, args: args, keepsRepositoryPrograms: keepsRepositoryPrograms, trust: trust)
+                : nil,
+            originPromisor: isGit && profileKind == .appOwned
+                ? Self.originPromisor(
+                    location: location, readLocation: readLocation, keepsRepositoryPrograms: keepsRepositoryPrograms,
+                    trust: trust)
+                : nil,
+            originLazyFetchOff: isGit && profileKind == .appOwned
+                && Self.originLazyFetchOff(
+                    location: location, keepsRepositoryPrograms: keepsRepositoryPrograms, trust: trust))
         let command: HostGitPreparedCommand
         switch HostGitHardening.prepare(request) {
         case .failure(let refusal):
@@ -1085,7 +1097,8 @@ public struct GitRunner: Sendable {
                 executable: git, isGit: true, arguments: arguments, callerEnvironment: [:],
                 inheritedEnvironment: inherited, cwd: cwd, location: location,
                 profileKind: .inertQuery, readLocation: nil, noLocationGlobalConfigPath: "", userPrograms: .none,
-                gitLFSPath: nil, policy: .standard, trust: trust, extraPins: [], keepsRepositoryPrograms: false)
+                gitLFSPath: nil, policy: .standard, trust: trust, extraPins: [], keepsRepositoryPrograms: false,
+                originLFSEndpoints: nil)   // the inert probe: a query that never serves a push or a staging call
             let environment: [String: String]
             switch HostGitHardening.prepare(request) {
             case .failure(let refusal): throw refusal
@@ -3237,6 +3250,68 @@ public struct GitRunner: Sendable {
             stderr: String(decoding: err, as: UTF8.self))
     }
 
+    /// H3 landing 1b (the origin pin, C4, D-6, D-7): the Git LFS endpoints a call of a location that is not exempt
+    /// pins as fixed `-c` entries, so neither `.lfsconfig` nor the repository chooses the LFS server; nil for an exempt
+    /// location, a call with no location, and a call that is neither a `push` nor a staging or checkout call.
+    /// - A `push`: the endpoints of the project's registered pin when the push names that pin's address; otherwise
+    ///   (no pin registered, or another address) both derive from the address the push names, so a push never lets
+    ///   `.lfsconfig` decide. `url` is `pin.lfsURL` or git-lfs's derivation of `pin.fetchURL`; `pushURL` is
+    ///   `pin.lfsPushURL`, else `pin.lfsURL`, else the derivation of the pin's push address.
+    /// - A staging or checkout call: the registered pin's endpoints (smudge downloads, D-7); with no pin registered,
+    ///   nil: today's behaviour, stated in the plan (1.4).
+    static func originLFSEndpoints(
+        location: HostGitLocation?, args: [String], keepsRepositoryPrograms: Bool, trust: HostGitTrustSnapshot
+    ) -> HostGitLFSEndpointPin? {
+        guard let location,
+              HostGitOriginPinRules.governs(location: location, keepsRepositoryPrograms: keepsRepositoryPrograms, trust: trust),
+              let verbAt = HostGitArgs.verbIndex(args)
+        else { return nil }
+        let verb = args[verbAt]
+        let registered = HostGitOriginPinRegistry.shared.pushPin(forCommonDirectory: location.commonDirectory)
+        func derived(_ url: String) -> String { HostGitOriginPinRules.derivedLFSEndpoint(for: url) ?? url }
+        func endpoints(of pin: HostGitOriginPin) -> HostGitLFSEndpointPin {
+            HostGitLFSEndpointPin(
+                url: pin.lfsURL ?? derived(pin.fetchURL),
+                pushURL: pin.lfsPushURL ?? pin.lfsURL ?? derived(pin.effectivePushURL))
+        }
+        if HostPathBytes.same(verb, "push") {
+            let rest = HostGitArgs.afterVerb(args)
+            guard let marker = rest.firstIndex(of: "--end-of-options"), marker + 1 < rest.count,
+                  HostGitOriginPinRules.isURLShaped(rest[marker + 1])
+            else { return nil }
+            let operand = rest[marker + 1]
+            if let registered, registered.effectivePushURL == operand { return endpoints(of: registered) }
+            return HostGitLFSEndpointPin(url: derived(operand), pushURL: derived(operand))
+        }
+        if HostGitHardening.isStagingCall(args), let registered { return endpoints(of: registered) }
+        return nil
+    }
+
+    /// H3 landing 1b (S3): the promisor remote the app supplies for a location the pin governs that has a registered pin
+    /// and whose repository marks itself a partial clone: a fixed name, the pin's fetch address, the repository's filter
+    /// only when it is a valid filter spec. nil otherwise (no pin, not a partial clone, not governed).
+    static func originPromisor(
+        location: HostGitLocation?, readLocation: HostGitReadLocation?, keepsRepositoryPrograms: Bool,
+        trust: HostGitTrustSnapshot
+    ) -> HostGitPromisorPin? {
+        guard let location, let readLocation, readLocation.repositoryMarksPartialClone,
+              HostGitOriginPinRules.governs(location: location, keepsRepositoryPrograms: keepsRepositoryPrograms, trust: trust),
+              let pin = HostGitOriginPinRegistry.shared.pushPin(forCommonDirectory: location.commonDirectory)
+        else { return nil }
+        return HostGitPromisorPin(url: pin.fetchURL, filter: readLocation.partialCloneFilterSpec)
+    }
+
+    /// H3 landing 1b (S3): whether lazy fetching is switched off for this call: the pin governs the location and none is
+    /// registered for it, so no address the repository wrote can be contacted for a missing object.
+    static func originLazyFetchOff(
+        location: HostGitLocation?, keepsRepositoryPrograms: Bool, trust: HostGitTrustSnapshot
+    ) -> Bool {
+        guard let location,
+              HostGitOriginPinRules.governs(location: location, keepsRepositoryPrograms: keepsRepositoryPrograms, trust: trust)
+        else { return false }
+        return HostGitOriginPinRegistry.shared.pushPin(forCommonDirectory: location.commonDirectory) == nil
+    }
+
     /// Section 3.11, in `run` before git's own `push` (part I's order): nothing unless the location uses LFS; then git-lfs
     /// must be found, the push forms parsed and the endpoints allowed, and `<abs git-lfs> push` runs against `S`. A failed
     /// step is the call's result; git's push then does not run. The location is compared with its baseline right before
@@ -3255,8 +3330,16 @@ public struct GitRunner: Sendable {
         let programs = await HostGitUserProgramCache.shared.programs(location: location, trust: trust, probe: probe)
         guard HostGitLFS.usesLFS(location, userPrograms: programs) else { return }
         let hash = HostGitNotices.repositoryHash(commonDirectory: location.commonDirectory)
+        // H3 landing 1b (the origin pin): a location that is not exempt names an address, not a remote, and pins both LFS
+        // endpoints (the same pair `prepare` put among the leading `-c` entries, which git-lfs receives).
+        let keepsRepositoryPrograms = trust.keepsRepositoryPrograms(commonDirectory: location.commonDirectory)
+        let pinnedEndpoints = Self.originLFSEndpoints(
+            location: location, args: args, keepsRepositoryPrograms: keepsRepositoryPrograms, trust: trust)
         guard let lfs = HostGitLFS.executable(trust: trust),
-              let push = HostGitLFS.pushSources(fromPushArgs: args)
+              let push = HostGitLFS.pushSources(
+                  fromPushArgs: args,
+                  allowingAddress: HostGitOriginPinRules.governs(
+                      location: location, keepsRepositoryPrograms: keepsRepositoryPrograms, trust: trust))
         else {
             HostGitNotices.log("hostgit.lfs.missing repo=\(hash) reason=missing", dedupeKey: nil)
             HostGitRunnerLog.post(.lfsMissing, location: location, workTree: nil, verb: "push", detail: nil)
@@ -3264,7 +3347,8 @@ public struct GitRunner: Sendable {
         }
         // A push with a location is always profiled, so it has its `S` (R5's form).
         guard let profile = after.profile else { throw HostGitRefusal.profileUnavailable(.buildFailed, repositoryHash: hash) }
-        try HostGitLFS.checkEndpoints(location: location, readLocation: profile, remote: push.remote, trust: trust)
+        try HostGitLFS.checkEndpoints(
+            location: location, readLocation: profile, remote: push.remote, trust: trust, pinned: pinnedEndpoints)
         let lfsCommand = HostGitLFS.pushCommand(
             gitLFSPath: lfs, remote: push.remote, sources: push.sources, prepared: command, readLocation: profile)
         // Round 6e (review A1 S3-1, review A2 A2-5): the walk below applies only where the location checks of step 5b
@@ -3286,7 +3370,7 @@ public struct GitRunner: Sendable {
             throw HostGitRefusal.location(refusal, repositoryHash: hash)
         }
         let result = try await collect(
-            lfsCommand, cwd: cwd, timeout: timeout, label: "git-lfs push \(push.remote)",
+            lfsCommand, cwd: cwd, timeout: timeout, label: pinnedEndpoints == nil ? "git-lfs push \(push.remote)" : "git-lfs push",   // never the address
             limit: Self.effectiveOutputLimit(caller: nil, readWithoutProfile: false), logVerb: "push")
         HostGitNotices.log(
             "hostgit.lfs.push repo=\(hash) ok=\(result.ok) exit=\(result.status) profile=app-owned", dedupeKey: nil)

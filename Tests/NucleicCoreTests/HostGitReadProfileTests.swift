@@ -135,8 +135,20 @@ struct HostGitReadProfileMatrixTests {
 
     /// The six turn-end reads (`GitWorktreeManager.status(of:)` and its helpers), the full diff and the lock reconcile's
     /// name list, through the runner and plainly: the same exit status and the same bytes.
-    @Test(arguments: Kind.allCases, Checkout.allCases)
+    @Test(arguments: Kind.allCases.filter { $0 != .partialClone }, Checkout.allCases)
     func readProfileOutputsMatchNormalProfile(kind: Kind, checkout: Checkout) async throws {
+        try await readProfileOutputsMatchNormalProfileBody(kind: kind, checkout: checkout)
+    }
+
+    // Landing 1b, class T: the one kind whose app reads need an object the clone lacks. Inside a root without a pin the app has no
+    // lazy fetch (the pin is the only promisor), so this kind runs where the origin pin does not govern; the inside-root
+    // counterparts are `aPartialCloneWithAPinFetchesFromThePinAlone` and `aPartialCloneWithoutAPinFetchesNothing`.
+    @Test(R4OutsideThePinsReach(), arguments: [Kind.partialClone], Checkout.allCases)
+    func readProfileOutputsMatchNormalProfileForAPartialClone(kind: Kind, checkout: Checkout) async throws {
+        try await readProfileOutputsMatchNormalProfileBody(kind: kind, checkout: checkout)
+    }
+
+    private func readProfileOutputsMatchNormalProfileBody(kind: Kind, checkout: Checkout) async throws {
         let suite = try R4Context.requireSuite()
         let fixture: R4Fixture
         do {
@@ -168,7 +180,9 @@ struct HostGitReadProfileMatrixTests {
     /// worktree add -b, remote add, push -u, branch --track),
     /// through the runner in one copy and plainly in an identical second copy: the same exit statuses, and the same refs,
     /// reflogs, objects, index entries, work trees, admin directories and repository config.
-    @Test(arguments: Kind.allCases.filter(\.writes), Checkout.allCases)
+    // Landing 1b, class T: the writes include `remote add`, `push -u` and `branch --track`, which need the repository's remotes
+    // in the profile; the test runs where the origin pin does not govern (inside-root counterparts: the report).
+    @Test(R4OutsideThePinsReach(), arguments: Kind.allCases.filter(\.writes), Checkout.allCases)
     func writeProfileMatchesPlainGitAcrossRepositoryKinds(kind: Kind, checkout: Checkout) async throws {
         guard let pair = try R4Pair.make(
             "write-\(kind.rawValue)-\(checkout.rawValue)", test: "writeProfileMatchesPlainGitAcrossRepositoryKinds",
@@ -241,7 +255,8 @@ struct HostGitReadProfileWriteTests {
         #expect(try R4Git.run(["status", "--porcelain"], in: pair.profile.root + "/added").status == 0)
     }
 
-    @Test(arguments: Checkout.allCases)
+    // Landing 1b, class T: `push -u` and its replay are the subject; the test runs where the origin pin does not govern.
+    @Test(R4OutsideThePinsReach(), arguments: Checkout.allCases)
     func pushSetUpstreamReplayedIntoRepositoryConfig(checkout: Checkout) async throws {
         guard let pair = try R4Pair.make(
             "push-u", test: "pushSetUpstreamReplayedIntoRepositoryConfig", { try R4Build.make(.ordinary, at: $0) })
@@ -255,7 +270,9 @@ struct HostGitReadProfileWriteTests {
         #expect(R4Config.get("branch.\(branch).merge", in: pair.profile) == "refs/heads/\(branch)")
     }
 
-    @Test func remoteRenameAndRemoveReplayed() async throws {
+    // Landing 1b, class T: the subject is the replay of a remote rename and remove, which needs the repository's remote in
+    // the profile; it runs where the origin pin does not govern (the suite's folder is no agent-writable root for this test).
+    @Test(R4OutsideThePinsReach()) func remoteRenameAndRemoveReplayed() async throws {
         guard let pair = try R4Pair.make(
             "remote-rename", test: "remoteRenameAndRemoveReplayed", { try R4Build.make(.ordinary, at: $0) })
         else { return }
@@ -274,7 +291,8 @@ struct HostGitReadProfileWriteTests {
         #expect(R4Config.get("remote.r4b.proxy", in: pair.profile) == nil)
     }
 
-    @Test(arguments: Checkout.allCases)
+    // Landing 1b, class T: `branch --track` and its replay are the subject; the test runs where the origin pin does not govern.
+    @Test(R4OutsideThePinsReach(), arguments: Checkout.allCases)
     func trackingBranchReplayed(checkout: Checkout) async throws {
         guard let pair = try R4Pair.make(
             "track", test: "trackingBranchReplayed", { try R4Build.make(.ordinary, at: $0) })
@@ -294,7 +312,8 @@ struct HostGitReadProfileWriteTests {
 
     /// `push -u` and `branch --track` from a linked worktree whose `config.worktree` sets the same keys (H3-D87): the
     /// repository's config and the worktree's own file end as plain git leaves them.
-    @Test func configWriteFromLinkedWorktreeMatchesPlainGit() async throws {
+    // Landing 1b, class T: `push -u` and `branch --track` are the subject; they run where the origin pin does not govern.
+    @Test(R4OutsideThePinsReach()) func configWriteFromLinkedWorktreeMatchesPlainGit() async throws {
         guard let pair = try R4Pair.make(
             "linked-config", test: "configWriteFromLinkedWorktreeMatchesPlainGit",
             { try R4Build.make(.identityInConfigWorktree, at: $0) })
@@ -514,7 +533,8 @@ struct HostGitReadProfileWriteTests {
         #expect(pointer.hasPrefix("gitdir: ") && !pointer.hasPrefix("gitdir: /"), "\(pointer)")
     }
 
-    @Test func partialCloneLazyFetchThroughProfileMatchesPlainGit() async throws {
+    // Landing 1b, class T: the lazy fetch of a partial clone is the subject; it runs where the origin pin does not govern.
+    @Test(R4OutsideThePinsReach()) func partialCloneLazyFetchThroughProfileMatchesPlainGit() async throws {
         guard let pair = try R4Pair.make(
             "partial", test: "partialCloneLazyFetchThroughProfileMatchesPlainGit",
             { try R4Build.make(.partialClone, at: $0) })
@@ -909,7 +929,9 @@ struct HostGitReadProfileHostileTests {
     /// files through the filter only the repository defines, so row g (H3-D75, M12) makes the staging and the commit fail
     /// rather than commit raw, as `undefinedRepositoryFilterRefusesInsteadOfCommittingRaw` pins, and every verb still runs no
     /// marker; without it only the filter attribute is gone (the diff and merge drivers stay) and the commit must land.
-    @Test(arguments: [true, false])
+    // Landing 1b, class T: that no repository program runs for any verb is the subject (the verbs include by-name `push` and
+    // `fetch`); the test runs where the origin pin does not govern.
+    @Test(R4OutsideThePinsReach(), arguments: [true, false])
     func profileRunsNoRepositoryProgramForAnyVerb(filterRouted: Bool) async throws {
         let root = try R4Sandbox.make("hostile-verbs")
         defer { R4Paths.remove(root) }
@@ -2653,3 +2675,17 @@ private final class R4Listener: @unchecked Sendable {
     }
 }
 #endif
+
+/// Landing 1b, class T: inside `R4TestScope`, runs one test where the origin pin governs nothing (`testIgnoresThePin`; the
+/// trust and the roots are the suite's), so the repositories of the test keep the remotes the equivalence with plain git is
+/// about (the inside-root behaviour of the same calls is `OriginPinProfileTests` and `OriginPinRedirectTests`).
+private struct R4OutsideThePinsReach: TestTrait, TestScoping {
+    func provideScope(
+        for test: Test, testCase: Test.Case?,
+        performing function: @Sendable () async throws -> Void
+    ) async throws {
+        try await HostGitOriginPinRules.$testIgnoresThePin.withValue(true) {
+            try await function()
+        }
+    }
+}

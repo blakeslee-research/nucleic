@@ -647,7 +647,9 @@ struct GitRunnerRoundSixHTests {
     /// `<C>/config` still names the old address.
     /// Revert (proof): GitRunner.swift `finishAfterCall`, the `if replay == "lost", … { … throw … }` block removed: the
     /// call returns success.
-    @Test(.timeLimit(.minutes(1))) func aLostRemoteChangeIsReported() async throws {
+    // Landing 1b, class T: the subject is the replay's lost-change report, so the origin pin is ignored here (the inside-root
+    // counterpart: the Remotes card's mutators refuse for a governed project, `OriginPinCallSiteTests.theRemotesCardFetchesFromThePin`).
+    @Test(.pinIgnored, .timeLimit(.minutes(1))) func aLostRemoteChangeIsReported() async throws {
         let f = try H6Fixture()
         defer { f.cleanup() }
         try f.makeRepository()

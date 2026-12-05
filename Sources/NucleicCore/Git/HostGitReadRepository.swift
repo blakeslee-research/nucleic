@@ -2133,6 +2133,13 @@ private struct ProfileContent {
     /// through a link into) an agent-writable root: the common directory of the recorded project that holds it, or ""
     /// when none is known.
     var globalConfigIgnoredIn: String?
+    /// H3 landing 1b: the repository's own remotes as shown data (never rendered into `S`).
+    var repositoryRemotes: [HostGitRepositoryRemote] = []
+    /// S3: the repository marks itself a partial clone, and its filter spec when it parses (see `HostGitReadLocation`).
+    var repositoryMarksPartialClone = false
+    var partialCloneFilterSpec: String?
+    /// True when the origin pin governs the location (no repository routing key was carried).
+    var governedByThePin = false
 }
 
 private enum ProfileBuilder {
@@ -2311,7 +2318,9 @@ private enum ProfileBuilder {
             commonDirectory: profilePath, globalConfigPath: ProfilePaths.join(profilePath, "global"),
             requiredFilters: content.requiredFilters, isPartialClone: content.isPartialClone,
             partialCloneFetchMatchesPlainGit: content.partialCloneFetchMatchesPlainGit,
-            stagingUnavailable: content.stagingUnavailable)
+            stagingUnavailable: content.stagingUnavailable, repositoryRemotes: content.repositoryRemotes,
+            repositoryMarksPartialClone: content.repositoryMarksPartialClone,
+            partialCloneFilterSpec: content.partialCloneFilterSpec)
         ProfileCache.shared.store(
             profilePath,
             CachedProfile(
@@ -2491,13 +2500,40 @@ private enum ProfileBuilder {
         content.objectFormat = format.objectFormat
         var carried = format.entries
         var ownCarried = own.filter { isCarriedFromRepository($0) }.map { capped($0) }
-        // Round 6g (review RC, RC6f-6; H3-D145): with no push URL, `git push <remote>` pushes to EVERY `url` value of the
-        // remote, so an agent that appends a second `url` under the user's remote would receive the app's pushes (with the
-        // user's credentials). For a location whose repository programs are not kept, only the first `remote.<n>.url`
-        // per remote of the repository's own files is carried (`<C>/config` before `config.worktree`, git's order);
-        // later ones are dropped and counted. The user's own `remote.*.url` entries are never touched. Which URL the
-        // repository names at all stays with the origin pin (1b).
-        if !keepsRepositoryPrograms {
+        // The origin pin rule (landing 1b; supersedes H3-D145's first-URL rule for non-exempt locations): no key that says where a network call goes or which
+        // local refs it moves is carried from the repository for a location that is not exempt (pin rule P-5). A
+        // `[remote "<URL>"]` section applies when that URL is the push target (fact F10), so the pinned address could
+        // otherwise be redirected; `branch.*` upstreams and `remote.pushDefault` choose a remote; `lfs.url` and
+        // `lfs.pushurl` choose the LFS server (the runner pins both). NOTHING of the repository's own promisor remote is
+        // carried either (S3): an agent can mark any repository a partial clone and choose where its lazy fetches go.
+        // The mark and the repository's filter spec are recorded as data (`repositoryMarksPartialClone`,
+        // `partialCloneFilterSpec`); for a location with a registered pin the runner supplies one promisor remote of its
+        // own making whose `url` is the pin's, and without a pin lazy fetching is switched off. The user's own files are
+        // not touched (D-4). The repository's remotes stay available as shown data (`repositoryRemotes`) for the Remotes
+        // card and the confirmation sheet; they never reach `S`.
+        content.repositoryRemotes = capturedRepositoryRemotes(repositorySources)
+        let partialMark = partialCloneMark(in: carried + ownCarried)
+        content.repositoryMarksPartialClone = partialMark.marked
+        content.partialCloneFilterSpec = partialMark.filter
+        // The rule applies where an agent can write the repository: a location that lies inside an agent-writable root (the
+        // call sites ask the same question, `AgentWritableFolders.contains`). A location outside every root that is not
+        // recorded as exempt (a repository the app has no project for) is nobody's agent's to write: it keeps its remotes,
+        // as plain git reads them, and the by-name calls its owner makes keep working.
+        let governed = HostGitOriginPinRules.governs(
+            location: location, keepsRepositoryPrograms: keepsRepositoryPrograms, trust: trust)
+        content.governedByThePin = governed
+        let entriesBeforeTheDrop = carried + ownCarried
+        if governed {
+            let beforeCount = carried.count + ownCarried.count
+            carried = carried.filter { !isRoutingKeyFromRepository($0.key) && !isPartialCloneExtension($0.key) }
+            ownCarried = ownCarried.filter { !isRoutingKeyFromRepository($0.key) && !isPartialCloneExtension($0.key) }
+            content.dropped += beforeCount - carried.count - ownCarried.count
+        } else if !keepsRepositoryPrograms {
+            // Round 6g (review RC, RC6f-6; H3-D145), restored for a location the pin does not govern (a repository
+            // outside every agent-writable root that the app has no exempt project for): with no push URL,
+            // `git push <remote>` pushes to EVERY `url` value of the remote, so only the first `remote.<n>.url` per remote
+            // of the repository's own files is carried; later ones are dropped and counted. The user's own `remote.*.url`
+            // entries are never touched.
             var remotesWithURL = Set<[UInt8]>()
             let fromConfig = keepingFirstRemoteURL(carried, remotesWithURL: &remotesWithURL)
             let fromWorktree = keepingFirstRemoteURL(ownCarried, remotesWithURL: &remotesWithURL)
@@ -2645,12 +2681,18 @@ private enum ProfileBuilder {
             repositorySources, lfsDefinedElsewhere: !userPrograms.lfsFilter.isEmpty)
         guard content.requiredFilters.count <= maxRequiredFilters else { throw HostGitProfileFailure.tooManyFilters }
 
-        content.isPartialClone = carried.contains { entry in
+        // Judged from the repository's entries before the drop: a governed location's profile never carries the
+        // extension's value (`isPartialCloneExtension`), but the repository's own mark still counts.
+        content.isPartialClone = (governed ? entriesBeforeTheDrop : carried).contains { entry in
             ProfileKey(entry.key)?.normalized == "extensions.partialclone" && !(entry.value ?? "").isEmpty
         }
+        // M13 (unchanged by the pin): whether the repository's own promisor could be fetched from the way plain git would,
+        // judged from the repository's entries BEFORE the pin rule dropped them (`entriesBeforeTheDrop`). A governed
+        // location's lazy fetch goes to the pin (or nowhere), but a partial clone whose own promisor address plain git could
+        // not fetch is still refused its work-tree writes up front, as it always was.
         if content.isPartialClone {
             content.partialCloneFetchMatchesPlainGit = partialCloneFetchMatches(
-                repository: repositorySources, carried: carried + ownCarried, user: userCarried)
+                repository: repositorySources, carried: governed ? entriesBeforeTheDrop : carried + ownCarried, user: userCarried)
         }
 
         do {
@@ -2740,9 +2782,103 @@ private enum ProfileBuilder {
         return key.name != "promisor" && key.name != "partialclonefilter"
     }
 
+    /// The origin pin rule (landing 1b): whether a key of the REPOSITORY's own files is one that says where a network call goes or which
+    /// local refs it moves, and so is not carried for a location that is not exempt: every key of section `remote`
+    /// (any subsection, and none: `remote.pushdefault`), promisor remotes included (S3: no repository address is carried,
+    /// a promisor's `url` neither); `branch.<b>.remote`, `branch.<b>.merge`, `branch.<b>.pushremote`; `lfs.url` and
+    /// `lfs.pushurl` (no subsection). By bytes: section and name are ASCII-folded as `ProfileKey` folds them, the
+    /// subsection is compared as written.
+    private static func isRoutingKeyFromRepository(_ entryKey: String) -> Bool {
+        guard let key = ProfileKey(entryKey) else { return false }
+        switch key.section {
+        case "remote":
+            // A `-`-named remote's `promisor` and `partialclonefilter` stay: they go on to their hard guard (the profile is
+            // unavailable, M11), as before; dropping them here would let such a promisor pass silently.
+            if let subsection = key.subsection, subsection.utf8.first == UInt8(ascii: "-"),
+               key.name == "promisor" || key.name == "partialclonefilter"
+            {
+                return false
+            }
+            return true
+        case "branch":
+            return key.subsection != nil && (key.name == "remote" || key.name == "merge" || key.name == "pushremote")
+        case "lfs":
+            return key.subsection == nil && (key.name == "url" || key.name == "pushurl")
+        default:
+            return false
+        }
+    }
+
+    /// A1: the repository's `extensions.partialclone`. git reads its VALUE as one more promisor remote (a URL works as that
+    /// remote's name), and a lazy fetch that the first promisor cannot serve goes on to the next. So for a governed
+    /// location the value never reaches `S`: the only promisor remote a governed location has is the runner's own
+    /// `nucleic-pin`, supplied with a registered pin (`GitRunner.originPromisor`). `core.repositoryformatversion` stays;
+    /// git (2.39 and later) treats a repository as partial by any `remote.<n>.promisor`, with or without the extension.
+    private static func isPartialCloneExtension(_ entryKey: String) -> Bool {
+        ProfileKey(entryKey)?.normalized == "extensions.partialclone"
+    }
+
+    /// S3: whether the repository MARKS itself a partial clone: a carried `extensions.partialclone` with a value (git's older
+    /// mark) or any remote whose own `promisor` is true (the mark git 2.54 writes: the extension is absent there); and the
+    /// filter spec of such a remote, only when it parses as one of git's (`validFilterSpec`), the remote the extension names
+    /// first, then the others by name. Nothing else of the repository's promisor remote (its address above all) is
+    /// ever used: the runner supplies a promisor remote of its own making for a pinned location.
+    private static func partialCloneMark(in entries: [HostGitKeyValue]) -> (marked: Bool, filter: String?) {
+        var named: [String] = []
+        if let entry = entries.last(where: { ProfileKey($0.key)?.normalized == "extensions.partialclone" }),
+           let value = entry.value, !value.isEmpty
+        {
+            named.append(value)
+        }
+        var truth: [String: Bool] = [:]
+        var filters: [String: String] = [:]
+        for entry in entries {
+            guard let key = ProfileKey(entry.key), key.section == "remote", let remote = key.subsection else { continue }
+            if key.name == "promisor" { truth[remote] = gitBoolean(entry.value) ?? false }
+            if key.name == "partialclonefilter", let value = entry.value { filters[remote] = value }
+        }
+        let promisors = truth.filter { $0.value }.map(\.key).sorted()
+        let marked = !named.isEmpty || !promisors.isEmpty
+        for remote in named + promisors {
+            if let spec = filters[remote], validFilterSpec(spec) { return (marked, spec) }
+        }
+        return (marked, nil)
+    }
+
+    /// S3: whether `spec` is one of git's object filter specs (`git help rev-list`, `--filter`): `blob:none`,
+    /// `blob:limit=<n>[kmg]`, `tree:<depth>`, `object:type=<tag|commit|tree|blob>`, `sparse:oid=<hex object name>`, or
+    /// `combine:` of those joined by `+`. Anything else (a path, a program, an option) is not one. Pure; ASCII only.
+    static func validFilterSpec(_ spec: String) -> Bool {
+        func simple(_ text: Substring) -> Bool {
+            let digits: (Substring) -> Bool = { !$0.isEmpty && $0.count <= 12 && $0.allSatisfy { $0.isASCII && $0.isNumber } }
+            if text == "blob:none" { return true }
+            if text.hasPrefix("blob:limit=") {
+                var number = text.dropFirst("blob:limit=".count)
+                if let unit = number.last, "kKmMgG".contains(unit) { number = number.dropLast() }
+                return digits(number)
+            }
+            if text.hasPrefix("tree:") { return digits(text.dropFirst("tree:".count)) }
+            if text.hasPrefix("object:type=") {
+                return ["tag", "commit", "tree", "blob"].contains(String(text.dropFirst("object:type=".count)))
+            }
+            if text.hasPrefix("sparse:oid=") {
+                let oid = text.dropFirst("sparse:oid=".count)
+                return (oid.count == 40 || oid.count == 64) && oid.allSatisfy { $0.isASCII && $0.isHexDigit }
+            }
+            return false
+        }
+        guard !spec.isEmpty, spec.utf8.count <= 300, spec.utf8.allSatisfy({ $0 > 0x20 && $0 < 0x7F }) else { return false }
+        if spec.hasPrefix("combine:") {
+            let parts = spec.dropFirst("combine:".count).split(separator: "+", omittingEmptySubsequences: false)
+            return !parts.isEmpty && parts.count <= 8 && parts.allSatisfy(simple)
+        }
+        return simple(Substring(spec))
+    }
+
     /// Round 6g (review RC, RC6f-6; H3-D145): `entries` with every `remote.<n>.url` after the first of its remote left out,
     /// remotes already in `remotesWithURL` counting as having had their first (it is updated). Remotes as git matches
-    /// them: section and name ASCII-folded (`ProfileKey` lowercases them), the subsection by bytes. Order kept.
+    /// them: section and name ASCII-folded (`ProfileKey` lowercases them), the subsection by bytes. Order kept. Applies to a
+    /// location the origin pin does not govern (landing 1b); a governed one carries no `remote.*` key at all.
     private static func keepingFirstRemoteURL(
         _ entries: [HostGitKeyValue], remotesWithURL: inout Set<[UInt8]>
     ) -> (kept: [HostGitKeyValue], dropped: Int) {
@@ -2758,6 +2894,40 @@ private enum ProfileBuilder {
             kept.append(entry)
         }
         return (kept, dropped)
+    }
+
+    /// The repository's own remotes as shown data, from the repository's files in git's order (`<C>/config` before
+    /// `config.worktree`): per remote the first `url` and the last `pushurl`; at most 16 remotes (in order of first
+    /// appearance), a `-`-named remote left out. The raw values are not kept: the shown forms hold no user-info, query or
+    /// fragment, and `suggestable` holds the first address without its password (nil when that still cannot be pinned).
+    private static func capturedRepositoryRemotes(_ sources: [HostGitKeyValue]) -> [HostGitRepositoryRemote] {
+        var order: [String] = []
+        var urls: [String: String] = [:]
+        var pushURLs: [String: String] = [:]
+        for entry in sources {
+            guard let key = ProfileKey(entry.key), key.section == "remote", let remote = key.subsection,
+                  key.name == "url" || key.name == "pushurl", let value = entry.value, !isDroppedDashNamedRemote(key)
+            else { continue }
+            if urls[remote] == nil, pushURLs[remote] == nil {
+                guard order.count < 16 else { continue }
+                order.append(remote)
+            }
+            if key.name == "url" {
+                if urls[remote] == nil { urls[remote] = value }
+            } else {
+                pushURLs[remote] = value
+            }
+        }
+        return order.compactMap { remote in
+            guard let url = urls[remote] else { return nil }
+            return HostGitRepositoryRemote(
+                name: HostGitRefusal.shownName(remote), shownFetchURL: HostGitOriginPinRules.shownForm(url),
+                shownPushURL: pushURLs[remote].map(HostGitOriginPinRules.shownForm),
+                suggestable: HostGitOriginPinRules.withoutPassword(url),
+                suggestProblem: HostGitOriginPinRules.problem(with: url), plainName: remote,
+                dataAddress: url.utf8.allSatisfy { $0 >= 0x20 && $0 != 0x7F }
+                    ? HostGitOriginPinRules.withoutSecrets(url) : nil)
+        }
     }
 
     /// Keys the builder handles itself, so they are not counted as dropped.
@@ -3571,5 +3741,32 @@ extension HostGitReadRepository {
         // The roots sorted by bytes and joined by NUL, built once per snapshot with its index (round 6h, wiring-C).
         let rootsKey = trust.rootIndex.rootsKey
         return try await UserListingCache.scopedListing(cwd: cwd, rootsKey: rootsKey, cached: cached, probe: probe)
+    }
+}
+
+extension HostGitReadRepository {
+    /// S3: whether `spec` is one of git's object filter specs (the check the profile builder applies to a repository's
+    /// `partialclonefilter` before the runner passes it on).
+    static func validFilterSpec(_ spec: String) -> Bool { ProfileBuilder.validFilterSpec(spec) }
+
+    /// H3 landing 1b (the origin pin): the repository's own remotes at `root` as shown data, from the profile `readLocation`
+    /// builds (or finds current) for that repository, exactly as a profiled call builds it. Empty when `root` is not a
+    /// repository the resolver accepts, when a config replay a crashed call left is still pending (a build here would wipe
+    /// what that replay is about to keep; the runner completes it first), or when the profile cannot be built. Never
+    /// starts a profiled call: the builder's git reads go through the runner's inert probe.
+    static func repositoryRemotes(root: String, trust: HostGitTrustSnapshot) async -> [HostGitRepositoryRemote] {
+        guard case .success(let location) = HostGitLocationResolver.checkWorkTree(root, trust: trust) else { return [] }
+        let dataRoot = NucleicPaths.dataRoot
+        if HostGitReplayJournal.pending(commonDirectory: location.commonDirectory, dataRoot: dataRoot) != nil { return [] }
+        let probe = await GitRunner().inertProbe(trust: trust)
+        let programs = await HostGitUserProgramCache.shared.programs(location: location, trust: trust, probe: probe)
+        switch await readLocation(
+            for: location, userPrograms: programs, trust: trust,
+            keepsRepositoryPrograms: trust.keepsRepositoryPrograms(commonDirectory: location.commonDirectory),
+            dataRoot: dataRoot, probe: probe)
+        {
+        case .success(let built): return built.repositoryRemotes
+        case .failure: return []
+        }
     }
 }

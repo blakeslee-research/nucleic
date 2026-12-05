@@ -268,9 +268,30 @@ public struct ProjectCloner: Sendable {
     /// has no `origin` remote, the clone's `origin` (the local source path) is removed instead,
     /// so it isn't left pointing at a directory the user may later move or delete. The clone
     /// keeps all of the source's commits regardless — `git clone` already copied them.
+    ///
+    /// H3 landing 1b (the origin pin): the clone lives in the control base, where the app-owned profile carries no
+    /// `remote.*` key of the repository, so `git remote set-url|remove` through the runner cannot see the clone's `origin`.
+    /// The write is made by the replay's own installer instead (`HostGitProfile.applyReplay`: a copy of `<C>/config`
+    /// installed under `config.lock` through a descriptor of the git directory whose identity is the one the resolver just
+    /// took), on a repository the app made seconds before. The address is the source's pin when it has one (a source
+    /// inside an agent-writable root shows the profile no `origin`), else its own `origin`; it is written without a password
+    /// (the address the pin gets: a secret never goes into the clone's config through this path); an address with any other
+    /// problem (a folder, a query, a non-plain character...) is not written at all: the clone keeps the `origin` that
+    /// `git clone` gave it, and one log line says so. The removal case (the source has no `origin`) also unsets `branch.<checked-out>.remote|merge`
+    /// that name `origin`, as `git remote remove` did; `refs/remotes/origin/*` stay (a stated difference).
     public func adoptUpstreamRemote(fromLocalSource source: String, into clone: String) async {
-        let upstream = (try? await git.checked(["remote", "get-url", "origin"], in: source))?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        // S6/FLOW-8: a source the pin governs shows the profile no remote, so a source with no pin has its `origin` read as DATA
+        // (the profile builder's capture, the plain name `origin`; the clone's own `origin` is then repository data and
+        // never a pin, and is not removed); any other source is asked by git as before.
+        let sourceOrigin: String?
+        if HostGitOriginPinRules.governs(root: source) {
+            sourceOrigin = await HostGitReadRepository.repositoryRemotes(root: source, trust: HostGitTrust.current)
+                .first(where: { $0.isNamedOrigin })?.dataAddress
+        } else {
+            sourceOrigin = (try? await git.checked(["remote", "get-url", "origin"], in: source))?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let upstream = HostGitOriginPinRegistry.shared.pushPin(forRoot: source)?.fetchURL ?? sourceOrigin
         // Round 6d (delta review 8 F7; round 6b's specified change): `upstream` is read from the local source's own
         // config, which an agent may have written, so it is used only when `GitRemoteManager.validateURL` accepts it, and
         // after `--end-of-options` (`remote` subcommands use parse-options, git 2.24.0 and later). One it refuses is
@@ -279,11 +300,44 @@ public struct ProjectCloner: Sendable {
         // of nothing; no user text (the convert's result stands: the clone is complete either way). The line names the
         // kind of error only (git's own words can name a path; the host-git log lines carry none).
         do {
-            if let upstream, !upstream.isEmpty, GitRemoteManager.validateURL(upstream) == nil {
-                _ = try await git.run(["remote", "set-url", "--end-of-options", "origin", upstream], in: clone)
-            } else {
-                _ = try await git.run(["remote", "remove", "origin"], in: clone)
+            let trust = HostGitTrust.current
+            guard case .success(let location) = HostGitLocationResolver.checkWorkTree(clone, trust: trust),
+                  let identity = HostGitLocationResolver.identity(of: location)
+            else {
+                HostGitNotices.log("hostgit.convert.adopt-upstream failed=1 kind=location", dedupeKey: nil)
+                return
             }
+            // What is written: the address without any password or token-shaped user name (a secret is always taken out
+            // first, whatever the form of the address), and only when it then has NO other problem (`writableAddress`).
+            // An address with any other problem is written nowhere: the clone keeps the `origin` that `git clone` gave it,
+            // and one log line (no address) says so.
+            var written: String?
+            if let upstream, !upstream.isEmpty, GitRemoteManager.validateURL(upstream) == nil {
+                // (An address `validateURL` refuses, one that reads as an option, is no upstream, as since round 6d: the
+                // clone's `origin` is removed below.)
+                guard let clean = HostGitOriginPinRules.writableAddress(upstream) else {
+                    HostGitNotices.log("hostgit.convert.adopt-upstream skipped=1 kind=address", dedupeKey: nil)
+                    return
+                }
+                written = clean
+            }
+            var changes: [HostGitConfigChange] = []
+            var removals: [String] = []
+            if let written {
+                changes.append(HostGitConfigChange(key: "remote.origin.url", values: [written]))
+            } else {
+                removals.append("remote.origin")
+                if let branch = try? await git.checked(["rev-parse", "--abbrev-ref", "HEAD"], in: clone),
+                   !branch.isEmpty, branch != "HEAD"
+                {
+                    changes.append(HostGitConfigChange(key: "branch.\(branch).remote", values: []))
+                    changes.append(HostGitConfigChange(key: "branch.\(branch).merge", values: []))
+                }
+            }
+            let installed = try await HostGitProfile.applyReplay(
+                HostGitReplayPlan(renames: [], removals: removals, changes: changes), location: location, identity: identity,
+                dataRoot: NucleicPaths.dataRoot, probe: await git.inertProbe(trust: trust))
+            if !installed { HostGitNotices.log("hostgit.convert.adopt-upstream failed=1 kind=replay", dedupeKey: nil) }
         } catch {
             let kind = error is HostGitRefusal ? "refusal" : (error is GitError ? "git" : "other")
             HostGitNotices.log("hostgit.convert.adopt-upstream failed=1 kind=\(kind)", dedupeKey: nil)

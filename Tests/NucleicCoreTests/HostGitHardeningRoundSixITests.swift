@@ -74,7 +74,8 @@ struct HostGitHardeningRoundSixITests {
     /// Revert (proof, row i-bundle): HostGitHardening.swift `sourceArgument`, the last `return nil` in its loop →
     /// `index += 2; continue` (an unknown option skips a value, round 6h's over-reading): the first rows read `<file>`
     /// as the source and become bundle calls.
-    @Test func anUnknownOptionBeforeTheSourceIsNoBundle() throws {
+    // Landing 1b, class T: the subject is other machinery, so the origin pin is ignored here (the inside-root counterpart is in the report).
+    @Test(.pinIgnored) func anUnknownOptionBeforeTheSourceIsNoBundle() throws {
         let f = try I6HFixture()
         defer { f.cleanup() }
         let file = f.scratch + "/plain-file"

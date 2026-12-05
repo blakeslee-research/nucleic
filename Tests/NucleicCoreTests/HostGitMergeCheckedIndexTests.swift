@@ -258,7 +258,8 @@ struct HostGitMergeCheckedIndexTests {
     /// `--end-of-options` before the remote. Before the fix `hasUnpushedWork` passed the value to `ls-remote` (refused by
     /// the hardening since round 6a, so it threw; before that, the program ran). Protects `configuredUpstream`'s
     /// `GitRemotes.validateName` check, and the markers in `remoteSHA` and `push`.
-    @Test(.localGitTransport) func configuredRemoteNeverReachesGitAsAnOption() async throws {
+    // Landing 1b, class T: the subject is other machinery, so the origin pin is ignored here (the inside-root counterpart is in the report).
+    @Test(.pinIgnored, .localGitTransport) func configuredRemoteNeverReachesGitAsAnOption() async throws {
         let f = try MergeFixture()
         defer { f.cleanup() }
         let pair = try f.makePair(conflict: false)
@@ -288,9 +289,9 @@ struct HostGitMergeCheckedIndexTests {
         _ = try f.plainIn(wt, ["commit", "-qm", "planted"])
 
         let manager = GitWorktreeManager(git: f.runner)
-        let unpushed = try await f.scope { try await manager.hasUnpushedWork(pair.worktree) }
+        let unpushed = try await f.scope { try await manager.hasUnpushedWork(pair.worktree, pin: nil) }
         #expect(unpushed)
-        let outcome = try await f.scope { try await manager.push(pair.worktree) }
+        let outcome = try await f.scope { try await manager.push(pair.worktree, pin: nil) }
         guard case .pushed(let remote, let branch, _) = outcome else {
             Issue.record("expected a push to origin, got \(outcome)")
             return

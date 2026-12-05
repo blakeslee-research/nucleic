@@ -56,7 +56,8 @@ struct HostGitProfileRoundSixFTests {
             dataRoot: layout.dataRoot, probe: probe
         ).get()
         let config = try f6pListing(inside.commonDirectory + "/config")
-        #expect(config["remote.origin.url"] == ["https://example.invalid/r.git"])
+        // Landing 1b, class P (pre-approved shape): the repository's own remote.<n>.url no longer reaches S inside a root.
+        #expect(config["remote.origin.url"] == nil)
         for key in repositoryKeys {
             #expect(config[key] == nil, "\(key)")
         }
@@ -97,7 +98,8 @@ struct HostGitProfileRoundSixFTests {
             dataRoot: layout.dataRoot, probe: probe
         ).get()
         let config = try f6pListing(built.commonDirectory + "/config")
-        #expect(config["remote.origin.url"] == ["https://example.invalid/r.git"])
+        // Landing 1b, class P (pre-approved shape): the repository's own remote.<n>.url no longer reaches S inside a root.
+        #expect(config["remote.origin.url"] == nil)
         #expect(!config.keys.contains { $0.hasPrefix("remote.-x.") }, "\(config.keys.sorted())")
 
         // The replay narrowing: nothing of `remote.-x` is written back into `<C>/config`.

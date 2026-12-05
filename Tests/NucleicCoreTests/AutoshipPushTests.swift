@@ -23,7 +23,7 @@ struct AutoshipPushTests {
             guard req.mode == .push else { return .failed("expected a push request") }
             do {
                 try await manager.finalize(wt, commit: .auto(message: "work \(req.sessionID.rawValue)"))
-                switch try await manager.push(wt) {
+                switch try await manager.push(wt, pin: nil) {
                 case .pushed(let remote, let branch, let commit):
                     return .pushed(remote: "\(remote)/\(branch)", commit: commit)
                 case .upToDate: return .skipped("already pushed")
@@ -56,7 +56,7 @@ struct AutoshipPushTests {
         let s1 = SessionID(rawValue: "s1")
         let wt = try await manager.create(for: s1, in: project, base: "main", slug: "alpha")
         try repo.write("alpha.txt", "a\n", in: wt.path)
-        var unpushed = try await manager.hasUnpushedWork(wt)
+        var unpushed = try await manager.hasUnpushedWork(wt, pin: nil)
         #expect(unpushed)  // uncommitted work counts
 
         let queue = await pushQueue(manager: manager, worktrees: [s1: wt])
@@ -88,7 +88,7 @@ struct AutoshipPushTests {
             ["rev-parse", "--abbrev-ref", "\(wt.branch)@{upstream}"], in: wt.path).stdout
             .trimmingCharacters(in: .whitespacesAndNewlines)
         #expect(upstream == "origin/\(wt.branch)")
-        unpushed = try await manager.hasUnpushedWork(wt)
+        unpushed = try await manager.hasUnpushedWork(wt, pin: nil)
         #expect(!unpushed)
     }
 
@@ -103,16 +103,16 @@ struct AutoshipPushTests {
         let wt = try await manager.create(for: s1, in: project, base: "main", slug: "alpha")
         try repo.write("alpha.txt", "a\n", in: wt.path)
         try await manager.finalize(wt, commit: .auto(message: "work"))
-        guard case .pushed(_, _, let commit) = try await manager.push(wt) else {
+        guard case .pushed(_, _, let commit) = try await manager.push(wt, pin: nil) else {
             Issue.record("expected the first push to publish")
             return
         }
 
         // A turn that changed nothing: the gate says there's nothing to push, and pushing anyway
         // reports up-to-date at the same commit rather than making a pointless remote write.
-        var unpushed = try await manager.hasUnpushedWork(wt)
+        var unpushed = try await manager.hasUnpushedWork(wt, pin: nil)
         #expect(!unpushed)
-        guard case .upToDate(let remote, let branch, let tip) = try await manager.push(wt) else {
+        guard case .upToDate(let remote, let branch, let tip) = try await manager.push(wt, pin: nil) else {
             Issue.record("expected upToDate on a re-ship with no new work")
             return
         }
@@ -122,7 +122,7 @@ struct AutoshipPushTests {
 
         // New work reopens the gate.
         try repo.write("beta.txt", "b\n", in: wt.path)
-        unpushed = try await manager.hasUnpushedWork(wt)
+        unpushed = try await manager.hasUnpushedWork(wt, pin: nil)
         #expect(unpushed)
     }
 
@@ -137,7 +137,7 @@ struct AutoshipPushTests {
         let wt = try await manager.create(for: s1, in: project, base: "main", slug: "alpha")
         try repo.write("alpha.txt", "a\n", in: wt.path)
         try await manager.finalize(wt, commit: .auto(message: "work"))
-        guard case .pushed = try await manager.push(wt) else {
+        guard case .pushed = try await manager.push(wt, pin: nil) else {
             Issue.record("expected the first push to publish")
             return
         }
@@ -153,7 +153,7 @@ struct AutoshipPushTests {
         // Our next ship is refused, and reported — never force-pushed over.
         try repo.write("gamma.txt", "g\n", in: wt.path)
         try await manager.finalize(wt, commit: .auto(message: "more work"))
-        guard case .rejected(let detail) = try await manager.push(wt) else {
+        guard case .rejected(let detail) = try await manager.push(wt, pin: nil) else {
             Issue.record("expected a non-fast-forward push to be rejected")
             return
         }
@@ -162,7 +162,7 @@ struct AutoshipPushTests {
         #expect(await remoteTip(repo, bare, wt.branch) == hijacked)
         // …and our local work is intact, still waiting to be pushed.
         #expect(repo.read("gamma.txt", in: wt.path) == "g\n")
-        let unpushed = try await manager.hasUnpushedWork(wt)
+        let unpushed = try await manager.hasUnpushedWork(wt, pin: nil)
         #expect(unpushed)
     }
 
@@ -179,6 +179,6 @@ struct AutoshipPushTests {
 
         // No `origin` at all (a purely local project) → a typed failure naming the problem,
         // not an opaque transport error.
-        await #expect(throws: GitError.self) { try await manager.push(wt) }
+        await #expect(throws: GitError.self) { try await manager.push(wt, pin: nil) }
     }
 }

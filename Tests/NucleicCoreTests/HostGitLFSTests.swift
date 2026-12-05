@@ -710,7 +710,8 @@ struct HostGitLFSAppOwnedDirectoryTests {
 
 @Suite("Git LFS push in the app runner, part D", .localGitTransport, .hostGitTestTrust)
 struct HostGitLFSRunnerTests {
-    @Test func lfsPushRunsBeforePush() async throws {
+    // Landing 1b, class T: the subject is other machinery, so the origin pin is ignored here (the inside-root counterpart is in the report).
+    @Test(.pinIgnored) func lfsPushRunsBeforePush() async throws {
         let repo = try await GitTestRepo(controlled: true)
         defer { repo.cleanup() }
         let remote = try await repo.addBareRemote()
@@ -779,7 +780,9 @@ struct HostGitLFSRunnerTests {
         #expect(pushed.trimmingCharacters(in: .whitespacesAndNewlines) == head)
     }
 
-    @Test func pushInNonLfsRepositoryStartsNoGitLFS() async throws {
+    // Landing 1b, class T: the subject is other machinery, so the origin pin is ignored here (the inside-root counterpart is in the report).
+
+    @Test(.pinIgnored) func pushInNonLfsRepositoryStartsNoGitLFS() async throws {
         let repo = try await GitTestRepo(controlled: true)
         defer { repo.cleanup() }
         _ = try await repo.addBareRemote()

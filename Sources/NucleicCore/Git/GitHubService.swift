@@ -62,8 +62,17 @@ public actor GitHubService {
     /// is lowercased — so a resolved ``GitHubRepoID`` may not match GitHub's canonical casing. That
     /// is fine for addressing (GitHub's API is case-insensitive on owner/repo) and the canonical
     /// spelling comes back on the fetched ``GitHubRepository`` for anything user-visible.
+    /// H3 landing 1b (the origin pin): a project that has a pin (a non-exempt project's, which the repository's own `origin`
+    /// can no longer name) is identified by the pin's address first; every other root keeps today's probe.
     public static let liveRemoteResolver: RemoteResolver = { root in
-        (try? await TransferGitProbe().repoIdentity(rootPath: root))?.normalizedRemote
+        if let pin = HostGitOriginPinRegistry.shared.pushPin(forRoot: root) {
+            return TransferGitProbe.normalizedRemote(pin.fetchURL)
+        }
+        // A project the pin governs that has none: the GitHub panel talks to GitHub with the user's token, so the
+        // repository it names must be one the user confirmed, never the one the repository's own `origin` says (the identity
+        // probe reads that as data, for matching only). `AppStore` forgets this answer when a pin is saved or changed.
+        if HostGitOriginPinRules.governs(root: root) { return nil }
+        return (try? await TransferGitProbe().repoIdentity(rootPath: root))?.normalizedRemote
     }
 
     // MARK: - Cache

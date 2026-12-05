@@ -637,18 +637,22 @@ struct HostGitReadRepositoryBuilderTests {
         // exempt keeps every other remote key as data, and git there pushes to the URL it was given, unrewritten.
         let profile = try await sandbox.readLocation(main, trust: sandbox.trust(recorded: [main.commonDirectory])).get()
         let listed = try sandbox.listing(profile.commonDirectory + "/config")
-        #expect(value("remote.origin.url", in: listed) == ("https://example.invalid/r.git"))
-        #expect(value("remote.origin.fetch", in: listed) == ("+refs/heads/*:refs/remotes/origin/*"))
-        #expect(value("remote.origin.lfsurl", in: listed) == ("https://lfs.example.invalid/r"))
-        #expect(value("lfs.url", in: listed) == ("https://lfs.example.invalid/all"))
+        // Landing 1b, class P (pre-approved shape): old "a location that is not exempt keeps the repository's remote.<n>.url,
+        // .fetch, .lfsurl and lfs.url as data"; new "it does not (the origin pin: where a call goes is the app's, not the
+        // repository's); the exempt half below is unchanged".
+        #expect(value("remote.origin.url", in: listed) == nil)
+        #expect(value("remote.origin.fetch", in: listed) == nil)
+        #expect(value("remote.origin.lfsurl", in: listed) == nil)
+        #expect(value("lfs.url", in: listed) == nil)
         for key in [
             "remote.origin.uploadpack", "remote.origin.receivepack", "remote.origin.proxy", "http.proxy",
             "remote.origin.pushurl", "url.https://mirror.invalid/.insteadof",
         ] {
             #expect(value(key, in: listed) == nil, "\(key)")
         }
+        // Landing 1b, class P (same shape): git there finds no remote of the repository at all.
         let url = try sandbox.profiled(["remote", "get-url", "origin"], location: main, profile: profile)
-        #expect(url.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "https://example.invalid/r.git")
+        #expect(url.status != 0 && url.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
         // The same repository exempt (section 3.6.6): its own push URL and rewrite are carried as data, as before.
         let exemptTrust = sandbox.trust(recorded: [main.commonDirectory], exempt: [main.commonDirectory])
@@ -979,9 +983,13 @@ struct HostGitReadRepositoryBuilderTests {
         #expect(sandbox.entryNames(outside).isEmpty)
         #expect(sandbox.markerWords().isEmpty)
 
-        let kept: [(text: String, key: String, value: String)] = [
+        // Landing 1b, class P (A1): this location is governed by the origin pin, so the repository's `extensions.partialclone`
+        // VALUE (git reads it as one more promisor remote) never reaches S/config: the key is absent, the repository is still
+        // recognised as a partial clone (the mark is computed from its own entries before the drop). An exempt location still
+        // carries the value: `OriginPinProfileTests.aPartialClonesPromisorCarriesNothingFromTheRepository`.
+        let kept: [(text: String, key: String, value: String?)] = [
             ("[extensions]\n\trefStorage = files\n", "extensions.refstorage", "files"),
-            ("[extensions]\n\tpartialClone = origin\n", "extensions.partialclone", "origin"),
+            ("[extensions]\n\tpartialClone = origin\n", "extensions.partialclone", nil),
         ]
         for (index, item) in kept.enumerated() {
             let main = try sandbox.repository("kept\(index)")
@@ -990,6 +998,9 @@ struct HostGitReadRepositoryBuilderTests {
             let result = await sandbox.readLocation(main, trust: sandbox.trust(recorded: [main.commonDirectory]), probe: probe)
             let profile = try result.get()
             #expect(value(item.key, in: try sandbox.listing(profile.commonDirectory + "/config")) == item.value, "kept \(index)")
+            if item.key == "extensions.partialclone" {
+                #expect(profile.repositoryMarksPartialClone, "the repository is no longer recognised as a partial clone")
+            }
         }
     }
 
