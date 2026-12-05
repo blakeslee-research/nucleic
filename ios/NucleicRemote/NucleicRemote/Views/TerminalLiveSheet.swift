@@ -33,9 +33,8 @@ struct TerminalLiveSheet: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) { terminalsMenu }
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button("Done") { dismiss() }
-                    }
+                    ToolbarItem(placement: .primaryPinned) { PanelDoneButton() }
+                        .primaryActionPriority()
                 }
         }
         .task(id: scenePhase == .active) {
@@ -116,7 +115,7 @@ struct TerminalLiveSheet: View {
             }
             .disabled(terminal.state?.writable != true)
         } label: {
-            Image(systemName: "rectangle.stack")
+            Label("Terminals", systemImage: "rectangle.stack")
         }
         .disabled(terminal.phase != .live)
     }

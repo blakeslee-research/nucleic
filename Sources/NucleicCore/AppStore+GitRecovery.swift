@@ -357,6 +357,13 @@ extension AppStore {
     /// whose loading it neither waits for nor depends on — and settles each journal: proven
     /// steps finish, everything else becomes a ``GitRecoveryItem``. Once per process.
     func recoverInterruptedGitOperations() async {
+        // A launch pass nobody asked for: a refusal of its git is logged and listed, not shown as a bubble.
+        await HostGitCallOrigin.background { await recoverInterruptedGitOperationsPass() }
+    }
+
+    private func recoverInterruptedGitOperationsPass() async {
+        // A task-local does not cross `Task.detached`: the origin is taken here and bound again inside both detached tasks.
+        let origin = HostGitCallOrigin.current
         guard !gitRecovery.launchPassStarted else { return }
         gitRecovery.launchPassStarted = true
         let projects: [Project]
@@ -404,7 +411,9 @@ extension AppStore {
             probe: await GitRunner().inertProbe(trust: recoveryTrust))
         let roots = projects.map(\.rootPath)
         let result = await Task.detached(priority: .utility) {
-            await GitRecoveryScanner.scan(repositories: roots, git: GitRunner())
+            await HostGitCallOrigin.carrying(origin) {
+                await GitRecoveryScanner.scan(repositories: roots, git: GitRunner())
+            }
         }.value
         // Round 6i (H3-D180, T6h-4): End Rebase is offered only for a folder the database records as a chat's worktree.
         gitRecovery.items = await withEndRebaseOffersChecked(result.items)
@@ -431,10 +440,12 @@ extension AppStore {
         let listWasPublished = !gitRecovery.items.isEmpty
         #endif
         await Task.detached(priority: .utility) {
-            #if DEBUG
-            sweepHook?(listWasPublished)
-            #endif
-            GitRunner.sweepStagingAtLaunch(trust: sweepTrust, dataRoot: launchDataRoot)
+            await HostGitCallOrigin.carrying(origin) {
+                #if DEBUG
+                sweepHook?(listWasPublished)
+                #endif
+                GitRunner.sweepStagingAtLaunch(trust: sweepTrust, dataRoot: launchDataRoot)
+            }
         }.value
     }
 

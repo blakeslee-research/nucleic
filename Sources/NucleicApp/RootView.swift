@@ -279,6 +279,7 @@ struct RootView: View {
                 // relaunches), and interrupted git operations awaiting the user (with the list behind "Review").
                 RememberedRootsDamagedStrip()
                 GitRecoveryStrip()
+                HostGitNoticeStrip()
                 OriginPinStrip()
                 // The pane's page switch reads the selection and, for a project page, the project
                 // lookups (`projectSummary` walks the projection and the peers). It is its own
@@ -326,6 +327,7 @@ struct RootView: View {
             // hosted at the root scopes its presentation scrim to the whole window —
             // including the sidebar's title-bar region — which paints an odd overlay over
             // the traffic lights. Hosting from the detail pane confines it there.
+            .sheet(isPresented: Bindable(store.hostGitNoticeHistory).listPresented) { HostGitNoticeListSheet() }
             .sheet(isPresented: $showingAddProject) { AddProjectSheet() }
             .sheet(isPresented: $store.quickTodoPresented) { QuickTodoSheet() }
             .sheet(item: $store.editingTodoID) { EditTodoSheet(todoID: $0) }

@@ -5,10 +5,13 @@ import HydrangeaProtocol
 /// counts; tap through to that project's sessions + a scoped composer.
 struct ProjectsView: View {
     @EnvironmentObject var store: RemoteStore
+    // The push path (project pages, and — on compact — chats opened from them) lives in the shared
+    // navigation model, so it survives a fold / unfold.
+    @EnvironmentObject var nav: NavigationModel
     @State private var showAddProject = false
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $nav.projectsPath) {
             Group {
                 if store.dashboard.projects.isEmpty {
                     ContentUnavailableView {
@@ -24,9 +27,7 @@ struct ProjectsView: View {
                     }
                 } else {
                     List(store.dashboard.projects) { project in
-                        NavigationLink {
-                            ProjectDetailView(project: project)
-                        } label: {
+                        NavigationLink(value: ProjectsRoute.project(project.id)) {
                             HStack(spacing: 12) {
                                 Image(systemName: "folder.fill").foregroundStyle(Palette.accent)
                                 VStack(alignment: .leading, spacing: 2) {
@@ -50,16 +51,31 @@ struct ProjectsView: View {
             }
             .navigationTitle("Projects")
             .refreshable { store.refreshSessions() }
+            .navigationDestination(for: ProjectsRoute.self) { route in
+                switch route {
+                case .project(let id):
+                    if let project = store.dashboard.projects.first(where: { $0.id == id }) {
+                        ProjectDetailView(project: project)
+                    } else {
+                        // The project went away (removed on the Mac) while its page was pushed.
+                        ContentUnavailableView("Project unavailable", systemImage: "folder.badge.questionmark")
+                    }
+                case .session(let id):
+                    SessionDetailView(sessionID: id)
+                }
+            }
             .toolbar {
                 // "Add a project" (CLOUD_RUNTIME §4.3): clone a git URL on a connected host —
                 // how a fresh Hydrangea runner gets its first project. Hidden when no live
                 // host advertises `canCreateProjects` (an older Mac would reject the verb).
+                // A Label (title + symbol, so it can go vertical), pinned as the page's primary action.
                 if store.canCreateProject {
-                    ToolbarItem(placement: .primaryAction) {
+                    ToolbarItem(placement: .primaryPinned) {
                         Button { showAddProject = true } label: {
                             Label("Add Project", systemImage: "plus")
                         }
                     }
+                    .primaryActionPriority()
                 }
             }
             .sheet(isPresented: $showAddProject) {
@@ -153,9 +169,20 @@ private struct AddProjectSheet: View {
 
 struct ProjectDetailView: View {
     @EnvironmentObject var store: RemoteStore
-    @Environment(\.horizontalSizeClass) private var sizeClass
+    @EnvironmentObject var nav: NavigationModel
+    @Environment(\.showsPageNewChatButton) private var showsPageNewChat
     let project: WireProject
-    @State private var showNewChat = false
+
+    /// Whether this project's locked composer is open — the shared model's state, so it survives a
+    /// fold / unfold (the compact shell re-hosts the same composer).
+    private var showNewChat: Binding<Bool> {
+        Binding(
+            get: { nav.newChat?.project == project.id },
+            set: { on in
+                if on { nav.beginNewChat(project: project.id) }
+                else if nav.newChat?.project == project.id { nav.endNewChat() }
+            })
+    }
 
     private var sessions: [WireSessionSummary] {
         store.liveSessions
@@ -170,9 +197,10 @@ struct ProjectDetailView: View {
                     Text("No sessions yet.").foregroundStyle(.secondary)
                 }
                 ForEach(sessions, id: \.sessionID) { summary in
-                    NavigationLink {
-                        SessionDetailView(sessionID: summary.sessionID)
-                    } label: { SessionRow(summary: summary, showProjectName: false) }
+                    SessionLink(sessionID: summary.sessionID,
+                                compactValue: ProjectsRoute.session(summary.sessionID)) {
+                        SessionRow(summary: summary, showProjectName: false)
+                    }
                 }
             }
         }
@@ -181,7 +209,9 @@ struct ProjectDetailView: View {
         .scrollDismissesKeyboard(.interactively)
         .compactTabBarInset()
         // A floating "+" scoped to this project — the glass composer opens pre-locked to it. Only
-        // at regular width; on compact the shared tab-bar "+" (project picker) covers new chats.
-        .newChatAffordance(project: project, isPresented: $showNewChat, enabled: sizeClass == .regular)
+        // where pages carry their own "+" (the split); on compact the shared tab-bar "+" (project
+        // picker) covers new chats. The modifier is applied in every shell — only `enabled`
+        // changes — so a fold / unfold never swaps this page's identity.
+        .newChatAffordance(project: project, isPresented: showNewChat, enabled: showsPageNewChat)
     }
 }

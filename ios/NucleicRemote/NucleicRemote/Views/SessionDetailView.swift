@@ -5,23 +5,25 @@ import HydrangeaProtocol
 /// One session: a full-height transcript with a status-driven action bar floating over it on
 /// Liquid Glass; the diff viewer sits behind the ⋯ menu as a sheet (UX_IOS §4). Subscribes on
 /// appear, unsubscribes on disappear.
+///
+/// **Panels.** The reference panels (Changes, Files, Plan, Subagents, Pull Request) are presented
+/// by ONE value — `NavigationModel`'s presented-panel set — and drawn either as a sheet (narrow
+/// window) or in a pane beside the transcript (a window with room for both: an open iPhone Duo, an
+/// iPad), see `SessionSidePane.swift`. A fold / unfold remounts this view, but the same value is
+/// still set, so the panel just changes how it is drawn. The interactive tools (Shell, Terminal,
+/// the VM screen) and prompts stay sheets / a cover.
+///
+/// **State a remount would lose** — staged attachments, the diff's selected file, the transcript's
+/// reading position, half-answered question cards — is parked in `ChatViewStateStore` and read back
+/// on mount; the composer draft already persists through the store.
 struct SessionDetailView: View {
     @EnvironmentObject var store: RemoteStore
+    // Shared navigation state. Owns the open/close grace that lets this view be remounted by a
+    // shell flip (fold / unfold) without dropping the chat's subscription — see `NavigationModel`.
+    @EnvironmentObject var nav: NavigationModel
+    @Environment(\.reservedLayout) private var reservedLayout
+    @Environment(\.layoutDirection) private var layoutDirection
     let sessionID: SessionID
-    // Diff sheet visibility; NUCLEIC_DETAIL_TAB=1 opens it for offline UI previews,
-    // matching NUCLEIC_TAB / NUCLEIC_DEMO_SESSION.
-    @State private var showDiff = ProcessInfo.processInfo.environment["NUCLEIC_DETAIL_TAB"] == "1"
-    // The Mac's hydrashell rows for this chat, streamed while the sheet is up (`ShellLiveSheet`).
-    @State private var showShell = false
-    // The Mac's VM screen for this chat, streamed while the sheet is up (`ScreenLiveSheet`).
-    @State private var showScreen = false
-    // The chat's worktree on its Mac, browsed and edited while the sheet is up (`FilesLiveSheet`).
-    @State private var showFiles = false
-    @State private var showTerminal = false
-    // The Mac's side panels, as sheets (`ChatPanelSheets`): Workers, Plan and Pull Request.
-    @State private var showWorkers = false
-    @State private var showPlan = false
-    @State private var showPullRequest = false
     @State private var draft = ""
     // Mesh composer streaming bookkeeping for `draft`: the text this composer last took from the
     // mesh (so a draft consumed on another device clears only what came from there, never what
@@ -32,17 +34,20 @@ struct SessionDetailView: View {
     // Files/images staged for the next follow-up (see `ComposerAttachments`); shipped as bytes and
     // materialized into the session's working tree host-side. `attachmentsOverflowed` flags a pick
     // refused for exceeding the per-message size cap.
-    @State private var attachments: [StagedAttachment] = []
-    @State private var attachmentsOverflowed = false
-    @State private var showRename = false
-    @State private var showIntegrate = false
-    @State private var showDiscard = false
+    @State private var attachments: [StagedAttachment]
+    @State private var attachmentsOverflowed: Bool
     // Bumped on send to jump the transcript to the bottom, even if the user had scrolled up to
     // read history — sending is a deliberate "show me what happens next" (mirrors the Mac).
     @State private var scrollToBottomRequest = 0
     // Owned here (not inside `TranscriptList`) so the jump-to-bottom chevron can ride in the chat
     // bar just above the composer. `TranscriptList` drives it from the scroll geometry.
-    @State private var isScrolledToBottom = true
+    @State private var isScrolledToBottom: Bool
+    // The chat column's frame in window coordinates (rounded), measured for the one thing that
+    // needs absolute positions: keeping the chat bar clear of an active fold crease.
+    @State private var chatFrame = CGRect.zero
+    // The jump-to-bottom chevron's own measured size — its resting place above the bar is derived
+    // from it (no hard-coded offset).
+    @State private var chevronSize = CGSize(width: 30, height: 30)
     // The transcript's on-screen height, measured so the floating approval / question card can cap
     // itself to the screen: a long host command or a long list of options must never grow the card
     // past the screen edge and push its Allow/Deny (or Submit) buttons out of reach.
@@ -52,6 +57,8 @@ struct SessionDetailView: View {
     // already-open chat); the token lets `closeOpen` ignore the covered copy's teardown instead
     // of wiping the transcript the visible copy is showing.
     @State private var openToken = 0
+    /// The navigation shell this view was mounted under; see `sheetBinding`.
+    @State private var mountedShell: ShellKind?
     // The Intelligence rail's stop while a gesture is in flight. The committed value is read back
     // from the session summary (the host owns it — it re-routes and applies the pair), so this is
     // the only local level state: an optimistic stop shown until the host's answer lands, plus the
@@ -59,8 +66,82 @@ struct SessionDetailView: View {
     @State private var pendingIntelligence: Int?
     @State private var intelligencePreview: Int?
 
+    init(sessionID: SessionID) {
+        self.sessionID = sessionID
+        // Read back what a previous mount of this chat parked (a fold / unfold remounts it).
+        let parked = ChatViewStateStore.shared.chat(sessionID)
+        _attachments = State(initialValue: parked.attachments)
+        _attachmentsOverflowed = State(initialValue: parked.attachmentsOverflowed)
+        _isScrolledToBottom = State(initialValue: parked.scrolledToBottom)
+    }
+
     private var summary: WireSessionSummary? {
         store.sessions.first { $0.sessionID == sessionID }
+    }
+
+    // MARK: Panels
+
+    /// Whether `panel` is presented for this chat — the shared source of truth.
+    private func panelBinding(_ panel: NavigationModel.ChatPanel) -> Binding<Bool> {
+        nav.panel(panel, for: sessionID)
+    }
+
+    private func present(_ panel: NavigationModel.ChatPanel) {
+        panelBinding(panel).wrappedValue = true
+    }
+
+    /// The pane-eligible panel that is up, if any.
+    private var activePanel: NavigationModel.ChatPanel? { nav.activePanePanel(for: sessionID) }
+
+    /// The window has room for a pane beside the chat, and a pane-eligible panel is up: it is
+    /// drawn beside the transcript rather than as a sheet.
+    private var paneWanted: Bool { activePanel != nil && nav.hasRoomForSidePane }
+
+    /// The pane is on screen: wanted AND the navigation model has collapsed the sidebar for it (so
+    /// the first frame never lays the pane out in a sidebar-narrowed column).
+    private var showsPane: Bool { paneWanted && nav.sidePaneOpen }
+
+    /// A sheet binding for a pane-eligible panel: presented only while the panel is up and there is
+    /// NO room for it beside the chat. When the window gains room the sheet goes away on its own
+    /// (the pane takes over) and when it loses it the sheet comes back — the panel's state is the
+    /// same `NavigationModel` value throughout, so nothing was closed or reopened.
+    private func sheetBinding(_ panel: NavigationModel.ChatPanel) -> Binding<Bool> {
+        let shared = panelBinding(panel)
+        return Binding(
+            get: { shared.wrappedValue && !paneWanted },
+            // SwiftUI writes `false` when it tears a presented sheet down with its presenter —
+            // which is what a shell flip does to the chat view. That is not the user closing the
+            // panel, so a view from a shell that is no longer current must not clear it (the
+            // new shell's chat view re-presents it, as a sheet or beside the chat).
+            //
+            // The same goes for the sheet leaving because the window GAINED room (open portrait →
+            // landscape, a Split View resize): the pane takes the panel over, so `get` turned false
+            // and SwiftUI's write-back of that dismissal must not close the panel (it did: the panel
+            // vanished on a same-shell rotation — no sheet, no pane).
+            set: {
+                if !$0, !paneWanted, mountedShell == nil || mountedShell == nav.shell {
+                    shared.wrappedValue = false
+                }
+            })
+    }
+
+    /// `panelBinding` for a presentation SwiftUI owns (a sheet, cover or dialog that is not also a
+    /// side pane): ignores the `false` SwiftUI writes while a shell flip tears this view down.
+    private func presentationBinding(_ panel: NavigationModel.ChatPanel) -> Binding<Bool> {
+        let shared = panelBinding(panel)
+        return Binding(
+            get: { shared.wrappedValue },
+            set: { if !$0, mountedShell == nil || mountedShell == nav.shell { shared.wrappedValue = false } })
+    }
+
+    /// Keep the navigation model's side-pane bookkeeping (the sidebar collapse) in step with the
+    /// presented panel and the room there is for it.
+    private func syncSidePane() {
+        if paneWanted {
+            nav.openSidePane()
+        } else {
+            nav.closeSidePane()
+        }
     }
 
     /// Orchestra workers are owned by their supervising chat, so — exactly as on the Mac — a
@@ -127,129 +208,327 @@ struct SessionDetailView: View {
         // height combinations. It bit only the attention path (a card consumes this value; the plain
         // composer doesn't), which is why a "Working" tap opened fine and an "attention" tap hung.
         GeometryReader { proxy in
-            TranscriptList(events: store.openEvents,
-                           scrollToBottomRequest: scrollToBottomRequest,
-                           isScrolledToBottom: $isScrolledToBottom)
-                // A "VM opened" note offers a View button straight to the screen sheet, so the
-                // live screen isn't only reachable through the ⋯ menu. Nil while the chat's Mac
-                // doesn't serve the VM screen, which leaves the note a plain line.
-                .environment(\.openVMScreen,
-                             store.servesLiveView(\.vmScreen, session: sessionID)
-                                 ? { showScreen = true } : nil)
-                // The chat bar floats over the scrolling content on Liquid Glass instead of sitting
-                // in a boxed strip below it, so the transcript runs the full height of the screen.
-                .safeAreaInset(edge: .bottom) { actionArea }
-                .navigationTitle(summary?.title ?? "Session")
-                .navigationBarTitleDisplayMode(.inline)
-                // With a session open the floating chat bar owns the bottom edge, so the compact
-                // shell's `NucleicTabBar` slides away while this detail is pushed — driven by the
-                // `open`/`closeOpen` below, which set `store.compactDetailPresented` (so the bar hides
-                // from any entry point, not just the Sessions list), not a per-navigation tab-bar
-                // toolbar hide (which restored the system bar late and made the "+" jump). A no-op in
-                // the iPad split, which has no tab bar.
-                .toolbar {
-                    ToolbarItem(placement: .topBarTrailing) { sessionMenu }
+            ChatPaneLayout(
+                container: proxy.frame(in: .global).integral,
+                showsPane: showsPane,
+                expanded: nav.paneExpanded(for: sessionID).wrappedValue
+            ) {
+                chatColumn
+            } pane: {
+                sidePane
+            }
+            // Pane-eligible panels: a sheet while there is no room beside the chat; the side pane
+            // (above) takes over when there is — see `sheetBinding`.
+            .sheet(isPresented: sheetBinding(.diff)) { diffSheet }
+            .sheet(isPresented: presentationBinding(.shell)) {
+                ShellLiveSheet(
+                    sessionID: sessionID, opener: store.liveViewOpener(session: sessionID))
+            }
+            .fullScreenCover(isPresented: presentationBinding(.screen)) {
+                ScreenLiveSheet(
+                    sessionID: sessionID, opener: store.liveViewOpener(session: sessionID))
+            }
+            .sheet(isPresented: presentationBinding(.terminal)) {
+                TerminalLiveSheet(
+                    terminal: store.remoteTerminal(session: sessionID),
+                    hostName: store.hostName(owningSession: sessionID))
+            }
+            .sheet(isPresented: sheetBinding(.files)) {
+                FilesLiveSheet(
+                    files: store.worktreeFiles(session: sessionID),
+                    hostName: store.hostName(owningSession: sessionID),
+                    sessionID: sessionID)
+            }
+            .sheet(isPresented: sheetBinding(.workers)) { WorkersSheet(sessionID: sessionID) }
+            .sheet(isPresented: sheetBinding(.plan)) {
+                if let plan = PlanSheet.latestPlan(in: store.openEvents) { PlanSheet(plan: plan) }
+            }
+            .sheet(isPresented: sheetBinding(.pullRequest)) {
+                if let pullRequest = summary?.sessionFacet?.pullRequest {
+                    PullRequestSheet(pullRequest: pullRequest)
                 }
-                .sheet(isPresented: $showDiff) { diffSheet }
-                .sheet(isPresented: $showShell) {
-                    ShellLiveSheet(
-                        sessionID: sessionID, opener: store.liveViewOpener(session: sessionID))
+            }
+            .sheet(isPresented: presentationBinding(.rename)) {
+                RenameChatSheet(initialTitle: summary?.title ?? "") { title in
+                    store.renameSession(sessionID, to: title)
                 }
-                .fullScreenCover(isPresented: $showScreen) {
-                    ScreenLiveSheet(
-                        sessionID: sessionID, opener: store.liveViewOpener(session: sessionID))
+            }
+            .confirmationDialog(
+                "Integrate this branch", isPresented: presentationBinding(.integrate), titleVisibility: .visible
+            ) {
+                Button("Merge") { store.integrate(sessionID, .merge) }
+                Button("Squash & merge") { store.integrate(sessionID, .squash) }
+                Button("Rebase") { store.integrate(sessionID, .rebase) }
+                Button("Cancel", role: .cancel) {}
+            }
+            .confirmationDialog(
+                "Discard this session's branch and worktree? Unmerged work is lost.",
+                isPresented: presentationBinding(.discard), titleVisibility: .visible
+            ) {
+                Button("Discard", role: .destructive) { store.discard(sessionID) }
+                Button("Cancel", role: .cancel) {}
+            }
+            .onAppear {
+                // A remount of the same chat (fold / unfold swaps the navigation shell) cancels the
+                // outgoing view's pending close, so the transcript and subscription stay put.
+                openToken = store.open(sessionID)
+                nav.sessionDidAppear(sessionID, token: openToken)
+                if mountedShell == nil { mountedShell = nav.shell }
+                // NUCLEIC_DETAIL_TAB=1 opens the diff for offline UI previews (matching NUCLEIC_TAB /
+                // NUCLEIC_DEMO_SESSION) — once, not at every remount.
+                let parked = ChatViewStateStore.shared.chat(sessionID)
+                if ProcessInfo.processInfo.environment["NUCLEIC_DETAIL_TAB"] == "1",
+                   !parked.appliedDemoPanel {
+                    parked.appliedDemoPanel = true
+                    present(.diff)
                 }
-                .sheet(isPresented: $showTerminal) {
-                    TerminalLiveSheet(
-                        terminal: store.remoteTerminal(session: sessionID),
-                        hostName: store.hostName(owningSession: sessionID))
+                // Restore any unsent follow-up — the composer keeps what was typed across
+                // backgrounding, locking, or the view being torn down and remounted. With
+                // nothing kept here, pick up the chat's shared draft instead: another device
+                // may have left one settled while this phone was away. A draft being typed
+                // elsewhere right now always lands — the locked field mirrors its typer.
+                let kept = store.sessionDraft(sessionID)
+                if let shared = sharedComposerDraft,
+                   shared.editing || (kept.isEmpty && !shared.text.isEmpty) {
+                    meshDraft = shared.text
+                    applyMeshDraft(shared.text)
+                } else {
+                    draft = kept
                 }
-                .sheet(isPresented: $showFiles) {
-                    FilesLiveSheet(
-                        files: store.worktreeFiles(session: sessionID),
-                        hostName: store.hostName(owningSession: sessionID))
-                }
-                .sheet(isPresented: $showWorkers) { WorkersSheet(sessionID: sessionID) }
-                .sheet(isPresented: $showPlan) {
-                    if let plan = PlanSheet.latestPlan(in: store.openEvents) { PlanSheet(plan: plan) }
-                }
-                .sheet(isPresented: $showPullRequest) {
-                    if let pullRequest = summary?.sessionFacet?.pullRequest {
-                        PullRequestSheet(pullRequest: pullRequest)
+            }
+            // Pass our own id + token so an iPad split-view A→B switch (which may mount B
+            // before A disappears) unsubscribes A without tearing down B's just-opened state —
+            // and so a covered duplicate of the *same* session tears down nothing at all.
+            // The close is deferred a short grace (and cancelled by a remount of the same chat) —
+            // see `NavigationModel.sessionDidDisappear`.
+            .onDisappear { nav.sessionDidDisappear(sessionID, token: openToken, store: store) }
+            .background { interruptShortcut }
+            // Publish the parent-determined height to the cards. `initial: true` seeds it on the
+            // first layout; it refreshes on EVERY size change (rotation, keyboard, iPad split
+            // resize, a fold / unfold), so the approval and question cards re-cap themselves — in
+            // a closed Duo's landscape (Compact × Compact, very short) they shrink their scroll
+            // region and stay inside the screen. Because `proxy.size.height` never depends on the
+            // card, updating this can't re-drive the measurement — no cycle.
+            .onChange(of: proxy.size.height, initial: true) { _, height in
+                availableHeight = height.rounded()
+            }
+            // The side pane's bookkeeping (the sidebar collapse) follows the presented panel and
+            // the room there is for it. `initial` covers a remount (unfold) with a panel already up.
+            .onChange(of: paneWanted, initial: true) { _, _ in syncSidePane() }
+            // Closing the pane drops the full-screen toggle too; the next panel opens beside the chat.
+            .onChange(of: activePanel) { _, new in
+                if new == nil { nav.paneExpanded(for: sessionID).wrappedValue = false }
+            }
+            // The user revealed the sidebar next to an open pane (three columns): the pane yields.
+            // (Losing room merely turns the panel into a sheet, above.)
+            .onChange(of: nav.sidePaneShouldClose) { _, should in
+                guard should else { return }
+                // A window that is shrinking (a fold) makes the split view report a sidebar change
+                // BEFORE the debounced window size reaches the model, so a request to close the pane
+                // is only believed once the room is still there after that debounce: then the user
+                // really did reveal the sidebar and the panel yields; otherwise the window lost its
+                // room and the panel simply becomes a sheet — it must not be closed.
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(450))
+                    if nav.sidePaneShouldClose, nav.hasRoomForSidePane, let panel = activePanel {
+                        panelBinding(panel).wrappedValue = false
                     }
+                    nav.closeSidePane()
                 }
-                .sheet(isPresented: $showRename) {
-                    RenameChatSheet(initialTitle: summary?.title ?? "") { title in
-                        store.renameSession(sessionID, to: title)
-                    }
+            }
+            // Park what a remount would lose.
+            .onChange(of: attachments) { _, new in
+                ChatViewStateStore.shared.chat(sessionID).attachments = new
+            }
+            .onChange(of: attachmentsOverflowed) { _, new in
+                ChatViewStateStore.shared.chat(sessionID).attachmentsOverflowed = new
+            }
+            .onChange(of: isScrolledToBottom) { _, new in
+                ChatViewStateStore.shared.chat(sessionID).scrolledToBottom = new
+            }
+            // Stream this composer's draft to the session's host (throttled in the store)
+            // so every other device viewing this chat sees it live and locks its own
+            // composer; an emptied field — including the clear on send — consumes the
+            // shared draft and empties theirs too. Leaving the detail releases the lock
+            // while leaving the text as the chat's shared draft.
+            .onChange(of: draft) { _, text in
+                // Text this composer just took from the mesh is already the shared draft —
+                // echoing it back out would claim the editing lock on every other device
+                // for a change the user never made.
+                if meshDraftEcho == text {
+                    meshDraftEcho = nil
+                } else {
+                    meshDraftEcho = nil
+                    store.composerDraftChanged(sessionID, text: text)
                 }
-                .confirmationDialog("Integrate this branch", isPresented: $showIntegrate, titleVisibility: .visible) {
-                    Button("Merge") { store.integrate(sessionID, .merge) }
-                    Button("Squash & merge") { store.integrate(sessionID, .squash) }
-                    Button("Rebase") { store.integrate(sessionID, .rebase) }
-                    Button("Cancel", role: .cancel) {}
+                // Durably save the draft (cleared once the field empties, e.g. on send) so it
+                // survives leaving the app — see `RemoteStore.setSessionDraft`.
+                store.setSessionDraft(sessionID, text)
+            }
+            // The other device's draft changed (typed, settled, or consumed): mirror its
+            // text in this field, or clear it — the composer's text is one draft shared
+            // across the mesh.
+            .onChange(of: sharedComposerDraft) { old, new in
+                sharedComposerDraftChanged(from: old, to: new)
+            }
+            .onDisappear { store.composerDraftEnded(sessionID) }
+        }
+    }
+
+    // MARK: - The chat column and the side pane
+
+    /// The transcript with its floating action bar and the chat's navigation chrome. Its width is
+    /// whatever `ChatPaneLayout` gives it: the whole detail, or the part the side pane leaves.
+    private var chatColumn: some View {
+        TranscriptList(events: store.openEvents,
+                       scrollToBottomRequest: scrollToBottomRequest,
+                       isScrolledToBottom: $isScrolledToBottom,
+                       memory: ChatViewStateStore.shared.chat(sessionID))
+            // A "VM opened" note offers a View button straight to the screen sheet, so the
+            // live screen isn't only reachable through the ⋯ menu. Nil while the chat's Mac
+            // doesn't serve the VM screen, which leaves the note a plain line.
+            .environment(\.openVMScreen,
+                         store.servesLiveView(\.vmScreen, session: sessionID)
+                             ? { present(.screen) } : nil)
+            // The chat bar floats over the scrolling content on Liquid Glass instead of sitting
+            // in a boxed strip below it, so the transcript runs the full height of the screen.
+            // The keyboard is the system's to avoid: this inset rides on top of it, and nothing
+            // here caches a keyboard or inset value (a fold can leave a stale keyboard frame).
+            .safeAreaInset(edge: .bottom) { actionArea }
+            .navigationTitle(summary?.title ?? "Session")
+            .navigationBarTitleDisplayMode(.inline)
+            // With a session open the floating chat bar owns the bottom edge, so the compact
+            // shell's `NucleicTabBar` slides away while this detail is pushed — driven by the
+            // `open`/`closeOpen` below, which set `store.compactDetailPresented` (so the bar hides
+            // from any entry point, not just the Sessions list), not a per-navigation tab-bar
+            // toolbar hide (which restored the system bar late and made the "+" jump). A no-op in
+            // the iPad split, which has no tab bar.
+            .toolbar { chatToolbar }
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global).integral } action: {
+                chatFrame = $0
+            }
+    }
+
+    /// The chat's toolbar. iOS 27+: each panel is its own Label'd item (the system folds the ones
+    /// that don't fit — a narrow phone, a vertical bar — into its own overflow menu), "Changes"
+    /// outranks the rest, and the model / effort pickers and session actions live in the system
+    /// overflow menu itself instead of a second, app-made ⋯. Before that: the one ⋯ menu.
+    @ToolbarContentBuilder
+    private var chatToolbar: some ToolbarContent {
+        if #available(iOS 27.0, *) {
+            ToolbarItem(placement: .topBarTrailing) { panelButton(.diff) }
+                .visibilityPriority(.high)
+            if store.servesLiveView(\.files, session: sessionID) {
+                ToolbarItem(placement: .topBarTrailing) { panelButton(.files) }
+            }
+            if !store.workers(of: sessionID).isEmpty {
+                ToolbarItem(placement: .topBarTrailing) { panelButton(.workers) }
+            }
+            if PlanSheet.latestPlan(in: store.openEvents) != nil {
+                ToolbarItem(placement: .topBarTrailing) { panelButton(.plan) }
+            }
+            if summary?.sessionFacet?.pullRequest != nil {
+                ToolbarItem(placement: .topBarTrailing) { panelButton(.pullRequest) }
+                    .visibilityPriority(.low)
+            }
+            if store.servesLiveView(\.shell, session: sessionID) {
+                ToolbarItem(placement: .topBarTrailing) { panelButton(.shell) }
+                    .visibilityPriority(.low)
+            }
+            if store.servesLiveView(\.terminal, session: sessionID) {
+                ToolbarItem(placement: .topBarTrailing) { panelButton(.terminal) }
+                    .visibilityPriority(.low)
+            }
+            if store.servesLiveView(\.vmScreen, session: sessionID) {
+                ToolbarItem(placement: .topBarTrailing) { panelButton(.screen) }
+                    .visibilityPriority(.low)
+            }
+            if let summary, store.canControl, !isWorkerChat {
+                ToolbarOverflowMenu {
+                    modelEffortMenu(summary)
+                    Divider()
+                    sessionActions(summary)
                 }
-                .confirmationDialog(
-                    "Discard this session's branch and worktree? Unmerged work is lost.",
-                    isPresented: $showDiscard, titleVisibility: .visible
-                ) {
-                    Button("Discard", role: .destructive) { store.discard(sessionID) }
-                    Button("Cancel", role: .cancel) {}
+            }
+        } else {
+            ToolbarItem(placement: .topBarTrailing) { sessionMenu }
+        }
+    }
+
+    /// One panel's toolbar button: a `Label` with title and symbol.
+    private func panelButton(_ panel: NavigationModel.ChatPanel) -> some View {
+        let info = Self.panelInfo(panel, summary: summary, diffLabel: diffLabel)
+        return Button { present(panel) } label: { Label(info.title, systemImage: info.symbol) }
+    }
+
+    /// Title and symbol for a panel — one table for the toolbar, the menu and the pane header.
+    private static func panelInfo(
+        _ panel: NavigationModel.ChatPanel, summary: WireSessionSummary?, diffLabel: String
+    ) -> (title: String, symbol: String) {
+        switch panel {
+        case .diff: (diffLabel, "plus.forwardslash.minus")
+        case .files: ("Files", "folder")
+        case .workers: ("Subagents", "person.2")
+        case .plan: ("Plan", "list.bullet.clipboard")
+        case .pullRequest:
+            (summary?.sessionFacet?.pullRequest.map { "Pull Request #\($0.number)" } ?? "Pull Request",
+             "arrow.triangle.pull")
+        case .shell: ("Shell", "terminal")
+        case .terminal: ("Terminal", "apple.terminal")
+        case .screen: ("Screen", "display")
+        case .rename: ("Rename", "pencil")
+        case .integrate: ("Integrate…", "arrow.triangle.merge")
+        case .discard: ("Discard…", "xmark.bin")
+        }
+    }
+
+    /// The side pane: the active panel's content under the pane's own chrome (title, full-screen
+    /// toggle, Close). Only built while the pane is on screen.
+    @ViewBuilder
+    private var sidePane: some View {
+        if let panel = activePanel {
+            let info = Self.panelInfo(panel, summary: summary, diffLabel: "Changes")
+            SidePaneChrome(
+                title: panel == .pullRequest ? "Pull Request" : info.title,
+                systemImage: info.symbol,
+                expanded: nav.paneExpanded(for: sessionID),
+                onClose: {
+                    nav.paneExpanded(for: sessionID).wrappedValue = false
+                    panelBinding(panel).wrappedValue = false
                 }
-                .onAppear {
-                    openToken = store.open(sessionID)
-                    // Restore any unsent follow-up — the composer keeps what was typed across
-                    // backgrounding, locking, or the view being torn down and remounted. With
-                    // nothing kept here, pick up the chat's shared draft instead: another device
-                    // may have left one settled while this phone was away. A draft being typed
-                    // elsewhere right now always lands — the locked field mirrors its typer.
-                    let kept = store.sessionDraft(sessionID)
-                    if let shared = sharedComposerDraft,
-                       shared.editing || (kept.isEmpty && !shared.text.isEmpty) {
-                        meshDraft = shared.text
-                        applyMeshDraft(shared.text)
-                    } else {
-                        draft = kept
-                    }
-                }
-                // Pass our own id + token so an iPad split-view A→B switch (which may mount B
-                // before A disappears) unsubscribes A without tearing down B's just-opened state —
-                // and so a covered duplicate of the *same* session tears down nothing at all.
-                .onDisappear { store.closeOpen(sessionID, token: openToken) }
-                .background { interruptShortcut }
-                // Publish the parent-determined height to the cards. `initial: true` seeds it on the
-                // first layout; it refreshes if the container resizes (rotation, keyboard, iPad split
-                // resize). Because `proxy.size.height` never depends on the card, updating this can't
-                // re-drive the measurement — no cycle.
-                .onChange(of: proxy.size.height, initial: true) { _, height in
-                    availableHeight = height
-                }
-                // Stream this composer's draft to the session's host (throttled in the store)
-                // so every other device viewing this chat sees it live and locks its own
-                // composer; an emptied field — including the clear on send — consumes the
-                // shared draft and empties theirs too. Leaving the detail releases the lock
-                // while leaving the text as the chat's shared draft.
-                .onChange(of: draft) { _, text in
-                    // Text this composer just took from the mesh is already the shared draft —
-                    // echoing it back out would claim the editing lock on every other device
-                    // for a change the user never made.
-                    if meshDraftEcho == text {
-                        meshDraftEcho = nil
-                    } else {
-                        meshDraftEcho = nil
-                        store.composerDraftChanged(sessionID, text: text)
-                    }
-                    // Durably save the draft (cleared once the field empties, e.g. on send) so it
-                    // survives leaving the app — see `RemoteStore.setSessionDraft`.
-                    store.setSessionDraft(sessionID, text)
-                }
-                // The other device's draft changed (typed, settled, or consumed): mirror its
-                // text in this field, or clear it — the composer's text is one draft shared
-                // across the mesh.
-                .onChange(of: sharedComposerDraft) { old, new in
-                    sharedComposerDraftChanged(from: old, to: new)
-                }
-                .onDisappear { store.composerDraftEnded(sessionID) }
+            ) {
+                paneContent(panel)
+                    // Switching panels starts the new one fresh; the same panel keeps its state.
+                    .id(panel)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func paneContent(_ panel: NavigationModel.ChatPanel) -> some View {
+        switch panel {
+        case .diff:
+            ChatDiffPanel(sessionID: sessionID, diffStat: summary?.diffStat)
+        case .files:
+            FilesPaneHost(
+                files: store.worktreeFiles(session: sessionID),
+                hostName: store.hostName(owningSession: sessionID), sessionID: sessionID)
+        case .workers:
+            WorkersPanel(sessionID: sessionID)
+        case .plan:
+            if let plan = PlanSheet.latestPlan(in: store.openEvents) {
+                PlanPanel(plan: plan)
+            } else {
+                ContentUnavailableView("No plan yet", systemImage: "list.bullet.clipboard")
+            }
+        case .pullRequest:
+            if let pullRequest = summary?.sessionFacet?.pullRequest {
+                PullRequestPanel(pullRequest: pullRequest)
+            } else {
+                ContentUnavailableView("No pull request", systemImage: "arrow.triangle.pull")
+            }
+        case .shell, .terminal, .screen, .rename, .integrate, .discard:
+            EmptyView()
         }
     }
 
@@ -365,41 +644,41 @@ struct SessionDetailView: View {
     @ViewBuilder
     private var sessionMenu: some View {
         Menu {
-            Button { showDiff = true } label: {
+            Button { present(.diff) } label: {
                 Label(diffLabel, systemImage: "plus.forwardslash.minus")
             }
             if store.servesLiveView(\.shell, session: sessionID) {
-                Button { showShell = true } label: {
+                Button { present(.shell) } label: {
                     Label("Shell", systemImage: "terminal")
                 }
             }
             if store.servesLiveView(\.terminal, session: sessionID) {
-                Button { showTerminal = true } label: {
+                Button { present(.terminal) } label: {
                     Label("Terminal", systemImage: "apple.terminal")
                 }
             }
             if store.servesLiveView(\.files, session: sessionID) {
-                Button { showFiles = true } label: {
+                Button { present(.files) } label: {
                     Label("Files", systemImage: "folder")
                 }
             }
             if store.servesLiveView(\.vmScreen, session: sessionID) {
-                Button { showScreen = true } label: {
+                Button { present(.screen) } label: {
                     Label("Screen", systemImage: "display")
                 }
             }
             if !store.workers(of: sessionID).isEmpty {
-                Button { showWorkers = true } label: {
+                Button { present(.workers) } label: {
                     Label("Subagents", systemImage: "person.2")
                 }
             }
             if PlanSheet.latestPlan(in: store.openEvents) != nil {
-                Button { showPlan = true } label: {
+                Button { present(.plan) } label: {
                     Label("Plan", systemImage: "list.bullet.clipboard")
                 }
             }
             if let pullRequest = summary?.sessionFacet?.pullRequest {
-                Button { showPullRequest = true } label: {
+                Button { present(.pullRequest) } label: {
                     Label("Pull Request #\(pullRequest.number)", systemImage: "arrow.triangle.pull")
                 }
             }
@@ -410,7 +689,7 @@ struct SessionDetailView: View {
                 sessionActions(summary)
             }
         } label: {
-            Image(systemName: "ellipsis.circle")
+            Label("More", systemImage: "ellipsis.circle")
         }
     }
 
@@ -568,23 +847,12 @@ struct SessionDetailView: View {
     /// chat lives in.
     private var diffSheet: some View {
         NavigationStack {
-            Group {
-                if store.capabilities.canFetchDiff || store.openDiff != nil {
-                    SessionDiffView(diff: store.openDiff, loading: store.diffLoading)
-                        .onAppear { store.fetchDiff(sessionID) }
-                } else {
-                    // Older host with no on-demand diff — the stat summary is all it projects.
-                    DiffSummaryView(diffStat: summary?.diffStat)
-                }
-            }
-            .navigationTitle("Changes")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { showDiff = false }
-                }
-            }
+            ChatDiffPanel(sessionID: sessionID, diffStat: summary?.diffStat)
+                .navigationTitle("Changes")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { PanelDoneToolbar() }
         }
+        .singleActionSheetToolbar()
     }
 
     @ViewBuilder
@@ -597,7 +865,7 @@ struct SessionDetailView: View {
                 Label("Mark Done", systemImage: "checkmark.circle")
             }
         }
-        Button { showRename = true } label: {
+        Button { present(.rename) } label: {
             Label("Rename", systemImage: "pencil")
         }
         Button { store.setFavorite(sessionID, !summary.favorite) } label: {
@@ -616,8 +884,8 @@ struct SessionDetailView: View {
             Button { store.interrupt(sessionID) } label: { Label("Interject", systemImage: "stop.circle") }
         }
         Section {
-            Button { showIntegrate = true } label: { Label("Integrate…", systemImage: "arrow.triangle.merge") }
-            Button(role: .destructive) { showDiscard = true } label: {
+            Button { present(.integrate) } label: { Label("Integrate…", systemImage: "arrow.triangle.merge") }
+            Button(role: .destructive) { present(.discard) } label: {
                 Label("Discard…", systemImage: "xmark.bin")
             }
             Button { store.setArchived(sessionID, !summary.archived) } label: {
@@ -634,19 +902,31 @@ struct SessionDetailView: View {
     /// indicator, the session controls, and the composer — or the approval card when a gate is
     /// pending. Content scrolls beneath it; nothing renders when there's nothing to act on.
     private var actionArea: some View {
-        VStack(spacing: 8) {
-            // Interacting with a chat while the owning Mac is unreachable surfaces this first, so a
-            // disabled composer reads as "offline / read-only history" rather than broken.
-            if !store.connectivity.isLive { disconnectedBanner }
-            // The last run died on an auth failure and the host can broker a sign-in — the
-            // phone analogue of the Mac's in-transcript "Log in" row (docs/REMOTE_AGENT_LOGIN.md).
-            if let summary {
-                AgentAuthErrorBanner(sessionID: sessionID, backend: summary.backend)
+        // Never taller than the room the chat has (`availableHeight` already excludes the keyboard):
+        // in a closed Duo's landscape (Compact × Compact) with the keyboard up there is less room
+        // than the composer needs, and an inset taller than its container is laid out from the top,
+        // i.e. its bottom — the field — ends up under the keyboard. Scrolls only in that case.
+        BoundedActionScroll(maxHeight: availableHeight > 0 ? max(64, availableHeight) : .infinity) {
+            VStack(spacing: 8) {
+                // Interacting with a chat while the owning Mac is unreachable surfaces this first, so a
+                // disabled composer reads as "offline / read-only history" rather than broken.
+                if !store.connectivity.isLive { disconnectedBanner }
+                // The last run died on an auth failure and the host can broker a sign-in — the
+                // phone analogue of the Mac's in-transcript "Log in" row (docs/REMOTE_AGENT_LOGIN.md).
+                if let summary {
+                    AgentAuthErrorBanner(sessionID: sessionID, backend: summary.backend)
+                }
+                actionContent
             }
-            actionContent
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, ChatColumn.barInset)
         .padding(.bottom, 8)
+        // The bar sits in the SAME readable column as the transcript, so on a wide window the two
+        // line up edge for edge (the transcript's text column is `readableColumn()` minus its own
+        // padding; the bar's `barWidth` is chosen to land on the same edges). A no-op below that
+        // width — a phone — where it fills the width as before.
+        .frame(maxWidth: ChatColumn.barWidth, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .center)
         // The jump-to-bottom chevron floats just above the chat bar as an *overlay* — deliberately
         // not a stack member. This whole action area is the transcript's bottom `safeAreaInset`,
         // so a stack-member chevron changed the scroll view's bottom inset by ~38pt every time it
@@ -659,18 +939,36 @@ struct SessionDetailView: View {
         // bounds and sat behind this floating bar at the screen's bottom edge.) A tap bumps the
         // same scroll request the send button uses, so following resumes once the transcript
         // reaches the bottom. Mirrors the Mac's `JumpToBottomButton`.
-        .overlay(alignment: .top) {
+        .floatingControl(alignment: .top) {
             if !isScrolledToBottom {
                 JumpToBottomButton { scrollToBottomRequest += 1 }
+                    .onGeometryChange(for: CGSize.self) {
+                        CGSize(width: $0.size.width.rounded(), height: $0.size.height.rounded())
+                    } action: { chevronSize = $0 }
                     // Hang the button fully *above* the bar: top-aligned, then shifted up by its
-                    // own 30pt height plus an 8pt gap. A render-time offset (not an alignment
-                    // guide, which misplaced it half-overlapping the bar's top edge) so the
-                    // placement is exact and — critically — contributes nothing to the inset.
-                    .offset(y: -38)
+                    // OWN measured height plus a gap (no hard-coded offset). A render-time offset
+                    // (not an alignment guide, which misplaced it half-overlapping the bar's top
+                    // edge) so the placement is exact and — critically — contributes nothing to
+                    // the inset. `floatingControl` keeps it out of an active fold crease and the
+                    // camera region (it is centred, which is exactly where a half-folded display's
+                    // crease sits when the chat spans both halves).
+                    .offset(y: -(chevronSize.height + ChatColumn.chevronGap))
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
+        // Keep the bar inside the widest stretch an active fold crease leaves clear (a chat that
+        // spans both halves of a half-folded display); zero gutters on every window without one.
+        .padding(.leading, barGutters.leading)
+        .padding(.trailing, barGutters.trailing)
         .animation(.easeInOut(duration: 0.15), value: isScrolledToBottom)
+    }
+
+    /// The physical gutters (logical leading / trailing) that keep the chat bar clear of an active
+    /// fold crease crossing the chat column.
+    private var barGutters: (leading: CGFloat, trailing: CGFloat) {
+        let gutters = reservedLayout.clearGutters(for: chatFrame)
+        return layoutDirection == .rightToLeft
+            ? (gutters.right, gutters.left) : (gutters.left, gutters.right)
     }
 
     /// The offline notice over the transcript: the chat's history is cached and readable, but the
@@ -707,13 +1005,17 @@ struct SessionDetailView: View {
                 if approval.toolName == AskUserQuestion.toolName,
                     let questions = AskUserQuestion.questions(from: approval.input)
                 {
+                    // Keyed by the approval: each request gets a card that reads ITS parked answers
+                    // (a remount keeps them) and never inherits the previous request's picks.
                     AskUserQuestionCardView(
                         approval: approval, questions: questions, availableHeight: availableHeight)
+                        .id(approval.id)
                 } else if PlanReview.isPlanTool(approval.toolName) {
                     ExitPlanModeApprovalCardView(
                         approval: approval,
                         plan: PlanReview.plan(from: approval.input),
                         availableHeight: availableHeight)
+                        .id(approval.id)
                 } else {
                     ApprovalCardView(approval: approval, availableHeight: availableHeight)
                         // So a host_exec approval's working-directory line abbreviates the "cd"
@@ -1009,6 +1311,48 @@ struct SessionDetailView: View {
     }
 }
 
+/// The chat column's shared measurements, so the transcript and the action bar land on the same
+/// edges at every width.
+/// Hosts the chat's action area (composer / approval card) at its natural height, but never taller
+/// than `maxHeight`: past that it scrolls in place rather than overflowing its container. The
+/// content is ALWAYS inside the scroll view — switching between a plain and a scrolling variant
+/// would rebuild the text field and drop the keyboard the moment the cap shrinks around it. The
+/// content height is measured on the content itself (independent of the frame it is given), so
+/// this cannot feed back into its own size.
+private struct BoundedActionScroll<Content: View>: View {
+    let maxHeight: CGFloat
+    @ViewBuilder var content: Content
+    // Unmeasured until the content has laid out once; a plausible guess stands in for that frame.
+    @State private var contentHeight: CGFloat?
+
+    var body: some View {
+        ScrollView(.vertical) {
+            content.onGeometryChange(for: CGFloat.self) { $0.size.height.rounded(.up) } action: {
+                contentHeight = $0
+            }
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .scrollIndicators(.hidden)
+        // Unclipped while the content fits (its glass edge and shadow reach past the frame), clipped
+        // once it has to scroll.
+        .scrollClipDisabled((contentHeight ?? 0) <= maxHeight)
+        .defaultScrollAnchor(.bottom)
+        .frame(height: min(contentHeight ?? 140, maxHeight))
+    }
+}
+
+private enum ChatColumn {
+    /// Padding inside the transcript's readable column (`TranscriptList`).
+    static let transcriptInset: CGFloat = 16
+    /// Padding inside the action bar's column (the glass bar's distance from the column edge).
+    static let barInset: CGFloat = 12
+    /// The bar column's width: wide enough that, once its own inset is taken off, the bar spans the
+    /// transcript's text column exactly (`ReadableWidth.chat - 2 × transcriptInset`).
+    static var barWidth: CGFloat { ReadableWidth.chat - 2 * (transcriptInset - barInset) }
+    /// Gap between the jump-to-bottom chevron and the bar.
+    static let chevronGap: CGFloat = 8
+}
+
 struct TranscriptList: View {
     let events: [AgentEvent]
     /// Bumped by the parent when the user sends a message — a deliberate "show me what happens
@@ -1022,6 +1366,17 @@ struct TranscriptList: View {
     /// chevron appears. Starts true — a freshly opened chat is anchored at the bottom. Owned by
     /// the parent so the chevron can live in the chat bar above the composer.
     @Binding var isScrolledToBottom: Bool
+
+    /// Where this chat's transcript was parked by a previous mount (a fold / unfold rebuilds the
+    /// chat). When the user had scrolled up to read history, the first visible row is remembered
+    /// here and scrolled back to once the opening layout has settled, instead of snapping to the
+    /// end. Nil for a transcript that has no such memory.
+    var memory: ChatViewStateStore.Chat?
+
+    /// The row to scroll back to once the opening layout settles; snapshotted from `memory` on
+    /// first appearance and consumed by the settle step (below).
+    @State private var restoreTarget: String?
+    @State private var restoreChecked = false
 
     /// True for a short window right after the transcript appears, while it runs its first
     /// layout passes and its events fill in. During it we accept only "at bottom" scroll
@@ -1163,11 +1518,30 @@ struct TranscriptList: View {
                     // changes as its streaming deltas coalesce — nudging the viewport mid-stream.
                     Color.clear.frame(height: 1).id(Self.bottomAnchorID)
                 }
+                // Lets the scroll view report which rows are on screen, so a remount can come back
+                // to the row the user was reading (see `memory`). Reporting only; no snapping.
+                .scrollTargetLayout()
                 .environment(\.transcriptWorktreeRoot, worktreeRoot)
-                .padding()
+                .padding(ChatColumn.transcriptInset)
                 // Cap the transcript to a readable measure on a wide iPad so lines don't run
-                // edge-to-edge on a 13-inch screen; a no-op at phone width.
+                // edge-to-edge on a 13-inch screen; a no-op at phone width. The chat bar uses the
+                // same column (`ChatColumn.barWidth`), so the two stay aligned at every width.
                 .readableColumn()
+            }
+            // Remember the first visible row, but only once the opening layout has settled and any
+            // restore has been applied — before that the readings are the settling layout's, not
+            // the user's.
+            .onScrollTargetVisibilityChange(idType: String.self) { visible in
+                guard let memory, !transcriptSettling, restoreTarget == nil,
+                      let first = visible.first(where: { $0 != Self.bottomAnchorID }) else { return }
+                memory.scrollAnchorRow = first
+            }
+            .onAppear {
+                guard !restoreChecked else { return }
+                restoreChecked = true
+                if let memory, !memory.scrolledToBottom, let row = memory.scrollAnchorRow {
+                    restoreTarget = row
+                }
             }
             // A drag on the transcript dismisses the keyboard, so a tall multiline composer can
             // be put away without leaving the session.
@@ -1233,7 +1607,17 @@ struct TranscriptList: View {
                 // down-then-up round-trip finally re-emits the change. An explicit pin nudges the
                 // offset the last hair, forcing a fresh "at bottom" emission that re-syncs the
                 // tracker with the gate. Mirrors the Mac's reveal pin.
-                scrollToEnd(proxy, animated: false)
+                if let target = restoreTarget,
+                   TranscriptDisplay.rows(items).contains(where: { $0.id == target }) {
+                    // A remount (fold / unfold) of a chat the user had scrolled up in: go back to
+                    // the row they were reading instead of the end. The gate stays "not following"
+                    // (the parent seeded it that way), which also keeps the bottom anchor off.
+                    proxy.scrollTo(target, anchor: .top)
+                } else {
+                    if restoreTarget != nil { isScrolledToBottom = true }  // the row is gone
+                    scrollToEnd(proxy, animated: false)
+                }
+                restoreTarget = nil
                 transcriptSettling = false
             }
             // Coalescing means item count lags event count; key the autoscroll on the raw stream
@@ -1315,16 +1699,24 @@ private struct JumpToBottomButton: View {
 struct SessionDiffView: View {
     let diff: WireSessionDiff?
     let loading: Bool
-    /// Below this available width the two-pane diff would leave the patch too cramped, so we
-    /// keep the phone stack. Picks two-pane on a wide iPad (landscape, or a large iPad) and the
-    /// stack on a phone or a narrow portrait split — based on real width, not just size class.
-    private let twoPaneMinWidth: CGFloat = 700
+    /// The chat the diff belongs to — keys the selected file, so it survives the sheet ⇄ side-pane
+    /// move and a fold / unfold remount.
+    var sessionID: SessionID?
+    @Environment(\.reservedLayout) private var reservedLayout
+    @Environment(\.layoutDirection) private var layoutDirection
 
     var body: some View {
         if let diff, diff.stat.filesChanged > 0 {
             GeometryReader { geo in
-                if geo.size.width >= twoPaneMinWidth {
-                    SplitDiffView(diff: diff)
+                // Two panes or the phone stack, from the width THIS view actually has (a side pane
+                // is narrower than the window; a full-screen pane is not) and from where an active
+                // fold crease falls inside it — never from a device size or a fixed breakpoint.
+                if let split = DiffLayout.twoPane(
+                    container: geo.frame(in: .global),
+                    creases: reservedLayout.creaseBands(crossing: geo.frame(in: .global)),
+                    rtl: layoutDirection == .rightToLeft)
+                {
+                    SplitDiffView(diff: diff, sessionID: sessionID, split: split)
                 } else {
                     stacked(diff)
                 }
@@ -1360,20 +1752,40 @@ struct SessionDiffView: View {
 /// single-select tap handling is unreliable outside an edit-mode / split-view context).
 private struct SplitDiffView: View {
     let diff: WireSessionDiff
+    let sessionID: SessionID?
+    let split: DiffLayout.TwoPane
+    /// The selected file lives in `ChatViewStateStore` too, so reopening the diff in the other
+    /// presentation (or after a remount) lands on the same file.
     @State private var selected: String?
+
+    init(diff: WireSessionDiff, sessionID: SessionID?, split: DiffLayout.TwoPane) {
+        self.diff = diff
+        self.sessionID = sessionID
+        self.split = split
+        _selected = State(initialValue: sessionID.flatMap { ChatViewStateStore.shared.chat($0).diffSelectedFile })
+    }
 
     /// The combined patch split into per-file sections, keyed by file path.
     private var sections: [String: String] { UnifiedPatch.sections(diff.patch, files: diff.files) }
     private var current: String? { selected ?? diff.files.first?.path }
 
     var body: some View {
+        // When an active fold crease crosses this view the boundary between the panes IS the
+        // crease (`split.gap` wide, empty): neither pane nor the divider straddles the fold.
         HStack(spacing: 0) {
             fileList
-                .frame(width: 280)
+                .frame(width: split.listWidth)
                 .background(Color(.secondarySystemBackground))
-            Divider()
+            if split.gap > 0 {
+                Color.clear.frame(width: split.gap)
+            } else {
+                Divider()
+            }
             patchPane
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .onChange(of: selected) { _, path in
+            if let sessionID { ChatViewStateStore.shared.chat(sessionID).diffSelectedFile = path }
         }
         .onAppear { if selected == nil { selected = diff.files.first?.path } }
         // Keep the selection valid as the diff refetches (files can appear/vanish between turns).
@@ -1421,6 +1833,81 @@ private struct SplitDiffView: View {
         } else {
             ContentUnavailableView("Select a file", systemImage: "sidebar.left")
         }
+    }
+}
+
+/// How the diff divides its width — from the width it has, not a fixed breakpoint (pure).
+enum DiffLayout {
+    /// The file list's width and the (empty) gap that follows it. `gap` is zero except where the
+    /// boundary has to coincide with a fold crease.
+    struct TwoPane: Equatable {
+        var listWidth: CGFloat
+        var gap: CGFloat
+    }
+
+    static let minListWidth: CGFloat = 220
+    static let maxListWidth: CGFloat = 320
+    /// The narrowest a patch can get before reading it is a chore (long lines scroll sideways
+    /// already, but the +/− gutters and hunk headers want room).
+    static let minPatchWidth: CGFloat = 420
+
+    /// Two panes when the container is wide enough for a file list AND a comfortable patch; nil
+    /// (the stacked phone form) otherwise. With an active crease crossing the container the
+    /// boundary must sit ON it — list on one page of the fold, patch on the other — and when
+    /// the halves are too small for that the diff stacks instead (scrolling text may cross a fold;
+    /// a pane boundary must not).
+    static func twoPane(container: CGRect, creases: [CGRect], rtl: Bool) -> TwoPane? {
+        let width = container.width.rounded()
+        if let crease = creases.first {
+            let left = (crease.minX - container.minX).rounded()
+            let right = (container.maxX - crease.maxX).rounded()
+            let list = rtl ? right : left
+            let patch = rtl ? left : right
+            guard list >= minListWidth, patch >= minPatchWidth else { return nil }
+            return TwoPane(listWidth: list, gap: (width - list - patch).rounded())
+        }
+        let list = min(max((width * 0.32).rounded(), minListWidth), maxListWidth)
+        guard width - list - 1 >= minPatchWidth else { return nil }
+        return TwoPane(listWidth: list, gap: 0)
+    }
+}
+
+/// The Changes panel's content, shared by the sheet and the side pane: the on-demand diff where
+/// the host serves it, the stat summary on an older host.
+struct ChatDiffPanel: View {
+    @EnvironmentObject var store: RemoteStore
+    let sessionID: SessionID
+    let diffStat: DiffStat?
+
+    var body: some View {
+        Group {
+            if store.capabilities.canFetchDiff || store.openDiff != nil {
+                SessionDiffView(diff: store.openDiff, loading: store.diffLoading, sessionID: sessionID)
+                    .onAppear { store.fetchDiff(sessionID) }
+            } else {
+                // Older host with no on-demand diff — the stat summary is all it projects.
+                DiffSummaryView(diffStat: diffStat)
+            }
+        }
+    }
+}
+
+/// The Files panel in the side pane: the same browser as the sheet (folders pushed inside its own
+/// stack, its path kept in `ChatViewStateStore`) without a Done button — the pane's header has Close.
+/// The worktree handle is made once, however often the chat re-renders.
+struct FilesPaneHost: View {
+    @State private var files: RemoteWorktreeFiles
+    let hostName: String?
+    let sessionID: SessionID
+
+    init(files: RemoteWorktreeFiles, hostName: String?, sessionID: SessionID) {
+        _files = State(initialValue: files)
+        self.hostName = hostName
+        self.sessionID = sessionID
+    }
+
+    var body: some View {
+        FilesLiveSheet(files: files, hostName: hostName, sessionID: sessionID, showsDone: false)
     }
 }
 

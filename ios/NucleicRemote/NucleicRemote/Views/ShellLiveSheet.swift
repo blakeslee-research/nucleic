@@ -100,12 +100,11 @@ struct ShellLiveSheet: View {
                             expanded = []
                         }
                     } label: {
-                        Image(systemName: "line.3.horizontal.decrease.circle")
+                        Label("Filter", systemImage: "line.3.horizontal.decrease.circle")
                     }
                 }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { dismiss() }
-                }
+                ToolbarItem(placement: .primaryPinned) { PanelDoneButton() }
+                    .primaryActionPriority()
             }
         }
         .task(id: scenePhase == .active) {

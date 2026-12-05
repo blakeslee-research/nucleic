@@ -271,7 +271,6 @@ struct StatusFeedPill: View {
 /// The pill's detail: current incidents grouped by provider (the Mac popover, sheet-form).
 private struct StatusFeedSheet: View {
     let feeds: [WireStatusFeed]
-    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
@@ -292,12 +291,10 @@ private struct StatusFeedSheet: View {
             }
             .navigationTitle("Service status")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { dismiss() }
-                }
-            }
+            .readableScrollContent()
+            .toolbar { PanelDoneToolbar() }
         }
+        .singleActionSheetToolbar()
         .presentationDetents([.medium, .large])
     }
 

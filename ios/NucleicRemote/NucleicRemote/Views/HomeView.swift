@@ -6,10 +6,19 @@ import HydrangeaProtocol
 /// start-chat composer (control scope).
 struct HomeView: View {
     @EnvironmentObject var store: RemoteStore
-    @Environment(\.horizontalSizeClass) private var sizeClass
-    /// Set by the iPad `Cmd+N` shortcut; opens the new-chat sheet (consumed here).
-    var focusNewChat: Binding<Bool> = .constant(false)
-    @State private var showNewChat = false
+    @EnvironmentObject var nav: NavigationModel
+    @Environment(\.showsPageNewChatButton) private var showsPageNewChat
+    @Environment(\.verticalBarEdge) private var verticalBarEdge
+
+    /// Whether the picker composer is open — the shared model's state (⌘N, the sidebar's compose
+    /// button and the compact "+" all set it), so it survives a fold / unfold.
+    private var showNewChat: Binding<Bool> {
+        Binding(
+            get: { nav.newChat != nil && nav.newChat?.project == nil },
+            set: { on in
+                if on { nav.beginNewChat() } else if nav.newChat?.project == nil { nav.endNewChat() }
+            })
+    }
 
     private var counts: DashboardCounts { store.dashboard.counts }
 
@@ -60,7 +69,7 @@ struct HomeView: View {
         // Computed once and threaded down so the badge and grid agree on the streak and which
         // days a freeze bridged.
         let streak = streakState
-        return NavigationStack {
+        return NavigationStack(path: $nav.homePath) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
                     HStack(alignment: .top) {
@@ -110,22 +119,27 @@ struct HomeView: View {
                 // The greeting stands in for the page's large title (same 34pt bold font), so
                 // reserve the large-title band above it. Without the system `.navigationTitle`,
                 // the bar collapses and the greeting would otherwise ride ~52pt higher than the
-                // large titles on the other tabs (Sessions/Projects/Settings).
-                .padding(.top, 52)
+                // large titles on the other tabs (Sessions/Projects/Settings). With the bars
+                // vertical (a Duo's side edge) there is no bar above the page to clear.
+                .padding(.top, verticalBarEdge == nil ? 52 : 12)
                 // Cap + center the dashboard on a wide iPad so it reads like the Mac home rather
                 // than a stretched phone; a no-op at phone width.
-                .readableColumn()
+                .readableColumn(ReadableWidth.dashboard)
             }
             .navigationBarTitleDisplayMode(.inline)
             .compactTabBarInset()
             .scrollDismissesKeyboard(.interactively)
             .refreshable { store.refreshSessions() }
-            .onChange(of: focusNewChat.wrappedValue) { _, want in
-                if want { showNewChat = true; focusNewChat.wrappedValue = false }
+            // Chats opened from this page push on the Home stack (compact); the regular shell
+            // selects them in the sidebar instead (see `SessionLink`).
+            .navigationDestination(for: SessionID.self) { id in
+                SessionDetailView(sessionID: id)
             }
-            // The floating "+" opens the glass composer (iPad ⌘N via focusNewChat opens the same).
-            // Only at regular width — the compact shell carries one shared "+" beside its tab bar.
-            .newChatAffordance(isPresented: $showNewChat, enabled: sizeClass == .regular)
+            // The floating "+" opens the glass composer (iPad ⌘N opens the same). The structure is
+            // identical in every shell — only whether it is *enabled* changes — so a fold / unfold
+            // never swaps this page's identity. Disabled in the ordinary compact shell, which
+            // carries one shared "+" beside its tab bar (and hosts the composer itself).
+            .newChatAffordance(isPresented: showNewChat, enabled: showsPageNewChat)
         }
     }
 
@@ -136,10 +150,21 @@ struct HomeView: View {
     }
 
     private var statCards: some View {
-        // Flow the cards into two rows of three so each gets ~a third of the width rather than a
-        // sixth — enough room for labels like "In progress" and full token counts to render cleanly
-        // instead of wrapping or truncating.
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 3), spacing: 12) {
+        // Lay the six cards out by the width they actually get, always in an EVEN number of
+        // columns once there is room for more than a phone's three (so no card sits astride the
+        // crease of a half-folded display): one row of six when wide, three rows of two in
+        // between, and the phone's two rows of three when narrow — enough room per card for
+        // labels like "In progress" and full token counts to render cleanly instead of wrapping.
+        // `ViewThatFits` picks the first arrangement whose minimum width fits.
+        ViewThatFits(in: .horizontal) {
+            statGrid(columns: 6).frame(minWidth: 640)
+            statGrid(columns: 2).frame(minWidth: 440)
+            statGrid(columns: 3)
+        }
+    }
+
+    private func statGrid(columns: Int) -> some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: columns), spacing: 12) {
             StatCard(value: counts.projects, label: "Projects", icon: "folder")
             StatCard(value: running.count, label: "In progress", icon: "circle.lefthalf.filled")
             StatCard(value: counts.activeChats, label: "Active", icon: "bolt")
@@ -166,9 +191,7 @@ private struct NeedsAttentionSection: View {
                     .font(.subheadline.weight(.semibold)).foregroundStyle(Palette.attention)
             }
             ForEach(sessions.prefix(6), id: \.sessionID) { summary in
-                NavigationLink {
-                    SessionDetailView(sessionID: summary.sessionID)
-                } label: {
+                SessionLink(sessionID: summary.sessionID, compactValue: summary.sessionID) {
                     SessionRow(summary: summary)
                 }
                 .buttonStyle(.plain)
@@ -196,9 +219,7 @@ private struct InProgressSessions: View {
                 Text("\(sessions.count)").foregroundStyle(.secondary)
             }
             ForEach(sessions.prefix(4), id: \.sessionID) { summary in
-                NavigationLink {
-                    SessionDetailView(sessionID: summary.sessionID)
-                } label: {
+                SessionLink(sessionID: summary.sessionID, compactValue: summary.sessionID) {
                     SessionRow(summary: summary)
                 }
                 .buttonStyle(.plain)

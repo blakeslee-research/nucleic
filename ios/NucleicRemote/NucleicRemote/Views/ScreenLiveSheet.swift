@@ -34,7 +34,14 @@ struct ScreenLiveSheet: View {
                     placeholder
                 }
             }
-            .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
+            .onGeometryChange(for: CGSize.self) {
+                CGSize(width: $0.size.width.rounded(), height: $0.size.height.rounded())
+            } action: { size in
+                // A pan / zoom made for the old stage means nothing on the new one (a fold, a
+                // rotation, a Split View drag): fit again rather than strand the picture off-stage.
+                zoom = 1
+                settledZoom = 1
+                resetPan()
                 model.resize(
                     pixelWidth: Int((size.width * displayScale).rounded()),
                     pixelHeight: Int((size.height * displayScale).rounded()))
@@ -45,12 +52,11 @@ struct ScreenLiveSheet: View {
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbarBackground(.visible, for: .navigationBar)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { dismiss() }
-                }
-            }
+            .toolbar { PanelDoneToolbar() }
         }
+        // A lone Done in a side column helps nobody — and a full-screen cover keeps whatever bar it
+        // was presented with when the window changes shape under it.
+        .singleActionSheetToolbar()
         .task(id: scenePhase == .active) {
             guard scenePhase == .active else { return }
             await model.run()

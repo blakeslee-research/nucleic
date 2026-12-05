@@ -52,6 +52,7 @@ struct ActivityFeedListView: View {
         .listStyle(.plain)
         .navigationTitle("Activity")
         .navigationBarTitleDisplayMode(.inline)
+        .readableScrollContent()
         .overlay {
             if store.activityFeed.isEmpty {
                 ContentUnavailableView(

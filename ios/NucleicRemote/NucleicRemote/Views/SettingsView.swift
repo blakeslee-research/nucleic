@@ -213,6 +213,9 @@ struct SettingsView: View {
                 }
             }
             .navigationTitle("Settings")
+            // On the open display the rows sit in a ~700 pt column instead of pushing every label
+            // ~800 pt from its value; the grouped background stays full-bleed.
+            .readableScrollContent()
             .compactTabBarInset()
             // An ended pairing attempt's message is read once: leaving Settings clears it, so it
             // is not still there the next time (the same on starting another attempt, above).
@@ -255,6 +258,31 @@ struct PairingIntroView: View {
     @State private var showManualPair = false
 
     var body: some View {
+        // Scrolls (only when it must — closed landscape is far shorter than the stack) and keeps a
+        // readable column on the open display. It still fills the window so the banners stay pinned.
+        GeometryReader { proxy in
+            ScrollView {
+                intro
+                    .frame(maxWidth: 560)
+                    .frame(maxWidth: .infinity, minHeight: proxy.size.height)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        }
+        .sheet(isPresented: $showScanner) {
+            PairingScannerView { payload in
+                showScanner = false
+                store.pair(with: payload)
+            }
+        }
+        .sheet(isPresented: $showManualPair) {
+            ManualPairingView { payload in
+                showManualPair = false
+                store.pair(with: payload)
+            }
+        }
+    }
+
+    private var intro: some View {
         VStack(spacing: 24) {
             Image(systemName: "qrcode.viewfinder").font(.system(size: 72)).foregroundStyle(.tint)
             Text("Join your Mac's group").font(.title2.weight(.semibold))
@@ -296,22 +324,6 @@ struct PairingIntroView: View {
             .padding(.top, 8)
         }
         .padding()
-        // Fill the available height so the enclosing VStack reaches full screen and the
-        // BuildBanner/DemoBanner strips stay pinned at the top. Without this the intro only
-        // claims its intrinsic height, so the stack gets centered and the banner drifts down.
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .sheet(isPresented: $showScanner) {
-            PairingScannerView { payload in
-                showScanner = false
-                store.pair(with: payload)
-            }
-        }
-        .sheet(isPresented: $showManualPair) {
-            ManualPairingView { payload in
-                showManualPair = false
-                store.pair(with: payload)
-            }
-        }
     }
 
     /// A status line reflecting an in-flight or failed pairing attempt. Silent in the resting
@@ -445,7 +457,10 @@ struct ManualPairingView: View {
             .navigationTitle("Enter pairing code")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                // Labels (title + symbol) so the items can move into a vertical bar.
+                ToolbarItem(placement: .cancellationAction) {
+                    Button { dismiss() } label: { Label("Cancel", systemImage: "xmark") }
+                }
                 ToolbarItem(placement: .primaryAction) {
                     Button {
                         if let pasted = UIPasteboard.general.string { code = pasted }
@@ -508,9 +523,7 @@ struct AddDeviceView: View {
             }
             .navigationTitle("Add a device")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
-            }
+            .toolbar { PanelDoneToolbar() }
             // A Mac joining via this code that asks for no rights can be approved from here too:
             // the accepting Mac forwards that one question to the phone. Every other new device,
             // an iPhone or iPad included, is answered only on the Mac that made the code.
@@ -529,6 +542,8 @@ struct AddDeviceView: View {
                      + "iPhone does, and every Mac here stays connected.")
             }
         }
+        // A lone Done is not worth a vertical bar of its own.
+        .singleActionSheetToolbar()
         // Fire the request as the sheet appears; `onDismiss` (on the presenter) tells the Mac to
         // close its pairing window.
         .onAppear { if case .ready = store.addDevice {} else { store.requestPairingCode() } }

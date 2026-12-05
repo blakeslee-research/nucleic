@@ -41,6 +41,7 @@ struct TodosView: View {
                 }
             }
             .navigationTitle("To-dos")
+            .readableScrollContent()
             .scrollDismissesKeyboard(.interactively)
             .refreshable { store.refreshSessions() }
         }

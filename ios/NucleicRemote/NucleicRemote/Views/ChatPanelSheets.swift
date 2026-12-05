@@ -71,27 +71,34 @@ extension RemoteStore {
 /// in an Orchestra batch or sequence. Live — the owner republishes a worker's summary on every
 /// event batch, so the activity line follows along while the sheet is up.
 struct WorkersSheet: View {
-    @EnvironmentObject var store: RemoteStore
-    @Environment(\.dismiss) private var dismiss
     let sessionID: SessionID
 
     var body: some View {
         NavigationStack {
-            let workers = store.workers(of: sessionID)
-            List {
-                if workers.isEmpty {
-                    Text("This chat hasn't started any subagents.")
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(workers, id: \.sessionID) { worker in
-                        WorkerSheetRow(worker: worker)
-                    }
+            WorkersPanel(sessionID: sessionID)
+                .navigationTitle("Subagents")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { PanelDoneToolbar() }
+        }
+        .singleActionSheetToolbar()
+    }
+}
+
+/// The Workers panel's content, shared by the sheet and the side pane.
+struct WorkersPanel: View {
+    @EnvironmentObject var store: RemoteStore
+    let sessionID: SessionID
+
+    var body: some View {
+        let workers = store.workers(of: sessionID)
+        List {
+            if workers.isEmpty {
+                Text("This chat hasn't started any subagents.")
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(workers, id: \.sessionID) { worker in
+                    WorkerSheetRow(worker: worker)
                 }
-            }
-            .navigationTitle("Subagents")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
             }
         }
     }
@@ -165,7 +172,6 @@ private struct WorkerSheetRow: View {
 /// The phone's Plan panel: the newest plan the chat presented, as formatted Markdown. A plan still
 /// waiting on review is answered from the chat bar's plan card, the same one the transcript shows.
 struct PlanSheet: View {
-    @Environment(\.dismiss) private var dismiss
     let plan: ExitPlanMode.Plan
 
     /// The newest plan in `events`, or nil when the chat never presented one.
@@ -180,15 +186,25 @@ struct PlanSheet: View {
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                ExitPlanModeCard(plan: plan)
-                    .padding()
-            }
-            .navigationTitle("Plan")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
-            }
+            PlanPanel(plan: plan)
+                .navigationTitle("Plan")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { PanelDoneToolbar() }
+        }
+        .singleActionSheetToolbar()
+    }
+}
+
+/// The Plan panel's content, shared by the sheet and the side pane. The plan reads in a readable
+/// column however wide its container is.
+struct PlanPanel: View {
+    let plan: ExitPlanMode.Plan
+
+    var body: some View {
+        ScrollView {
+            ExitPlanModeCard(plan: plan)
+                .padding()
+                .readableColumn()
         }
     }
 }
@@ -198,7 +214,21 @@ struct PlanSheet: View {
 /// The phone's Pull Request panel: what the owner resolved for this chat, and a way out to GitHub.
 /// The diff and discussion stay on GitHub — the owner never proxies them.
 struct PullRequestSheet: View {
-    @Environment(\.dismiss) private var dismiss
+    let pullRequest: RemoteSessionFacet.PullRequest
+
+    var body: some View {
+        NavigationStack {
+            PullRequestPanel(pullRequest: pullRequest)
+                .navigationTitle("Pull Request")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { PanelDoneToolbar() }
+        }
+        .singleActionSheetToolbar()
+    }
+}
+
+/// The Pull Request panel's content, shared by the sheet and the side pane.
+struct PullRequestPanel: View {
     let pullRequest: RemoteSessionFacet.PullRequest
 
     private var stateTint: Color {
@@ -220,42 +250,35 @@ struct PullRequestSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
-            List {
-                Section {
-                    HStack(spacing: 8) {
-                        Text("#\(pullRequest.number)")
-                            .font(.headline.monospacedDigit())
-                        if let state = pullRequest.state {
-                            Text(state.capitalized)
-                                .font(.caption.weight(.semibold))
-                                .padding(.horizontal, 6).padding(.vertical, 2)
-                                .foregroundStyle(stateTint)
-                                .background(Capsule().fill(stateTint.opacity(0.15)))
-                        }
-                    }
-                    if let title = pullRequest.title {
-                        Text(title).textSelection(.enabled)
-                    }
-                    if let checks {
-                        Label(checks.text, systemImage: checks.icon).foregroundStyle(checks.tint)
-                    }
-                    if let repo = pullRequest.repo {
-                        Text(repo).font(.caption.monospaced()).foregroundStyle(.secondary)
+        List {
+            Section {
+                HStack(spacing: 8) {
+                    Text("#\(pullRequest.number)")
+                        .font(.headline.monospacedDigit())
+                    if let state = pullRequest.state {
+                        Text(state.capitalized)
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .foregroundStyle(stateTint)
+                            .background(Capsule().fill(stateTint.opacity(0.15)))
                     }
                 }
-                if let url = pullRequest.url.flatMap(URL.init(string:)) {
-                    Section {
-                        Link(destination: url) {
-                            Label("Open on GitHub", systemImage: "arrow.up.right.square")
-                        }
-                    }
+                if let title = pullRequest.title {
+                    Text(title).textSelection(.enabled)
+                }
+                if let checks {
+                    Label(checks.text, systemImage: checks.icon).foregroundStyle(checks.tint)
+                }
+                if let repo = pullRequest.repo {
+                    Text(repo).font(.caption.monospaced()).foregroundStyle(.secondary)
                 }
             }
-            .navigationTitle("Pull Request")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+            if let url = pullRequest.url.flatMap(URL.init(string:)) {
+                Section {
+                    Link(destination: url) {
+                        Label("Open on GitHub", systemImage: "arrow.up.right.square")
+                    }
+                }
             }
         }
     }

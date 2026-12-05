@@ -42,6 +42,11 @@ public actor InactiveWorktreeArtifactSweeper {
     /// How many skip lines were written to the log. Internal, read by the tests: the log itself cannot be observed.
     private(set) var skipLogLines = 0
 
+    /// A pass was deferred because the app's project list is not loaded yet (`HostGitTrust.isPublished`), and the log
+    /// said so: once per process. `deferLogLines` is read by the tests: the log itself cannot be observed.
+    private var loggedDeferral = false
+    private(set) var deferLogLines = 0
+
     public init(
         database: any SessionMetadataStore, worktrees: any WorktreeManaging,
         interval: Duration = InactiveWorktreeArtifactSweeper.defaultInterval,
@@ -73,6 +78,24 @@ public actor InactiveWorktreeArtifactSweeper {
     /// the UI permits archiving a turn before it stops. Worktree-less/Nvrsion sessions are skipped:
     /// their checkout is the shared project trunk, where another session may build concurrently.
     func sweep() async {
+        // Nobody asked for this pass: a refusal of its git is logged and kept in the list of recent git notices, not
+        // shown as a red bubble (`HostGitCallOrigin`).
+        await HostGitCallOrigin.background { await sweepPass() }
+    }
+
+    private func sweepPass() async {
+        // Start-up: until the app has published its project list (`loadProjects()`), the host-git trust knows no
+        // project, and the hardened `git clean` below would refuse a healthy chat folder inside the Control folder as a
+        // changed pointer, with the "Nucleic stopped running git" banner. Nothing is visited, run or recorded (no
+        // watermark, no skip record): the next pass, a minute later, does everything as usual.
+        guard HostGitTrust.isPublished else {
+            if !loggedDeferral {
+                loggedDeferral = true
+                deferLogLines += 1
+                sweeperLog.notice("inactive sweep deferred: the project list is not loaded yet")
+            }
+            return
+        }
         let transferring = Set((try? await database.allActiveTransfers())?.map(\.sessionID) ?? [])
         let sessions = (try? await database.loadAllSessions()) ?? []
         let knownIDs = Set(sessions.map(\.id))

@@ -151,8 +151,13 @@ struct ApprovalCardView: View {
     /// always have room. Falls back to a roomy default before the height is measured.
     private var middleMaxHeight: CGFloat {
         let base = availableHeight > 0 ? availableHeight - 12 : 640
-        return max(140, base - 220)
+        return max(Self.minScrollHeight, base - 220)
     }
+
+    /// The smallest the scrolling detail gets. Deliberately small: in a very short window (a closed
+    /// Duo in landscape is Compact × Compact) the card must shrink its scroll region to stay inside
+    /// the screen — a floor larger than the room left pushed Allow / Deny off the bottom.
+    private static let minScrollHeight: CGFloat = 72
 
     /// A very long command/detail is capped for display so one giant blob can't dominate the card;
     /// the middle still scrolls for the rest. The full command is still what gets approved — the
@@ -230,8 +235,19 @@ struct ExitPlanModeApprovalCardView: View {
     let plan: PlanReview.Plan?
     var availableHeight: CGFloat = 0
 
-    @State private var revising = false
-    @State private var feedback = ""
+    // The in-progress revision lives in `ChatViewStateStore` (keyed by approval) as well, so a fold /
+    // unfold that remounts the chat doesn't throw away what the user was typing.
+    @State private var revising: Bool
+    @State private var feedback: String
+
+    init(approval: ApprovalRequest, plan: PlanReview.Plan?, availableHeight: CGFloat = 0) {
+        self.approval = approval
+        self.plan = plan
+        self.availableHeight = availableHeight
+        let saved = ChatViewStateStore.shared.planRevision(for: approval)
+        _revising = State(initialValue: saved.revising)
+        _feedback = State(initialValue: saved.feedback)
+    }
 
     private var canRespond: Bool { store.connectivity.isLive }
     private var isLegacyExitPlanMode: Bool { approval.toolName == ExitPlanMode.toolName }
@@ -321,11 +337,14 @@ struct ExitPlanModeApprovalCardView: View {
             revising = false
             feedback = ""
         }
+        .onChange(of: ChatViewStateStore.PlanRevision(revising: revising, feedback: feedback)) { _, new in
+            ChatViewStateStore.shared.setPlanRevision(new, for: approval)
+        }
     }
 
     private var middleMaxHeight: CGFloat {
         let base = availableHeight > 0 ? availableHeight - 12 : 640
-        return max(140, base - (revising ? 300 : 210))
+        return max(72, base - (revising ? 300 : 210))
     }
 
     private func submitRevision() {

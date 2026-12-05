@@ -282,6 +282,8 @@ private struct UserMessageBubble: View {
     let text: String
     @State private var expanded = false
     @State private var fullHeight: CGFloat = 0
+    /// The widest a user bubble grows — ~70 characters of body text — however wide the column.
+    private static let maxBubbleWidth: CGFloat = 520
     /// Collapsed bubbles show at most this much prose (~12 wrapped lines at the base size, matching
     /// the Mac's 12-line clamp) before a "Show more". A `@ScaledMetric` so it grows with the user's
     /// text-size setting alongside `MarkdownText`'s own scaled prose size.
@@ -299,6 +301,9 @@ private struct UserMessageBubble: View {
                     .textSelection(.enabled)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 9)
+                    // A bubble never stretches across a wide column: a long message wraps at a
+                    // comfortable measure and hugs the trailing edge. A no-op at phone widths.
+                    .frame(maxWidth: Self.maxBubbleWidth, alignment: .leading)
                     // Cap the height whenever collapsed; harmless for a short message (the cap sits
                     // above its natural height, so nothing clips). `.clipped` cuts the overflow.
                     .frame(maxHeight: expanded ? nil : collapsedMaxHeight, alignment: .top)

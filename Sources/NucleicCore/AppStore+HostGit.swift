@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 
 #if canImport(Darwin)
 import Darwin
@@ -12,11 +13,11 @@ import Musl
 extension AppStore {
     /// Installs the notice sink (`[weak self]`, hops to the main actor). Called from `activateConflictArbitration()`.
     func activateHostGitNotices() {
-        HostGitNotices.install { [weak self] notice in
+        HostGitNotices.install(originSink: { [weak self] notice, origin in
             Task { @MainActor [weak self] in
-                self?.presentHostGitNotice(notice)
+                self?.presentHostGitNotice(notice, origin: origin)
             }
-        }
+        })
     }
 
     /// Publishes `HostGitTrustSnapshot.make(projects:controlBase:sessionsRoot:)` for the current `projects`, as
@@ -774,13 +775,35 @@ extension AppStore {
     /// The error banner (H3-D19): the text of `hostGitNoticeText`, with the display name of the project whose recorded
     /// common directory is the notice's ("this repository" when no project's is; never found by a hash, H3-D119); then,
     /// after the message, the deep link to the chat whose worktree the notice names, when one does.
+    ///
+    /// Every notice is also kept in `hostGitNoticeHistory` (the last 20, with its time, text, chat and project, origin and
+    /// repeat count), so it can be read after the bubble is gone. `origin` is who started the call that raised it
+    /// (`HostGitCallOrigin`): a notice of a BACKGROUND call (a timer, a launch pass) is logged (one line, no path) and
+    /// recorded, and does not set `lastError`: no red bubble over whatever the user is doing. A notice of a call the user
+    /// started behaves as it always did.
     func presentHostGitNotice(_ notice: HostGitNotice) {
-        // Round 6d: a notice that reports a repair (`indexRecovered`, M32) never replaces a banner already showing.
-        if notice.kind.isLowPriority, lastError != nil { return }
+        presentHostGitNotice(notice, origin: .user)
+    }
+
+    func presentHostGitNotice(_ notice: HostGitNotice, origin: HostGitCallOrigin) {
         let project = notice.commonDirectory.flatMap { hostGitProject(commonDirectory: $0) }
         let text = Self.hostGitNoticeText(
             notice, projectName: project?.name ?? "", isNucleicControlled: project?.isNucleicControlled ?? false)
-        lastError = text
+        let isBackground = origin == .background
+        // The history's key is the de-duplication key's (`HostGitNotices.post`), so a repeat of the same cause updates
+        // one row; a background notice and the same notice of a user's call are two rows.
+        let key = HostGitNotices.noticeKey(notice) + (isBackground ? "\u{1F}background" : "")
+        hostGitNoticeHistory.record(
+            key: key, text: text, projectName: project?.name, isBackground: isBackground, at: now())
+        if isBackground {
+            HostGitNotices.log(
+                "hostgit.notice.background kind=\(notice.kind.rawValue) verb=\(Self.hostGitLogPart(notice.verb)) "
+                    + "reason=\(Self.hostGitLogPart(notice.detail ?? ""))",
+                dedupeKey: nil)
+        }
+        // Round 6d: a notice that reports a repair (`indexRecovered`, M32) never replaces a banner already showing.
+        if !isBackground, notice.kind.isLowPriority, lastError != nil { return }
+        if !isBackground { lastError = text }
         guard let workTree = notice.workTree, !workTree.isEmpty else { return }
         let wanted = Self.hostGitPathSpellings(workTree)
         let projectID = project?.id
@@ -795,11 +818,24 @@ extension AppStore {
             guard let match = sessions.first(where: { session in
                       guard let path = session.worktreePath, !path.isEmpty else { return false }
                       return !Self.hostGitPathSpellings(path).isDisjoint(with: wanted)
-                  }),
-                  self.lastError == text
+                  })
             else { return }
+            self.hostGitNoticeHistory.attachChat(key: key, sessionID: match.id, title: match.title)
+            guard !isBackground, self.lastError == text else { return }
             self.lastErrorSessionID = match.id
         }
+    }
+
+    /// A value for a host-git log line: 1 to 40 plain characters, else `-` for none and `?` for anything else.
+    nonisolated private static func hostGitLogPart(_ text: String) -> String {
+        guard !text.isEmpty else { return "-" }
+        guard text.utf8.count <= 40, text.utf8.allSatisfy({ byte in
+            switch byte {
+            case 0x30...0x39, 0x41...0x5A, 0x61...0x7A, 0x2E, 0x5F, 0x2D: return true
+            default: return false
+            }
+        }) else { return "?" }
+        return text
     }
 
     /// The banner text of `notice` (section 3.10), with `projectName` in place of `<repository>`. Pure.
@@ -1249,5 +1285,85 @@ private struct HostGitNoticeWording {
         }
         guard !shown.isEmpty else { return nil }
         return shown.joined(separator: ", ") + (more > 0 ? " and \(more) more" : "")
+    }
+}
+
+// MARK: - The recent git notices
+
+/// One row of the recent git notices: a host-git notice kept after its red bubble is gone.
+package struct HostGitNoticeEntry: Identifiable, Equatable, Sendable {
+    package let id: UUID
+    /// The de-duplication key of the notice (`HostGitNotices.noticeKey`, with a suffix for a background one): a repeat of
+    /// the same key updates this row.
+    package let key: String
+    /// When it was last raised.
+    package var time: Date
+    /// The text as it was (would be) shown in the bubble.
+    package var text: String
+    /// The project whose repository the notice names, when one is known.
+    package let projectName: String?
+    /// The chat whose folder the notice names, when one is known (found a moment after the notice arrives).
+    package var chatTitle: String?
+    package var sessionID: SessionID?
+    /// True when the call that raised it was a background check (a timer, a launch pass), not an action of the user.
+    package let isBackground: Bool
+    /// How many times this key was raised (1 for a notice seen once).
+    package var count: Int
+    /// Not looked at yet (`HostGitNoticeHistory.markSeen`).
+    package var unseen: Bool
+}
+
+/// The last 20 host-git notices of this run (in memory, not kept across launches), newest first, so a notice can be read
+/// after its bubble has gone. The strip row and the list sheet read it (`HostGitNoticeList.swift`).
+@MainActor
+@Observable
+package final class HostGitNoticeHistory {
+    package static let capacity = 20
+
+    /// Newest first.
+    package private(set) var entries: [HostGitNoticeEntry] = []
+    /// The list sheet is open (`RootView` presents it).
+    package var listPresented = false
+
+    /// How many notices were not looked at yet: the strip shows while this is above zero.
+    package var unseenCount: Int { entries.reduce(0) { $0 + ($1.unseen ? 1 : 0) } }
+
+    package init() {}
+
+    /// Adds a notice, or, when `key` is already in the list, updates that row: the count goes up, the time and text are
+    /// the new ones, and it moves to the top. Either way it is not looked at yet. The list keeps `capacity` rows.
+    package func record(key: String, text: String, projectName: String?, isBackground: Bool, at time: Date) {
+        if let index = entries.firstIndex(where: { $0.key == key }) {
+            var row = entries.remove(at: index)
+            row.count += 1
+            row.time = time
+            row.text = text
+            row.unseen = true
+            entries.insert(row, at: 0)
+            return
+        }
+        entries.insert(
+            HostGitNoticeEntry(
+                id: UUID(), key: key, time: time, text: text, projectName: projectName, chatTitle: nil, sessionID: nil,
+                isBackground: isBackground, count: 1, unseen: true),
+            at: 0)
+        if entries.count > Self.capacity { entries.removeLast(entries.count - Self.capacity) }
+    }
+
+    /// The chat found for the notice with `key`, if it is still in the list.
+    package func attachChat(key: String, sessionID: SessionID, title: String) {
+        guard let index = entries.firstIndex(where: { $0.key == key }) else { return }
+        entries[index].sessionID = sessionID
+        entries[index].chatTitle = title
+    }
+
+    /// "Done": every notice now there was looked at; the strip goes until a new one arrives.
+    package func markSeen() {
+        for index in entries.indices where entries[index].unseen { entries[index].unseen = false }
+    }
+
+    /// "Clear": empties the list.
+    package func clear() {
+        entries.removeAll()
     }
 }

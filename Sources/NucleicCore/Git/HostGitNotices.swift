@@ -19,27 +19,42 @@ enum HostGitNotices {
         hostGitNoticeState.lock.withLock { hostGitNoticeState.sink = sink }
     }
 
+    /// Installs the sink that also learns WHO started the call that raised the notice (`HostGitCallOrigin`, read where
+    /// the notice is posted). When it is installed it is the one called; `install(_:)` stays for a caller that does not
+    /// care (it is then called as before, for every origin). The app's store installs this one.
+    static func install(originSink: @escaping @Sendable (HostGitNotice, HostGitCallOrigin) -> Void) {
+        hostGitNoticeState.lock.withLock { hostGitNoticeState.originSink = originSink }
+    }
+
     /// Dedupes by `noticeKey` (per repository, kind, detail, the verb where it selects the text, and key set; once per
     /// repository or per run for the kinds `repetition` says), then calls the sink.
+    ///
+    /// The origin of the call is read here, in the posting task. A notice raised by a BACKGROUND call (a timer, a launch
+    /// pass) is de-duplicated apart from the same notice raised by a call the user started: the background one must never
+    /// use up the ten minutes of the other (a refusal at launch would otherwise hide the same refusal when the user then
+    /// acts). The once-only kinds keep one key whatever the origin.
     static func post(_ notice: HostGitNotice) {
-        let key = noticeKey(notice)
+        let origin = HostGitCallOrigin.current
         let once = notice.kind.repetition != .everyInterval
+        let key = noticeKey(notice) + (origin == .background && !once ? "\u{1F}background" : "")
         #if DEBUG
         if let capture = testCapture {
-            capture.record(notice: notice, key: key, once: once)
+            capture.record(notice: notice, key: key, once: once, origin: origin)
             return
         }
         #endif
         let now = Date()
         // The sink is called outside the lock: it may post again, or take its own time.
-        let sink: (@Sendable (HostGitNotice) -> Void)? = hostGitNoticeState.lock.withLock {
+        let delivery: (@Sendable (HostGitNotice, HostGitCallOrigin) -> Void)? = hostGitNoticeState.lock.withLock {
             let admitted = once
                 ? HostGitDedupe.admit(key: key, now: now, in: &hostGitNoticeState.onceTimes, interval: .infinity)
                 : HostGitDedupe.admit(key: key, now: now, in: &hostGitNoticeState.noticeTimes)
             guard admitted else { return nil }
-            return hostGitNoticeState.sink
+            if let originSink = hostGitNoticeState.originSink { return originSink }
+            guard let sink = hostGitNoticeState.sink else { return nil }
+            return { notice, _ in sink(notice) }
         }
-        sink?(notice)
+        delivery?(notice, origin)
     }
 
     /// Writes one host-git log line (section 3.13). A line with the same `dedupeKey` is written at most once
@@ -736,6 +751,7 @@ final class HostGitLogCapture: @unchecked Sendable {
     private var offset: TimeInterval = 0
     private var capturedLines: [(level: String, line: String)] = []
     private var capturedNotices: [HostGitNotice] = []
+    private var capturedOrigins: [HostGitCallOrigin] = []
     private var logTimes: [String: Date] = [:]
     private var noticeTimes: [String: Date] = [:]
     /// The keys of the once-only kinds (round 6d), never expiring while the capture lives.
@@ -776,7 +792,12 @@ final class HostGitLogCapture: @unchecked Sendable {
         }
     }
 
-    fileprivate func record(notice: HostGitNotice, key: String, once: Bool) {
+    /// The origin of each notice in `notices` (same order): who started the call that raised it.
+    var noticeOrigins: [HostGitCallOrigin] {
+        lock.withLock { capturedOrigins }
+    }
+
+    fileprivate func record(notice: HostGitNotice, key: String, once: Bool, origin: HostGitCallOrigin) {
         lock.withLock {
             let now = clock().addingTimeInterval(offset)
             let admitted = once
@@ -784,10 +805,71 @@ final class HostGitLogCapture: @unchecked Sendable {
                 : HostGitDedupe.admit(key: key, now: now, in: &noticeTimes)
             guard admitted else { return }
             capturedNotices.append(notice)
+            capturedOrigins.append(origin)
         }
     }
 }
 #endif
+
+/// The once-only rule of the hooks notice (M18, `hooksSkipped`): it is true and worth knowing once, not at every launch.
+/// It is posted once per repository AND hooks setting; what was told is remembered across launches in the app's
+/// `UserDefaults`, under ONE key, as a bounded list of hashes (at most `capacity`, oldest dropped). The hash covers the
+/// repository's identity (the common directory as the notice key uses it), the detail (`repository` or `global`) and the
+/// hooks setting (the `core.hooksPath` value, "" for a hooks folder); no path is ever stored. When a repository's hooks
+/// setting changes, its hash is new and the notice is posted again.
+enum HostGitHooksNoticeMemory {
+    static let defaultsKey = "nucleic.hostGit.hooksNoticesTold"
+    static let capacity = 500
+    private static let lock = NSLock()
+
+    #if DEBUG
+    /// Tests only: the defaults suite to use instead of the app's. Never the real one in a test.
+    @TaskLocal static var testDefaults: Injected?
+
+    /// `UserDefaults` is not `Sendable` where the SDK says so; a task-local value must be.
+    struct Injected: @unchecked Sendable {
+        let defaults: UserDefaults
+        init(_ defaults: UserDefaults) { self.defaults = defaults }
+    }
+    #endif
+
+    /// The hash that stands for one repository and one hooks setting.
+    static func hash(repository: String, detail: String, setting: String) -> String {
+        let digest = SHA256.hash(data: Data("\(repository)\u{1F}\(detail)\u{1F}\(setting)".utf8))
+        return digest.map { byte in
+            let hex = String(byte, radix: 16)
+            return byte < 0x10 ? "0" + hex : hex
+        }.joined()
+    }
+
+    /// True when the notice for this repository and hooks setting was not told before; it is then remembered. Where no
+    /// defaults are to be used (a test host with no injected suite) it is always true, and the notice's own per-run rule
+    /// stands alone.
+    static func shouldPost(commonDirectory: String?, workTree: String?, detail: String, setting: String) -> Bool {
+        guard let defaults = defaultsToUse() else { return true }
+        let entry = hash(repository: commonDirectory ?? workTree ?? "-", detail: detail, setting: setting)
+        return lock.withLock {
+            var told = defaults.stringArray(forKey: defaultsKey) ?? []
+            if told.contains(entry) { return false }
+            told.append(entry)
+            if told.count > capacity { told.removeFirst(told.count - capacity) }
+            defaults.set(told, forKey: defaultsKey)
+            return true
+        }
+    }
+
+    private static func defaultsToUse() -> UserDefaults? {
+        #if DEBUG
+        if let injected = testDefaults { return injected.defaults }
+        // A test host never touches the app's real defaults (`swift test` runs under `xctest` or `swiftpm-testing-helper`).
+        let environment = ProcessInfo.processInfo.environment
+        let processName = ProcessInfo.processInfo.processName
+        if environment["XCTestConfigurationFilePath"] != nil || environment["XCTestBundlePath"] != nil
+            || processName.hasSuffix("xctest") || processName.contains("swiftpm-testing-helper") { return nil }
+        #endif
+        return .standard
+    }
+}
 
 // MARK: - Private state
 
@@ -796,6 +878,8 @@ private let hostGitLogger = Logger(subsystem: "com.nucleic", category: "hostgit"
 private final class HostGitNoticeState: @unchecked Sendable {
     let lock = NSLock()
     var sink: (@Sendable (HostGitNotice) -> Void)?
+    /// The sink that also takes the origin of the call (`install(originSink:)`); it wins over `sink`.
+    var originSink: (@Sendable (HostGitNotice, HostGitCallOrigin) -> Void)?
     var noticeTimes: [String: Date] = [:]
     var logTimes: [String: Date] = [:]
     /// The keys of the once-only notice kinds (round 6d): admitted with no expiry, bounded like the others.

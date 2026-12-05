@@ -403,6 +403,11 @@ struct NewChatAffordance: ViewModifier {
     /// bar and only wants the composer presentation, so it passes `false`; per-page callers (iPad)
     /// keep their own disc.
     var showsButton: Bool = true
+    /// Whether this instance hosts anything at all. A disabled instance draws no "+" and presents no
+    /// composer, but stays in the hierarchy — so a page keeps the same structure (and identity) in
+    /// every navigation shell, and a fold / unfold never swaps its content. Exactly one host is
+    /// enabled at a time (the compact shell's, or the page's).
+    var enabled: Bool = true
     /// Prompt text and its focus live here so the scrim tap and auto-focus can coordinate with the
     /// composer (whether it's empty, whether the keyboard is up).
     @State private var draft = ""
@@ -418,9 +423,14 @@ struct NewChatAffordance: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            // The "+" disc — hidden while the composer is up so it doesn't sit over the bar.
-            .overlay(alignment: .bottomTrailing) {
-                if showsButton && canStart && !isPresented {
+            // The "+" disc — hidden while the composer is up so it doesn't sit over the bar. A
+            // floating control: it rests 20 / 6 pt from the trailing / bottom edges of the safe area
+            // and is nudged clear of the camera cut-out and any fold crease.
+            .floatingControl(
+                alignment: .bottomTrailing,
+                padding: EdgeInsets(top: 0, leading: 0, bottom: 6, trailing: 20)
+            ) {
+                if enabled && showsButton && canStart && !isPresented {
                     Button { isPresented = true } label: {
                         Image(systemName: "plus")
                             .font(.system(size: 22, weight: .semibold))
@@ -433,8 +443,6 @@ struct NewChatAffordance: ViewModifier {
                             .glassCircle()
                     }
                     .buttonStyle(.plain)
-                    .padding(.trailing, 20)
-                    .padding(.bottom, 6)
                     .transition(.scale.combined(with: .opacity))
                     .accessibilityLabel("New chat")
                 }
@@ -442,7 +450,7 @@ struct NewChatAffordance: ViewModifier {
             // The composer itself, floating up from the bottom over a light scrim — no modal pane,
             // no nav chrome, just the entry box.
             .overlay {
-                if isPresented {
+                if enabled && isPresented {
                     ZStack(alignment: .bottom) {
                         Rectangle()
                             .fill(.black.opacity(0.2))
@@ -467,6 +475,8 @@ struct NewChatAffordance: ViewModifier {
                             // outside the bar dismiss. A clear tap-catcher sized to the bar absorbs
                             // them; the controls, in front, still handle their own taps.
                             .background(Color.clear.contentShape(Rectangle()).onTapGesture {})
+                            // Capped so it stays a bar, not a ribbon, on a wide window.
+                            .frame(maxWidth: ReadableWidth.composer)
                             .padding(.horizontal, 12)
                             .padding(.bottom, 8)
                             .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -488,7 +498,16 @@ struct NewChatAffordance: ViewModifier {
                 }
             }
             .animation(.spring(response: 0.35, dampingFraction: 0.86), value: isPresented)
+            // A host that mounts with the composer already open (a fold / unfold moved it to the
+            // other shell) restores the saved prompt and focus, exactly as an ordinary open does —
+            // `onChange` alone never fires for a value that was already true.
+            .onAppear {
+                guard enabled, isPresented else { return }
+                draft = store.newChatDraft(project?.id)
+                draftFocused = true
+            }
             .onChange(of: isPresented) { _, open in
+                guard enabled else { return }
                 if open {
                     // Restore any unsent prompt — the composer keeps what was typed until it's sent
                     // or cleared, so dismissing the bar (or backgrounding/locking the phone) never
@@ -506,6 +525,7 @@ struct NewChatAffordance: ViewModifier {
             // Durably save the prompt (cleared once the field empties, e.g. on send) so it survives
             // dismissal and leaving the app — see `RemoteStore.setNewChatDraft`.
             .onChange(of: draft) { _, text in
+                guard enabled else { return }
                 store.setNewChatDraft(project?.id, text)
             }
     }
@@ -514,17 +534,15 @@ struct NewChatAffordance: ViewModifier {
 extension View {
     /// Add the floating "+" start-chat affordance (glass circle → glass composer sheet). See
     /// `NewChatAffordance`.
-    /// `enabled: false` drops the affordance entirely — the compact shell hosts a single shared "+"
-    /// beside its tab bar, so the per-page discs (Home, a project page) apply this only at regular
-    /// width, where there's no tab bar to carry it.
-    @ViewBuilder
+    /// `enabled: false` turns the affordance off (no "+", no composer) WITHOUT removing it from the
+    /// hierarchy — the compact shell hosts a single shared "+" beside its tab bar, so the per-page
+    /// discs (Home, a project page) are enabled only where pages carry their own (see
+    /// `\.showsPageNewChatButton`). The modifier is always applied, so the page's view identity does
+    /// not change when a fold / unfold flips `enabled`.
     func newChatAffordance(project: WireProject? = nil, isPresented: Binding<Bool>,
                            showsButton: Bool = true, enabled: Bool = true) -> some View {
-        if enabled {
-            modifier(NewChatAffordance(project: project, isPresented: isPresented, showsButton: showsButton))
-        } else {
-            self
-        }
+        modifier(NewChatAffordance(project: project, isPresented: isPresented,
+                                   showsButton: showsButton, enabled: enabled))
     }
 }
 
