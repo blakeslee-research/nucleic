@@ -71,7 +71,7 @@ struct QuotaCard: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .card()
+            .pageCard()
         }
     }
 
@@ -131,7 +131,7 @@ struct CodexQuotaCard: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .card()
+            .pageCard()
         }
     }
 
@@ -201,7 +201,7 @@ struct GrokQuotaCard: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .card()
+            .pageCard()
         }
     }
 

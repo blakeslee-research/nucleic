@@ -148,14 +148,22 @@ struct ChatPaneLayout<Chat: View, Pane: View>: View {
     let container: CGRect
     let showsPane: Bool
     let expanded: Bool
+    /// With the bars vertical, the navigation bar's row (the system's sidebar toggle) holds nothing
+    /// over the pane; the card extends up under it by this much (its height). Zero otherwise.
+    var barRowHeight: CGFloat = 0
     @ViewBuilder var chat: Chat
     @ViewBuilder var pane: Pane
 
-    // The strip above the pane (the navigation bar's row, ~60 pt on an open Duo in landscape,
-    // where it carries only the chat's title over the CHAT column) is deliberately left alone: the
-    // system bar draws above app content, so a pane header moved up into it is washed out by the
-    // bar's edge effect and its Close / expand buttons stop receiving taps (tried, on an iOS 27.1
-    // Duo simulator, and reverted).
+    // The strip above the pane. With the bars VERTICAL the navigation bar's row holds only the
+    // system's sidebar toggle (and the chat's title) over the CHAT column — an ~66 pt strip above the
+    // pane with nothing in it. A pane HEADER with buttons must not be moved up INTO that row: the
+    // system bar draws above app content, so it is washed out by the bar's edge effect and its Close /
+    // expand buttons stop receiving taps (tried on an iOS 27.1 Duo simulator, and reverted).
+    // The fix keeps every control out of that zone: Close and Full Screen are real toolbar items
+    // (`SessionDetailView.paneToolbar` — the system's own buttons, in the vertical bar), so the pane
+    // needs no tappable control up there, and the card simply extends under the empty part of the row
+    // (`barRowHeight`), its title centred in it level with the chat's header. With the bars
+    // horizontal the row is a real bar carrying the same toolbar items and the card sits under it.
     @Environment(\.reservedLayout) private var layout
     @Environment(\.layoutDirection) private var layoutDirection
 
@@ -177,11 +185,24 @@ struct ChatPaneLayout<Chat: View, Pane: View>: View {
                 .animation(nil, value: split)
                 .allowsHitTesting(!covered)
                 .accessibilityHidden(covered)
+                // Fully hidden while the pane covers it: the composer's drop shadow otherwise
+                // showed as a grey smudge below the pane card's inset.
+                .opacity(covered ? 0 : 1)
             if let split {
+                // The pane is a rounded card inset from the window's top, bottom and trailing
+                // edges (the padding is inside the width, so the split geometry — and the crease
+                // alignment — is unchanged); the gap to the chat is the split's own.
                 pane
+                    .padding(.top, PaneStyle.inset)
+                    .padding(.bottom, PaneStyle.inset)
+                    .padding(.trailing, PaneStyle.inset)
+                    .padding(.leading, expanded ? PaneStyle.inset : 0)
                     .frame(width: expanded ? container.width : split.paneWidth)
                     .frame(maxHeight: .infinity)
-                    .overlay(alignment: .leading) { if !expanded { Divider() } }
+                    .ignoresSafeArea(.container, edges: barRowHeight > 0 ? .top : [])
+                    // Expanded, the pane stands over the whole chat: the page colour behind the
+                    // card's inset keeps the chat from showing through the margin.
+                    .background { if expanded { Color(.systemBackground) } }
                     .frame(maxWidth: .infinity, alignment: .trailing)
                     .transition(.move(edge: .trailing))
                     .zIndex(1)
@@ -199,47 +220,67 @@ struct ChatPaneLayout<Chat: View, Pane: View>: View {
     }
 }
 
-/// The pane's chrome: a title, the single side-by-side ⇄ full-screen toggle, and Close.
+/// The pane's chrome: a title over the panel's content, on a rounded card.
+///
+/// **Close and the side-by-side ⇄ full-screen toggle are NOT drawn here.** They are real toolbar
+/// items of the chat (`SessionDetailView.paneToolbar`): in the vertical bar of a Duo, or in the
+/// navigation bar when the bars are horizontal. A button drawn by the pane itself inside the
+/// navigation bar's row is washed out and loses its taps (see `ChatPaneLayout`); one that is a
+/// toolbar item is the system's own, whatever sits beneath it.
 struct SidePaneChrome<Content: View>: View {
     let title: String
     let systemImage: String
-    @Binding var expanded: Bool
-    let onClose: () -> Void
+    /// The height of the navigation bar's row, when the card extends up under it (the bars are
+    /// vertical and there is nothing else in that row over the pane): the title is centred in that
+    /// strip so it lines up with the chat's own header. Zero where the pane sits below a bar.
+    var barRowHeight: CGFloat = 0
+    /// Extra room at the title's leading end for the system's sidebar toggle, which floats over the
+    /// bar row at the window's leading edge while the sidebar is hidden and the pane covers the whole
+    /// detail (full screen); in side-by-side the pane starts to its right and needs none.
+    var leadingClearance: CGFloat = 0
     @ViewBuilder var content: Content
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: PaneStyle.cornerRadius, style: .continuous)
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Label(title, systemImage: systemImage)
-                    .font(.headline)
-                    .lineLimit(1)
-                Spacer(minLength: 8)
-                Button { expanded.toggle() } label: {
-                    Label(expanded ? "Show Beside Chat" : "Full Screen",
-                          systemImage: expanded ? "rectangle.split.2x1"
-                              : "arrow.up.left.and.arrow.down.right")
-                        .labelStyle(.iconOnly)
-                        .frame(width: 32, height: 32)
-                }
-                .help(expanded ? "Show beside the chat" : "Show full screen")
-                Button(action: onClose) {
-                    Label("Close", systemImage: "xmark")
-                        .labelStyle(.iconOnly)
-                        .frame(width: 32, height: 32)
-                }
-                .keyboardShortcut("w", modifiers: .command)
-                .help("Close (⌘W)")
-            }
-            .buttonStyle(.bordered)
-            .buttonBorderShape(.circle)
-            .padding(.horizontal, 16).padding(.vertical, 8)
-            .background(.bar)
+            Label(title, systemImage: systemImage)
+                .font(.headline)
+                .labelStyle(PaneTitleLabelStyle())
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.leading, 18 + leadingClearance).padding(.trailing, 14)
+                .frame(height: max(48, barRowHeight - PaneStyle.inset), alignment: .center)
             Divider()
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .background(Color(.systemBackground))
+        // The pane is a card, not a hard-edged column: the same continuous rounding as the other
+        // surfaces, a hairline edge, and an inset from the display (see `ChatPaneLayout`) so its
+        // corners follow the screen's. Content is clipped to it, so nothing inside has a square
+        // corner against the rounded edge.
+        .background(Color(.systemBackground), in: shape)
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(Color.primary.opacity(0.10), lineWidth: 1))
         .environment(\.panelPresentation, .pane)
+    }
+}
+
+/// Pane metrics: one corner radius for the card (concentric with the rounded display corners at the
+/// 8 pt inset), shared with `ChatPaneLayout`.
+enum PaneStyle {
+    static let cornerRadius: CGFloat = 28
+    /// The card's distance from the window's top, trailing and bottom edges.
+    static let inset: CGFloat = 8
+}
+
+/// A pane title: an accent glyph in a fixed-width column, then the title — so every panel's title
+/// starts at the same x whatever its symbol.
+private struct PaneTitleLabelStyle: LabelStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 8) {
+            configuration.icon.foregroundStyle(Palette.accent).frame(width: 22, alignment: .leading)
+            configuration.title
+        }
     }
 }
 

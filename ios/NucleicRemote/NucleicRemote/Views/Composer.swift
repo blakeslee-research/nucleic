@@ -582,7 +582,8 @@ struct QuickTodos: View {
                 }
             }
         }
-        .card()
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .pageCard()
     }
 
     private func capture() {

@@ -444,8 +444,8 @@ public final class HydrashellEventLog {
     /// before anything this run recorded — a seq ordering that agrees with the array order the
     /// panel reads, without knowing how many rows a session will turn out to have.
     private static let liveSeqBase: UInt64 = 1 << 32
-    private var nextSeq: UInt64 = liveSeqBase
-    private var nextHistorySeq: UInt64 = liveSeqBase - 1
+    @ObservationIgnored private var nextSeq: UInt64 = liveSeqBase
+    @ObservationIgnored private var nextHistorySeq: UInt64 = liveSeqBase - 1
 
     // MARK: Durable feed
 
@@ -458,17 +458,17 @@ public final class HydrashellEventLog {
     public let launchID: String
     private let retention: HydrashellRetention
     /// Rows recorded but not yet written. Drained by ``flush()``.
-    private var pending: [HydrashellEventRecord] = []
-    private var flushTask: Task<Void, Never>?
+    @ObservationIgnored private var pending: [HydrashellEventRecord] = []
+    @ObservationIgnored private var flushTask: Task<Void, Never>?
     /// Sessions ``hydrate(sessionID:)`` has already run for — restoring twice would duplicate a
     /// session's whole history.
-    private var hydrated: Set<SessionID> = []
+    @ObservationIgnored private var hydrated: Set<SessionID> = []
     /// Per-kind counts restored from previous runs, kept apart from `totalsBySession` (which
     /// counts *this* run exactly, past the ring trim). ``total(for:)`` reports the sum.
     private var priorTotalsBySession: [SessionID: [HydrashellEvent.Kind: Int]] = [:]
     /// Preview bytes written since the last global budget sweep. Starts "over" so the first flush
     /// of every launch sweeps — otherwise a quiet run never reclaims what a noisy one left.
-    private var bytesSinceSweep = Int.max
+    @ObservationIgnored private var bytesSinceSweep = Int.max
 
     /// Flush when a batch this big has piled up (hydrashell's own batches cap at 200)…
     private static let flushThreshold = 256
@@ -603,10 +603,11 @@ public final class HydrashellEventLog {
         environment: HydrashellEnvironment? = nil, at: Date = Date()
     ) -> [HydrashellEvent] {
         guard !calls.isEmpty else { return [] }
-        var landed: [HydrashellEvent] = []
+        var landed: [Landing] = []
         landed.reserveCapacity(calls.count)
         // Trimming is deferred to the end of the batch so the ring is walked once; the in-flight
-        // rows the trim invalidates are pruned after, outside the ring's exclusive access.
+        // rows the trim invalidates are pruned after, and the observed bookkeeping is settled
+        // after, both outside the ring's exclusive access (see ``withRing(_:_:)``).
         var trimmedFrom: UInt64?
         withRing(sessionID) { bucket in
             for call in calls {
@@ -631,9 +632,11 @@ public final class HydrashellEventLog {
             }
         }
         if let trimmedFrom { pruneRunningRows(sessionID: sessionID, below: trimmedFrom) }
-        notify(sessionID, .upserted(landed))
+        settle(landed, sessionID: sessionID)
+        let rows = landed.map(\.event)
+        notify(sessionID, .upserted(rows))
         shellBatchObserver?(sessionID, calls, environment, at)
-        return landed
+        return rows
     }
 
     /// Record kernel gate events (G3, docs/HYDRANGEAOS_KERNEL_GATE.md) into the same per-session
@@ -655,7 +658,7 @@ public final class HydrashellEventLog {
         }
         var all: [HydrashellEvent] = []
         for (sessionID, batch) in bySession {
-            var landed: [HydrashellEvent] = []
+            var landed: [Landing] = []
             landed.reserveCapacity(batch.count)
             var trimmedFrom: UInt64?
             withRing(sessionID) { bucket in
@@ -663,10 +666,7 @@ public final class HydrashellEventLog {
                     let event = Self.projectKernelGate(seq: nextSeq, sessionID: sessionID, gate: gate)
                     nextSeq += 1
                     bucket.append(event)
-                    environmentsBySession[sessionID, default: []].insert(event.environment)
-                    totalsBySession[sessionID, default: [:]][.kernel, default: 0] += 1
-                    enqueue(event)
-                    landed.append(event)
+                    landed.append(Landing(event: event, counted: true))
                 }
                 if bucket.count > capacity {
                     bucket.removeFirst(bucket.count - capacity)
@@ -674,45 +674,74 @@ public final class HydrashellEventLog {
                 }
             }
             if let trimmedFrom { pruneRunningRows(sessionID: sessionID, below: trimmedFrom) }
-            notify(sessionID, .upserted(landed))
-            all.append(contentsOf: landed)
+            settle(landed, sessionID: sessionID)
+            let rows = landed.map(\.event)
+            notify(sessionID, .upserted(rows))
+            all.append(contentsOf: rows)
         }
         return all
     }
 
+    /// One row as it landed in the ring, and whether it is an emission in its own right — counted,
+    /// stored and credited as a pipeline stage by ``settle(_:sessionID:)``. An in-flight
+    /// announcement is not (see ``append(_:sessionID:call:to:)``).
+    private struct Landing {
+        let event: HydrashellEvent
+        let counted: Bool
+    }
+
     /// Land one projected row in `bucket` — appending it, or folding it into the in-flight row it
-    /// completes — and do the bookkeeping that follows. Returns the row as it landed.
+    /// completes. Returns the row as it landed; the observed bookkeeping that follows is left to
+    /// ``settle(_:sessionID:)``, after the ring is released.
     ///
     /// Takes the ring `inout` rather than reaching for `eventsBySession`, because its caller is
-    /// already holding that property under exclusive access (see ``withRing(_:_:)``); everything
-    /// else it touches is a different property.
+    /// already holding that property under exclusive access (see ``withRing(_:_:)``). It touches
+    /// nothing else but `@ObservationIgnored` state.
     private func append(
         _ event: HydrashellEvent, sessionID: SessionID, call: MCPApprovalServer.ShellReportCall,
         to bucket: inout [HydrashellEvent]
-    ) -> HydrashellEvent {
+    ) -> Landing {
         if case .exec = call.kind,
             let landed = retireRunningRow(sessionID: sessionID, call: call, event: event, in: &bucket)
         {
-            return landed
+            return Landing(event: landed, counted: true)
         }
         nextSeq += 1
         bucket.append(event)
-        environmentsBySession[sessionID, default: []].insert(event.environment)
         // An in-flight row is a *promise* of a row, not one of its own: it is not counted (its
         // completion is the emission hydrashell made), not written to the durable feed (a running row
         // means nothing once this run is over), and not credited as a pipeline stage — the stage
         // index takes the first writer per slot, and this row does not know its exit code yet.
         // All three happen when the command returns.
-        guard !event.isRunning else {
-            if let key = runningKey(sessionID: sessionID, call: call) {
-                runningRows[key] = event.seq
-            }
-            return event
+        if event.isRunning, let key = runningKey(sessionID: sessionID, call: call) {
+            runningRows[key] = event.seq
         }
-        indexPipelineStage(event, sessionID: sessionID)
-        totalsBySession[sessionID, default: [:]][event.kind, default: 0] += 1
-        enqueue(event)
-        return event
+        return Landing(event: event, counted: !event.isRunning)
+    }
+
+    /// The bookkeeping that follows a batch into the ring: emitters, per-kind totals, the pipeline
+    /// stage index and the durable feed. Run only once ``withRing(_:_:)`` has returned, because
+    /// these are observed properties — see there for why that ordering is load-bearing.
+    ///
+    /// Each observed property is written at most once per batch (the stage index once per staged
+    /// command), so a batch of 200 rows costs one invalidation per property rather than 200.
+    private func settle(_ landed: [Landing], sessionID: SessionID) {
+        guard !landed.isEmpty else { return }
+        var emitters = Set<HydrashellEnvironment>()
+        var counts: [HydrashellEvent.Kind: Int] = [:]
+        for landing in landed {
+            emitters.insert(landing.event.environment)
+            guard landing.counted else { continue }
+            indexPipelineStage(landing.event, sessionID: sessionID)
+            counts[landing.event.kind, default: 0] += 1
+            enqueue(landing.event)
+        }
+        if !emitters.isSubset(of: environmentsBySession[sessionID] ?? []) {
+            environmentsBySession[sessionID, default: []].formUnion(emitters)
+        }
+        if !counts.isEmpty {
+            totalsBySession[sessionID, default: [:]].merge(counts, uniquingKeysWith: +)
+        }
     }
 
     /// Mutate one session's ring **in place**.
@@ -723,6 +752,15 @@ public final class HydrashellEventLog {
     /// willSet/didSet pair for the whole body however many rows it appends. Reading or writing
     /// `eventsBySession` from inside `body` would overlap that exclusive access, so the body is
     /// handed the ring and must use it.
+    ///
+    /// **`body` must not write any other observed property either** — only the ring and
+    /// `@ObservationIgnored` state. An observed write calls out through the registrar's `willSet`,
+    /// and SwiftUI may answer that *synchronously*: `ObservationCenter.invalidate` →
+    /// `GraphHost.flushTransactions` re-renders the Hydrashell Viewer right there, its body reads
+    /// `events(for:)`, and that read overlaps the access this method still holds — a fatal
+    /// exclusivity conflict (Canary 0.10.27 crashed exactly so, writing `environmentsBySession`
+    /// from inside the ring). Collect what the batch implies and apply it afterwards, as
+    /// ``settle(_:sessionID:)`` does.
     private func withRing<R>(_ sessionID: SessionID, _ body: (inout [HydrashellEvent]) -> R) -> R {
         body(&eventsBySession[sessionID, default: []])
     }
@@ -737,7 +775,7 @@ public final class HydrashellEventLog {
 
     /// Rows still showing as running, keyed by the command they are waiting on → the row's `seq`.
     /// Small by nature (one entry per command actually in flight) and never restored from disk.
-    private var runningRows: [RunningKey: UInt64] = [:]
+    @ObservationIgnored private var runningRows: [RunningKey: UInt64] = [:]
 
     /// Keyed on the session the row was *recorded under* rather than the one on the wire: an
     /// app-scoped shell (Build & Run) has no session and is filed under a synthetic origin, and its
@@ -758,7 +796,9 @@ public final class HydrashellEventLog {
     /// completion appends like any other, because a row nobody can see is not one to update.
     ///
     /// `bucket` is the session's ring, held `inout` by the batch that is recording into it — the
-    /// row this folds into may well have been appended by an earlier call of the same batch.
+    /// row this folds into may well have been appended by an earlier call of the same batch. The
+    /// completed row is counted, stored and staged by ``settle(_:sessionID:)`` once the ring is
+    /// released.
     private func retireRunningRow(
         sessionID: SessionID, call: MCPApprovalServer.ShellReportCall, event: HydrashellEvent,
         in bucket: inout [HydrashellEvent]
@@ -770,9 +810,6 @@ public final class HydrashellEventLog {
         else { return nil }
         let landed = bucket[index].completed(by: event)
         bucket[index] = landed
-        indexPipelineStage(landed, sessionID: sessionID)
-        totalsBySession[sessionID, default: [:]][landed.kind, default: 0] += 1
-        enqueue(landed)
         return landed
     }
 

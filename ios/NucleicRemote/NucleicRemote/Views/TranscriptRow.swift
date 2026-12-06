@@ -82,12 +82,12 @@ struct TranscriptRow: View {
             TurnBoundaryRow()
         case .approval(let toolName):
             Label("Approval requested: \(toolName)", systemImage: "exclamationmark.triangle.fill")
-                .font(.caption).foregroundStyle(Palette.attention)
+                .font(.caption).foregroundStyle(Palette.attention).labelStyle(.transcriptLine)
         case .runFinished(let outcome):
             RunFinishedRow(outcome: outcome)
         case .error(let message):
             Label(message, systemImage: "xmark.octagon.fill")
-                .font(.caption).foregroundStyle(Palette.danger)
+                .font(.caption).foregroundStyle(Palette.danger).labelStyle(.transcriptLine)
         case .note(let text, let icon, _, _, let processStall, let vmMonitor):
             // A live "host command looks hung" alert reads as a distinct amber row with Kill /
             // Keep-waiting buttons (control parity with the Mac's `ProcessStallRow`); a "VM opened"
@@ -100,7 +100,7 @@ struct TranscriptRow: View {
                 VMScreenNoteRow(text: text, icon: icon, open: openVMScreen)
             } else {
                 Label(text, systemImage: icon ?? "arrow.triangle.branch")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(.secondary).labelStyle(.transcriptLine)
             }
         case .raw(let type, let body):
             Text("[\(type)] \(body)").font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(2)
@@ -170,9 +170,10 @@ struct ProcessStallRow: View {
     }
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
+        HStack(alignment: .firstTextBaseline, spacing: TranscriptLine.iconGap) {
             Image(systemName: "exclamationmark.triangle.fill")
-                .font(.caption).foregroundStyle(Palette.attention).frame(width: 16)
+                .font(.caption).foregroundStyle(Palette.attention)
+                .transcriptLineIconFrame()
             Text(text)
                 .font(.callout).foregroundStyle(.primary)
                 .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
@@ -224,9 +225,10 @@ struct VMScreenNoteRow: View {
     let open: () -> Void
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
+        HStack(alignment: .firstTextBaseline, spacing: TranscriptLine.iconGap) {
             Image(systemName: icon ?? "display")
-                .font(.caption).foregroundStyle(.secondary).frame(width: 16)
+                .font(.caption).foregroundStyle(.secondary)
+                .transcriptLineIconFrame()
             Text(text)
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
@@ -391,13 +393,69 @@ struct InfoLine: View {
     let text: String
     var detail: String? = nil
     var body: some View {
-        HStack(spacing: 6) {
-            Image(systemName: icon)
+        HStack(spacing: TranscriptLine.iconGap) {
+            Image(systemName: icon).transcriptLineIconFrame()
             Text(text)
             if let detail { Text(detail).lineLimit(1).truncationMode(.middle).foregroundStyle(.tertiary) }
             Spacer(minLength: 0)
         }
         .font(.caption).foregroundStyle(.secondary)
+    }
+}
+
+/// The one geometry every quiet status / event line in the transcript shares — "Run completed",
+/// "Autoship: …", "Session started", notes, errors. Each line used to be a bare `Label`, whose icon
+/// takes the natural width of its glyph, so the text of every line started at a different x (a
+/// checkered flag, a seal, a signature and a sync arrow are all different widths) and the column
+/// read as ragged. A fixed, leading-aligned icon column puts every line's glyph on the prose's own
+/// left edge and every line's text on one shared edge, including when the text wraps.
+enum TranscriptLine {
+    static let iconWidth: CGFloat = 16
+    static let iconGap: CGFloat = 8
+    /// Space between two quiet lines in a row: close enough to read as one group of events.
+    static let groupedGap: CGFloat = 6
+    /// Space between any other two transcript rows.
+    static let rowGap: CGFloat = 14
+}
+
+/// The shared icon column, growing with the text size. A fixed 16 pt column let the checkered flag
+/// of "Run completed" run into its text at the largest app Text size.
+private struct TranscriptLineIconFrame: ViewModifier {
+    @ScaledMetric(relativeTo: .caption) private var width = TranscriptLine.iconWidth
+    func body(content: Content) -> some View {
+        content.frame(width: width, alignment: .leading)
+    }
+}
+
+extension View {
+    func transcriptLineIconFrame() -> some View { modifier(TranscriptLineIconFrame()) }
+}
+
+struct TranscriptLineLabelStyle: LabelStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: TranscriptLine.iconGap) {
+            configuration.icon.transcriptLineIconFrame()
+            configuration.title.fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+extension LabelStyle where Self == TranscriptLineLabelStyle {
+    static var transcriptLine: TranscriptLineLabelStyle { TranscriptLineLabelStyle() }
+}
+
+extension TranscriptDisplayRow {
+    /// A small status / event line (a note, an outcome, session start, an error) rather than prose
+    /// or a card. Consecutive ones sit closer together than ordinary rows (`TranscriptLine`).
+    var isQuietLine: Bool {
+        guard case .item(let item) = kind else { return true }  // a gathered run of lock notes
+        switch item.kind {
+        case .note, .runFinished, .sessionStarted, .error, .approval, .usage, .turnBoundary, .raw:
+            return true
+        default:
+            return false
+        }
     }
 }
 
@@ -428,7 +486,7 @@ struct RateLimitRow: View {
     var body: some View {
         Label(text, systemImage: warn ? "exclamationmark.circle.fill" : "clock.arrow.circlepath")
             .font(.caption).foregroundStyle(warn ? Palette.attention : .secondary)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .labelStyle(.transcriptLine)
     }
     private var text: String {
         var parts = ["Rate limit"]
@@ -455,6 +513,7 @@ struct RunFinishedRow: View {
     let outcome: RunFinished.Outcome
     var body: some View {
         Label(label, systemImage: icon).font(.caption).foregroundStyle(color)
+            .labelStyle(.transcriptLine)
     }
     private var label: String { "Run \(outcome.rawValue)" }
     private var icon: String {

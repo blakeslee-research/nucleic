@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import Testing
 
 @testable import NucleicCore
@@ -364,6 +365,48 @@ import NucleicLiveViews
             ], at: at + 9)
         #expect(log.events(for: session).count == 1)
         #expect(log.events(for: session)[0].detail == "in /w · exit 2 · 9.0s")
+    }
+
+    /// An observer of the log's side tables may read the ring *synchronously*, from inside the
+    /// `willSet` that tells it something moved — SwiftUI does exactly that when it flushes a
+    /// transaction mid-invalidation and re-renders the Hydrashell Viewer. Recording must not be
+    /// holding the ring then: Canary 0.10.27 aborted with an exclusivity conflict because a batch
+    /// wrote `environmentsBySession` while `withRing` still held `eventsBySession` for modify.
+    @MainActor
+    @Test func observersMayReadTheRingWhileABatchSettles() {
+        let log = HydrashellEventLog()
+        let session = session
+        let key = HydrashellPipelineKey(shellID: "sh-1", pipelineID: 1)
+        /// Ring sizes each observer read from inside its `willSet`.
+        @MainActor final class Seen { var counts: [Int] = [] }
+        let seen = Seen()
+        func readRingOnChange(_ tracked: () -> Void) {
+            withObservationTracking(tracked, onChange: {
+                MainActor.assumeIsolated { seen.counts.append(log.events(for: session).count) }
+            })
+        }
+        readRingOnChange { _ = log.environments(for: session) }
+        readRingOnChange { _ = log.total(for: session) }
+        readRingOnChange { _ = log.stages(for: session, pipeline: key) }
+
+        log.record(
+            sessionID: session,
+            calls: [
+                .init(
+                    kind: .exec(
+                        argv: ["ls"], cwd: "/w", exitCode: 0, durationMs: 1,
+                        pipeline: HydrashellPipelineSlot(id: 1, index: 0, length: 2)),
+                    sessionID: session.rawValue, shellID: "sh-1")
+            ], at: at)
+        // Every observer fired, and each one saw the row already in the ring.
+        #expect(seen.counts == [1, 1, 1])
+
+        // The kernel gate path lands rows through the same ring.
+        seen.counts = []
+        readRingOnChange { _ = log.environments(for: session) }
+        readRingOnChange { _ = log.total(for: session) }
+        log.recordKernelGate(events: [gate(container: "nucleic-other")])
+        #expect(seen.counts == [2, 2])
     }
 
     // MARK: Kernel gate events (G3)

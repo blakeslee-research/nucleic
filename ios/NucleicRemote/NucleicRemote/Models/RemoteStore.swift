@@ -1162,7 +1162,13 @@ final class RemoteStore: ObservableObject {
     /// Whether the Mac running `id` serves `panel` as a live view this build can read — what the
     /// ⋯ menu checks before offering the panel. False in demo mode (there is no host).
     func servesLiveView(_ panel: KeyPath<NucleicViewsFacet, Int?>, session id: SessionID) -> Bool {
-        connection(owningSession: id)?.servesLiveView(panel) == true
+        #if DEBUG
+        // Offline UI previews only: NUCLEIC_DEMO_PANELS=1 makes a demo chat OFFER every live-view
+        // panel (Files, Terminal, Shell, Screen) so the vertical bar's full item list can be looked
+        // at without a host. The panels themselves stay empty — there is no host to open.
+        if demoMode, ProcessInfo.processInfo.environment["NUCLEIC_DEMO_PANELS"] == "1" { return true }
+        #endif
+        return connection(owningSession: id)?.servesLiveView(panel) == true
     }
 
     /// Opens live views of `id`'s panels on the Mac running it. Resolved per open, so a reopen
@@ -1468,16 +1474,25 @@ final class RemoteStore: ObservableObject {
             fallbackModel: "claude-opus-4-8[1m]", fallbackEffort: "high")
         intelligenceCatalog = Self.demoIntelligenceCatalog
         let p1 = ProjectID(rawValue: "p1"), p2 = ProjectID(rawValue: "p2")
+        // Sidebar-realistic extras: long project names and long titles, with every badge combination
+        // and diff sizes from "+1/−0" to "+12,345/−6,789", so a list design is judged against the
+        // data a real Mac produces (not three short names).
+        let p4 = ProjectID(rawValue: "p4"), p5 = ProjectID(rawValue: "p5"), p6 = ProjectID(rawValue: "p6")
         func sum(_ id: String, _ project: ProjectID, _ name: String, _ title: String,
                  _ status: SessionStatus, _ disp: TurnDisposition? = nil, approvals: Int = 0,
-                 fav: Bool = false, arch: Bool = false, add: Int = 0, rem: Int = 0) -> WireSessionSummary {
-            WireSessionSummary(
+                 fav: Bool = false, arch: Bool = false, add: Int = 0, rem: Int = 0,
+                 auto: Bool = false, ship: Bool = false, orchestra: Bool = false,
+                 minutesAgo: Double = 0) -> WireSessionSummary {
+            let when = Date().addingTimeInterval(-minutesAgo * 60)
+            return WireSessionSummary(
                 sessionID: SessionID(rawValue: id), projectID: project.rawValue, projectName: name,
                 backend: .claudeCode, status: status, disposition: disp, title: title,
                 branch: "nucleic/\(id)", lastSeq: 10,
                 diffStat: add + rem > 0 ? DiffStat(filesChanged: 2, added: add, removed: rem) : nil,
                 pendingApprovalCount: approvals, favorite: fav, archived: arch,
-                updatedAt: Date())
+                effort: orchestra ? "orchestra" : nil,
+                auto: auto, autoShip: ship,
+                updatedAt: when, lastUserMessageAt: when)
         }
         let cal = Calendar.current
         let today = cal.startOfDay(for: Date())
@@ -1489,18 +1504,53 @@ final class RemoteStore: ObservableObject {
         }
         // Host 1 — "Andrew's Mac".
         let host1Sessions = [
-            sum("a1", p1, "nucleic", "auth-refactor", .awaitingApproval, approvals: 1, add: 312, rem: 40),
-            sum("a2", p1, "nucleic", "flaky-tests", .running, add: 88, rem: 12),
-            sum("a3", p2, "website", "graphql-migration", .awaitingInput, .awaitingInput, fav: true),
-            sum("a4", p2, "website", "docs-pass", .awaitingInput, .completed, add: 20, rem: 4),
-            sum("a5", p1, "nucleic", "old-experiment", .finished, arch: true),
+            sum("a1", p1, "nucleic", "auth-refactor", .awaitingApproval, approvals: 1, add: 312, rem: 40,
+                minutesAgo: 4),
+            sum("a2", p1, "nucleic", "flaky-tests", .running, add: 88, rem: 12, minutesAgo: 9),
+            sum("a3", p2, "website", "graphql-migration", .awaitingInput, .awaitingInput, fav: true,
+                minutesAgo: 190),
+            sum("a4", p2, "website", "docs-pass", .awaitingInput, .completed, add: 20, rem: 4, minutesAgo: 1_500),
+            sum("a5", p1, "nucleic", "old-experiment", .finished, arch: true, minutesAgo: 20_000),
+            // blakeslee-research
+            sum("c1", p4, "blakeslee-research", "VC Agent Pitch Deck: Competitive Landscape and Market Sizing Review",
+                .awaitingInput, .completed, fav: true, add: 1, rem: 0, auto: true, ship: true, orchestra: true,
+                minutesAgo: 65),
+            sum("c2", p4, "blakeslee-research", "Literature review on retrieval-augmented generation benchmarks",
+                .running, add: 482, rem: 37, auto: true, minutesAgo: 2),
+            // icarus
+            sum("c3", p5, "icarus", "Initial Design Document for the Flight Controller Telemetry Pipeline",
+                .awaitingInput, .completed, fav: true, add: 4_518, rem: 161, auto: true, ship: true,
+                orchestra: true, minutesAgo: 340),
+            sum("c4", p5, "icarus", "Fix GPS drift", .awaitingInput, .awaitingInput, add: 9, rem: 3,
+                minutesAgo: 31),
+            // ivy
+            sum("c5", p6, "ivy", "May 12 Standup Notes: Weekly Planning Summary and Follow-up Actions",
+                .awaitingApproval, approvals: 2, add: 741, rem: 73, auto: true, ship: true, minutesAgo: 12),
+            sum("c6", p6, "ivy", "Manage Dependabot Pull Requests Across All Repositories",
+                .awaitingInput, .completed, fav: true, add: 3, rem: 3, auto: true, ship: true, minutesAgo: 2_900),
+            sum("c7", p6, "ivy", "Tidy", .finished, minutesAgo: 6_000),
+            // nucleic
+            sum("c8", p1, "nucleic", "Nucleic iPhone Duo Interface Optimization and Sidebar Redesign",
+                .awaitingInput, .awaitingInput, add: 1_272, rem: 64, auto: true, ship: true, minutesAgo: 22),
+            sum("c9", p1, "nucleic", "iPhone Duo Support: adaptive layout, side pane and fold handling",
+                .awaitingInput, .completed, fav: true, add: 2_870, rem: 566, auto: true, ship: true,
+                orchestra: true, minutesAgo: 480),
+            sum("c10", p1, "nucleic", "Rewrite the transcript renderer to stream Markdown incrementally",
+                .running, add: 12_345, rem: 6_789, auto: true, ship: true, orchestra: true, minutesAgo: 1),
+            sum("c11", p1, "nucleic", "Hydrangea mesh: standby election edge cases",
+                .interrupted, add: 57, rem: 19, auto: true, minutesAgo: 4_300),
+            sum("c12", p1, "nucleic", "Retired experiment: speculative decoding in the composer",
+                .finished, arch: true, add: 640, rem: 12, minutesAgo: 30_000),
         ]
         let host1Dashboard = DashboardSnapshot(
             counts: DashboardCounts(
-                projects: 2, chats: 5, activeChats: 2, messages: 142, activeDays: 9, tokens: 1_284_000),
+                projects: 5, chats: 17, activeChats: 9, messages: 142, activeDays: 9, tokens: 1_284_000),
             activity: activity,
             projects: [
-                WireProject(id: p1, name: "nucleic", defaultBranch: "main", sessionCount: 3, activeCount: 2),
+                WireProject(id: p4, name: "blakeslee-research", defaultBranch: "main", sessionCount: 2, activeCount: 1),
+                WireProject(id: p5, name: "icarus", defaultBranch: "main", sessionCount: 2, activeCount: 1),
+                WireProject(id: p6, name: "ivy", defaultBranch: "main", sessionCount: 3, activeCount: 1),
+                WireProject(id: p1, name: "nucleic", defaultBranch: "main", sessionCount: 8, activeCount: 5),
                 WireProject(id: p2, name: "website", defaultBranch: "main", sessionCount: 2, activeCount: 1),
             ],
             todos: [
