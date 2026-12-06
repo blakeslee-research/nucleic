@@ -56,6 +56,20 @@ enum PaneBudget {
     }
 }
 
+/// The split view's sidebar column. Chosen from the room it leaves, not from a device: the ideal
+/// leaves a 951 pt open-Duo landscape window ~610 pt of chat (above `PaneBudget.minChatWidth`) while
+/// giving a long session title ~two lines of ~28 characters; the minimum is the narrowest column the
+/// row's metadata line still fits (three badges drop to two at ~236 pt of text column, to none at
+/// ~188). A half-folded book pose splits the window ~50/50 (~460 pt each); the column may grow to
+/// `maxWidth` there, the system decides, and the row design works anywhere in the range.
+enum SidebarMetrics {
+    static let minWidth: CGFloat = 270
+    static let idealWidth: CGFloat = 340
+    static let maxWidth: CGFloat = 480
+    /// The gap kept between the sidebar and the detail's content when they sit side by side.
+    static let detailGap: CGFloat = 12
+}
+
 // MARK: Reserved regions (camera occlusion, fold crease)
 
 /// A value copy of the system's `ReservedRegion`, free of availability so any view can store and
@@ -236,19 +250,28 @@ private struct ReadableScrollContent: ViewModifier {
     let maxWidth: CGFloat
     @State private var width: CGFloat = 0
 
+    /// What each side must give up for the content column to be `maxWidth` wide: nothing at all
+    /// (not a zero margin) while the window is already narrower than the cap.
+    private var excess: CGFloat { max(0, ((width - maxWidth) / 2).rounded(.down)) }
+
     func body(content: Content) -> some View {
         content
-            // Measured on the scroll view's own frame; the margins only move its CONTENT, so this
+            // Measured on the scroll view's own frame; the padding only moves its CONTENT, so this
             // cannot feed back into the measurement.
             .onGeometryChange(for: CGFloat.self) { $0.size.width.rounded() } action: { width = $0 }
-            .contentMargins(.horizontal, max(0, ((width - maxWidth) / 2).rounded(.down)), for: .scrollContent)
+            // A horizontal safe-area padding, not a content margin: a grouped list / form insets its
+            // row BACKGROUNDS from the safe area, so they stay rounded cards inside the column, and a
+            // padding of zero adds nothing to the list's own inset. (`contentMargins(.horizontal, 0,
+            // for: .scrollContent)` — what this did while the window was narrower than the cap —
+            // REPLACED that inset with zero and left flat, square-cornered rows edge to edge.)
+            .safeAreaPadding(.horizontal, excess)
     }
 }
 
 extension View {
     /// Cap a `List` / `Form` / `ScrollView`'s content column at `maxWidth` on a wide window, keeping
     /// its background full-bleed — the scrolling-content form of `readableColumn`, done with
-    /// `contentMargins(…, for: .scrollContent)` rather than by wrapping the list in a frame. A
+    /// a horizontal safe-area padding rather than by wrapping the list in a frame. A
     /// no-op wherever the window is already narrower.
     func readableScrollContent(_ maxWidth: CGFloat = ReadableWidth.form) -> some View {
         modifier(ReadableScrollContent(maxWidth: maxWidth))

@@ -150,12 +150,15 @@ final class NavigationModel: ObservableObject {
         case 1: section = .sessions
         case 2: section = .projects
         case 3: section = .settings
+        case 4: section = .todos  // regular shell only (the compact shell has no To-dos tab)
         default: section = .home
         }
         if let raw = env["NUCLEIC_DEMO_SESSION"], !raw.isEmpty {
             section = .sessions
             sessionsPath = [SessionID(rawValue: raw)]
         }
+        // NUCLEIC_SIDEBAR=hidden starts the split with its sidebar collapsed (UI previews).
+        if env["NUCLEIC_SIDEBAR"] == "hidden" { sidebarVisibility = .detailOnly }
     }
 
     // MARK: Compact (tab) view of the state

@@ -53,6 +53,10 @@ struct ToolRail<Content: View>: View {
 struct ToolCallLine: View {
     let group: ToolGroup
     @State private var expanded = false
+    /// The icon column grows with the text size, so a glyph never runs into the tool's name at the
+    /// largest app Text size (a fixed 17 pt column let the terminal glyph touch "hash").
+    @ScaledMetric(relativeTo: .caption) private var gutter = ToolRailMetrics.gutter
+    private var textInset: CGFloat { gutter + ToolRailMetrics.iconGap }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -65,11 +69,11 @@ struct ToolCallLine: View {
             // expand), so the lock brackets its edit rather than sorting after it — as on the Mac.
             if !group.lockLines.isEmpty {
                 LockLinesSection(locks: group.lockLines)
-                    .padding(.leading, ToolRailMetrics.textInset)
+                    .padding(.leading, textInset)
             }
             if expanded {
                 ToolCallPanel(group: group)
-                    .padding(.leading, ToolRailMetrics.textInset)
+                    .padding(.leading, textInset)
             }
         }
     }
@@ -79,7 +83,7 @@ struct ToolCallLine: View {
             Image(systemName: ToolGlyph.icon(group.name))
                 .font(.caption)
                 .foregroundStyle(group.isError ? Palette.danger : .secondary)
-                .frame(width: ToolRailMetrics.gutter, alignment: .leading)
+                .frame(width: gutter, alignment: .leading)
             Text(group.displayName)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(group.isError ? Palette.danger : .primary)
@@ -391,6 +395,8 @@ struct WorkerStatusChip: View {
 struct SubagentCard: View {
     let group: ToolGroup
     @State private var expanded = false
+    /// Scales with the text size so the glyph never touches the title at the largest Text size.
+    @ScaledMetric(relativeTo: .callout) private var iconWidth: CGFloat = 18
 
     private var state: WorkerRunState { WorkerRunState(group: group) }
     private var report: String? { Subagent.report(group) }
@@ -418,7 +424,7 @@ struct SubagentCard: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Image(systemName: "person.2.fill")
-                    .font(.callout).foregroundStyle(Palette.orchestra).frame(width: 18)
+                    .font(.callout).foregroundStyle(Palette.orchestra).frame(width: iconWidth)
                 (Text("Subagent")
                     + (Subagent.type(group).map { Text(" · \($0)").foregroundColor(.secondary) } ?? Text("")))
                     .font(.callout.weight(.semibold))
@@ -443,6 +449,7 @@ struct SubagentCard: View {
 /// reveal its activity stream and report. Mirrors the Mac's `OrchestrationCard`.
 struct OrchestrationCard: View {
     let groups: [ToolGroup]
+    @ScaledMetric(relativeTo: .callout) private var iconWidth: CGFloat = 18
 
     /// Overall wave status: failed if any failed, else running if any is still working, else done.
     private var overall: WorkerRunState {
@@ -469,7 +476,7 @@ struct OrchestrationCard: View {
     private var header: some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
             Image(systemName: "rectangle.3.group.fill")
-                .font(.callout).foregroundStyle(Palette.orchestra).frame(width: 18)
+                .font(.callout).foregroundStyle(Palette.orchestra).frame(width: iconWidth)
             VStack(alignment: .leading, spacing: 1) {
                 Text("Multiple Subagents")
                     .font(.callout.weight(.semibold))

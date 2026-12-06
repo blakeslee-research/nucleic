@@ -416,10 +416,74 @@ struct CardBackground: ViewModifier {
     func body(content: Content) -> some View {
         content
             .padding(padding)
-            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
+            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 14)
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .strokeBorder(Color.primary.opacity(0.06), lineWidth: 1))
+    }
+}
+
+/// Shape and rhythm tokens for list chrome — the sidebar, the session lists and anything that wants
+/// to look like them. One continuous-corner family so a highlight, a chip and a card read as one
+/// system next to the rounded glass controls and the screen corners (`ConcentricRectangle` exists in
+/// the iOS 26 SDK but needs a container shape a `List` row does not provide, and the app still
+/// supports iOS 18.1, so radii are fixed here instead).
+///
+/// Nested shapes: a plate `rowGutter` points inside the list edge with `rowRadius` corners holds
+/// content `rowPadding` inside the plate; a chip inside that uses `chipRadius`.
+enum Surface {
+    /// A list row's highlight plate (selected / needs-you / unseen-done).
+    static let rowRadius: CGFloat = 16
+    /// A small pill or badge sitting inside a row or a card.
+    static let chipRadius: CGFloat = 8
+    /// A standalone card or grouped block.
+    static let cardRadius: CGFloat = 20
+    /// Gap between the list's edge and a row plate.
+    static let rowGutter: CGFloat = 6
+    /// Padding between a plate's edge and its content.
+    static let rowPadding: CGFloat = 12
+    /// Vertical air between two stacked row plates (each side).
+    static let rowSpacing: CGFloat = 1.5
+
+    static var row: RoundedRectangle { RoundedRectangle(cornerRadius: rowRadius, style: .continuous) }
+    static var chip: RoundedRectangle { RoundedRectangle(cornerRadius: chipRadius, style: .continuous) }
+    static var card: RoundedRectangle { RoundedRectangle(cornerRadius: cardRadius, style: .continuous) }
+
+    /// The neutral fill of the selected row, over whatever state tint it carries.
+    static let selectionFill = Color.primary.opacity(0.12)
+}
+
+/// A rounded, inset highlight plate for a list row, used as a `listRowBackground`. State is a faint
+/// `tint` wash inside the shape (never a slab of colour), selection a neutral fill plus a fine
+/// accent outline, and an optional `outline` keeps a tinted row legible against the selection.
+struct RowPlate: View {
+    var tint: Color? = nil
+    var tintOpacity: Double = 0.08
+    var selected = false
+    var outline: Color? = nil
+
+    var body: some View {
+        Surface.row
+            .fill(tint.map { $0.opacity(tintOpacity) } ?? .clear)
+            .overlay { if selected { Surface.row.fill(Surface.selectionFill) } }
+            .overlay {
+                if selected {
+                    Surface.row.strokeBorder(Palette.accent.opacity(0.4), lineWidth: 1)
+                } else if let outline {
+                    Surface.row.strokeBorder(outline, lineWidth: 1)
+                }
+            }
+            .padding(.horizontal, Surface.rowGutter)
+            .padding(.vertical, Surface.rowSpacing)
+    }
+}
+
+extension EdgeInsets {
+    /// Row insets that put a row's content `Surface.rowPadding` inside a `RowPlate` (which itself sits
+    /// `Surface.rowGutter` inside the list edge).
+    static var plateRow: EdgeInsets {
+        let side = Surface.rowGutter + Surface.rowPadding
+        return EdgeInsets(top: 3, leading: side, bottom: 3, trailing: side)
     }
 }
 

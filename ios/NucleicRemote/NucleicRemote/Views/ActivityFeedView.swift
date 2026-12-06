@@ -35,7 +35,7 @@ struct RecentActivitySection: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .card()
+            .pageCard()
             .onAppear { store.markFeedSeen() }
         }
     }
@@ -45,14 +45,16 @@ struct ActivityFeedListView: View {
     @EnvironmentObject var store: RemoteStore
 
     var body: some View {
+        // Inset-grouped: the feed's rows sit in one continuous-rounded card on the grouped
+        // background (like every other page), not as a plain list running edge to edge.
         List(store.activityFeed.reversed()) { item in
             ActivityFeedRow(item: item)
                 .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
         }
-        .listStyle(.plain)
+        .listStyle(.insetGrouped)
         .navigationTitle("Activity")
         .navigationBarTitleDisplayMode(.inline)
-        .readableScrollContent()
+        .groupedColumn(640)
         .overlay {
             if store.activityFeed.isEmpty {
                 ContentUnavailableView(

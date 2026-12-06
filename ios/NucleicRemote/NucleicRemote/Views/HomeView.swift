@@ -1,6 +1,155 @@
 import SwiftUI
 import HydrangeaProtocol
 
+// MARK: - Page layout shared by Home, Projects, To-dos and Settings
+//
+// Radii come from `Surface` (Theme.swift) so a page card, a sidebar plate and a chip are one family.
+// One rhythm for every page that is not a chat: 20 pt continuous-rounded cards on the
+// secondary background, 16 pt between cards, a 20 pt page margin, and a column cap that grows with
+// the window instead of centring a phone column in an open display.
+
+enum PageLayout {
+    /// Card corner radius — continuous, and concentric with the rounded glass controls and the
+    /// display corners around it (a hard-cornered tinted rectangle is never used).
+    static let cardRadius: CGFloat = Surface.cardRadius
+    /// Gap between cards, in a column and between columns.
+    static let gap: CGFloat = 16
+    /// The single-column gap the phone layout always had (kept so compact pages do not shift).
+    static let compactGap: CGFloat = 22
+    static let margin: CGFloat = 20
+    /// The narrowest a column may be before the page falls back to ONE column.
+    static let minColumnWidth: CGFloat = 250
+    /// The widest the page content grows: two comfortable columns on the open display.
+    static let maxWidth: CGFloat = 920
+}
+
+/// Caps a grouped `Form` / `List` at `maxWidth` and centres it, never closer than a page margin to
+/// either edge. (`readableScrollContent` in Layout.swift is the same cap without the minimum page
+/// margin — it used to zero the content margin whenever the window was narrower than its cap, which
+/// gave inset-grouped lists square, edge-to-edge rows; it now adds nothing in that case.) This keeps
+/// at least `PageLayout.margin`, so the rows stay rounded cards.
+private struct GroupedColumn: ViewModifier {
+    let maxWidth: CGFloat
+    @State private var width: CGFloat = 0
+    @Environment(\.horizontalSizeClass) private var sizeClass
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if sizeClass == .regular {
+            // A horizontal safe-area padding, not a content margin: a grouped list insets its row
+            // BACKGROUNDS from the safe area (that is how landscape cards clear the notch), but a
+            // scroll-content margin only moved the text and left square, edge-to-edge row backgrounds.
+            content
+                .onGeometryChange(for: CGFloat.self) { $0.size.width.rounded() } action: { width = $0 }
+                .safeAreaPadding(
+                    .horizontal, max(PageLayout.margin, ((width - maxWidth) / 2).rounded(.down)))
+        } else {
+            // A phone / closed display: the list's own inset is already right.
+            content
+        }
+    }
+}
+
+extension View {
+    func groupedColumn(_ maxWidth: CGFloat = 640) -> some View { modifier(GroupedColumn(maxWidth: maxWidth)) }
+}
+
+/// A lifted card on a continuous rounded rectangle with a hairline edge — the page-level echo of
+/// `CardBackground`, rounder and continuous.
+struct PageCard: ViewModifier {
+    var padding: CGFloat = 16
+
+    func body(content: Content) -> some View {
+        let shape = Surface.card
+        content
+            .padding(padding)
+            .background(Color(.secondarySystemBackground), in: shape)
+            .overlay(shape.strokeBorder(Color.primary.opacity(0.06), lineWidth: 1))
+    }
+}
+
+extension View {
+    func pageCard(padding: CGFloat = 16) -> some View { modifier(PageCard(padding: padding)) }
+    /// Mark this child of a `ColumnFlow` as spanning every column.
+    func spansColumns(_ spans: Bool = true) -> some View {
+        layoutValue(key: SpansColumnsKey.self, value: spans)
+    }
+}
+
+struct SpansColumnsKey: LayoutValueKey {
+    static let defaultValue = false
+}
+
+/// Lays its children out in one column on a narrow page and in two even columns on a wide one,
+/// flowing each child into the shorter column ("masonry"), so a dashboard of cards of different
+/// heights stays balanced without hand-assigning cards to sides. A child marked `spansColumns()`
+/// takes the full width on its own row. Children that resolve to nothing (a quota card with no data)
+/// take no room and no gap.
+///
+/// A `Layout`, not a state-driven `if`: the column count follows the width the page is *proposed*,
+/// so there is no first frame in the wrong shape, every child keeps its identity (and its
+/// `@State` — a half-typed to-do survives a fold) when the page changes from one column to two.
+struct ColumnFlow: Layout {
+    var gap: CGFloat = PageLayout.gap
+    var singleColumnGap: CGFloat = PageLayout.compactGap
+
+    private func columnCount(for width: CGFloat) -> Int {
+        width >= 2 * PageLayout.minColumnWidth + gap ? 2 : 1
+    }
+
+    private struct Arrangement {
+        var frames: [CGRect]
+        var height: CGFloat
+    }
+
+    private func arrange(width: CGFloat, subviews: Subviews) -> Arrangement {
+        let n = columnCount(for: width)
+        let rowGap = n == 1 ? singleColumnGap : gap
+        let columnWidth = (width - gap * CGFloat(n - 1)) / CGFloat(n)
+        // `bottoms[c]` is the bottom of column c's last card; -rowGap means "empty", so the first
+        // card lands at y = 0 without a special case.
+        var bottoms = Array(repeating: -rowGap, count: n)
+        var frames = Array(repeating: CGRect.zero, count: subviews.count)
+        for (index, subview) in subviews.enumerated() {
+            let spans = n == 1 || subview[SpansColumnsKey.self]
+            let childWidth = spans ? width : columnWidth
+            let size = subview.sizeThatFits(ProposedViewSize(width: childWidth, height: nil))
+            guard size.height > 0.5 else { continue }
+            if spans {
+                let y = (bottoms.max() ?? -rowGap) + rowGap
+                frames[index] = CGRect(x: 0, y: y, width: width, height: size.height)
+                bottoms = Array(repeating: y + size.height, count: n)
+            } else {
+                let column = bottoms.indices.min { bottoms[$0] < bottoms[$1] } ?? 0
+                let y = bottoms[column] + rowGap
+                frames[index] = CGRect(
+                    x: CGFloat(column) * (columnWidth + gap), y: y,
+                    width: columnWidth, height: size.height)
+                bottoms[column] = y + size.height
+            }
+        }
+        return Arrangement(frames: frames, height: max(0, bottoms.max() ?? 0))
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width ?? 380
+        return CGSize(width: width, height: arrange(width: width, subviews: subviews).height)
+    }
+
+    func placeSubviews(
+        in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()
+    ) {
+        let arrangement = arrange(width: bounds.width, subviews: subviews)
+        for (index, subview) in subviews.enumerated() {
+            let frame = arrangement.frames[index]
+            subview.place(
+                at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: frame.width, height: frame.height))
+        }
+    }
+}
+
 /// The mobile home dashboard — the phone's mirror of the Mac home (UX_MACOS §2): a greeting +
 /// streak, a GitHub-style activity grid, rollup stat cards, a quick to-do peek, and a
 /// start-chat composer (control scope).
@@ -9,6 +158,7 @@ struct HomeView: View {
     @EnvironmentObject var nav: NavigationModel
     @Environment(\.showsPageNewChatButton) private var showsPageNewChat
     @Environment(\.verticalBarEdge) private var verticalBarEdge
+    @Environment(\.horizontalSizeClass) private var homeSizeClass
 
     /// Whether the picker composer is open — the shared model's state (⌘N, the sidebar's compose
     /// button and the compact "+" all set it), so it survives a fold / unfold.
@@ -71,60 +221,93 @@ struct HomeView: View {
         let streak = streakState
         return NavigationStack(path: $nav.homePath) {
             ScrollView {
-                VStack(alignment: .leading, spacing: 22) {
-                    HStack(alignment: .top) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(greeting).font(.largeTitle.bold())
-                            Text(subtitle).font(.subheadline).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: PageLayout.compactGap) {
+                    // Greeting + subtitle beside the streak badge and the service-status pill. On a
+                    // narrow window (a closed Duo, ~380 pt) the greeting used to wrap to two lines
+                    // beside the badge ("Good / afternoon"); it now keeps one line and the badges
+                    // drop beneath it whenever the two don't fit side by side.
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .top) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(greeting).font(.largeTitle.bold()).lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                Text(subtitle).font(.subheadline).foregroundStyle(.secondary)
+                                    .lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                            }
+                            Spacer(minLength: 12)
+                            VStack(alignment: .trailing, spacing: 8) {
+                                if streak.streak > 0 { StreakBadge(days: streak.streak, freezes: streak.availableFreezes) }
+                                // The Mac's service-status pill, fed by the dashboard projection.
+                                StatusFeedPill(feeds: store.dashboard.statusFeeds)
+                            }
                         }
-                        Spacer()
-                        VStack(alignment: .trailing, spacing: 8) {
-                            if streak.streak > 0 { StreakBadge(days: streak.streak, freezes: streak.availableFreezes) }
-                            // The Mac's service-status pill, fed by the dashboard projection.
-                            StatusFeedPill(feeds: store.dashboard.statusFeeds)
+                        VStack(alignment: .leading, spacing: 12) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(greeting).font(.largeTitle.bold()).lineLimit(1).minimumScaleFactor(0.7)
+                                Text(subtitle).font(.subheadline).foregroundStyle(.secondary)
+                            }
+                            HStack(alignment: .center, spacing: 12) {
+                                if streak.streak > 0 { StreakBadge(days: streak.streak, freezes: streak.availableFreezes) }
+                                StatusFeedPill(feeds: store.dashboard.statusFeeds)
+                                Spacer(minLength: 0)
+                            }
                         }
                     }
 
-                    // "Which session needs me?" — pinned above everything when a chat is blocking
-                    // on you (an approval or your next prompt), so it leads the dashboard.
-                    if !needsAttention.isEmpty { NeedsAttentionSection(sessions: needsAttention) }
+                    // The dashboard's cards. One column on a phone and a closed display; two even
+                    // columns once the page is wide enough for them (the open display, beside the
+                    // sidebar or with it hidden) — see `ColumnFlow`. What needs you, and what is
+                    // running, read as full-width rows (a chat title deserves the width) above the
+                    // two columns of glanceable cards.
+                    ColumnFlow {
+                        // "Which session needs me?" — pinned above everything when a chat is blocking
+                        // on you (an approval or your next prompt), so it leads the dashboard.
+                        if !needsAttention.isEmpty {
+                            NeedsAttentionSection(sessions: needsAttention).spansColumns()
+                        }
 
-                    statCards
+                        if !running.isEmpty { InProgressSessions(sessions: running).spansColumns() }
 
-                    // The Mac's usage gauges (5-hour / weekly windows); hidden when the host
-                    // doesn't project usage. Codex's card follows, shown once a Codex chat
-                    // reports, then Grok's once the host's poll finds a grok login.
-                    QuotaCard(usage: store.dashboard.usage)
-                    CodexQuotaCard(usage: store.dashboard.codexUsage)
-                    GrokQuotaCard(usage: store.dashboard.grokUsage)
+                        statCards.spansColumns()
 
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Activity").font(.headline)
-                        ActivityGrid(
-                            activityByDay: activityByDay, tokensByDay: tokensByDay,
-                            frozenDays: streak.frozenDays)
+                        // The Mac's usage gauges (5-hour / weekly windows); hidden when the host
+                        // doesn't project usage. Codex's card follows, shown once a Codex chat
+                        // reports, then Grok's once the host's poll finds a grok login.
+                        QuotaCard(usage: store.dashboard.usage)
+                        CodexQuotaCard(usage: store.dashboard.codexUsage)
+                        GrokQuotaCard(usage: store.dashboard.grokUsage)
+
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text("Activity").font(.headline)
+                            ActivityGrid(
+                                activityByDay: activityByDay, tokensByDay: tokensByDay,
+                                frozenDays: streak.frozenDays)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .pageCard()
+
+                        // Fleet activity (mesh casting): the merged cross-host feed's newest three
+                        // rows, with "See all" pushing the full list. Renders offline from the cache.
+                        RecentActivitySection()
+
+                        QuickTodos()
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .card()
-
-                    // Fleet activity (mesh casting): the merged cross-host feed's newest three
-                    // rows, with "See all" pushing the full list. Renders offline from the cache.
-                    RecentActivitySection()
-
-                    if !running.isEmpty { InProgressSessions(sessions: running) }
-
-                    QuickTodos()
                 }
-                .padding()
+                .padding(.horizontal, PageLayout.margin)
+                .padding(.bottom, PageLayout.margin)
                 // The greeting stands in for the page's large title (same 34pt bold font), so
                 // reserve the large-title band above it. Without the system `.navigationTitle`,
                 // the bar collapses and the greeting would otherwise ride ~52pt higher than the
                 // large titles on the other tabs (Sessions/Projects/Settings). With the bars
                 // vertical (a Duo's side edge) there is no bar above the page to clear.
-                .padding(.top, verticalBarEdge == nil ? 52 : 12)
-                // Cap + center the dashboard on a wide iPad so it reads like the Mac home rather
-                // than a stretched phone; a no-op at phone width.
-                .readableColumn(ReadableWidth.dashboard)
+                //
+                // In the split shell (iPad, an open Duo) the bar row above the page is real — the
+                // sidebar toggle sits in it — so the greeting follows it directly, as the other
+                // pages' large titles do, instead of leaving ~60 pt of air below the toggle.
+                .padding(.top, verticalBarEdge != nil ? 12 : (homeSizeClass == .regular ? 20 : 52))
+                // Cap + center the dashboard so it reads like the Mac home rather than a stretched
+                // phone; wide enough for two columns, a no-op at phone width.
+                .readableColumn(PageLayout.maxWidth)
             }
             .navigationBarTitleDisplayMode(.inline)
             .compactTabBarInset()
@@ -149,28 +332,44 @@ struct HomeView: View {
         return "\(counts.activeChats) active of \(counts.chats) chats · \(counts.projects) \(p)"
     }
 
+    /// The six rollups as ONE grouped card, divided by hairlines, rather than six separate tiles:
+    /// one row of six when the page is wide, and the phone's two rows of three when it is narrow —
+    /// enough room per cell for "In progress" and full token counts to render without wrapping.
+    /// `ViewThatFits` picks the first arrangement whose minimum width fits (no state in here, so
+    /// choosing between them loses nothing).
     private var statCards: some View {
-        // Lay the six cards out by the width they actually get, always in an EVEN number of
-        // columns once there is room for more than a phone's three (so no card sits astride the
-        // crease of a half-folded display): one row of six when wide, three rows of two in
-        // between, and the phone's two rows of three when narrow — enough room per card for
-        // labels like "In progress" and full token counts to render cleanly instead of wrapping.
-        // `ViewThatFits` picks the first arrangement whose minimum width fits.
         ViewThatFits(in: .horizontal) {
-            statGrid(columns: 6).frame(minWidth: 640)
-            statGrid(columns: 2).frame(minWidth: 440)
-            statGrid(columns: 3)
+            statStrip(columns: 6).frame(minWidth: 520)
+            statStrip(columns: 3)
         }
+        .pageCard(padding: 4)
     }
 
-    private func statGrid(columns: Int) -> some View {
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: columns), spacing: 12) {
-            StatCard(value: counts.projects, label: "Projects", icon: "folder")
-            StatCard(value: running.count, label: "In progress", icon: "circle.lefthalf.filled")
-            StatCard(value: counts.activeChats, label: "Active", icon: "bolt")
-            StatCard(value: openTodoCount, label: "To-dos", icon: "checklist")
-            StatCard(value: counts.messages, label: "Messages", icon: "paperplane")
-            StatCard(values: TokenCount.adaptiveCandidates(counts.tokens), label: "Tokens", icon: "text.word.spacing")
+    private var stats: [StatCell] {
+        [
+            StatCell(values: ["\(counts.projects)"], label: "Projects", icon: "folder"),
+            StatCell(values: ["\(running.count)"], label: "In progress", icon: "circle.lefthalf.filled"),
+            StatCell(values: ["\(counts.activeChats)"], label: "Active", icon: "bolt"),
+            StatCell(values: ["\(openTodoCount)"], label: "To-dos", icon: "checklist"),
+            StatCell(values: ["\(counts.messages)"], label: "Messages", icon: "paperplane"),
+            StatCell(values: TokenCount.adaptiveCandidates(counts.tokens), label: "Tokens",
+                     icon: "text.word.spacing"),
+        ]
+    }
+
+    private func statStrip(columns: Int) -> some View {
+        let cells = stats
+        return VStack(spacing: 0) {
+            ForEach(Array(stride(from: 0, to: cells.count, by: columns)), id: \.self) { start in
+                if start > 0 { Divider().padding(.horizontal, 12) }
+                HStack(spacing: 0) {
+                    ForEach(Array(cells[start..<min(start + columns, cells.count)].enumerated()),
+                            id: \.element.label) { offset, cell in
+                        if offset > 0 { Divider().frame(height: 40) }
+                        cell
+                    }
+                }
+            }
         }
     }
 }
@@ -199,9 +398,9 @@ private struct NeedsAttentionSection: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .card()
+        .pageCard()
         .overlay(
-            RoundedRectangle(cornerRadius: 14)
+            RoundedRectangle(cornerRadius: PageLayout.cardRadius, style: .continuous)
                 .strokeBorder(Palette.attention.opacity(0.35), lineWidth: 1))
     }
 }
@@ -227,25 +426,18 @@ private struct InProgressSessions: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .card()
+        .pageCard()
     }
 }
 
-private struct StatCard: View {
-    /// Candidate renderings of the value, widest first: the card shows the fullest one its width
+/// One cell of the rollup strip: an accent glyph, the value, and what it counts.
+private struct StatCell: View {
+    /// Candidate renderings of the value, widest first: the cell shows the fullest one its width
     /// allows (via `ViewThatFits`) and falls back to the narrowest. A single entry for the plain
-    /// integer cards; several for the token card, so a wide card shows more digits than "1.6B".
+    /// integer cells; several for the token cell, so a wide cell shows more digits than "1.6B".
     let values: [String]
     let label: String
     let icon: String
-
-    init(value: Int, label: String, icon: String) {
-        self.init(values: ["\(value)"], label: label, icon: icon)
-    }
-
-    init(value: String, label: String, icon: String) {
-        self.init(values: [value], label: label, icon: icon)
-    }
 
     init(values: [String], label: String, icon: String) {
         self.values = values.isEmpty ? [""] : values
@@ -255,8 +447,8 @@ private struct StatCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Image(systemName: icon).foregroundStyle(Palette.accent)
-            // Show the fullest value the card's width fits, shrinking toward the compact form when
+            Image(systemName: icon).font(.callout).foregroundStyle(Palette.accent)
+            // Show the fullest value the cell's width fits, shrinking toward the compact form when
             // narrow; ViewThatFits renders the last candidate if none fit, so it never overflows.
             ViewThatFits(in: .horizontal) {
                 ForEach(Array(values.enumerated()), id: \.offset) { _, value in
@@ -264,10 +456,10 @@ private struct StatCard: View {
                         .lineLimit(1)
                 }
             }
-            Text(label).font(.caption).foregroundStyle(.secondary)
+            Text(label).font(.caption).foregroundStyle(.secondary).lineLimit(1)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .card(padding: 12)
+        .padding(.horizontal, 14).padding(.vertical, 12)
     }
 }
 

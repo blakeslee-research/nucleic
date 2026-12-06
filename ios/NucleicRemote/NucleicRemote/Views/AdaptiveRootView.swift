@@ -556,7 +556,9 @@ struct SplitRootView: View {
     var body: some View {
         NavigationSplitView(columnVisibility: $nav.sidebarVisibility) {
             SplitSidebar(selection: $nav.sidebarSelection)
-                .navigationSplitViewColumnWidth(min: 240, ideal: 300, max: 380)
+                .navigationSplitViewColumnWidth(
+                    min: SidebarMetrics.minWidth, ideal: SidebarMetrics.idealWidth,
+                    max: SidebarMetrics.maxWidth)
         } detail: {
             SplitDetail()
                 .onGeometryChange(for: CGFloat.self) { $0.size.width.rounded() } action: {
@@ -574,6 +576,7 @@ struct SplitRootView: View {
         }
         // Pages draw their own floating "+" here — there is no tab bar to carry a shared one.
         .environment(\.showsPageNewChatButton, true)
+        .environment(\.sidebarIsOverlay, sidebarIsOverlay)
         .background { keyboardShortcuts }
         .onAppear { nav.chromeInsets = EdgeInsets() }
     }
@@ -593,6 +596,20 @@ struct SplitRootView: View {
         }
         .opacity(0)
         .accessibilityHidden(true)
+    }
+}
+
+/// Whether the sidebar is overlaying the detail (an open Duo in portrait) rather than docked beside
+/// it. Set by `SplitRootView`; the sidebar reads it so tapping the row that is ALREADY selected —
+/// which changes no selection, so nothing else would react — still takes the overlay away.
+private struct SidebarIsOverlayKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    var sidebarIsOverlay: Bool {
+        get { self[SidebarIsOverlayKey.self] }
+        set { self[SidebarIsOverlayKey.self] = newValue }
     }
 }
 
@@ -621,68 +638,70 @@ private struct SplitSidebar: View {
         return groups
     }
 
+    /// The destinations, each with its symbol; selecting one fills the detail column.
+    private let destinations: [(item: SidebarItem, title: String, symbol: String)] = [
+        (.home, "Home", "house"),
+        (.projects, "Projects", "folder"),
+        (.todos, "To-dos", "checklist"),
+        (.settings, "Settings", "gearshape"),
+    ]
+
     var body: some View {
         List(selection: $selection) {
+            // The four destinations are one compact row of tiles, not four list rows: they used to
+            // take ~230 pt of a 669 pt-tall column before the first session.
             Section {
-                Label("Home", systemImage: "house").tag(SidebarItem.home)
-                Label("Projects", systemImage: "folder").tag(SidebarItem.projects)
-                Label("To-dos", systemImage: "checklist").tag(SidebarItem.todos)
-                Label("Settings", systemImage: "gearshape").tag(SidebarItem.settings)
+                SidebarDestinations(destinations: destinations, selection: $selection)
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                    .listRowInsets(EdgeInsets(
+                        top: 2, leading: Surface.rowGutter, bottom: 4, trailing: Surface.rowGutter))
             }
             if projectGroups.isEmpty {
-                Section("Sessions") {
+                Section {
                     Text(store.connectivity.isLive
                         ? "Start a session from Home or the Mac to see it here."
                         : "Waiting to connect to your mesh…")
                         .font(.callout).foregroundStyle(.secondary)
+                        .listRowInsets(.plateRow)
+                } header: {
+                    SessionSectionHeader(title: "Sessions")
                 }
             } else {
                 ForEach(projectGroups, id: \.name) { group in
-                    Section(group.name) {
+                    Section {
                         ForEach(group.rows, id: \.sessionID) { summary in
+                            let item = SidebarItem.session(summary.sessionID)
                             SessionRow(summary: summary, showProjectName: false)
-                                .tag(SidebarItem.session(summary.sessionID))
-                                .listRowBackground(SessionRowWash(summary: summary))
-                                .swipeActions(edge: .leading) {
-                                    Button {
-                                        store.setFavorite(summary.sessionID, !summary.favorite)
-                                    } label: {
-                                        Label("Favorite", systemImage: summary.favorite ? "star.slash" : "star.fill")
-                                    }.tint(.yellow)
-                                    // Behind Favorite, for the same reason as the compact list:
-                                    // the first leading button is the full-swipe action, and
-                                    // marking done can enqueue an autoship merge.
-                                    if store.canMarkDone(summary) {
-                                        Button {
-                                            store.markSessionDone(summary.sessionID)
-                                        } label: {
-                                            Label("Mark Done", systemImage: "checkmark.circle")
-                                        }.tint(Palette.success)
-                                    }
-                                }
-                                .swipeActions(edge: .trailing) {
-                                    Button(role: .destructive) {
-                                        store.deleteSession(summary.sessionID)
-                                    } label: { Label("Delete", systemImage: "trash") }
-                                    Button {
-                                        store.setArchived(summary.sessionID, !summary.archived)
-                                    } label: {
-                                        Label(summary.archived ? "Unarchive" : "Archive",
-                                              systemImage: summary.archived ? "tray.and.arrow.up" : "archivebox")
-                                    }.tint(.gray)
-                                }
+                                .tag(item)
+                                .listRowBackground(SessionRowWash(summary: summary, selected: selection == item))
+                                .listRowSeparator(.hidden)
+                                .listRowInsets(.plateRow)
+                                .sessionActions(summary)
                         }
+                    } header: {
+                        SessionSectionHeader(title: group.name, count: group.rows.count)
+                            .padding(.leading, Surface.rowGutter + 2)
                     }
                 }
             }
         }
         .listStyle(.sidebar)
+        .listSectionSpacing(6)
+        // Room under the last row so it clears the bottom edge / home indicator comfortably.
+        .contentMargins(.bottom, 12, for: .scrollContent)
+        // Refresh moved off the (cramped) header onto pull-to-refresh and ⌘R.
+        .refreshable { store.refreshSessions() }
         // Every Mac's sessions are merged into this sidebar (mesh P3), so a single host name would
         // misrepresent it — title it for the app.
         .navigationTitle("Nucleic")
+        // Leading-aligned in the bar row, not centred between the buttons.
+        .toolbarTitleDisplayMode(.inlineLarge)
         .toolbar {
             // Every item is a Label with a title AND a symbol (text-only items never go vertical),
             // and the primary action is pinned so it is the last thing the overflow menu takes.
+            // One action only: with the system's own sidebar toggle beside it, a second button made
+            // the header ~60 % buttons at the narrow column widths.
             ToolbarItem(placement: .primaryPinned) {
                 Button {
                     nav.beginNewChat()
@@ -693,11 +712,52 @@ private struct SplitSidebar: View {
                 .disabled(!store.canControl)
             }
             .primaryActionPriority()
-            ToolbarItem(placement: .primaryAction) {
-                Button { store.refreshSessions() } label: {
-                    Label("Refresh", systemImage: "arrow.clockwise")
+        }
+    }
+}
+
+/// The destinations (Home, Projects, To-dos, Settings) as a row of tiles at the top of the sidebar:
+/// symbol over a short label, the selected one on the same neutral rounded plate as a selected
+/// session with its symbol in the accent. Falls back to two columns at the largest text sizes.
+private struct SidebarDestinations: View {
+    let destinations: [(item: SidebarItem, title: String, symbol: String)]
+    @Binding var selection: SidebarItem?
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.sidebarIsOverlay) private var isOverlay
+    @EnvironmentObject private var nav: NavigationModel
+
+    var body: some View {
+        let columns = Array(
+            repeating: GridItem(.flexible(), spacing: 4), count: typeSize >= .xxLarge ? 2 : 4)
+        LazyVGrid(columns: columns, spacing: 4) {
+            ForEach(destinations, id: \.item) { destination in
+                let selected = selection == destination.item
+                Button {
+                    let unchanged = selection == destination.item
+                    selection = destination.item
+                    // Picking the page that is already showing changes nothing for the split view
+                    // to react to; take an overlaid sidebar away here.
+                    if unchanged, isOverlay { nav.sidebarVisibility = .detailOnly }
+                } label: {
+                    VStack(spacing: 4) {
+                        Image(systemName: destination.symbol)
+                            .font(.system(size: 19))
+                            .frame(height: 24)
+                            .foregroundStyle(selected ? Palette.accent : Color.secondary)
+                        Text(destination.title)
+                            .font(.caption.weight(selected ? .semibold : .medium))
+                            .foregroundStyle(selected ? Color.primary : Color.secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 9)
+                    .background(selected ? Surface.selectionFill : .clear, in: Surface.row)
+                    .contentShape(Surface.row)
                 }
-                .help("Refresh (⌘R)")
+                .buttonStyle(.plain)
+                .accessibilityLabel(destination.title)
+                .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
             }
         }
     }
@@ -711,11 +771,12 @@ private struct SplitSidebar: View {
 /// In landscape, with the sidebar showing, the detail's content is inset from the sidebar edge a
 /// comfortable margin (`safeAreaPadding`, so backgrounds stay full-bleed and only content moves).
 private struct SplitDetail: View {
+    @EnvironmentObject var store: RemoteStore
     @EnvironmentObject var nav: NavigationModel
 
     private var leadingGap: CGFloat {
         let landscape = nav.containerSize.width > nav.containerSize.height
-        return landscape && nav.sidebarVisibility != .detailOnly ? 16 : 0
+        return landscape && nav.sidebarVisibility != .detailOnly ? SidebarMetrics.detailGap : 0
     }
 
     var body: some View {
@@ -742,10 +803,20 @@ private struct SplitDetail: View {
         case .none:
             // Sessions tab on compact, nothing picked yet: the list is in the sidebar.
             NavigationStack {
-                ContentUnavailableView(
-                    "Select a chat", systemImage: "bubble.left.and.bubble.right",
-                    description: Text("Pick a session from the sidebar, or start a new chat."))
-                    .navigationBarTitleDisplayMode(.inline)
+                ContentUnavailableView {
+                    Label("Select a chat", systemImage: "bubble.left.and.bubble.right")
+                } description: {
+                    Text("Pick a session from the sidebar, or start a new one.")
+                } actions: {
+                    if store.canControl {
+                        Button { nav.beginNewChat() } label: {
+                            Label("New chat", systemImage: "square.and.pencil")
+                        }
+                        .buttonStyle(.bordered)
+                        .buttonBorderShape(.capsule)
+                    }
+                }
+                .navigationBarTitleDisplayMode(.inline)
             }
         }
     }

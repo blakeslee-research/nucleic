@@ -9,6 +9,13 @@ struct ProjectsView: View {
     // navigation model, so it survives a fold / unfold.
     @EnvironmentObject var nav: NavigationModel
     @State private var showAddProject = false
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.verticalBarEdge) private var verticalBarEdge
+
+    /// A closed Duo: the compact shell's own tab bar is centred in the side column the system
+    /// reserves, which is also where the system draws this page's toolbar items — the page's
+    /// "+" came out half hidden behind the bar. There the action moves into the list instead.
+    private var barColumnIsTaken: Bool { sizeClass != .regular && verticalBarEdge != nil }
 
     var body: some View {
         NavigationStack(path: $nav.projectsPath) {
@@ -25,24 +32,47 @@ struct ProjectsView: View {
                             Button("Add Project") { showAddProject = true }
                         }
                     }
+                } else if sizeClass == .regular {
+                    // The open display: project cards in two even columns, not a phone list
+                    // stretched across 650 pt with every count ~600 pt from its name.
+                    ScrollView {
+                        ColumnFlow {
+                            ForEach(store.dashboard.projects) { project in
+                                NavigationLink(value: ProjectsRoute.project(project.id)) {
+                                    ProjectCard(project: project)
+                                }
+                                .buttonStyle(.plain)
+                                .hoverEffect(.highlight)
+                            }
+                        }
+                        .padding(.horizontal, PageLayout.margin)
+                        .padding(.vertical, PageLayout.gap)
+                        .readableColumn(PageLayout.maxWidth)
+                    }
+                    .compactTabBarInset()
                 } else {
-                    List(store.dashboard.projects) { project in
-                        NavigationLink(value: ProjectsRoute.project(project.id)) {
-                            HStack(spacing: 12) {
-                                Image(systemName: "folder.fill").foregroundStyle(Palette.accent)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(project.name).font(.body.weight(.medium))
-                                    Text(project.defaultBranch).font(.caption).foregroundStyle(.secondary)
+                    List {
+                        ForEach(store.dashboard.projects) { project in
+                            NavigationLink(value: ProjectsRoute.project(project.id)) {
+                                HStack(spacing: 12) {
+                                    Image(systemName: "folder.fill").foregroundStyle(Palette.accent)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(project.name).font(.body.weight(.medium))
+                                        Text(project.defaultBranch).font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    if project.activeCount > 0 {
+                                        ActiveChip(count: project.activeCount)
+                                    }
+                                    Text("\(project.sessionCount)").foregroundStyle(.secondary)
                                 }
-                                Spacer()
-                                if project.activeCount > 0 {
-                                    Text("\(project.activeCount) active")
-                                        .font(.caption2.bold())
-                                        .padding(.horizontal, 7).padding(.vertical, 3)
-                                        .background(Palette.active.opacity(0.18), in: Capsule())
-                                        .foregroundStyle(Palette.active)
+                            }
+                        }
+                        if barColumnIsTaken, store.canCreateProject {
+                            Section {
+                                Button { showAddProject = true } label: {
+                                    Label("Add Project", systemImage: "plus")
                                 }
-                                Text("\(project.sessionCount)").foregroundStyle(.secondary)
                             }
                         }
                     }
@@ -69,7 +99,7 @@ struct ProjectsView: View {
                 // how a fresh Hydrangea runner gets its first project. Hidden when no live
                 // host advertises `canCreateProjects` (an older Mac would reject the verb).
                 // A Label (title + symbol, so it can go vertical), pinned as the page's primary action.
-                if store.canCreateProject {
+                if store.canCreateProject, !barColumnIsTaken {
                     ToolbarItem(placement: .primaryPinned) {
                         Button { showAddProject = true } label: {
                             Label("Add Project", systemImage: "plus")
@@ -82,6 +112,56 @@ struct ProjectsView: View {
                 AddProjectSheet()
             }
         }
+    }
+}
+
+/// "3 active" — the one place state is allowed to speak on a project: a small tinted capsule.
+private struct ActiveChip: View {
+    let count: Int
+
+    var body: some View {
+        Text("\(count) active")
+            .font(.caption2.bold())
+            .padding(.horizontal, 7).padding(.vertical, 3)
+            .background(Palette.active.opacity(0.18), in: Capsule())
+            .foregroundStyle(Palette.active)
+    }
+}
+
+/// A project on the open display: a rounded card with a round accent glyph, the name over its
+/// branch, and the counts quietly on the trailing side — name first, metadata second, so a long
+/// project name is never squeezed by its own numbers.
+private struct ProjectCard: View {
+    let project: WireProject
+
+    var body: some View {
+        HStack(spacing: 14) {
+            Image(systemName: "folder.fill")
+                .font(.body)
+                .foregroundStyle(Palette.accent)
+                .frame(width: 40, height: 40)
+                .background(Palette.accent.opacity(0.14), in: .circle)
+            // The name gets the whole middle of the card (in a two-column grid a long project name
+            // was cut to "blakeslee-r…" by the counts beside it); everything else is one quiet
+            // line beneath it.
+            VStack(alignment: .leading, spacing: 4) {
+                Text(project.name).font(.headline).lineLimit(1)
+                HStack(spacing: 8) {
+                    Label(project.defaultBranch, systemImage: "arrow.triangle.branch")
+                        .lineLimit(1)
+                    Text(project.sessionCount == 1 ? "1 chat" : "\(project.sessionCount) chats")
+                        .lineLimit(1).fixedSize()
+                    if project.activeCount > 0 { ActiveChip(count: project.activeCount).fixedSize() }
+                }
+                .font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 4)
+            Image(systemName: "chevron.right")
+                .font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .pageCard(padding: 14)
+        .contentShape(.rect(cornerRadius: PageLayout.cardRadius, style: .continuous))
     }
 }
 
@@ -167,10 +247,40 @@ private struct AddProjectSheet: View {
     }
 }
 
+/// The top of a project page on the open display: who this project is, in one card.
+private struct ProjectHeader: View {
+    let project: WireProject
+    let chatCount: Int
+
+    var body: some View {
+        HStack(spacing: 14) {
+            Image(systemName: "folder.fill")
+                .font(.title3)
+                .foregroundStyle(Palette.accent)
+                .frame(width: 48, height: 48)
+                .background(Palette.accent.opacity(0.14), in: .circle)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(project.name).font(.title3.weight(.semibold)).lineLimit(1)
+                Label(project.defaultBranch, systemImage: "arrow.triangle.branch")
+                    .font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            VStack(alignment: .trailing, spacing: 4) {
+                if project.activeCount > 0 { ActiveChip(count: project.activeCount) }
+                Text(chatCount == 1 ? "1 chat" : "\(chatCount) chats")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .pageCard()
+    }
+}
+
 struct ProjectDetailView: View {
     @EnvironmentObject var store: RemoteStore
     @EnvironmentObject var nav: NavigationModel
     @Environment(\.showsPageNewChatButton) private var showsPageNewChat
+    @Environment(\.horizontalSizeClass) private var sizeClass
     let project: WireProject
 
     /// Whether this project's locked composer is open — the shared model's state, so it survives a
@@ -190,21 +300,65 @@ struct ProjectDetailView: View {
             .sorted(by: StatusStyle.attentionThenRecency)
     }
 
-    var body: some View {
-        List {
-            Section("Sessions") {
-                if sessions.isEmpty {
-                    Text("No sessions yet.").foregroundStyle(.secondary)
+    @ViewBuilder
+    private var content: some View {
+        if sizeClass == .regular {
+            // The open display: a header card for the project and ONE card holding its chats in
+            // full width (so a chat title is never squeezed), in a column that grows with the
+            // window, instead of a grouped phone list.
+            ScrollView {
+                VStack(alignment: .leading, spacing: PageLayout.gap) {
+                    ProjectHeader(project: project, chatCount: sessions.count)
+                    VStack(alignment: .leading, spacing: 0) {
+                        HStack {
+                            Text("Chats").font(.headline)
+                            Spacer()
+                            Text("\(sessions.count)").font(.subheadline).foregroundStyle(.secondary)
+                        }
+                        .padding(.bottom, 8)
+                        if sessions.isEmpty {
+                            Text("No chats yet. Start one with the + button.")
+                                .font(.subheadline).foregroundStyle(.secondary)
+                                .padding(.vertical, 8)
+                        }
+                        ForEach(Array(sessions.enumerated()), id: \.element.sessionID) { index, summary in
+                            if index > 0 { Divider() }
+                            SessionLink(sessionID: summary.sessionID,
+                                        compactValue: ProjectsRoute.session(summary.sessionID)) {
+                                SessionRow(summary: summary, showProjectName: false)
+                                    .padding(.vertical, 4)
+                                    .contentShape(.rect)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .pageCard()
                 }
-                ForEach(sessions, id: \.sessionID) { summary in
-                    SessionLink(sessionID: summary.sessionID,
-                                compactValue: ProjectsRoute.session(summary.sessionID)) {
-                        SessionRow(summary: summary, showProjectName: false)
+                .padding(.horizontal, PageLayout.margin)
+                .padding(.vertical, PageLayout.gap)
+                .readableColumn(ReadableWidth.dashboard)
+            }
+        } else {
+            List {
+                Section("Sessions") {
+                    if sessions.isEmpty {
+                        Text("No sessions yet.").foregroundStyle(.secondary)
+                    }
+                    ForEach(sessions, id: \.sessionID) { summary in
+                        SessionLink(sessionID: summary.sessionID,
+                                    compactValue: ProjectsRoute.session(summary.sessionID)) {
+                            SessionRow(summary: summary, showProjectName: false)
+                        }
                     }
                 }
             }
         }
-        .navigationTitle(project.name)
+    }
+
+    var body: some View {
+        content
+            .navigationTitle(project.name)
         .navigationBarTitleDisplayMode(.inline)
         .scrollDismissesKeyboard(.interactively)
         .compactTabBarInset()

@@ -35,13 +35,25 @@ struct TodosView: View {
                         description: Text("Capture an idea above to dispatch later."))
                 }
                 ForEach(groups, id: \.name) { group in
-                    Section(group.name.uppercased()) {
+                    // Sentence case with the count on the trailing side — the project name is the
+                    // title of the group, not a shouted label.
+                    Section {
                         ForEach(group.todos) { todo in TodoRow(todo: todo) }
+                    } header: {
+                        HStack {
+                            Text(group.name).font(.subheadline.weight(.semibold))
+                            Spacer()
+                            Text("\(group.todos.count)").font(.caption).foregroundStyle(.secondary)
+                        }
+                        .textCase(nil)
                     }
                 }
             }
+            .listStyle(.insetGrouped)
             .navigationTitle("To-dos")
-            .readableScrollContent()
+            // The open display keeps the list in a ~640 pt column (a to-do and its dispatch button
+            // stay within reach of each other) with the grouped background full-bleed.
+            .groupedColumn(640)
             .scrollDismissesKeyboard(.interactively)
             .refreshable { store.refreshSessions() }
         }

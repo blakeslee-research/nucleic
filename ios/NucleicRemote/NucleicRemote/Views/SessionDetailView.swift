@@ -23,6 +23,7 @@ struct SessionDetailView: View {
     @EnvironmentObject var nav: NavigationModel
     @Environment(\.reservedLayout) private var reservedLayout
     @Environment(\.layoutDirection) private var layoutDirection
+    @Environment(\.verticalBarEdge) private var verticalBarEdge
     let sessionID: SessionID
     @State private var draft = ""
     // Mesh composer streaming bookkeeping for `draft`: the text this composer last took from the
@@ -211,11 +212,14 @@ struct SessionDetailView: View {
             ChatPaneLayout(
                 container: proxy.frame(in: .global).integral,
                 showsPane: showsPane,
-                expanded: nav.paneExpanded(for: sessionID).wrappedValue
+                expanded: nav.paneExpanded(for: sessionID).wrappedValue,
+                // With the bars vertical, the navigation bar's row (just the sidebar toggle once the
+                // chat's own title is gone) is dead space above the pane: let the card extend under it.
+                barRowHeight: barRowHeight(proxy.safeAreaInsets.top)
             ) {
-                chatColumn
+                chatColumn(barRowHeight: barRowHeight(proxy.safeAreaInsets.top))
             } pane: {
-                sidePane
+                sidePane(barRowHeight: barRowHeight(proxy.safeAreaInsets.top))
             }
             // Pane-eligible panels: a sheet while there is no room beside the chat; the side pane
             // (above) takes over when there is — see `sheetBinding`.
@@ -379,7 +383,7 @@ struct SessionDetailView: View {
 
     /// The transcript with its floating action bar and the chat's navigation chrome. Its width is
     /// whatever `ChatPaneLayout` gives it: the whole detail, or the part the side pane leaves.
-    private var chatColumn: some View {
+    private func chatColumn(barRowHeight: CGFloat) -> some View {
         TranscriptList(events: store.openEvents,
                        scrollToBottomRequest: scrollToBottomRequest,
                        isScrolledToBottom: $isScrolledToBottom,
@@ -395,24 +399,72 @@ struct SessionDetailView: View {
             // The keyboard is the system's to avoid: this inset rides on top of it, and nothing
             // here caches a keyboard or inset value (a fold can leave a stale keyboard frame).
             .safeAreaInset(edge: .bottom) { actionArea }
+            // With the bars vertical the system's own title is not reliably drawn (a real iPhone Duo
+            // showed nothing at all above the transcript), so the chat names itself: a header with the
+            // state dot, title and project, and a soft top edge for the transcript (see `ChatHeader`).
+            // A constant-height top inset — it never reacts to scroll or the bottom bar.
+            //
+            // Two cases. No bar row on screen (`barRowHeight == 0`, the sidebar is showing): the
+            // header is a top `safeAreaBar`. A bar row on screen (the sidebar is hidden, so the
+            // system draws its toggle there): the header is laid OVER that row — plain, non-tappable
+            // text beside the toggle, in the row's own height — rather than stacked under it.
+            .chatHeaderBar(visible: verticalBarEdge != nil && barRowHeight == 0) {
+                chatHeaderView(rowHeight: nil, clearance: 0)
+            }
+            .overlay(alignment: .top) {
+                if verticalBarEdge != nil, barRowHeight > 0 {
+                    chatHeaderView(
+                        rowHeight: barRowHeight,
+                        // The system's sidebar toggle sits at the row's leading end.
+                        clearance: nav.sidebarVisibility == .detailOnly ? ChatColumn.sidebarToggleClearance : 0)
+                        .allowsHitTesting(false)
+                        .ignoresSafeArea(.container, edges: .top)
+                }
+            }
+            .softTopScrollEdge()
             .navigationTitle(summary?.title ?? "Session")
             .navigationBarTitleDisplayMode(.inline)
+            // The header names the chat when the bars are vertical, so the bar's own title goes (it
+            // would be a second copy next to it).
+            .toolbar(removing: verticalBarEdge != nil ? .title : nil)
             // With a session open the floating chat bar owns the bottom edge, so the compact
             // shell's `NucleicTabBar` slides away while this detail is pushed — driven by the
             // `open`/`closeOpen` below, which set `store.compactDetailPresented` (so the bar hides
             // from any entry point, not just the Sessions list), not a per-navigation tab-bar
             // toolbar hide (which restored the system bar late and made the "+" jump). A no-op in
             // the iPad split, which has no tab bar.
-            .toolbar { chatToolbar }
+            .toolbar {
+                chatToolbar
+                paneToolbar
+            }
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .global).integral } action: {
                 chatFrame = $0
             }
     }
 
+    private func chatHeaderView(rowHeight: CGFloat?, clearance: CGFloat) -> some View {
+        ChatHeader(
+            title: summary?.title ?? "Session",
+            projectName: summary?.projectName,
+            statusLabel: summary.map { StatusStyle.label($0.status, disposition: $0.disposition) },
+            statusColor: summary.map { Palette.status($0.status, disposition: $0.disposition) }
+                ?? .secondary,
+            inset: ChatColumn.transcriptInset,
+            rowHeight: rowHeight,
+            leadingClearance: clearance)
+    }
+
     /// The chat's toolbar. iOS 27+: each panel is its own Label'd item (the system folds the ones
-    /// that don't fit — a narrow phone, a vertical bar — into its own overflow menu), "Changes"
-    /// outranks the rest, and the model / effort pickers and session actions live in the system
-    /// overflow menu itself instead of a second, app-made ⋯. Before that: the one ⋯ menu.
+    /// that don't fit — a narrow phone, a vertical bar — into its own overflow menu), and the model /
+    /// effort pickers and session actions live in the system overflow menu itself instead of a
+    /// second, app-made ⋯. Before that: the one ⋯ menu.
+    ///
+    /// **Order and priority.** The bar lists items in the order declared, so what you look at most
+    /// comes first: Changes, Files, then the Plan, Subagents and Pull Request when the chat has them,
+    /// then the tools you open on purpose — Terminal, Shell log, Screen. A short vertical bar folds
+    /// the LOWEST priority first, so Changes outranks everything and the tools go first. Every symbol
+    /// differs from its neighbours: Terminal is the prompt, the Shell log a list (the two used to be
+    /// near-identical frames, and read as one button twice).
     @ToolbarContentBuilder
     private var chatToolbar: some ToolbarContent {
         if #available(iOS 27.0, *) {
@@ -421,22 +473,21 @@ struct SessionDetailView: View {
             if store.servesLiveView(\.files, session: sessionID) {
                 ToolbarItem(placement: .topBarTrailing) { panelButton(.files) }
             }
-            if !store.workers(of: sessionID).isEmpty {
-                ToolbarItem(placement: .topBarTrailing) { panelButton(.workers) }
-            }
             if PlanSheet.latestPlan(in: store.openEvents) != nil {
                 ToolbarItem(placement: .topBarTrailing) { panelButton(.plan) }
             }
+            if !store.workers(of: sessionID).isEmpty {
+                ToolbarItem(placement: .topBarTrailing) { panelButton(.workers) }
+            }
             if summary?.sessionFacet?.pullRequest != nil {
                 ToolbarItem(placement: .topBarTrailing) { panelButton(.pullRequest) }
+            }
+            if store.servesLiveView(\.terminal, session: sessionID) {
+                ToolbarItem(placement: .topBarTrailing) { panelButton(.terminal) }
                     .visibilityPriority(.low)
             }
             if store.servesLiveView(\.shell, session: sessionID) {
                 ToolbarItem(placement: .topBarTrailing) { panelButton(.shell) }
-                    .visibilityPriority(.low)
-            }
-            if store.servesLiveView(\.terminal, session: sessionID) {
-                ToolbarItem(placement: .topBarTrailing) { panelButton(.terminal) }
                     .visibilityPriority(.low)
             }
             if store.servesLiveView(\.vmScreen, session: sessionID) {
@@ -473,8 +524,8 @@ struct SessionDetailView: View {
         case .pullRequest:
             (summary?.sessionFacet?.pullRequest.map { "Pull Request #\($0.number)" } ?? "Pull Request",
              "arrow.triangle.pull")
-        case .shell: ("Shell", "terminal")
-        case .terminal: ("Terminal", "apple.terminal")
+        case .shell: ("Shell", "list.bullet.rectangle")
+        case .terminal: ("Terminal", "terminal")
         case .screen: ("Screen", "display")
         case .rename: ("Rename", "pencil")
         case .integrate: ("Integrate…", "arrow.triangle.merge")
@@ -482,24 +533,76 @@ struct SessionDetailView: View {
         }
     }
 
-    /// The side pane: the active panel's content under the pane's own chrome (title, full-screen
-    /// toggle, Close). Only built while the pane is on screen.
+    /// The height of the navigation bar's row when it is really on screen in a vertical-bar pose, else
+    /// zero. A small top inset (a few points, with the sidebar showing and nothing in the row) is not
+    /// a row: the header and the pane card treat anything under 40 pt as "no row".
+    private func barRowHeight(_ safeTop: CGFloat) -> CGFloat {
+        guard verticalBarEdge != nil, safeTop >= 40 else { return 0 }
+        return safeTop.rounded()
+    }
+
+    /// The side pane: the active panel's content under the pane's title. Close and the full-screen
+    /// toggle are toolbar items (`paneToolbar`). Only built while the pane is on screen.
     @ViewBuilder
-    private var sidePane: some View {
+    private func sidePane(barRowHeight: CGFloat) -> some View {
         if let panel = activePanel {
             let info = Self.panelInfo(panel, summary: summary, diffLabel: "Changes")
             SidePaneChrome(
                 title: panel == .pullRequest ? "Pull Request" : info.title,
                 systemImage: info.symbol,
-                expanded: nav.paneExpanded(for: sessionID),
-                onClose: {
-                    nav.paneExpanded(for: sessionID).wrappedValue = false
-                    panelBinding(panel).wrappedValue = false
-                }
+                barRowHeight: barRowHeight,
+                // Full screen with the sidebar hidden: the system's sidebar toggle sits over the
+                // card's leading end, so the title starts to its right.
+                leadingClearance: barRowHeight > 0 && nav.paneExpanded(for: sessionID).wrappedValue
+                    && nav.sidebarVisibility == .detailOnly ? ChatColumn.sidebarToggleClearance - 10 : 0
             ) {
                 paneContent(panel)
                     // Switching panels starts the new one fresh; the same panel keeps its state.
                     .id(panel)
+            }
+        }
+    }
+
+    private func closePane() {
+        guard let panel = activePanel else { return }
+        nav.paneExpanded(for: sessionID).wrappedValue = false
+        panelBinding(panel).wrappedValue = false
+    }
+
+    /// The pane's Close and Full Screen / Show Beside Chat, as REAL toolbar items. In the vertical
+    /// bar of a Duo they are the system's own buttons (the bar's items), in a horizontal bar they sit
+    /// at its trailing end — over the pane. They replace the buttons the pane used to draw in its
+    /// own header, which could not be moved into the navigation bar's row (washed out, taps lost).
+    @ToolbarContentBuilder
+    private var paneToolbar: some ToolbarContent {
+        if showsPane {
+            let expanded = nav.paneExpanded(for: sessionID)
+            if #available(iOS 27.0, *) {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { expanded.wrappedValue.toggle() } label: {
+                        Label(expanded.wrappedValue ? "Show Beside Chat" : "Full Screen",
+                              systemImage: expanded.wrappedValue ? "rectangle.split.2x1"
+                                  : "arrow.up.left.and.arrow.down.right")
+                    }
+                }
+                .visibilityPriority(.high)
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(action: closePane) { Label("Close Panel", systemImage: "xmark") }
+                        .keyboardShortcut("w", modifiers: .command)
+                }
+                .visibilityPriority(.high)
+            } else {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { expanded.wrappedValue.toggle() } label: {
+                        Label(expanded.wrappedValue ? "Show Beside Chat" : "Full Screen",
+                              systemImage: expanded.wrappedValue ? "rectangle.split.2x1"
+                                  : "arrow.up.left.and.arrow.down.right")
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(action: closePane) { Label("Close Panel", systemImage: "xmark") }
+                        .keyboardShortcut("w", modifiers: .command)
+                }
             }
         }
     }
@@ -649,12 +752,12 @@ struct SessionDetailView: View {
             }
             if store.servesLiveView(\.shell, session: sessionID) {
                 Button { present(.shell) } label: {
-                    Label("Shell", systemImage: "terminal")
+                    Label("Shell", systemImage: "list.bullet.rectangle")
                 }
             }
             if store.servesLiveView(\.terminal, session: sessionID) {
                 Button { present(.terminal) } label: {
-                    Label("Terminal", systemImage: "apple.terminal")
+                    Label("Terminal", systemImage: "terminal")
                 }
             }
             if store.servesLiveView(\.files, session: sessionID) {
@@ -1093,6 +1196,11 @@ struct SessionDetailView: View {
                                     text: $draft, axis: .vertical)
                                     .textFieldStyle(.plain)
                                     .lineLimit(1...4)
+                                    // The field's height is its content's height at the width it is
+                                    // really given: a chat remounted by a fold with a draft in it came
+                                    // back four lines tall (the vertical field had measured the text
+                                    // before it had a width), a card with a tall empty gap in it.
+                                    .fixedSize(horizontal: false, vertical: true)
                                     .padding(.vertical, 3)
                                     // Locked while another device is typing here — the
                                     // mesh-wide "one typer per session" contract.
@@ -1341,14 +1449,20 @@ private struct BoundedActionScroll<Content: View>: View {
     }
 }
 
-private enum ChatColumn {
+enum ChatColumn {
     /// Padding inside the transcript's readable column (`TranscriptList`).
     static let transcriptInset: CGFloat = 16
-    /// Padding inside the action bar's column (the glass bar's distance from the column edge).
-    static let barInset: CGFloat = 12
-    /// The bar column's width: wide enough that, once its own inset is taken off, the bar spans the
-    /// transcript's text column exactly (`ReadableWidth.chat - 2 × transcriptInset`).
-    static var barWidth: CGFloat { ReadableWidth.chat - 2 * (transcriptInset - barInset) }
+    /// Padding inside the action bar's column (the glass bar's distance from the column edge). The
+    /// SAME as the transcript's, at every width: the card's edges are the text's edges (it used to
+    /// be 12 against 16, so the glass stuck out 4 pt either side of the prose whenever the column
+    /// was narrower than the readable cap).
+    static let barInset: CGFloat = transcriptInset
+    /// The bar column's width: the readable column itself, so the bar spans the transcript's text
+    /// column exactly (`ReadableWidth.chat - 2 × transcriptInset` once both insets are taken off).
+    static var barWidth: CGFloat { ReadableWidth.chat }
+    /// Room the chat header leaves at its leading end for the system's sidebar toggle (a ~45 pt
+    /// glass circle drawn over the navigation bar row) while the sidebar is hidden.
+    static let sidebarToggleClearance: CGFloat = 62
     /// Gap between the jump-to-bottom chevron and the bar.
     static let chevronGap: CGFloat = 8
 }
@@ -1505,18 +1619,30 @@ struct TranscriptList: View {
                 // `.defaultScrollAnchor` → re-pin → new height → …), which is what made the whole
                 // transcript jitter up and down under a drag. A stable height breaks the loop.
                 // Matches the Mac transcript, for the same reason.
-                VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 0) {
                     // Display rows, not projected items: a supervisor's run of standalone lock
                     // notes is gathered into one row here rather than taking a full 14pt gap each
                     // (see `TranscriptDisplay`). Purely presentational — the projection, its
                     // incremental fold, and the pre-warm above all keep working on `items`.
-                    ForEach(TranscriptDisplay.rows(items)) { row in
-                        TranscriptDisplayRowView(row: row).id(row.id)
+                    //
+                    // The rhythm: 14 pt between rows, but only 6 between two quiet status lines
+                    // (a run of "Autoship: …" notes reads as one group of events, not as five
+                    // unrelated paragraphs). It is a per-row top gap computed from the neighbour
+                    // — static for a given stream, so it adds nothing to the scroll geometry
+                    // feedback the comments below guard against.
+                    let rows = TranscriptDisplay.rows(items)
+                    ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+                        TranscriptDisplayRowView(row: row)
+                            .padding(.top, index == 0 ? 0
+                                : (row.isQuietLine && rows[index - 1].isQuietLine
+                                    ? TranscriptLine.groupedGap : TranscriptLine.rowGap))
+                            .id(row.id)
                     }
                     // Fixed, zero-content scroll target for "jump to bottom". Scrolling to the last
                     // row's id instead would chase a moving target — the final row's identity
                     // changes as its streaming deltas coalesce — nudging the viewport mid-stream.
                     Color.clear.frame(height: 1).id(Self.bottomAnchorID)
+                        .padding(.top, TranscriptLine.rowGap)
                 }
                 // Lets the scroll view report which rows are on screen, so a remount can come back
                 // to the row the user was reading (see `memory`). Reporting only; no snapping.
@@ -1737,7 +1863,12 @@ struct SessionDiffView: View {
                     DiffStatHeader(stat: diff.stat)
                     ForEach(diff.files) { DiffFileRow(file: $0) }
                 }
-                .card()
+                // Same continuous 12 pt radius as the patch block below and, in the side pane,
+                // concentric with the pane card's 28 pt corners at its 16 pt inset.
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color(.secondarySystemBackground),
+                            in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 PatchText(patch: diff.patch)
                 if diff.truncated { TruncatedPatchNote() }
             }
@@ -2027,7 +2158,8 @@ private struct PatchText: View {
             .textSelection(.enabled)
             .padding(8)
         }
-        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10))
+        .background(Color(.secondarySystemBackground),
+                    in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     private func lineColor(_ line: String) -> Color {

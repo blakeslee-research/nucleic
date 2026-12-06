@@ -212,10 +212,17 @@ struct SettingsView: View {
                     Text("")
                 }
             }
+            // Explicitly the inset-grouped look (rounded cards on the grouped background): in the
+            // open display's split detail the Form otherwise came out as flat, square-cornered rows
+            // running edge to edge.
+            .formStyle(.grouped)
             .navigationTitle("Settings")
-            // On the open display the rows sit in a ~700 pt column instead of pushing every label
-            // ~800 pt from its value; the grouped background stays full-bleed.
-            .readableScrollContent()
+            // On the open display the rows sit in a ~640 pt column instead of pushing every label
+            // ~800 pt from its value; the grouped background stays full-bleed. (A grouped Form is
+            // the right control for settings — two columns of it would only put a label and its
+            // value further apart — so the open display gets the narrower, centred card column that
+            // iPad Settings uses, not a second column.)
+            .groupedColumn(640)
             .compactTabBarInset()
             // An ended pairing attempt's message is read once: leaving Settings clears it, so it
             // is not still there the next time (the same on starting another attempt, above).

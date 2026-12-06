@@ -78,14 +78,38 @@ xcrun simctl create "iPhone Duo" com.apple.CoreSimulator.SimDeviceType.iPhone-Du
 xcrun simctl boot "iPhone Duo"
 open /Applications/Xcode.app/Contents/Applications/DeviceHub.app   # open / close / rotate / fold
 xcrun simctl install booted /tmp/dd/Build/Products/Debug-iphonesimulator/NucleicRemote.app
-# Demo mode needs no Mac. NUCLEIC_TAB=<n>, NUCLEIC_DEMO_SESSION=<id>, NUCLEIC_DETAIL_TAB=1 are optional.
+# Demo mode needs no Mac. The hooks below are optional (DEBUG builds, demo mode only).
 SIMCTL_CHILD_NUCLEIC_DEMO=1 xcrun simctl launch booted xyz.blakeslee.nucleic-remote
 ```
 
+Demo-mode launch hooks, passed as `SIMCTL_CHILD_<NAME>=…` (they exist so a screenshot run can land on
+a screen without tapping, since the simulator cannot long-press or pull-to-refresh):
+
+| Variable | Effect |
+|---|---|
+| `NUCLEIC_TAB=0…4` | Open on Home / Sessions / Projects / Settings / To-dos (To-dos has no tab in the compact shell, so `4` shows Home there). |
+| `NUCLEIC_DEMO_SESSION=<id>` | Open that chat. `c1`…`c12` are the long-title chats; `c1` is "VC Agent Pitch Deck…". |
+| `NUCLEIC_DETAIL_TAB=1` | Open the Changes panel (a sheet on the closed Duo; in the open shell it did not open a pane with the sidebar visible — tap Changes instead). |
+| `NUCLEIC_SIDEBAR=hidden` | Start the regular shell with the sidebar collapsed. |
+| `NUCLEIC_DEMO_PANELS=1` | Let the demo chat serve the live Files / Terminal / Shell / Screen panels so their toolbar items appear. |
+
+Capturing a run (what the Duo checks were done with): Device Hub's bottom bar is Closed / Half-folded /
+Open (left to right) plus a rotate button next to it. `simctl io` takes the display **by UUID** — the
+open inner display is the 2007×2853 `Class: Display` port in `simctl io <device> enumerate`, the closed
+outer display the 1398×2034 one; the numeric `--display=0/1` aliases move between poses and one of them
+is a black surface in some poses. `simctl` cannot write straight into a repo checkout (virtiofs), so render
+to `/tmp` and `cp`. Appearance: `xcrun simctl ui <device> appearance dark|light`. The **app's own Text
+size** (Settings ▸ Appearance ▸ Text size, key `nucleic.textSize`) overrides the system Dynamic Type
+size, so `simctl ui … content_size` changes nothing: set it with
+`xcrun simctl spawn <device> defaults write xyz.blakeslee.nucleic-remote nucleic.textSize xxLarge`
+(`small`, `medium`, `large`, `xLarge`, `xxLarge` = "Largest") and relaunch. A draft typed into a chat
+survives a relaunch, so `simctl uninstall` before taking clean shots. When scripting a build + run,
+delete the old build log first (`rm -f build.log`) or you will read the previous run's `EXIT` line.
+
 Simulator notes: the first boot / launch can take minutes; most app extensions don't run; the inactive
-display is black. Device Hub's bottom bar has Closed / Half-folded / Open and a rotate button; screenshot
-a display with `xcrun simctl io <device> screenshot --display=<n>` (`simctl io <device> enumerate` lists
-them). **Bugs show up DURING a fold transition, not on a cold launch**, so every row below includes
+display is black; Device Hub's own window screenshot lags the device by several seconds, so trust
+`simctl io … screenshot` instead. A scripted right-click or drag is not a long-press or a pull-to-refresh,
+so the row context menus, swipe actions and pull-to-refresh need a real device. **Bugs show up DURING a fold transition, not on a cold launch**, so every row below includes
 fold / unfold. Reachability and tap-target feel cannot be judged in the simulator — check on hardware.
 
 Driving it: for the **on-screen keyboard**, untick Device Hub's Device ▸ Keyboard ▸ *Simulate Hardware
