@@ -116,7 +116,7 @@ export async function authorizeRendezvousMember(
   }
   // Deliberately collapse a valid membership for another room to the same result as no record.
   if (verified.claims.roomId !== hostID) return { ok: false, status: 404 };
-  if (await isRelayDeviceRevoked(kv, hostID, verified.claims.deviceId)) {
+  if (await isRelayDeviceRevoked(kv, hostID, verified.claims.deviceId, verified.claims.iat)) {
     return { ok: false, status: 403 };
   }
   return { ok: true, claims: verified.claims };

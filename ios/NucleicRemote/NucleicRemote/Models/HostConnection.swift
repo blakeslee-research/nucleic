@@ -616,6 +616,14 @@ final class HostConnection {
         switch error {
         case TailnetError.notBuiltIn, TailnetError.notConfigured:
             fail(error.localizedDescription)
+        case RelayAPI.Error.membershipRejected:
+            // The relay refused this device's credential (revoked: 403, stale or unknown: 401).
+            // Say so rather than "No devices reachable": the Mac is up and in its room, and the
+            // remedy (reconnect over LAN once, or pair again) is the user's. Keep retrying, since
+            // the next LAN contact refreshes the credential and the relay then admits it.
+            connectivity = .failed(error.localizedDescription)
+            callbacks.didUpdate()
+            scheduleRetry(host: pinnedHost)
         default:
             connectivity = .hostOffline
             callbacks.didUpdate()

@@ -125,15 +125,67 @@ export function legacyRevocationKey(deviceId: string): string {
   return `revoked:${deviceId}`;
 }
 
-/** Check the owner-scoped denylist and the pre-scoping operator-global denylist. */
+// A room-scoped revocation is a cutoff, not a flag: tokens issued at or before the cutoff second
+// are refused, later ones are not. That is what lets a device the host removed and then paired
+// again use the relay with its fresh membership while every token minted before the removal
+// stays dead. Without it the deviceId (stable across re-pairs on a phone) stayed refused for the
+// whole 90-day KV TTL: the phone worked on LAN and showed "No devices reachable" off it.
+const REVOCATION_CUTOFF_PREFIX = "before:";
+
+/** The KV value for a room-scoped revocation refusing tokens issued at or before `cutoffSeconds`. */
+export function revocationValue(cutoffSeconds: number): string {
+  return `${REVOCATION_CUTOFF_PREFIX}${Math.floor(cutoffSeconds)}`;
+}
+
+/** The cutoff a stored revocation value names: nil when absent, +Infinity for the bare "1" that
+ * revocations wrote before cutoffs existed (it refuses every token, as it always did). */
+export function revocationCutoff(value: string | null): number | null {
+  if (value === null) return null;
+  if (value.startsWith(REVOCATION_CUTOFF_PREFIX)) {
+    const seconds = Number(value.slice(REVOCATION_CUTOFF_PREFIX.length));
+    if (Number.isFinite(seconds)) return seconds;
+  }
+  return Number.POSITIVE_INFINITY;
+}
+
+/** Check the owner-scoped denylist and the pre-scoping operator-global denylist. `issuedAt` is the
+ * presented token's `iat`: a room-scoped revocation refuses only tokens issued at or before its
+ * cutoff. Without it (a caller that cannot see the token) any room-scoped revocation refuses. The
+ * operator-global key refuses every token for the deviceId, whatever its age. */
 export async function isRelayDeviceRevoked(
   kv: KVNamespace,
   roomId: string,
   deviceId: string,
+  issuedAt?: number,
 ): Promise<boolean> {
   const [scoped, legacy] = await Promise.all([
     kv.get(roomRevocationKey(roomId, deviceId)),
     kv.get(legacyRevocationKey(deviceId)),
   ]);
-  return scoped !== null || legacy !== null;
+  if (legacy !== null) return true;
+  const cutoff = revocationCutoff(scoped);
+  if (cutoff === null) return false;
+  return issuedAt === undefined || !Number.isFinite(issuedAt) || issuedAt <= cutoff;
+}
+
+/** The host just minted an ordinary membership for `deviceId` in its own room, which it only does
+ * for a device that authenticated against its pinned key: it trusts the device again. Move any
+ * room-scoped cutoff to just before the new token so the token (and later ones) are admitted;
+ * tokens issued before the revocation stay refused. A cutoff already earlier than the token is
+ * left alone. The operator-global key is never touched. Best-effort: a KV failure leaves the
+ * device refused, as before, and must not fail the mint. */
+export async function readmitRelayDevice(
+  kv: KVNamespace,
+  roomId: string,
+  deviceId: string,
+  issuedAt: number,
+): Promise<void> {
+  try {
+    const key = roomRevocationKey(roomId, deviceId);
+    const cutoff = revocationCutoff(await kv.get(key));
+    if (cutoff === null || cutoff < issuedAt) return;
+    await kv.put(key, revocationValue(issuedAt - 1), { expirationTtl: MEMBERSHIP_TTL });
+  } catch {
+    /* best-effort */
+  }
 }

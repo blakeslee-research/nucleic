@@ -2315,6 +2315,12 @@ final class RemoteStore: ObservableObject {
         if let live = all.first(where: { $0.isLive }) { return live }
         if all.contains(where: { if case .connecting = $0 { return true } else { return false } }) { return .connecting }
         if all.contains(where: { if case .reconnecting = $0 { return true } else { return false } }) { return .reconnecting }
+        // A Mac that answered with a reason (the relay refused this phone's credential, tailnet
+        // isn't set up) says more than "No devices reachable", which a gossip-learned Mac the
+        // phone has no relay route to would otherwise always show over it.
+        if let failed = all.first(where: { if case .failed = $0 { return true } else { return false } }) {
+            return failed
+        }
         if all.contains(.hostOffline) { return .hostOffline }
         return all.first ?? .unpaired
     }

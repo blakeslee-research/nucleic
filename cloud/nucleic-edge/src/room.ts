@@ -128,7 +128,11 @@ export class Room implements DurableObject {
     }
     // Defense in depth: the Worker checks before dispatch, then the room checks again at the
     // actual WebSocket admission boundary. Honor both owner-room and legacy global revocations.
-    if (!roomId || await isRelayDeviceRevoked(this.env.NUCLEIC_RELAY_TOKENS, roomId, deviceId)) {
+    // The Worker forwards the connection token's issue second so this recheck applies the same
+    // revocation cutoff it did; without the header any room-scoped revocation refuses.
+    const iatHeader = req.headers.get("x-nucleic-iat");
+    const issuedAt = iatHeader === null ? undefined : Number(iatHeader);
+    if (!roomId || await isRelayDeviceRevoked(this.env.NUCLEIC_RELAY_TOKENS, roomId, deviceId, issuedAt)) {
       return new Response("revoked", { status: 403 });
     }
 

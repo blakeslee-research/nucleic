@@ -362,3 +362,35 @@ test("WebSocket admission rechecks room-scoped and legacy revocation", async () 
     assert.equal(await response.text(), "revoked");
   }
 });
+
+test("WebSocket admission applies a room-scoped revocation cutoff to the forwarded token age", async () => {
+  const roomID = "a".repeat(64);
+  const request = (iat?: number) => new Request("https://room/relay", {
+    headers: {
+      upgrade: "websocket",
+      "x-nucleic-role": "client",
+      "x-nucleic-device": "phone-A",
+      "x-nucleic-room": roomID,
+      ...(iat === undefined ? {} : { "x-nucleic-iat": String(iat) }),
+    },
+  });
+  const env = {
+    NUCLEIC_RELAY_TOKENS: {
+      get: async (key: string) => key === `revoked:${roomID}:phone-A` ? "before:1000" : null,
+    },
+  };
+  // At or before the cutoff, or with no token age forwarded: refused.
+  for (const iat of [999, 1000, undefined]) {
+    const response = await roomWithEnv(new FakeState(), env as never).fetch(request(iat));
+    assert.equal(response.status, 403, `iat ${iat}`);
+  }
+  // A token issued after the cutoff (a re-paired device's) gets past the revocation check. The fake
+  // state cannot complete a real upgrade, so anything but the 403 "revoked" answer counts.
+  let admitted: Response | undefined;
+  try {
+    admitted = await roomWithEnv(new FakeState(), env as never).fetch(request(1001));
+  } catch {
+    admitted = undefined;
+  }
+  if (admitted) assert.notEqual(await admitted.clone().text(), "revoked");
+});
