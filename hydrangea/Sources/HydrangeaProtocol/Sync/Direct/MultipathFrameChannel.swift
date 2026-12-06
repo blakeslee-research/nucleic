@@ -63,6 +63,11 @@ public final class MultipathFrameChannel: FrameChannel, @unchecked Sendable {
             /// seq `value` — retransmit the rest on the relay and answer with your count."
             case resync = 0x05
             case resyncAck = 0x06
+            /// Either leg: round-trip probe (`value` = nonce), answered with `rttEcho` on the
+            /// same leg (bridged direct, HYDRANGEA_BRIDGED_DIRECT_PLAN.md §3.5). A peer that
+            /// predates it drops the frame (unknown kind), and the measurement times out.
+            case rttProbe = 0x07
+            case rttEcho = 0x08
         }
 
         static func encode(_ kind: Kind, generation: UInt64, value: UInt64, key: SymmetricKey) -> Data {
@@ -142,6 +147,11 @@ public final class MultipathFrameChannel: FrameChannel, @unchecked Sendable {
     /// (simultaneous detection) — consumed instead of waiting.
     private var pendingPeerResync: UInt64?
     private var watchdog: Task<Void, Never>?
+    /// Round-trip probes in flight, by nonce: resumed with the echo's arrival instant.
+    private var rttWaiters: [UInt64: CheckedContinuation<ContinuousClock.Instant?, Never>] = [:]
+    /// The leg generation on which this side follows the peer's SWITCH instead of deciding
+    /// itself (`followPeerSwitch()`).
+    private var followsPeerSwitchGeneration: UInt64?
 
     private var outContinuation: AsyncStream<Data>.Continuation?
     private let outStream: AsyncStream<Data>
@@ -229,6 +239,11 @@ public final class MultipathFrameChannel: FrameChannel, @unchecked Sendable {
     }
 
     public func close() {
+        let waiters: [CheckedContinuation<ContinuousClock.Instant?, Never>] = lock.withLock {
+            defer { rttWaiters.removeAll() }
+            return Array(rttWaiters.values)
+        }
+        for waiter in waiters { waiter.resume(returning: nil) }
         let teardown: ((any FrameChannel)?, Task<Void, Never>?, Task<Void, Never>?)? = lock.withLock {
             guard !closed else { return nil }
             closed = true
@@ -264,6 +279,17 @@ public final class MultipathFrameChannel: FrameChannel, @unchecked Sendable {
             info: Data("nucleic-direct-mux-v1".utf8), outputByteCount: 32)
     }
 
+    /// The Mac the attached non-relay leg goes through, when that leg is a bridge stream
+    /// (HYDRANGEA_BRIDGED_DIRECT_PLAN.md §3); nil for a punched leg or none.
+    public var directLegBridgeDeviceID: String? {
+        lock.withLock { (direct as? BridgedFrameChannel)?.bridgeDeviceID }
+    }
+
+    /// Whether the mux has closed (its relay spine is gone, or `close()` ran).
+    public var isClosed: Bool {
+        lock.withLock { closed }
+    }
+
     /// Whether an upgrade can start: armed, open, no direct leg attached, riding the relay.
     public var canAttachDirect: Bool {
         lock.withLock { bindingKey != nil && !closed && direct == nil && outbound == .relay }
@@ -293,6 +319,13 @@ public final class MultipathFrameChannel: FrameChannel, @unchecked Sendable {
     /// the binding key), then flip our outbound onto it — emitting the SWITCH marker as the
     /// last frame we put on the relay leg. Returns false (and detaches the leg) on timeout.
     public func verifyAndSwitch(timeout: Duration = .seconds(5)) async -> Bool {
+        guard await verifyAttachedLeg(timeout: timeout) else { return false }
+        return switchToAttachedLeg()
+    }
+
+    /// The probe half of `verifyAndSwitch`: prove the attached leg carries our authenticated
+    /// peer, without moving our outbound onto it. False (and the leg detached) on timeout.
+    public func verifyAttachedLeg(timeout: Duration = .seconds(5)) async -> Bool {
         let nonce = UInt64.random(in: .min ... .max)
         let sent: Bool = lock.withLock {
             guard let key = bindingKey, let channel = direct, outbound == .relay, !closed,
@@ -327,7 +360,13 @@ public final class MultipathFrameChannel: FrameChannel, @unchecked Sendable {
             detachDirect()
             return false
         }
+        return true
+    }
 
+    /// The flip half of `verifyAndSwitch`: move our outbound onto the attached leg. Call only
+    /// after `verifyAttachedLeg()` (or when the peer has switched, see `followPeerSwitch()`).
+    @discardableResult
+    public func switchToAttachedLeg() -> Bool {
         // Flip: SWITCH is the last frame we put on the relay leg; everything after rides
         // direct. Marker + flag flip under one lock hold, so no send can slip between them.
         var notify: (@Sendable (SyncTransportHint) -> Void)?
@@ -353,6 +392,57 @@ public final class MultipathFrameChannel: FrameChannel, @unchecked Sendable {
         scheduleFailback()
     }
 
+    /// Bridged direct: on the currently attached leg, move our outbound when the peer moves its
+    /// own (its SWITCH marker), instead of deciding here. The target of a bridged leg follows the
+    /// client, which chooses by round-trip time (HYDRANGEA_BRIDGED_DIRECT_PLAN.md §3.5).
+    public func followPeerSwitch() {
+        lock.withLock { followsPeerSwitchGeneration = direct != nil ? generation : nil }
+    }
+
+    /// Which leg a round-trip probe rides.
+    public enum ProbeLeg: Sendable {
+        case relay
+        case attached
+    }
+
+    /// One round trip on `leg` (an HMAC'd `rttProbe` answered by the peer's `rttEcho` on the
+    /// same leg), or nil when no echo comes back within `timeout` (no leg, an older peer, loss).
+    public func measureRoundTrip(on leg: ProbeLeg, timeout: Duration = .seconds(2)) async -> Duration? {
+        let nonce = UInt64.random(in: 1 ... .max)
+        let clock = ContinuousClock()
+        let start = clock.now
+        let arrived: ContinuousClock.Instant? = await withCheckedContinuation { cont in
+            let sent: Bool = lock.withLock {
+                guard let key = bindingKey, !closed else { return false }
+                let probe = Control.encode(.rttProbe, generation: generation, value: nonce, key: key)
+                switch leg {
+                case .relay:
+                    rttWaiters[nonce] = cont
+                    primary.send(probe)
+                case .attached:
+                    guard let channel = direct else { return false }
+                    rttWaiters[nonce] = cont
+                    channel.send(Self.sequenced(seq: Self.controlSeqSentinel, frame: probe))
+                }
+                return true
+            }
+            guard sent else {
+                cont.resume(returning: nil)
+                return
+            }
+            Task { [weak self] in
+                try? await ContinuousClock().sleep(for: timeout)
+                self?.expireRoundTrip(nonce)
+            }
+        }
+        return arrived.map { $0 - start }
+    }
+
+    private func expireRoundTrip(_ nonce: UInt64) {
+        let waiter = lock.withLock { rttWaiters.removeValue(forKey: nonce) }
+        waiter?.resume(returning: nil)
+    }
+
     // MARK: Pumps
 
     private func startPrimaryPump() {
@@ -372,7 +462,7 @@ public final class MultipathFrameChannel: FrameChannel, @unchecked Sendable {
         let key = lock.withLock { bindingKey }
         if let key, Control.isControl(frame) {
             guard let control = Control.decode(frame, key: key) else { return } // bad HMAC: drop
-            handleControl(control)
+            handleControl(control, fromDirect: false)
             return
         }
         lock.withLock {
@@ -397,7 +487,7 @@ public final class MultipathFrameChannel: FrameChannel, @unchecked Sendable {
         if seq == Self.controlSeqSentinel {
             let key = lock.withLock { bindingKey }
             guard let key, let control = Control.decode(frame, key: key) else { return }
-            handleControl(control)
+            handleControl(control, fromDirect: true)
             return
         }
 
@@ -433,13 +523,15 @@ public final class MultipathFrameChannel: FrameChannel, @unchecked Sendable {
 
     // MARK: Control handling
 
-    private func handleControl(_ control: (kind: Control.Kind, generation: UInt64, value: UInt64)) {
+    private func handleControl(
+        _ control: (kind: Control.Kind, generation: UInt64, value: UInt64), fromDirect: Bool
+    ) {
         switch control.kind {
         case .switchToDirect:
             // Peer's frames continue on the direct leg. Release anything the direct pump
             // already buffered, in order, then release live.
-            lock.withLock {
-                guard !closed else { return }
+            let follow: Bool = lock.withLock {
+                guard !closed else { return false }
                 inboundDirectActive = true
                 directBuffer.sort { $0.seq < $1.seq }
                 for (seq, frame) in directBuffer where seq == lastDirectSeqReceived + 1 {
@@ -447,7 +539,28 @@ public final class MultipathFrameChannel: FrameChannel, @unchecked Sendable {
                     outContinuation?.yield(frame)
                 }
                 directBuffer.removeAll()
+                // A follower (the target of a bridged leg) moves its own outbound onto the
+                // leg the peer just switched to: the client decided, by round-trip time.
+                return followsPeerSwitchGeneration == generation && direct != nil
+                    && outbound == .relay
             }
+            if follow { _ = switchToAttachedLeg() }
+
+        case .rttProbe:
+            lock.withLock {
+                guard let key = bindingKey, !closed else { return }
+                let echo = Control.encode(
+                    .rttEcho, generation: control.generation, value: control.value, key: key)
+                if fromDirect {
+                    direct?.send(Self.sequenced(seq: Self.controlSeqSentinel, frame: echo))
+                } else {
+                    primary.send(echo)
+                }
+            }
+
+        case .rttEcho:
+            let waiter = lock.withLock { rttWaiters.removeValue(forKey: control.value) }
+            waiter?.resume(returning: ContinuousClock.now)
 
         case .ack:
             lock.withLock {
@@ -532,9 +645,25 @@ public final class MultipathFrameChannel: FrameChannel, @unchecked Sendable {
                 return (key, generation, channel, directPump)
             }
         guard let setup else {
-            // Already failing back (or no direct leg) — if the peer's count just arrived,
-            // hand it to the waiting exchange.
-            if let peerReceived { deliverPeerResync(peerReceived) }
+            guard let peerReceived else { return }
+            // The peer started a failback for a leg this side already let go of (it detached
+            // after a failed verify, or never switched): nothing of ours rode the leg past what
+            // the peer has, so answer at once with our count. Without this the peer waits out
+            // its RESYNC budget and closes the whole session.
+            let answered: Bool = lock.withLock {
+                guard let key = bindingKey, direct == nil, outbound == .relay, !closed else {
+                    return false
+                }
+                for entry in retransmit where entry.seq > peerReceived { primary.send(entry.frame) }
+                backlog.written(retransmitBytes)
+                retransmit.removeAll()
+                retransmitBytes = 0
+                primary.send(Control.encode(
+                    .resyncAck, generation: generation, value: lastDirectSeqReceived, key: key))
+                return true
+            }
+            // Already failing back ourselves: hand the peer's count to the waiting exchange.
+            if !answered { deliverPeerResync(peerReceived) }
             return
         }
         watchdog?.cancel()

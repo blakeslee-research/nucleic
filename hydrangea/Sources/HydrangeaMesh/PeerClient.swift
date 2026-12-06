@@ -177,6 +177,17 @@ public actor PeerClient {
         /// default; the node sets it exactly when its vault replicator runs. A stored property like
         /// `advertisesCanHoldGuests`. `package`, not SDK surface, like `advertisesCanEnforceGuests`.
         package var advertisesCanHoldVaultEntries: Bool = false
+        /// Bridged direct (HYDRANGEA_BRIDGED_DIRECT_PLAN.md §3): whether this client bridges a
+        /// relay session through another Mac when the punch fails, and serves as the onward leg
+        /// for its own host's forwarding. Defaults to the bridging switch (which also follows the
+        /// direct-path kill switch); the node sets it from its configuration.
+        public var bridgeEnabled: Bool = BridgePathSetting.enabled()
+        /// Whether a relay session tries the STUN punch before a bridge. True in production; a
+        /// test turns it off to exercise the bridge alone (a punch on loopback always wins).
+        package var punchEnabled: Bool = true
+        /// When the session-long upgrade driver retries. Production uses the default; a test
+        /// shortens it so a slow first attempt under load does not sit out a 60 s backoff.
+        package var directRetrySchedule = DirectRetrySchedule()
 
         public init(
             deviceID: String, deviceLabel: String, releaseChannel: ReleaseChannel? = nil,
@@ -358,6 +369,10 @@ public actor PeerClient {
         /// Why the last redial failed, while this peer is unreachable (nil while connected, and for a
         /// peer whose first dial has not failed yet). Cleared when a session is established.
         public var dialFailure: PeerDialFailure?
+        /// The latest direct-upgrade attempt on the current relay session (SYNC §3.3): why the
+        /// session is still on the relay, or which kind of path it went direct over. Cleared
+        /// when a new session comes up; nil for sessions that never tried (LAN, Tailnet).
+        public var directOutcome: DirectAttemptOutcome?
         /// Whether the peer's `.sessionList` has arrived on the current connection. False when a
         /// connection comes up (its welcome lands before the list, so `sessions` is still empty or
         /// held over from the last connection) and on every disconnect; true once the list is
@@ -397,6 +412,7 @@ public actor PeerClient {
             hydrangeaStorage: WireHydrangeaStoragePresence? = nil,
             lastError: String? = nil,
             dialFailure: PeerDialFailure? = nil,
+            directOutcome: DirectAttemptOutcome? = nil,
             sessionListReceived: Bool = false
         ) {
             self.deviceID = deviceID
@@ -427,6 +443,7 @@ public actor PeerClient {
             self.hydrangeaStorage = hydrangeaStorage
             self.lastError = lastError
             self.dialFailure = dialFailure
+            self.directOutcome = directOutcome
             self.sessionListReceived = sessionListReceived
         }
     }
@@ -484,6 +501,15 @@ public actor PeerClient {
     /// One Relay pass consumes the suppression and proceeds directly to STUN.
     private var skipLANOptimization: Set<String> = []
     private var liveClients: [String: SyncClient] = [:]
+    // Bridged direct (HYDRANGEA_BRIDGED_DIRECT_PLAN.md §3), per live connection to a peer that
+    // advertises `canBridge`: the streams this client opens through that peer, the replies to
+    // offers this client made to it, and the relay-session mux when the connection rides one.
+    private var bridgeTables: [String: BridgeStreamTable] = [:]
+    private var bridgeOfferBoxes: [String: BridgeOfferReplyBox] = [:]
+    private var sessionMuxes: [String: MultipathFrameChannel] = [:]
+    /// The session-long upgrade driver's trigger per relay session: poked when a bridge
+    /// candidate appears, so a session waiting out its backoff tries the bridge now.
+    private var directTriggers: [String: DirectUpgradeTrigger] = [:]
     /// Sub-second heartbeat sampling (platform plan B4); nil, the default, sends nothing extra.
     private var pathHeartbeat: PathHeartbeatConfig?
     private var peerCapabilities: [String: WireCapabilities] = [:]
@@ -2638,6 +2664,10 @@ public actor PeerClient {
         var directTask: Task<Void, Never>?
         var optimizationTask: Task<Void, Never>?
         var heartbeatSampler: PathHeartbeatSampler?
+        // Bridged direct: this connection's bridge plumbing, torn down with it.
+        var bridgeTable: BridgeStreamTable?
+        var bridgeBox: BridgeOfferReplyBox?
+        var directTrigger: DirectUpgradeTrigger?
         let events = await client.start()
         // `SyncClient` has no handshake/hello deadline — a connected-but-silent host would block
         // `for await` forever. Disconnect if no welcome lands in time; the stream then ends and
@@ -2682,6 +2712,24 @@ public actor PeerClient {
                         await self?.routeLaneFrame(frame, from: deviceID, client: client)
                     }
                 }
+                if let mux { sessionMuxes[deviceID] = mux } else { sessionMuxes[deviceID] = nil }
+                if config.bridgeEnabled, welcome.capabilities.canBridge {
+                    let table = BridgeStreamTable(bridgeDeviceID: deviceID) { [weak client] msg in
+                        await client?.send(msg)
+                    }
+                    let box = BridgeOfferReplyBox()
+                    bridgeTable = table
+                    bridgeBox = box
+                    bridgeTables[deviceID] = table
+                    bridgeOfferBoxes[deviceID] = box
+                    await client.setBridgeSink { event in
+                        if case .offerReply(let reply) = event {
+                            box.deliver(reply)
+                        } else {
+                            await table.handle(event)
+                        }
+                    }
+                }
                 setPresence(deviceID) {
                     $0.label = welcome.host.hostName
                     $0.connected = true
@@ -2710,7 +2758,9 @@ public actor PeerClient {
                     $0.hydrangeaStorage = welcome.capabilities.hydrangeaStorage
                     $0.lastError = nil
                     $0.dialFailure = nil
+                    $0.directOutcome = nil
                 }
+                noteBridgeCandidateChanged(deviceID)
                 if transport == .lan { skipLANOptimization.remove(deviceID) }
                 if let heartbeat = pathHeartbeat {
                     heartbeat.hub.setDirect(deviceID, transport == .lan)
@@ -2783,6 +2833,11 @@ public actor PeerClient {
                         directUpgrade = (mux, box)
                     }
                     let dialer = self.dialer
+                    let punchEnabled = config.punchEnabled
+                    let schedule = config.directRetrySchedule
+                    let trigger = DirectUpgradeTrigger()
+                    directTrigger = trigger
+                    directTriggers[deviceID] = trigger
                     optimizationTask = Task { [weak self, client] in
                         if !skipLAN {
                             for endpoint in lanEndpoints where !Task.isCancelled {
@@ -2794,11 +2849,19 @@ public actor PeerClient {
                             }
                         }
                         guard !Task.isCancelled, let directUpgrade else { return }
-                        _ = await DirectUpgradeDriver.run(
-                            mux: directUpgrade.mux, replies: directUpgrade.box
-                        ) { msg in
-                            await client.send(msg)
-                        }
+                        let upgradeMux = directUpgrade.mux
+                        await DirectUpgradeDriver.runForSession(
+                            mux: upgradeMux, replies: directUpgrade.box,
+                            trigger: trigger, schedule: schedule,
+                            send: { msg in await client.send(msg) },
+                            fallback: { [weak self] attempt in
+                                await self?.bridgeAttempt(
+                                    to: deviceID, mux: upgradeMux, attempt: attempt)
+                            },
+                            punchEnabled: punchEnabled,
+                            onOutcome: { [weak self] outcome in
+                                Task { await self?.noteDirectOutcome(deviceID: deviceID, outcome) }
+                            })
                     }
                     directTask = optimizationTask
                 } else if let mux, welcome.capabilities.canDirectConnect, config.directEnabled,
@@ -2812,10 +2875,22 @@ public actor PeerClient {
                     directBox = box
                     // Strong, immutable captures: the task is cancelled and the box finished on
                     // teardown (below), so `run` returns and releases `client` promptly — no leak.
-                    directTask = Task { [box, mux, client] in
-                        _ = await DirectUpgradeDriver.run(mux: mux, replies: box) { msg in
-                            await client.send(msg)
-                        }
+                    let punchEnabled = config.punchEnabled
+                    let schedule = config.directRetrySchedule
+                    let trigger = DirectUpgradeTrigger()
+                    directTrigger = trigger
+                    directTriggers[deviceID] = trigger
+                    directTask = Task { [weak self, box, mux, client] in
+                        await DirectUpgradeDriver.runForSession(
+                            mux: mux, replies: box, trigger: trigger, schedule: schedule,
+                            send: { msg in await client.send(msg) },
+                            fallback: { [weak self] attempt in
+                                await self?.bridgeAttempt(to: deviceID, mux: mux, attempt: attempt)
+                            },
+                            punchEnabled: punchEnabled,
+                            onOutcome: { [weak self] outcome in
+                                Task { await self?.noteDirectOutcome(deviceID: deviceID, outcome) }
+                            })
                     }
                 }
             case .credentialNeeded(let need):
@@ -2933,7 +3008,15 @@ public actor PeerClient {
                 // `reset` (baseline replace) on the first batch and appends the rest.
                 await castHandler?(.catchUp(catchUp), deviceID)
             case .peerList(let peers):
+                // Only targets that newly became reachable through this peer count as a change:
+                // every bridge attempt re-requests peer lists, so poking on any list would loop.
+                func bridgeable(_ list: [PeerSummary]) -> Set<String> {
+                    Set(list.filter { $0.online && $0.bridgeTransport != nil }.map(\.deviceID))
+                }
+                let before = bridgeable(presence[deviceID]?.remotePeers ?? [])
                 setPresence(deviceID) { $0.remotePeers = peers }
+                noteBridgeCandidateChanged(
+                    deviceID, onlyFor: bridgeable(peers).subtracting(before))
             case .meshRoster(let push):
                 // The peer Mac gossiped its group view (mesh "join") — route it into the app's
                 // single merge path, which pins new mac members, applies revocations, reconciles
@@ -3112,10 +3195,24 @@ public actor PeerClient {
         optimizationTask?.cancel()
         heartbeatSampler?.stop()
         directBox?.finish()
+        // Streams opened through this peer end with the connection; any mux they were attached
+        // to fails back to its relay leg.
+        await bridgeTable?.connectionEnded()
+        bridgeBox?.finish()
+        if let bridgeTable, bridgeTables[deviceID] === bridgeTable {
+            bridgeTables[deviceID] = nil
+            bridgeOfferBoxes[deviceID] = nil
+        }
+        if let directTrigger, directTriggers[deviceID] === directTrigger {
+            directTriggers[deviceID] = nil
+        }
         // The event stream ends on disconnect *or* on our own task's cancellation — make
         // sure the channel is really down in the second case.
         await client.disconnect()
-        if liveClients[deviceID] === client { liveClients[deviceID] = nil }
+        if liveClients[deviceID] === client {
+            liveClients[deviceID] = nil
+            sessionMuxes[deviceID] = nil
+        }
         // A transfer in flight over this connection can't survive its drop (mesh P5) — tell the
         // coordinator so it fails cleanly instead of hanging on the next reply.
         transferSinks[deviceID]?.yield(.disconnected("connection to the other Mac dropped"))
@@ -3169,6 +3266,79 @@ public actor PeerClient {
         setPresence(deviceID) {
             guard $0.connected else { return }
             $0.transport = hint
+        }
+    }
+
+    // MARK: - Bridged direct (HYDRANGEA_BRIDGED_DIRECT_PLAN.md §3)
+
+    /// Whether this client reaches `deviceID` over a live non-relay session that is not itself a
+    /// bridged leg: the only sessions a bridge may carry, as the onward leg or as the client's
+    /// first leg. Never more than one bridge.
+    private func hasUnbridgedDirectSession(to deviceID: String) -> Bool {
+        guard let presence = presence[deviceID], presence.connected,
+              let transport = presence.transport, transport != .relay
+        else { return false }
+        return sessionMuxes[deviceID]?.directLegBridgeDeviceID == nil
+    }
+
+    /// `deviceID` may now bridge for other relay sessions: it came up without the relay (all of
+    /// them, `onlyFor` nil), or its peer list newly shows these targets reachable (`onlyFor`).
+    /// Cuts those sessions' driver backoff short.
+    private func noteBridgeCandidateChanged(_ deviceID: String, onlyFor targets: Set<String>? = nil) {
+        guard config.bridgeEnabled, bridgeTables[deviceID] != nil,
+              hasUnbridgedDirectSession(to: deviceID)
+        else { return }
+        for (other, trigger) in directTriggers where other != deviceID {
+            if let targets, !targets.contains(other) { continue }
+            trigger.poke()
+        }
+    }
+
+    /// One bridge attempt for the relay session to `target` (the driver's fallback after a
+    /// failed punch). Picks a Mac this client reaches without the relay that advertises
+    /// `canBridge`, preferring one whose own peer list says it reaches `target` without the
+    /// relay, and LAN over Tailnet over a punched path. Nil when there is nobody to try.
+    func bridgeAttempt(
+        to target: String, mux: MultipathFrameChannel, attempt: Int
+    ) async -> DirectAttemptOutcome? {
+        guard config.bridgeEnabled, mux.canAttachDirect,
+              let targetClient = liveClients[target], let replies = bridgeOfferBoxes[target]
+        else { return nil }
+        func reachesTarget(_ p: PeerPresence) -> Bool {
+            p.remotePeers.contains { $0.deviceID == target && $0.online && $0.bridgeTransport != nil }
+        }
+        func rank(_ t: SyncTransportHint?) -> Int {
+            switch t { case .lan: 0; case .tailnet: 1; case .direct: 2; default: 3 }
+        }
+        let candidates = presence.values
+            .filter { $0.deviceID != target && bridgeTables[$0.deviceID] != nil
+                && hasUnbridgedDirectSession(to: $0.deviceID) }
+            .sorted {
+                let (a, b) = (reachesTarget($0), reachesTarget($1))
+                if a != b { return a }
+                return rank($0.transport) < rank($1.transport)
+            }
+        // Peer lists are pulled; ask for fresh ones so the next attempt ranks on current links.
+        for candidate in candidates.prefix(3) {
+            await liveClients[candidate.deviceID]?.send(.listPeers)
+        }
+        guard let bridge = candidates.first, let table = bridgeTables[bridge.deviceID] else {
+            return nil
+        }
+        return await BridgeUpgrade.attempt(
+            number: attempt, mux: mux, targetDeviceID: target, bridge: table,
+            offerReplies: replies,
+            sendToTarget: { [weak targetClient] msg in await targetClient?.send(msg) })
+    }
+
+    /// One direct-upgrade attempt on a relay session ended: log it (category `mesh-direct`) and
+    /// keep it on presence so the Mesh Viewer can say why the peer is still on the relay.
+    private func noteDirectOutcome(deviceID: String, _ outcome: DirectAttemptOutcome) {
+        let device = String(deviceID.prefix(8))
+        meshDirectLog.notice("direct attempt peer=\(device, privacy: .public) \(outcome.logFields, privacy: .public)")
+        setPresence(deviceID) {
+            guard $0.connected else { return }
+            $0.directOutcome = outcome
         }
     }
 
@@ -3387,6 +3557,21 @@ extension PeerClient {
 /// `PeerClient`'s dial diagnostics: `notice` lines from the redial loop, one category so an
 /// unreachable peer reads from one place.
 let peerDialLogger = Logger(subsystem: "com.nucleic", category: "mesh-dial")
+
+/// The bridge's onward leg (HYDRANGEA_BRIDGED_DIRECT_PLAN.md §3.3 step 3): this node's own
+/// session to the target, when it rides LAN, Tailnet or a punched path (never the relay, never a
+/// bridge) and the target advertises `canBridge`.
+extension PeerClient: BridgeUplink {
+    public func openBridgeStream(
+        to targetDeviceID: String, token: Data, originDeviceID: String
+    ) async -> BridgedFrameChannel? {
+        guard config.bridgeEnabled, hasUnbridgedDirectSession(to: targetDeviceID),
+              let table = bridgeTables[targetDeviceID]
+        else { return nil }
+        return await table.open(
+            targetDeviceID: targetDeviceID, token: token, originDeviceID: originDeviceID)
+    }
+}
 
 /// Why a paired peer cannot be reached right now: the last failed redial, kept on its presence.
 ///

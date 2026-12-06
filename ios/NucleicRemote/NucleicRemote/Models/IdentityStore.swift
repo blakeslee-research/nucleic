@@ -51,16 +51,57 @@ enum IdentityStore {
     private static let deviceNameKey = "nucleic.deviceName"
 
     static func loadOrCreateIdentity() -> DeviceIdentity {
-        if let data = keychainRead(), let identity = try? DeviceIdentity(importingRaw: data) {
-            return identity
+        _ = keyBinding
+        switch keychainLookup() {
+        case .found(let data):
+            if let identity = try? DeviceIdentity(importingRaw: data) { return identity }
+        case .unreadable:
+            // The keychain exists but can't be read right now (a background launch before the
+            // first unlock after a reboot). Never mint and store a replacement here: that would
+            // overwrite the key every Mac has pinned. Use a throwaway key for this process; it
+            // can't reconnect (IK needs the pinned key), and the next launch reads the real one.
+            return DeviceIdentity()
+        case .missing:
+            break
         }
         let identity = DeviceIdentity()
         keychainWrite(identity.exportRaw())
         return identity
     }
 
+    /// One check per process, before any identity-bound state is read: if this device holds no
+    /// usable identity key, everything in UserDefaults that belongs to a key (the device id and the
+    /// paired-Mac records) came from somewhere else and is dropped.
+    ///
+    /// The key is Keychain `ThisDeviceOnly`, so it never leaves the phone, but UserDefaults travels
+    /// with an iCloud/Finder backup restore and a Quick Start transfer. A new phone set up that way
+    /// used to come up with the old phone's `deviceID` and Mac records but a brand-new key: every
+    /// Mac refused its key against the old pin, the user had to remove and re-pair the device, and
+    /// that removal revoked the relay route for the very `deviceID` the new phone kept using (seen
+    /// 2026-12-05: LAN worked, cellular showed "No devices reachable"). A new key now gets a new id,
+    /// and the app starts unpaired so the user scans the Mac once. The device *name* is a label the
+    /// user may have chosen, not identity, so it is kept.
+    ///
+    /// Only a definite "no key" (`errSecItemNotFound`, or stored bytes that don't import) counts. A
+    /// keychain that is merely unreadable (locked before the first unlock) changes nothing.
+    private static let keyBinding: Void = {
+        let hasUsableKey: Bool
+        switch keychainLookup() {
+        case .found(let data): hasUsableKey = (try? DeviceIdentity(importingRaw: data)) != nil
+        case .unreadable: return
+        case .missing: hasUsableKey = false
+        }
+        guard !hasUsableKey else { return }
+        let defaults = UserDefaults.standard
+        defaults.removeObject(forKey: deviceIDKey)
+        defaults.removeObject(forKey: pairedHostsKey)
+        defaults.removeObject(forKey: pairedHostKey)
+    }()
+
     /// Stable per-install device id (re-used across reconnects so the host can match the pin).
+    /// Bound to this device's identity key: see `keyBinding`.
     static func deviceID() -> String {
+        _ = keyBinding
         let defaults = UserDefaults.standard
         if let existing = defaults.string(forKey: deviceIDKey) { return existing }
         let id = deviceIDPrefix + UUID().uuidString.prefix(8).lowercased()
@@ -142,6 +183,7 @@ enum IdentityStore {
     /// single-host slot into the registry on first read (then removes it), so an upgrade keeps its
     /// Mac. Ordered so the last is the "active" host today; a future multiplexer connects to all.
     static func pairedHosts() -> [PairedHost] {
+        _ = keyBinding
         let defaults = UserDefaults.standard
         if let data = defaults.data(forKey: pairedHostsKey),
            let hosts = try? JSONDecoder().decode([PairedHost].self, from: data) {
@@ -238,7 +280,17 @@ enum IdentityStore {
 
     // MARK: - Keychain
 
-    private static func keychainRead() -> Data? {
+    private enum KeychainLookup {
+        case found(Data)
+        /// Definitely absent on this device: a first launch, or a phone set up from another one's
+        /// backup (the item is `ThisDeviceOnly` and never travels).
+        case missing
+        /// Present or not, it can't be read now (e.g. `errSecInteractionNotAllowed` before the
+        /// first unlock). Callers must not treat this as missing.
+        case unreadable
+    }
+
+    private static func keychainLookup() -> KeychainLookup {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrAccount as String: keychainAccount,
@@ -246,8 +298,15 @@ enum IdentityStore {
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]
         var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess else { return nil }
-        return item as? Data
+        switch SecItemCopyMatching(query as CFDictionary, &item) {
+        case errSecSuccess:
+            guard let data = item as? Data else { return .unreadable }
+            return .found(data)
+        case errSecItemNotFound:
+            return .missing
+        default:
+            return .unreadable
+        }
     }
 
     private static func keychainWrite(_ data: Data) {

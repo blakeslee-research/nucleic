@@ -271,6 +271,9 @@ extension HydrangeaNode {
         // host this node dials gossips it guest roster entries. The same seam as the line above.
         config.advertisesCanEnforceGuests = advertisesCanEnforceGuests
         config.advertisesCanHoldVaultEntries = advertisesCanHoldVaultEntries
+        // Bridged direct: a bridged leg rides the direct-path mux, so it follows that setting too.
+        config.bridgeEnabled = server.configuration.transports.directPathEnabled
+            && BridgePathSetting.enabled()
 
         let runtime: any HydrangeaPeerClientRuntime
         do {
@@ -336,6 +339,9 @@ extension HydrangeaNode {
 
         await runtime.setLocalAddresses(await server.transports.localAddresses(
             identityHostID: server.identity.hostID))
+        // Bridged direct (plan §3.3): the host forwards its clients' bridge streams through this
+        // client's own non-relay sessions. Cleared when the client stops.
+        await server.host.setBridgeUplink(await runtime.bridgeUplink())
         nodeStartLaps?.lap("client.observer")
         let presenceStream: AsyncStream<[PeerClient.PeerPresence]>
         do {
@@ -667,6 +673,9 @@ extension HydrangeaNode {
             lastError: nil)
         await committed.pathMonitor?.stop()
         await committed.discovery?.stop()
+        if let server = committedServer, server.generationID == committed.generationID {
+            await server.host.setBridgeUplink(nil)
+        }
         await committed.runtime.stop()
         await publishEmptyPeerSnapshot(generationID: committed.generationID)
         await publishClientDiagnostics(
@@ -973,6 +982,7 @@ extension MeshPeer {
             hydrangeaStorage: presence.hydrangeaStorage,
             lastError: presence.lastError,
             dialFailure: presence.dialFailure,
+            directOutcome: presence.directOutcome,
             // Canary 1042: dropping this read every peer as "list not received" in the app.
             sessionListReceived: presence.sessionListReceived)
         // Tenancy T4: package marks the node view layer reads from the same snapshot.

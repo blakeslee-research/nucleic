@@ -648,6 +648,16 @@ extension HydrangeaNode {
         let onlineInbound = await inbound
         let outboundOnline = Set(
             peerSnapshot?.peers.filter(\.connected).map(\.deviceID) ?? [])
+        // Bridged direct (plan §3.2): which peers this node reaches over its own non-relay,
+        // non-bridged session, i.e. could bridge a client to. Only while this node bridges.
+        var bridgeable: [String: SyncTransportHint] = [:]
+        if committedServer.configuration.transports.directPathEnabled, BridgePathSetting.enabled() {
+            for peer in peerSnapshot?.peers ?? [] where peer.connected {
+                guard let transport = peer.transport, transport != .relay else { continue }
+                if transport == .direct, peer.directOutcome?.result == .bridged { continue }
+                bridgeable[peer.deviceID] = transport
+            }
+        }
         return (await committedServer.store.all())
             .sorted { $0.pairedAt < $1.pairedAt }
             .map { device in
@@ -658,7 +668,8 @@ extension HydrangeaNode {
                     capabilities: device.capabilities,
                     online: onlineInbound.contains(device.deviceID)
                         || outboundOnline.contains(device.deviceID),
-                    lastSeenAt: device.lastSeenAt)
+                    lastSeenAt: device.lastSeenAt,
+                    bridgeTransport: bridgeable[device.deviceID])
             }
     }
 }

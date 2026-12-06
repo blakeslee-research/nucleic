@@ -142,8 +142,9 @@ import Testing
         }
         #expect(files == 2 * (client.count + host.count))
         // 264 at the v2 freeze; 270 with B5's three lane kinds (2026-10-14, reviewed exception);
-        // 272 with B9 W4's `laneRoleSwitch` (2026-11-08, owner decision: a new vector).
-        #expect(files == 272)
+        // 272 with B9 W4's `laneRoleSwitch` (2026-11-08, owner decision: a new vector); 288 with
+        // the eight bridged-direct kinds (2026-12-06, owner-approved plan, reviewed exception).
+        #expect(files == 288)
     }
 
     private static func discriminator(of json: Data) throws -> String? {
@@ -395,6 +396,14 @@ import Testing
         .laneRoleSwitch(LaneRoleSwitch(
             sessionID: sid, previousRole: .mirror, role: .standby,
             cursor: LaneCursor(epoch: 1, opSeq: 7), deviceID: "device-1", ownerGeneration: 2)),
+        // Bridged direct (2026-12-06, owner-approved plan HYDRANGEA_BRIDGED_DIRECT_PLAN.md §3):
+        // a reviewed exception recorded in the corpus README.
+        .bridgeOffer(BridgeOffer(bridgeDeviceID: "device-a", token: Data(repeating: 0x11, count: 16))),
+        .bridgeOpen(BridgeOpen(
+            streamID: 3, targetDeviceID: "device-b", token: Data(repeating: 0x11, count: 16),
+            originDeviceID: "device-c")),
+        .bridgeData(BridgeData(streamID: 3, bytes: Data([0x01, 0x02, 0x03]))),
+        .bridgeClose(BridgeClose(streamID: 3, reason: .complete)),
     ] }
 
     private static func hostMessages(protocolVersion: Int) -> [HostMsg] { [
@@ -501,6 +510,12 @@ import Testing
         .laneFrame(LaneFrame(
             subject: .session(sessionID: sid), epoch: 1, frameSeq: 3, ownerGeneration: 2,
             sealedOps: Data([0x01, 0x02, 0x03]), opSeqRange: 5...7)),
+        // Bridged direct (2026-12-06): the host halves of the bridge verbs.
+        .bridgeOfferReply(BridgeOfferReply(
+            token: Data(repeating: 0x11, count: 16), accepted: false, reason: "busy")),
+        .bridgeOpened(BridgeOpened(streamID: 3)),
+        .bridgeData(BridgeData(streamID: 3, bytes: Data([0x04, 0x05]))),
+        .bridgeClosed(BridgeClose(streamID: 3, reason: .overflow)),
         .error(WireError(code: .backpressure, message: "busy", sessionID: sid)),
         .pong,
     ] }

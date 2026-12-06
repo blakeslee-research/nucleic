@@ -452,6 +452,15 @@ struct GuestInboundRow: Sendable, CustomTestStringConvertible {
             sessionID: granted, previousRole: .mirror, role: .standby,
             cursor: LaneCursor(epoch: 1, opSeq: 1), deviceID: "device-1", ownerGeneration: 1)),
             "laneRoleSwitch", answer: nil),
+        // Bridge refusals answer on the bridge sink, not as events.
+        row(.bridgeOffer(BridgeOffer(bridgeDeviceID: "device-2", token: Data(repeating: 1, count: 16))),
+            "bridgeOffer", answer: nil),
+        row(.bridgeOpen(BridgeOpen(
+            streamID: 1, targetDeviceID: "device-2", token: Data(repeating: 1, count: 16))),
+            "bridgeOpen", answer: nil),
+        row(.bridgeData(BridgeData(streamID: 1, bytes: bytes)), "bridgeData", answer: nil, log: .none),
+        row(.bridgeClose(BridgeClose(streamID: 1, reason: .complete)), "bridgeClose",
+            answer: nil, log: .none),
         // The view's close is not an event; `liveViewOpenIsForbiddenBeforeTheBridge` checks it.
         row(.viewOpen(LiveViewOpen(
             viewID: "view-1", namespace: "com.nucleic.view.terminal", sessionID: granted)),

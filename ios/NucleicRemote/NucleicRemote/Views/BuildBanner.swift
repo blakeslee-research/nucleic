@@ -1,22 +1,36 @@
 import SwiftUI
 import HydrangeaProtocol
 
+// The build channel / version / commit identity (`BuildInfo`) — shown in Settings ▸ About and sent to
+// the host in `hello` — and the demo-mode strip. The app no longer draws a build-channel banner across
+// the top of every screen.
+
 /// How this copy of the remote was built — the iOS mirror of the Mac's `BuildChannel`.
 /// Stamped at archive time via the `NucleicChannel` Info.plist key (`$(NUCLEIC_CHANNEL)`,
 /// see scripts/ios-release.sh); unset builds fall back to runtime detection (Debug → local,
 /// TestFlight → beta, App Store → release).
 enum BuildChannel {
-    /// The `dev` channel — red "Local Development Build" banner.
+    /// The `dev` channel — a local development build.
     case local
-    /// The `canary` channel — canary-yellow "Canary" banner with the bird. The bleeding-edge
-    /// distributed channel, cut before beta (see BUILD.md).
+    /// The `canary` channel — the bleeding-edge distributed channel, cut before beta (see BUILD.md).
     case canary
-    /// The `beta` channel — blue "Beta" banner.
+    /// The `beta` channel.
     case beta
-    /// The `rc` channel — gold "Release Candidate" banner.
+    /// The `rc` channel.
     case releaseCandidate
-    /// The `stable` channel — no banner.
+    /// The `stable` channel.
     case release
+
+    /// The channel's name as Settings ▸ About shows it — the same copy the Mac's build banner uses.
+    var displayName: String {
+        switch self {
+        case .local: "Local Development Build"
+        case .canary: "Canary Build"
+        case .beta: "Public Beta"
+        case .releaseCandidate: "Release Candidate"
+        case .release: "Release"
+        }
+    }
 
     /// The wire projection sent to the host in `hello`, so it can gate the connection on
     /// channel compatibility (`ReleaseChannel.isCompatible`).
@@ -40,11 +54,13 @@ enum BuildChannel {
 struct BuildInfo {
     let channel: BuildChannel
     /// The short git commit the binary was built from (e.g. "a1b2c3d", "+" suffix when the
-    /// tree was dirty) — matching the Mac's banner. Falls back to `CFBundleVersion` / "local"
+    /// tree was dirty) — as on the Mac. Falls back to `CFBundleVersion` / "local"
     /// if the build phase couldn't resolve a hash.
     let buildLabel: String
     /// `CFBundleShortVersionString` when present, else `nil`.
     let version: String?
+    /// `CFBundleVersion` (the build number) when present, else `nil`.
+    let buildNumber: String?
 
     /// Resolved once — none of this changes while the app is running.
     static let current = BuildInfo()
@@ -52,6 +68,7 @@ struct BuildInfo {
     init() {
         let info = Bundle.main.infoDictionary
         version = info?["CFBundleShortVersionString"] as? String
+        buildNumber = info?["CFBundleVersion"] as? String
         // Prefer the stamped git commit (mirrors the Mac's GitCommit.hash); an empty or
         // "unknown" value means git wasn't available at build time, so fall back to the
         // bundle build number.
@@ -60,6 +77,16 @@ struct BuildInfo {
             ?? (info?["CFBundleVersion"] as? String)
             ?? "local"
         channel = Self.detectChannel(stamped: info?["NucleicChannel"] as? String)
+    }
+
+    /// "1.0 (42)" — the marketing version with its build number, whichever of the two exist.
+    var versionDescription: String {
+        switch (version, buildNumber) {
+        case let (version?, build?): "\(version) (\(build))"
+        case let (version?, nil): version
+        case let (nil, build?): build
+        case (nil, nil): "—"
+        }
     }
 
     /// Prefer the archive-time stamp (mirrors the Mac's `NUCLEIC_CHANNEL` build setting);
@@ -83,90 +110,23 @@ struct BuildInfo {
     }
 }
 
-/// Header strip warning that this is a non-release build — the same channel colors, icons,
-/// and copy as the Mac's `BuildBanner`: red for local builds, canary-yellow for canary, blue
-/// for beta, gold for a release candidate. The leading edge names the channel; the build
-/// label and an all-caps "EXPERIMENTAL" badge sit on the trailing edge. Renders nothing for
-/// a shipping App Store release.
-struct BuildBanner: View {
-    var info: BuildInfo = .current
-
-    var body: some View {
-        if let style = Style(channel: info.channel) {
-            HStack(spacing: 8) {
-                Image(systemName: style.icon)
-                    .font(.system(size: 15, weight: .heavy))
-                Text(style.label)
-                    .font(.footnote.weight(.semibold))
-                    .lineLimit(1)
-                Spacer(minLength: 12)
-                Text(info.buildLabel)
-                    .font(.caption.monospaced())
-                    .opacity(0.85)
-                    .lineLimit(1).fixedSize()
-                // The badge never wraps ("EXPERIMEN-TAL" on a narrow closed Duo at the largest Text
-                // size); the title on the leading edge truncates first.
-                Text("EXPERIMENTAL")
-                    .font(.caption2.weight(.heavy))
-                    .lineLimit(1).fixedSize()
-                    .tracking(0.9)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(.white.opacity(0.16), in: .capsule)
-            }
-            .foregroundStyle(.white.opacity(0.92))
-            .padding(.horizontal, 14)
-            .padding(.vertical, 4)
-            .frame(maxWidth: .infinity)
-            .background(style.tint.opacity(0.5))
-            .accessibilityLabel(style.tooltip(version: info.version, build: info.buildLabel))
-        }
-    }
-
-    /// Per-channel appearance — identical constants to the Mac. `nil` for `.release` so the
-    /// banner disappears entirely.
-    private struct Style {
-        var tint: Color
-        var label: String
-        var icon: String
-
-        init?(channel: BuildChannel) {
-            switch channel {
-            case .local:
-                tint = Color(red: 0.78, green: 0.18, blue: 0.18)   // red
-                label = "Local Development Build"
-                icon = "hammer.fill"
-            case .canary:
-                tint = Color(red: 1.00, green: 0.87, blue: 0.00)   // bright canary yellow
-                label = "Canary Build"
-                icon = "bell.and.waves.left.and.right.fill"
-            case .beta:
-                tint = Color(red: 0.13, green: 0.40, blue: 0.86)   // blue
-                label = "Public Beta"
-                icon = "person.3.fill"
-            case .releaseCandidate:
-                tint = Color(red: 0.83, green: 0.65, blue: 0.12)   // gold
-                label = "Release Candidate"
-                icon = "checkmark.seal.fill"
-            case .release:
-                return nil
-            }
-        }
-
-        func tooltip(version: String?, build: String) -> String {
-            let v = version.map { "\($0) " } ?? ""
-            return "\(label) — \(v)commit \(build). Not a release build."
-        }
-    }
-}
-
 /// A slim strip shown while the app is in offline demo mode, so sample data is never mistaken
-/// for a live connection to a Mac. Sits under the `BuildBanner` in `RootView`.
+/// for a live connection to a Mac. Sits above the app content in `RootView`.
 struct DemoBanner: View {
     @EnvironmentObject var store: RemoteStore
 
+    /// Debug builds only: `NUCLEIC_DEMO_BANNER=hidden` serves demo data without the strip, so a
+    /// screenshot shows the screen's real top edge (the strip itself is a top inset).
+    private var hiddenForCapture: Bool {
+        #if DEBUG
+        ProcessInfo.processInfo.environment["NUCLEIC_DEMO_BANNER"] == "hidden"
+        #else
+        false
+        #endif
+    }
+
     var body: some View {
-        if store.demoMode {
+        if store.demoMode, !hiddenForCapture {
             HStack(spacing: 8) {
                 Image(systemName: "play.circle.fill").font(.system(size: 14, weight: .bold))
                 Text("Demo — sample data, no Mac connected")

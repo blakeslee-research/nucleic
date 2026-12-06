@@ -372,6 +372,14 @@ private struct MeshHostRow: View {
         store.pairedDevices.first { $0.deviceID == node.id }?.wireObservation
     }
 
+    /// This Mac's latest direct-upgrade attempt toward the host, while connected over the relay
+    /// or a direct path it upgraded to (bridged-direct plan D1). Looked up like
+    /// `wireObservation`: only a peer this Mac dials has one.
+    private var directOutcome: DirectAttemptOutcome? {
+        guard !node.isSelf, node.online else { return nil }
+        return store.meshPeers.first { $0.deviceID == node.id && $0.connected }?.directOutcome
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -417,6 +425,17 @@ private struct MeshHostRow: View {
                     Label(error, systemImage: "exclamationmark.triangle")
                         .foregroundStyle(.orange)
                         .lineLimit(1)
+                }
+                if let outcome = directOutcome {
+                    let bridgeName = outcome.bridgeDeviceID.flatMap { id in
+                        store.meshPeers.first { $0.deviceID == id }?.label
+                    }
+                    Label(outcome.summary(bridgeName: bridgeName), systemImage: outcome.succeeded
+                          ? "point.3.connected.trianglepath.dotted" : "arrow.triangle.branch")
+                        .lineLimit(1)
+                        .help("Latest direct-connection attempt (attempt \(outcome.attempt), "
+                            + "\(String(format: "%.1f", outcome.elapsedSeconds)) s). "
+                            + "Logged under the mesh-direct category.")
                 }
                 sealedV2Badge
                 Spacer()

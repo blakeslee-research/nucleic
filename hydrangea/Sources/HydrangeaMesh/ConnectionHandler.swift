@@ -1225,6 +1225,16 @@ actor ConnectionHandler {
             guard transport != .relay, grantedScope >= .control else { return }
             await bridge.laneRoleSwitch(
                 roleSwitch, from: SyncLanePeer(deviceID: deviceID, grantedScope: grantedScope))
+        // Bridged direct (HYDRANGEA_BRIDGED_DIRECT_PLAN.md §3). Guests never get here
+        // (`guestVerdict`); `SyncHost` decides whether this node bridges at all.
+        case .bridgeOffer(let offer):
+            await host?.handleBridgeOffer(offer, from: self, deviceID: deviceID)
+        case .bridgeOpen(let open):
+            await host?.handleBridgeOpen(open, from: self, deviceID: deviceID)
+        case .bridgeData(let data):
+            await host?.handleBridgeData(data, from: self)
+        case .bridgeClose(let close):
+            await host?.handleBridgeClose(close, from: self)
         case .resolveProcessStall(let id, let stallID, let kill):
             // A remote surface resolved a "host command looks hung" alert — Kill (tear down the
             // command's process tree) or Keep-waiting (dismiss). Control scope, matching the Mac's
@@ -1602,7 +1612,7 @@ actor ConnectionHandler {
             guard clientDirectConnects, muxChannel != nil else {
                 send(.directDecline("direct upgrade unavailable on this connection")); return
             }
-            await host?.handleDirectOffer(offer, from: self)
+            await host?.handleDirectOffer(offer, from: self, deviceID: deviceID)
         case .directSelect(let selected):
             guard clientDirectConnects, muxChannel != nil else {
                 send(.directDecline("direct upgrade unavailable on this connection")); return
@@ -1657,6 +1667,16 @@ actor ConnectionHandler {
         guard session != nil else { return }
         send(.directDecline(reason))
     }
+
+    /// Bridged direct (plan §3): a bridge reply or downstream bytes for this connection's client,
+    /// sent by `SyncHost`'s bridge coordinator. In call order, like every `send`.
+    func deliverBridge(_ msg: HostMsg) {
+        guard session != nil else { return }
+        send(msg)
+    }
+
+    /// Bytes this connection has queued but not yet written (the bridge's overflow check).
+    nonisolated var bridgeBacklogBytes: Int { connection.outboundBacklogBytes ?? 0 }
 
     /// Gate a control-scope action; emits an `unauthorized` error and returns false if denied.
     private func requireControl(_ sessionID: SessionID? = nil) -> Bool {
@@ -3438,6 +3458,7 @@ extension ConnectionHandler {
     private static let guestRosterOnly = "a guest's roster already names the Macs it may dial"
     private static let guestDurability = "durability is not served to guests"
     private static let guestLanes = "lanes are not served to guests"
+    private static let guestBridge = "bridging is not served to guests"
     private static let guestLiveView = "live view not admitted for guests"
     private static let guestPairing = "only the user's own devices admit devices"
     private static let guestCredentials = "credentials from a guest are refused"
@@ -3558,6 +3579,16 @@ extension ConnectionHandler {
                     end: LaneEnd(reason: .notDesignated)))])
         case .laneAck, .laneRoleSwitch:
             return refuse(Self.guestLanes)
+        // Bridged direct (plan §3.4): a bridge forwards only for the user's own devices, and a
+        // target accepts a bridged leg only on a session of its own devices.
+        case .bridgeOffer(let offer):
+            return refuse(Self.guestBridge, [.bridgeOfferReply(BridgeOfferReply(
+                token: offer.token, accepted: false, reason: Self.guestBridge))])
+        case .bridgeOpen(let open):
+            return refuse(Self.guestBridge, [.bridgeClosed(BridgeClose(
+                streamID: open.streamID, reason: .refused))])
+        case .bridgeData, .bridgeClose:
+            return refuse(Self.guestBridge, logs: false)
         // Table D: nothing is admitted in T3.
         case .viewOpen(let open):
             if GuestServingPolicy.admitsLiveView(namespace: open.namespace, grant: peerGrant) {

@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import os
 import NucleicLiveViews
 import HydrangeaProtocol
 import HydrangeaTailnet
@@ -16,6 +17,10 @@ import UIKit
 /// their state and routing intents to the right one; aggregate concerns (badge, Live Activity,
 /// notifications, the single open transcript) are surfaced through `Callbacks` so `RemoteStore`
 /// can merge across hosts. A phone in demo mode has no `HostConnection` — demo seeds state directly.
+/// One line per direct-upgrade attempt (`DirectAttemptOutcome.logFields`; no addresses), the
+/// phone's half of the Macs' `mesh-direct` category.
+private let directLog = Logger(subsystem: "xyz.blakeslee.nucleic.remote", category: "mesh-direct")
+
 @MainActor
 final class HostConnection {
     /// The Mac this connection targets, by `HostID` (its static-key fingerprint).
@@ -121,6 +126,9 @@ final class HostConnection {
         /// An approval was requested (with the resolved session title) — post the notification and,
         /// if it's the open session, add it to the approval strip.
         var approvalRequested: (ApprovalRequest, String) -> Void = { _, _ in }
+        /// Bridged direct: this host can now bridge for the phone's other relay sessions (it came
+        /// up off the relay, or its peer list newly shows a target reachable).
+        var bridgeCandidateChanged: () -> Void = {}
         /// An approval resolved anywhere — withdraw the notification and clear the strip.
         var approvalResolved: (ApprovalResolved) -> Void = { _ in }
         /// A session became "waiting on you" (for a background notification).
@@ -211,7 +219,31 @@ final class HostConnection {
     private var directMux: MultipathFrameChannel?
     private var directBox: DirectReplyBox?
     private var directTask: Task<Void, Never>?
+    /// Poked on a network path change so the session-long driver retries soon (plan D2).
+    private var directTrigger: DirectUpgradeTrigger?
     private var directEnabled: Bool { DirectPathSetting.enabled() }
+    /// The latest direct-upgrade attempt on the current relay session: why it is still on the
+    /// relay, or which kind of path it went direct over. Shown in Mesh Info; cleared with the
+    /// session.
+    private(set) var directOutcome: DirectAttemptOutcome?
+
+    // Bridged direct (HYDRANGEA_BRIDGED_DIRECT_PLAN.md §3).
+    /// The host's full device id from its welcome (`hostID` is the 16-hex fingerprint); bridge
+    /// verbs name devices by the full id.
+    private(set) var fullHostID: String?
+    /// Streams this phone opens through this host when it serves as the bridge, and replies to
+    /// offers this phone made to it as a target. Present while connected to a host that
+    /// advertises `canBridge`.
+    private(set) var bridgeTable: BridgeStreamTable?
+    private(set) var bridgeOfferBox: BridgeOfferReplyBox?
+    /// Set by `RemoteStore`: one bridge attempt for this connection's relay session through
+    /// another of the phone's connections (the session driver's fallback after a failed punch).
+    var bridgeFallback: (@MainActor (HostConnection, MultipathFrameChannel, Int) async -> DirectAttemptOutcome?)?
+    /// The bridge Mac this session's frames ride through right now, nil when they ride the relay,
+    /// LAN, Tailnet or a punched path.
+    var activeBridgeDeviceID: String? {
+        activeTransport == .direct ? directMux?.directLegBridgeDeviceID : nil
+    }
 
     /// The relay's short-lived connection token, cached for reuse across reconnects. The token is a
     /// stateless HMAC bearer that isn't enforced single-use (`handleRelay` re-verifies it every
@@ -616,6 +648,14 @@ final class HostConnection {
         switch error {
         case TailnetError.notBuiltIn, TailnetError.notConfigured:
             fail(error.localizedDescription)
+        case RelayAPI.Error.membershipRejected:
+            // The relay refused this device's credential (revoked: 403, stale or unknown: 401).
+            // Say so rather than "No devices reachable": the Mac is up and in its room, and the
+            // remedy (reconnect over LAN once, or pair again) is the user's. Keep retrying, since
+            // the next LAN contact refreshes the credential and the relay then admits it.
+            connectivity = .failed(error.localizedDescription)
+            callbacks.didUpdate()
+            scheduleRetry(host: pinnedHost)
         default:
             connectivity = .hostOffline
             callbacks.didUpdate()
@@ -743,8 +783,10 @@ final class HostConnection {
             if pairingPayload != nil { callbacks.pairingStateChanged(nil) }
             connectivity = .connected(activeTransport)
             hostName = welcome.host.hostName
+            fullHostID = welcome.host.hostID
             hostFacets = welcome.host.appFacets
             capabilities = welcome.capabilities
+            await installBridge(welcome: welcome)
             grantedScope = welcome.grantedScope
             modelCatalog = welcome.modelCatalog
             intelligenceCatalog = welcome.intelligence
@@ -844,8 +886,17 @@ final class HostConnection {
             guard diff.sessionID == openSessionID else { break }
             callbacks.openDiff(diff)
         case .peerList(let peers):
+            // Bridged direct: only a target newly reachable through this host is a change worth
+            // a retry (each bridge attempt re-requests peer lists, so any list would loop).
+            func bridgeable(_ list: [PeerSummary]) -> Set<String> {
+                Set(list.filter { $0.online && $0.bridgeTransport != nil }.map(\.deviceID))
+            }
+            let newlyBridgeable = !bridgeable(peers).subtracting(bridgeable(meshPeers)).isEmpty
             meshPeers = peers
             callbacks.didUpdate()
+            if newlyBridgeable, bridgeTable != nil, activeTransport != .relay {
+                callbacks.bridgeCandidateChanged()
+            }
         case .meshRoster(let push):
             // Mesh "join": the host gossiped its group view. Auto-learn every Mac member into the
             // paired-hosts registry (so the multiplexer connects to all of them), and drop any the
@@ -1157,12 +1208,30 @@ final class HostConnection {
         }
         let box = DirectReplyBox()
         directBox = box
+        let trigger = DirectUpgradeTrigger()
+        directTrigger = trigger
         let client = self.client
-        directTask = Task { [box, mux, client] in
-            _ = await DirectUpgradeDriver.run(mux: mux, replies: box) { msg in
-                await client?.send(msg)
-            }
+        // Session-long: retries on a backoff while the session stays on the relay, and again
+        // after a failback from direct (bridged-direct plan D2).
+        directTask = Task { [weak self, box, mux, client, trigger] in
+            await DirectUpgradeDriver.runForSession(
+                mux: mux, replies: box, trigger: trigger,
+                send: { msg in await client?.send(msg) },
+                fallback: { [weak self] attempt in
+                    await self?.attemptBridge(mux: mux, attempt: attempt)
+                },
+                onOutcome: { [weak self] outcome in
+                    Task { @MainActor in self?.noteDirectOutcome(outcome) }
+                })
         }
+    }
+
+    private func noteDirectOutcome(_ outcome: DirectAttemptOutcome) {
+        let host = String(hostID.prefix(8))
+        directLog.notice("direct attempt peer=\(host, privacy: .public) \(outcome.logFields, privacy: .public)")
+        guard connectivity.isLive else { return }
+        directOutcome = outcome
+        callbacks.didUpdate()
     }
 
     /// Keep the authenticated Relay session available while checking the cheapest path. A proven
@@ -1212,7 +1281,52 @@ final class HostConnection {
     private func teardownDirect() {
         directTask?.cancel(); directTask = nil
         directBox?.finish(); directBox = nil
+        directTrigger = nil
         directMux = nil
+        directOutcome = nil
+        // Streams through this host die with the connection; a mux they rode fails back.
+        if let table = bridgeTable { Task { await table.connectionEnded() } }
+        bridgeOfferBox?.finish()
+        bridgeTable = nil
+        bridgeOfferBox = nil
+    }
+
+    // MARK: - Bridged direct (HYDRANGEA_BRIDGED_DIRECT_PLAN.md §3)
+
+    /// Route this connection's bridge messages when the host bridges: stream events to the table
+    /// (this host as the bridge), offer replies to the box (this host as the target).
+    private func installBridge(welcome: Welcome) async {
+        guard BridgePathSetting.enabled(), welcome.capabilities.canBridge, let client else { return }
+        let table = BridgeStreamTable(bridgeDeviceID: welcome.host.hostID) { [weak client] msg in
+            await client?.send(msg)
+        }
+        let box = BridgeOfferReplyBox()
+        bridgeTable = table
+        bridgeOfferBox = box
+        await client.setBridgeSink { event in
+            if case .offerReply(let reply) = event {
+                box.deliver(reply)
+            } else {
+                await table.handle(event)
+            }
+        }
+        // A link that does not ride the relay can bridge for this phone's other relay sessions.
+        if activeTransport != .relay { callbacks.bridgeCandidateChanged() }
+    }
+
+    /// Send one bridge verb on this connection (as the target of an offer).
+    func sendBridge(_ msg: ClientMsg) async {
+        await client?.send(msg)
+    }
+
+    /// Cut the direct driver's backoff short (a bridge candidate appeared).
+    func pokeDirectUpgrade() {
+        directTrigger?.poke()
+    }
+
+    private func attemptBridge(mux: MultipathFrameChannel, attempt: Int) async -> DirectAttemptOutcome? {
+        guard let bridgeFallback else { return nil }
+        return await bridgeFallback(self, mux, attempt)
     }
 
     // MARK: - Send / retry / teardown
@@ -1346,6 +1460,9 @@ final class HostConnection {
         // `revalidate` also runs `maybeUpgradeToLAN`, so the LAN return leg (rejoined the Mac's Wi-Fi)
         // is still covered here.
         if connectivity.isLive, activeTransport != .lan {
+            // A new network may punch where the old one could not: cut the direct driver's
+            // backoff short (a no-op unless this session is on the relay).
+            directTrigger?.poke()
             revalidate()
             return
         }

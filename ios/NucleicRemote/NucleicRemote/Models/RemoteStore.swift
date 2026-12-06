@@ -119,6 +119,9 @@ final class RemoteStore: ObservableObject {
     enum MeshReachability: Equatable {
         /// A live direct link *from this phone*; the transport is the connection method.
         case connected(SyncTransportHint)
+        /// A live link from this phone whose frames ride a bridge through another Mac (its name)
+        /// instead of the relay (HYDRANGEA_BRIDGED_DIRECT_PLAN.md §3).
+        case bridged(String)
         /// Not reached directly, but a device we ARE connected to reports it online — so we reach it
         /// by way of that device (its name).
         case viaPeer(String)
@@ -130,7 +133,7 @@ final class RemoteStore: ObservableObject {
         /// Counts as "on the mesh right now" — drives the green dot and the online tally.
         var isOnline: Bool {
             switch self {
-            case .connected, .viaPeer: true
+            case .connected, .bridged, .viaPeer: true
             case .connecting, .offline: false
             }
         }
@@ -140,6 +143,7 @@ final class RemoteStore: ObservableObject {
             switch self {
             case .connected(.direct): "Direct (STUN)"
             case .connected(let t): t.label
+            case .bridged(let name): "Bridged via \(name)"
             case .viaPeer(let name): "via \(name)"
             case .connecting: "Connecting…"
             case .offline: "Offline"
@@ -159,6 +163,9 @@ final class RemoteStore: ObservableObject {
         var isSelf = false
         /// A directly-paired host this phone dials — offers per-row unpair.
         var isPairedHost = false
+        /// The latest direct-connection attempt toward this host while the link is up
+        /// (`DirectAttemptOutcome.summary`), e.g. why it is still on the relay. Nil otherwise.
+        var directNote: String? = nil
     }
 
     /// Whether two device identifiers name the same device. `PairedHost.fingerprint` is the first
@@ -219,7 +226,7 @@ final class RemoteStore: ObservableObject {
         for host in IdentityStore.pairedHosts() {
             let fp = host.fingerprint
             pairedFingerprints.append(fp)
-            let reach: MeshReachability
+            var reach: MeshReachability
             switch connections[fp]?.connectivity {
             case .connected(let t)?: reach = .connected(t)
             case .connecting?, .reconnecting?: reach = .connecting
@@ -228,9 +235,23 @@ final class RemoteStore: ObservableObject {
                 // a NAT the phone can't punch, reachable through another Mac): show that route.
                 reach = viaHostName(forFingerprint: fp).map(MeshReachability.viaPeer) ?? .offline
             }
+            // A live link whose frames ride a bridge reads as such, named by the bridge Mac.
+            if case .connected = reach, let via = connections[fp]?.activeBridgeDeviceID {
+                reach = .bridged(bridgeName(forDeviceID: via))
+            }
+            var note: String?
+            switch reach {
+            case .connected, .bridged:
+                note = connections[fp]?.directOutcome.map { outcome in
+                    outcome.summary(bridgeName: outcome.bridgeDeviceID.map(bridgeName(forDeviceID:)))
+                }
+            default:
+                break
+            }
             devices.append(MeshDevice(
                 id: fp, name: host.hostName.isEmpty ? "Mac" : host.hostName,
-                kind: kind(forFingerprint: fp), reachability: reach, isPairedHost: true))
+                kind: kind(forFingerprint: fp), reachability: reach, isPairedHost: true,
+                directNote: note))
         }
 
         // 2. Devices we only learn of through a connected host (the "via" rows): online peers in some
@@ -252,6 +273,7 @@ final class RemoteStore: ObservableObject {
         func rank(_ r: MeshReachability) -> Int {
             switch r {
             case .connected: 0
+            case .bridged: 0
             case .viaPeer: 1
             case .connecting: 2
             case .offline: 3
@@ -263,6 +285,12 @@ final class RemoteStore: ObservableObject {
             return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
         }
         return [selfDevice] + others
+    }
+
+    /// A bridge Mac's display name, by its full device id (the paired host whose welcome named
+    /// it), or the id's first 8 characters when this phone has no connection to it by that id.
+    private func bridgeName(forDeviceID id: String) -> String {
+        connections.values.first { $0.fullHostID == id }?.hostName ?? String(id.prefix(8))
     }
 
     /// The name of a connected host whose roster reports the given (currently-undialed) host online —
@@ -665,13 +693,6 @@ final class RemoteStore: ObservableObject {
               let summary = sessions.first(where: { $0.sessionID == id }) else { return false }
         return summary.status == .awaitingApproval || summary.pendingApprovalCount > 0
     }
-    /// Whether the compact (iPhone) Sessions tab currently has a session detail pushed. Distinct
-    /// from `openSessionID`, which is the *data* subscription and is only torn down on the detail's
-    /// `onDisappear` — and SwiftUI fires that at the *end* of the pop transition, so keying the
-    /// floating tab bar's visibility off it left the bar sliding back up 1–2s after a back-swipe.
-    /// `SessionsView` sets this straight from its navigation path, which flips the instant the pop
-    /// begins, so the bar reflows immediately while the transcript state survives the animation.
-    @Published var compactDetailPresented = false
     /// The open session's full diff (the Mac Diff tab's patch), fetched on demand when the
     /// user opens the Diff tab and the host advertises `canFetchDiff`. Nil until it arrives.
     @Published private(set) var openDiff: WireSessionDiff?
@@ -1715,9 +1736,51 @@ final class RemoteStore: ObservableObject {
     }
 
     private func makeConnection(hostID: String, hostName: String) -> HostConnection {
-        HostConnection(
+        let conn = HostConnection(
             hostID: hostID, hostName: hostName, identity: identity, discovery: discovery,
             pathMonitor: pathMonitor, callbacks: callbacks(for: hostID))
+        conn.bridgeFallback = { [weak self] target, mux, attempt in
+            await self?.bridgeAttempt(target: target, mux: mux, attempt: attempt)
+        }
+        return conn
+    }
+
+    // MARK: Bridged direct (HYDRANGEA_BRIDGED_DIRECT_PLAN.md §3)
+
+    /// One bridge attempt for `target`'s relay session (its driver's fallback after a failed
+    /// punch): through another of this phone's connections that does not ride the relay or a
+    /// bridge, whose host advertises `canBridge`, preferring one whose peer list says it reaches
+    /// `target` without the relay, and LAN over Tailnet over a punched path. Nil when there is
+    /// nobody to try.
+    func bridgeAttempt(
+        target: HostConnection, mux: MultipathFrameChannel, attempt: Int
+    ) async -> DirectAttemptOutcome? {
+        guard BridgePathSetting.enabled(), mux.canAttachDirect,
+              let targetID = target.fullHostID, let replies = target.bridgeOfferBox
+        else { return nil }
+        func reachesTarget(_ c: HostConnection) -> Bool {
+            c.meshPeers.contains { $0.deviceID == targetID && $0.online && $0.bridgeTransport != nil }
+        }
+        func rank(_ t: SyncTransportHint) -> Int {
+            switch t { case .lan: 0; case .tailnet: 1; case .direct: 2; case .relay: 3 }
+        }
+        let candidates = connections.values
+            .filter { c in
+                c !== target && c.connectivity.isLive && c.activeTransport != .relay
+                    && c.activeBridgeDeviceID == nil && c.bridgeTable != nil
+            }
+            .sorted { a, b in
+                let (ra, rb) = (reachesTarget(a), reachesTarget(b))
+                if ra != rb { return ra }
+                return rank(a.activeTransport) < rank(b.activeTransport)
+            }
+        // Peer lists are pulled; refresh them so the next attempt ranks on current links.
+        for candidate in candidates.prefix(3) { candidate.send(.listPeers) }
+        guard let bridge = candidates.first, let table = bridge.bridgeTable else { return nil }
+        return await BridgeUpgrade.attempt(
+            number: attempt, mux: mux, targetDeviceID: targetID, bridge: table,
+            offerReplies: replies,
+            sendToTarget: { [weak target] msg in await target?.sendBridge(msg) })
     }
 
     /// The callbacks one `HostConnection` uses to drive shared/aggregate state. `hostID` is captured
@@ -1725,6 +1788,13 @@ final class RemoteStore: ObservableObject {
     /// merged list/dashboard, badges, and notifications are rebuilt across every host on any change.
     private func callbacks(for hostID: String) -> HostConnection.Callbacks {
         var cb = HostConnection.Callbacks()
+        cb.bridgeCandidateChanged = { [weak self] in
+            // Every other relay session may now bridge through this host: retry soon.
+            guard let self else { return }
+            for (other, conn) in self.connections where other != hostID {
+                conn.pokeDirectUpgrade()
+            }
+        }
         cb.didUpdate = { [weak self] in
             guard let self else { return }
             // Complete a session opened before its owning Mac was live — a Live Activity /
@@ -2315,6 +2385,12 @@ final class RemoteStore: ObservableObject {
         if let live = all.first(where: { $0.isLive }) { return live }
         if all.contains(where: { if case .connecting = $0 { return true } else { return false } }) { return .connecting }
         if all.contains(where: { if case .reconnecting = $0 { return true } else { return false } }) { return .reconnecting }
+        // A Mac that answered with a reason (the relay refused this phone's credential, tailnet
+        // isn't set up) says more than "No devices reachable", which a gossip-learned Mac the
+        // phone has no relay route to would otherwise always show over it.
+        if let failed = all.first(where: { if case .failed = $0 { return true } else { return false } }) {
+            return failed
+        }
         if all.contains(.hostOffline) { return .hostOffline }
         return all.first ?? .unpaired
     }
@@ -2414,7 +2490,6 @@ final class RemoteStore: ObservableObject {
     /// aggregate and spin the embedded Tailscale node down.
     private func finishUnpairIfEmpty() {
         openSessionID = nil
-        compactDetailPresented = false
         openSessionHostID = nil
         discardPendingOpenEvents()
         openEvents = []; openApprovals = []; openDiff = nil; diffLoading = false
@@ -2452,7 +2527,6 @@ final class RemoteStore: ObservableObject {
         demoTasks.forEach { $0.cancel() }
         demoTasks.removeAll()
         openSessionID = nil
-        compactDetailPresented = false
         openSessionHostID = nil
         discardPendingOpenEvents()
         openEvents = []
@@ -2484,12 +2558,6 @@ final class RemoteStore: ObservableObject {
     @discardableResult
     func open(_ sessionID: SessionID) -> Int {
         openGeneration += 1
-        // Hide the compact shell's floating tab bar the instant a session view opens — from *any*
-        // entry point (Sessions, Home, Projects, a notification tap), since every one funnels
-        // through here. Tied to the session view opening rather than the Sessions list being
-        // navigated away from, so the bar slides out even when the chat wasn't launched from that
-        // list. `SessionsView` still clears it early on back-swipe for a responsive re-show.
-        compactDetailPresented = true
         markOpened(sessionID)
         // A second mount of the already-open session (see `openGeneration`): the transcript,
         // approvals, and wire subscription are live and already this session's — keep them,
@@ -2977,10 +3045,6 @@ final class RemoteStore: ObservableObject {
         guard openSessionID == target else { return }
         connection(owningSession: target)?.openSessionID = nil
         openSessionID = nil
-        // Session view closed — restore the compact tab bar (the counterpart to `open`'s hide).
-        // On the Sessions tab the back-swipe has usually already cleared this early for a snappy
-        // re-show; this is the catch-all for the other entry points and programmatic closes.
-        compactDetailPresented = false
         openSessionHostID = nil
         // Persist the final transcript before clearing it, so it's warm for the next open / offline.
         // Buffered streaming deltas are part of that transcript — publish them first.
@@ -3500,7 +3564,10 @@ final class RemoteStore: ObservableObject {
              // multiplexes and acks them itself (docs/REMOTE_LIVE_VIEWS.md §4) — never routed here.
              .viewOpen, .viewUpdate, .viewInput, .viewAck, .viewClose,
              // Live lanes are Mac-to-Mac (HYDRANGEA_CONVERGENCE_B5_PLAN.md M1); iOS never sends them.
-             .laneFollow, .laneAck, .laneRoleSwitch:
+             .laneFollow, .laneAck, .laneRoleSwitch,
+             // Bridged direct (HYDRANGEA_BRIDGED_DIRECT_PLAN.md §3) goes straight to the bridge's
+             // and the target's `SyncClient`s from the bridge driver — never routed here.
+             .bridgeOffer, .bridgeOpen, .bridgeData, .bridgeClose:
             return []
         }
     }
@@ -3738,7 +3805,9 @@ final class RemoteStore: ObservableObject {
              // Live views — demo has no host to serve them; the panel menu items stay hidden.
              .viewOpen, .viewUpdate, .viewInput, .viewAck, .viewClose,
              // Live lanes are Mac-to-Mac (HYDRANGEA_CONVERGENCE_B5_PLAN.md M1).
-             .laneFollow, .laneAck, .laneRoleSwitch:
+             .laneFollow, .laneAck, .laneRoleSwitch,
+             // Bridged direct — demo has no relay session to bridge.
+             .bridgeOffer, .bridgeOpen, .bridgeData, .bridgeClose:
             break  // passive / already handled by the seeded fixtures (demo has no mesh peers)
         }
     }

@@ -18,6 +18,8 @@ import {
   legacyRevocationKey,
   membershipTTL,
   mintClaims,
+  readmitRelayDevice,
+  revocationValue,
   roomRevocationKey,
   signToken,
   type MembershipPurpose,
@@ -126,7 +128,7 @@ async function handleRelay(request: Request, env: Env, url: URL): Promise<Respon
   if (v.claims.deviceId === "host" && v.claims.role !== "host") {
     return new Response("reserved deviceId", { status: 403 });
   }
-  if (await isRelayDeviceRevoked(env.NUCLEIC_RELAY_TOKENS, v.claims.roomId, v.claims.deviceId)) {
+  if (await isRelayDeviceRevoked(env.NUCLEIC_RELAY_TOKENS, v.claims.roomId, v.claims.deviceId, v.claims.iat)) {
     return new Response("revoked", { status: 403 });
   }
 
@@ -142,6 +144,9 @@ async function handleRelay(request: Request, env: Env, url: URL): Promise<Respon
   // The room's *name* — a DO can't recover it from its own id, and the presence→wake hook
   // (docs/HYDRANGEA_RUNNER.md §3) needs the roomId to name the runner pool's room.
   headers.set("x-nucleic-room", v.claims.roomId);
+  // The connection token's issue second, so the room's own revocation recheck applies the same
+  // cutoff (a re-paired device's fresh token passes; one minted before the revocation does not).
+  headers.set("x-nucleic-iat", String(v.claims.iat));
   return stub.fetch(new Request(url.toString(), { method: request.method, headers, body: request.body }));
 }
 
@@ -183,6 +188,7 @@ async function mintMembership(request: Request, env: Env): Promise<Response> {
   }
 
   let roomId: string;
+  let hostMinted = false;
   if (adminOk(request, env)) {
     // Operator override: an explicit roomId is required and trusted.
     if (!body.roomId) return new Response("roomId required", { status: 422 });
@@ -191,6 +197,7 @@ async function mintMembership(request: Request, env: Env): Promise<Response> {
     const host = await authedHostRoom(env.NUCLEIC_RELAY_TOKENS, bearer(request));
     if (!host) return unauthorized();
     roomId = host.roomId; // ignore any client-supplied roomId
+    hostMinted = true;
   }
 
   const purpose = body.purpose as MembershipPurpose | undefined;
@@ -202,6 +209,13 @@ async function mintMembership(request: Request, env: Env): Promise<Response> {
     purpose,
     ttlSeconds: membershipTTL(purpose),
   });
+  // A host mints an ordinary membership only for a device that authenticated against its pinned
+  // key (SyncHost.register), so this is the host trusting the device again: a revocation it wrote
+  // when the device was removed must not keep refusing it after a re-pair. Pairing admissions
+  // (minted before the device authenticated) and the operator path never re-admit.
+  if (hostMinted && purpose === undefined) {
+    await readmitRelayDevice(env.NUCLEIC_RELAY_TOKENS, roomId, body.deviceId, claims.iat);
+  }
   return json({ token: await signToken(env.RELAY_TOKEN_SECRET, claims), exp: claims.exp });
 }
 
@@ -212,7 +226,7 @@ async function mintConnection(request: Request, env: Env): Promise<Response> {
   const m = bearer(request);
   const v = m ? await verifyToken(env.RELAY_TOKEN_SECRET, m) : null;
   if (!v || !v.ok || v.claims.typ !== "m") return unauthorized();
-  if (await isRelayDeviceRevoked(env.NUCLEIC_RELAY_TOKENS, v.claims.roomId, v.claims.deviceId)) {
+  if (await isRelayDeviceRevoked(env.NUCLEIC_RELAY_TOKENS, v.claims.roomId, v.claims.deviceId, v.claims.iat)) {
     return new Response("revoked", { status: 403 });
   }
 
@@ -251,9 +265,12 @@ async function revoke(request: Request, env: Env): Promise<Response> {
 
   const host = await authedHostRoom(env.NUCLEIC_RELAY_TOKENS, bearer(request));
   if (!host) return unauthorized();
-  await env.NUCLEIC_RELAY_TOKENS.put(roomRevocationKey(host.roomId, body.deviceId), "1", {
-    expirationTtl: MEMBERSHIP_TTL,
-  });
+  // A cutoff (every token issued up to now), so a later re-pair's fresh membership is admitted.
+  await env.NUCLEIC_RELAY_TOKENS.put(
+    roomRevocationKey(host.roomId, body.deviceId),
+    revocationValue(Date.now() / 1000),
+    { expirationTtl: MEMBERSHIP_TTL },
+  );
   return json({ revoked: body.deviceId, roomId: host.roomId });
 }
 

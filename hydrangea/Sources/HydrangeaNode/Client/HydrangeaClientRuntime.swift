@@ -155,6 +155,9 @@ private enum HydrangeaAppliedPinProbe: Sendable {
 /// portable lifecycle tests suspend handler installation, start, and outbound pairing without
 /// loading Network.framework or exposing a lifecycle-capable client to the app.
 protocol HydrangeaPeerClientRuntime: Sendable {
+    /// A requirement (not only an extension default) so the live runtime's answer is dispatched
+    /// through `any HydrangeaPeerClientRuntime`.
+    func bridgeUplink() async -> (any BridgeUplink)?
     func setMeshRosterHandler(
         _ handler: @escaping @Sendable (MeshRosterPush, String) async -> Void
     ) async
@@ -342,6 +345,10 @@ extension HydrangeaPeerClientRuntime {
     func lockAuthorityConnection(to deviceID: String) async -> PeerClient.LockAuthorityConnection {
         .unknownPeer
     }
+
+    /// The outbound client the node's host bridges through (HYDRANGEA_BRIDGED_DIRECT_PLAN.md
+    /// §3.3). Runtimes without a real `PeerClient` (test fixtures) bridge nothing.
+    func bridgeUplink() async -> (any BridgeUplink)? { nil }
 }
 
 extension HydrangeaPeerClientRuntime {
@@ -427,6 +434,8 @@ extension HydrangeaPeerClientRuntime {
 
 private struct HydrangeaLivePeerClientRuntime: HydrangeaPeerClientRuntime {
     let client: PeerClient
+
+    func bridgeUplink() async -> (any BridgeUplink)? { client }
 
     func setMeshRosterHandler(
         _ handler: @escaping @Sendable (MeshRosterPush, String) async -> Void

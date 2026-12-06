@@ -5,13 +5,13 @@ import HydrangeaProtocol
 //
 // With the system's bars vertical (a closed iPhone Duo, and the open display in landscape) there is
 // no navigation bar across the top, so the navigation title is never drawn and nothing says which
-// chat — or which project — you are in; the transcript also ran straight up to the build banner
-// with nothing between them. This header fills both gaps: the chat's state dot, title and project
+// chat — or which project — you are in; the transcript also ran straight up to the top edge with
+// nothing between them. This header fills both gaps: the chat's state dot, title and project
 // on one quiet line, in the transcript's own text column.
 //
 // It is a `safeAreaBar` (iOS 26+): a constant-height top inset that the system also uses to put a
 // soft scroll-edge blur under the text, so scrolled text dissolves instead of being sliced by the
-// banner. Its height is a function of the title text only — never of the scroll position or the
+// top edge. Its height is a function of the title text only — never of the scroll position or the
 // bottom bar — so it cannot take part in the transcript's geometry feedback loops (see
 // `TranscriptList`). When the bars are horizontal the navigation title is on screen, so the bar's
 // content is simply empty (zero height) and the transcript keeps one identity in every pose.

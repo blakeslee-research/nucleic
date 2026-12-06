@@ -110,7 +110,7 @@ struct MeshDeviceRow: View {
 
     private var dotColor: Color {
         switch device.reachability {
-        case .connected: .green
+        case .connected, .bridged: .green
         case .viaPeer: .blue
         case .connecting: .orange
         case .offline: Color.secondary.opacity(0.4)
@@ -139,6 +139,9 @@ struct MeshDeviceRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(device.name).lineLimit(1)
                 Text(detail).font(.footnote).foregroundStyle(.secondary)
+                if let note = device.directNote {
+                    Text(note).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
+                }
             }
             Spacer(minLength: 8)
         }

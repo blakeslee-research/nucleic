@@ -2,7 +2,7 @@
 
 The checked-in ABI has two full-parity corpora, `v1/` and `v2/`. Each corpus contains one paired
 vector (`.json` plus matching `.cbor.hex`) for every known `ClientMsg` and `HostMsg` wire
-discriminator: `client/` has 158 files (79 pairs), and `host/` has 114 files (57 pairs). The
+discriminator: `client/` has 166 files (83 pairs), and `host/` has 122 files (61 pairs). The
 `.json` file is the exact UTF-8 document exposed by `NucleicProtocolC.dll`; the matching
 `.cbor.hex` file is the exact CBOR wire payload.
 
@@ -47,8 +47,19 @@ yet. The pinned total in `ProtocolABIFixtureTests` was 270.
 its cursor kept, is a new vector rather than an overloaded `laneFollow`. Each tree now holds 272
 files: `client/` 158 (79 pairs), `host/` 114 (57 pairs). Like the other lane tags it has no legacy
 spelling, so its `v1/` and `v2/` files are byte-identical, and no existing vector changed. It is
-gated by `WireCapabilities.canSwitchLaneRoles`. The pinned total in `ProtocolABIFixtureTests` is
+gated by `WireCapabilities.canSwitchLaneRoles`. The pinned total in `ProtocolABIFixtureTests` was
 272.
+
+**Reviewed exception, 2026-12-06 (bridged direct, owner-approved plan
+`hydrangea/docs/HYDRANGEA_BRIDGED_DIRECT_PLAN.md` §3.3).** Eight new discriminators carry a client's
+relay session through another Mac: client `bridgeOffer`, `bridgeOpen`, `bridgeData`, `bridgeClose`
+and host `bridgeOfferReply`, `bridgeOpened`, `bridgeData`, `bridgeClosed`, all under the envelope key
+`bridge`. Each tree now holds 288 files: `client/` 166 (83 pairs), `host/` 122 (61 pairs). The tags
+have no legacy spelling, so their `v1/` and `v2/` files are byte-identical, and no existing vector
+changed (the optional `PeerSummary.bridgeTransport` and `WireCapabilities.canBridge` keys are
+omitted at their defaults). Client verbs are gated by `WireCapabilities.canBridge`; the host verbs
+answer only a connection's own offers and opens. The pinned total in `ProtocolABIFixtureTests` is
+288.
 
 The freeze rules match v1's: bytes change only for an intentional wire change, never to make a
 failing test pass; additive optional keys pin at their memberwise defaults and fixture builders are
