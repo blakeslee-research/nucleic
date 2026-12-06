@@ -2121,6 +2121,8 @@ private extension PeerClient.PeerPresence {
             hydrangeaStorage: peer.hydrangeaStorage,
             lastError: peer.lastError,
             dialFailure: peer.dialFailure,
+            // The Mesh Viewer's "why still on the relay" line (bridged-direct plan D1).
+            directOutcome: peer.directOutcome,
             // Canary 1042: without it every folded peer read as "list not received", and the
             // resuscitation ledger never added, updated or removed a candidate.
             sessionListReceived: peer.sessionListReceived)

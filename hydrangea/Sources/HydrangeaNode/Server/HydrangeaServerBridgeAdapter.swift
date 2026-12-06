@@ -108,7 +108,10 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
                 canHoldGuests: holdsGuests,
                 canEnforceGuests: enforcesGuests,
                 canHoldVaultEntries: await node?.advertisesCanHoldVaultEntries ?? false,
-                canHostVaultExecutors: await node?.advertisesCanHostVaultExecutors ?? false)
+                canHostVaultExecutors: await node?.advertisesCanHostVaultExecutors ?? false,
+                // Bridged direct (plan §3.2): the host coordinator and the client uplink are node
+                // code; a bridged leg rides the direct-path mux, so it needs that path on too.
+                canBridge: enabled && BridgePathSetting.enabled())
         }
     }
     var hostKind: PeerKind { get async { await hostBridge.hostKind } }
@@ -874,7 +877,8 @@ extension WireCapabilities {
         canHoldGuests: Bool = true,
         canEnforceGuests: Bool = true,
         canHoldVaultEntries: Bool = false,
-        canHostVaultExecutors: Bool = false
+        canHostVaultExecutors: Bool = false,
+        canBridge: Bool = false
     ) -> WireCapabilities {
         replacingNodeCapabilities(
             directPathEnabled: canDirectConnect,
@@ -888,7 +892,8 @@ extension WireCapabilities {
             canHoldGuests: canHoldGuests,
             canEnforceGuests: canEnforceGuests,
             canHoldVaultEntries: canHoldVaultEntries,
-            canHostVaultExecutors: canHostVaultExecutors)
+            canHostVaultExecutors: canHostVaultExecutors,
+            canBridge: canBridge)
     }
 
     func replacingNodeCapabilities(
@@ -903,7 +908,8 @@ extension WireCapabilities {
         canHoldGuests: Bool = true,
         canEnforceGuests: Bool = true,
         canHoldVaultEntries: Bool = false,
-        canHostVaultExecutors: Bool = false
+        canHostVaultExecutors: Bool = false,
+        canBridge: Bool = false
     ) -> WireCapabilities {
         let hydrangeaStorage = hydrangeaStorage.applied(to: self.hydrangeaStorage)
         return WireCapabilities(
@@ -1018,7 +1024,11 @@ extension WireCapabilities {
             // Forced from the node, like `canHoldVaultEntries` (credential vault plan §6.2, P6): the fill view is node
             // code, which no embedder's bridge can promise. True whenever the vault is on and this build serves the
             // view, whether or not an executor is registered (the bit travels in `Welcome`; nothing refreshes it).
-            canHostVaultExecutors: canHostVaultExecutors)
+            canHostVaultExecutors: canHostVaultExecutors,
+            // Forced from the node, like `canHoldGuests` (bridged-direct plan §3.2): forwarding and
+            // accepting bridged legs is mesh and node code no embedder's bridge can promise. True
+            // when the node's bridging is on; false keeps the key off the Welcome entirely.
+            canBridge: canBridge)
     }
 }
 

@@ -47,6 +47,10 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
     /// Why the last redial failed while this peer is unreachable (see `PeerDialFailure`); nil when
     /// connected, and absent from an older encoding.
     public let dialFailure: PeerDialFailure?
+    /// The latest direct-upgrade attempt on the current relay session
+    /// (`PeerClient.PeerPresence.directOutcome`). Encoded only when present, so every older
+    /// encoding is unchanged.
+    public let directOutcome: DirectAttemptOutcome?
     /// Whether the peer's `.sessionList` has arrived on the current connection
     /// (`PeerClient.PeerPresence.sessionListReceived`). Until it has, `sessions` is empty or held
     /// over, and the resuscitation ledger removes nothing for this peer. Encoded only when true,
@@ -89,6 +93,7 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
         hydrangeaStorage: WireHydrangeaStoragePresence? = nil,
         lastError: String? = nil,
         dialFailure: PeerDialFailure? = nil,
+        directOutcome: DirectAttemptOutcome? = nil,
         sessionListReceived: Bool = false
     ) {
         self.deviceID = deviceID
@@ -119,6 +124,7 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
         self.hydrangeaStorage = hydrangeaStorage
         self.lastError = lastError
         self.dialFailure = dialFailure
+        self.directOutcome = directOutcome
         self.sessionListReceived = sessionListReceived
     }
     private enum CodingKeys: String, CodingKey {
@@ -129,7 +135,7 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
         case canSkipToolCall, canRevertSession, canStopBackgroundWatches, canReleaseLocks
         case canServeTreeApprovals, canRouteAppMessages, canServeUnifiedProjection
         case canMaterializeProjects, canRouteIntelligence, hydrangeaStorage
-        case lastError, dialFailure, sessionListReceived
+        case lastError, dialFailure, directOutcome, sessionListReceived
     }
 
     public init(from decoder: Decoder) throws {
@@ -178,6 +184,8 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
             try c.decodeIfPresent(WireHydrangeaStoragePresence.self, forKey: .hydrangeaStorage)
         self.lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
         self.dialFailure = try c.decodeIfPresent(PeerDialFailure.self, forKey: .dialFailure)
+        // A malformed or newer-shaped outcome is diagnostics only: drop it, keep the peer.
+        self.directOutcome = (try? c.decodeIfPresent(DirectAttemptOutcome.self, forKey: .directOutcome)) ?? nil
         self.sessionListReceived =
             try c.decodeIfPresent(Bool.self, forKey: .sessionListReceived) ?? false
     }
@@ -218,6 +226,7 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
         try c.encodeIfPresent(hydrangeaStorage, forKey: .hydrangeaStorage)
         try c.encodeIfPresent(lastError, forKey: .lastError)
         try c.encodeIfPresent(dialFailure, forKey: .dialFailure)
+        try c.encodeIfPresent(directOutcome, forKey: .directOutcome)
         if sessionListReceived {
             try c.encode(true, forKey: .sessionListReceived)
         }

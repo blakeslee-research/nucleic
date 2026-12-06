@@ -182,6 +182,10 @@ extension ProtocolJSON {
         case .laneFollow: "laneFollow"
         case .laneAck: "laneAck"
         case .laneRoleSwitch: "laneRoleSwitch"
+        case .bridgeOffer: "bridgeOffer"
+        case .bridgeOpen: "bridgeOpen"
+        case .bridgeData: "bridgeData"
+        case .bridgeClose: "bridgeClose"
         }
     }
 
@@ -256,6 +260,10 @@ extension ProtocolJSON {
         case .viewFrames: "viewFrames"
         case .viewClosed: "viewClosed"
         case .laneFrame: "laneFrame"
+        case .bridgeOfferReply: "bridgeOfferReply"
+        case .bridgeOpened: "bridgeOpened"
+        case .bridgeData: "bridgeData"
+        case .bridgeClosed: "bridgeClosed"
         case .error: "error"
         case .pong: "pong"
         case .unknown: "unknown"

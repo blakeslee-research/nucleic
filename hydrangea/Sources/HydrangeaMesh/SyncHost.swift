@@ -164,9 +164,39 @@ public actor SyncHost {
     private var localRendererSecret: Data?
     private var acceptTask: Task<Void, Never>?
     private var broadcastTask: Task<Void, Never>?
-    /// In-flight direct-path upgrades (Hydrangea direct, SYNC §3.3), keyed by connection
-    /// handler — one attempt per connection, torn down with it on unregister.
+    /// The current direct-path upgrade attempt (Hydrangea direct, SYNC §3.3) per connection
+    /// handler. A new offer supersedes a finished or abandoned attempt (the client re-offers
+    /// after a failed attempt or a failback); torn down with the connection on unregister.
     private var directUpgraders: [UUID: DirectHostUpgrader] = [:]
+    /// Per connection: offer count and pacing (`DirectOfferAdmission`).
+    private var directOfferHistory: [UUID: DirectOfferAdmission] = [:]
+
+    // Bridged direct (HYDRANGEA_BRIDGED_DIRECT_PLAN.md §3; logic in SyncHost+Bridge.swift).
+    /// This node's own outbound mesh client, through which it opens onward streams as a bridge.
+    var bridgeUplink: (any BridgeUplink)?
+    /// Offers accepted for this node's relay sessions, waiting for the bridge's `bridgeOpen`.
+    var bridgeOffers: [Data: BridgeOfferEntry] = [:]
+    /// Streams this node is the target of: a leg attached to one of its relay sessions' muxes.
+    var bridgeTargetStreams: [BridgeStreamKey: BridgeTargetStream] = [:]
+    /// Streams this node forwards as a bridge: client connection ↔ onward uplink stream.
+    var bridgeForwards: [BridgeStreamKey: BridgeForward] = [:]
+    /// Test seam for the bridging switch; nil reads `BridgePathSetting` (and the direct switch).
+    var bridgingEnabledOverride: Bool?
+
+    /// Whether this node bridges: the direct path is on (a bridged leg rides the same mux) and
+    /// the bridging switch is on.
+    var bridgingEnabled: Bool {
+        if let bridgingEnabledOverride { return bridgingEnabledOverride }
+        return (directPathEnabled ?? DirectPathSetting.enabled()) && BridgePathSetting.enabled()
+    }
+
+    /// This node's own device id (a `bridgeOpen` naming it is for this node as the target).
+    var bridgeSelfDeviceID: String { identity.hostID }
+
+    /// The live handler with this id, if it is still registered.
+    func registeredHandler(id: UUID) -> ConnectionHandler? {
+        handlers.first { $0.id == id }
+    }
 
     public init(
         identity: DeviceIdentity,
@@ -532,7 +562,9 @@ public actor SyncHost {
     /// A client on this relay connection offered its punch candidates. Start (at most one)
     /// upgrade attempt for the connection; every reply routes back through the handler's
     /// sealed sender so the signaling never leaves the Noise session.
-    func handleDirectOffer(_ offer: DirectPunchOffer, from handler: ConnectionHandler) async {
+    func handleDirectOffer(
+        _ offer: DirectPunchOffer, from handler: ConnectionHandler, deviceID: String
+    ) async {
         // The token is the peer's and is stamped on every probe and RUDP datagram; a wrong length (any connected device
         // can send one, a guest included) is a malformed offer, declined like an unavailable upgrade and never punched
         // with. The connection stays up; no upgrader is registered, so a later `directSelect` is declined too.
@@ -541,17 +573,34 @@ public actor SyncHost {
             return
         }
         guard directPathEnabled ?? DirectPathSetting.enabled(),
-              let mux = handler.muxChannel, mux.canAttachDirect,
-              directUpgraders[handler.id] == nil
+              let mux = handler.muxChannel, mux.canAttachDirect
         else {
             await handler.deliverDirectDecline("direct upgrade unavailable")
             return
         }
+        guard let attempt = directOfferHistory[handler.id, default: DirectOfferAdmission()]
+            .admit(at: .now)
+        else {
+            await handler.deliverDirectDecline("direct attempt too soon")
+            return
+        }
+        // The mux can take a new leg, so any previous attempt on this connection is over from
+        // the client's side (it gave up, or the direct path it built has failed back).
+        // Before 2026-12-06 the stale entry stayed until disconnect and every later offer was
+        // declined, so a connection got exactly one attempt.
+        if let previous = directUpgraders.removeValue(forKey: handler.id) {
+            await previous.supersede()
+        }
+        let device = String(deviceID.prefix(8))
         let upgrader = DirectHostUpgrader(
             mux: mux,
+            attempt: attempt,
             sendAnswer: { [weak handler] in await handler?.deliverDirectAnswer($0) },
             sendGo: { [weak handler] in await handler?.deliverDirectGo() },
-            sendDecline: { [weak handler] in await handler?.deliverDirectDecline($0) })
+            sendDecline: { [weak handler] in await handler?.deliverDirectDecline($0) },
+            onOutcome: { outcome in
+                meshDirectLog.notice("direct attempt peer=\(device, privacy: .public) \(outcome.logFields, privacy: .public)")
+            })
         directUpgraders[handler.id] = upgrader
         // Detached: `start` punches (and `select` below verifies) for seconds; awaiting them
         // here would stall this connection's message loop. `sendGo` still travels to the
@@ -727,6 +776,8 @@ public actor SyncHost {
         if let upgrader = directUpgraders.removeValue(forKey: handler.id) {
             Task { await upgrader.cancel() }
         }
+        directOfferHistory.removeValue(forKey: handler.id)
+        bridgeConnectionEnded(handler)
         // Whether this device still has a *current* live handler: a reconnect may have already
         // superseded this one (mesh P4 dedup keeps the newest in the map), in which case the drop
         // isn't a real disconnect and must not trigger a reconnect nudge.
@@ -1320,6 +1371,31 @@ public actor SyncHost {
 /// Listener lifecycle: a listener that died, the reason, and each rebind. Separate from
 /// `mesh-backpressure` so a refused-connection incident reads from one category.
 let meshLifecycleLog = Logger(subsystem: "com.nucleic", category: "mesh-lifecycle")
+
+/// Pacing for direct-upgrade offers on one connection. Each offer makes the host open UDP
+/// sockets and query STUN, so offers closer together than `minimumInterval` are refused; an
+/// admitted offer gets the next attempt number for its outcome report.
+struct DirectOfferAdmission: Sendable, Equatable {
+    static let minimumInterval: Duration = .seconds(5)
+
+    private(set) var admitted = 0
+    private(set) var lastAdmitted: ContinuousClock.Instant?
+
+    /// The attempt number for an offer arriving at `now`, or nil when it is too soon.
+    mutating func admit(
+        at now: ContinuousClock.Instant, minimumInterval: Duration = Self.minimumInterval
+    ) -> Int? {
+        if let lastAdmitted, now - lastAdmitted < minimumInterval { return nil }
+        admitted += 1
+        lastAdmitted = now
+        return admitted
+    }
+}
+
+/// One line per direct-upgrade attempt, on the host and on the Mac client
+/// (`DirectAttemptOutcome.logFields`: NAT classes, candidate counts, result; no addresses).
+/// Read with `log show --predicate 'category == "mesh-direct"'`.
+let meshDirectLog = Logger(subsystem: "com.nucleic", category: "mesh-direct")
 
 /// Why a listener's accept stream ended without `stop()`.
 public enum SyncListenerTermination: Sendable, Equatable, CustomStringConvertible {

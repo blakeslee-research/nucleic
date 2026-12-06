@@ -1087,6 +1087,12 @@ struct HydrangeaNodeDTOCodingTests {
             hydrangeaStorage: storagePresence,
             lastError: "degraded",
             dialFailure: PeerDialFailure(reason: .refused, endpoint: "lan", firstFailureAt: at),
+            directOutcome: DirectAttemptOutcome(
+                role: .client, attempt: 2, finishedAt: at, elapsedSeconds: 12.5,
+                localNAT: .symmetric, remoteNAT: .cone,
+                localCandidates: DirectCandidateCounts(ipv6: 1, reflexive: 1),
+                remoteCandidates: DirectCandidateCounts(reflexive: 1, local: 2),
+                result: .failed(.noRoundTrip)),
             sessionListReceived: true)
         // Tenancy T4's package marks (not in the public init).
         presence.dashboardReceived = true

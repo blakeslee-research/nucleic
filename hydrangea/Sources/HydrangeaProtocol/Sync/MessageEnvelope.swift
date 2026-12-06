@@ -287,6 +287,18 @@ public enum ClientMsg: Sendable, Equatable {
     /// a host advertising `WireCapabilities.canSwitchLaneRoles`; an older host throws on the
     /// unknown tag. No legacy spelling, like the other lane tags.
     case laneRoleSwitch(LaneRoleSwitch)
+
+    // Bridged direct (HYDRANGEA_BRIDGED_DIRECT_PLAN.md §3, `BridgeMessages.swift`). All four are
+    // sent only to a host advertising `WireCapabilities.canBridge`; an older host throws on the
+    // unknown tag. No legacy spelling.
+    /// On a relay session, to its target: expect a bridged leg carrying this token.
+    case bridgeOffer(BridgeOffer)
+    /// To a bridge (or, from a bridge, to the target): open one bridge stream.
+    case bridgeOpen(BridgeOpen)
+    /// Upstream bytes of a bridge stream.
+    case bridgeData(BridgeData)
+    /// End a bridge stream.
+    case bridgeClose(BridgeClose)
 }
 
 /// Host → Client messages (SYNC_PROTOCOL §5.2). Forward-compatible: unknown tags decode to
@@ -499,6 +511,18 @@ public enum HostMsg: Sendable, Equatable {
     /// (B5 §4.1). Safe as a new tag (`.unknown` fallback).
     case laneFrame(LaneFrame)
 
+    // Bridged direct (`BridgeMessages.swift`): sent only in answer to this connection's own
+    // `bridgeOffer` / `bridgeOpen`, so a client that never bridges never sees one. Safe as new
+    // tags (`.unknown` fallback).
+    /// Answer to `ClientMsg.bridgeOffer`.
+    case bridgeOfferReply(BridgeOfferReply)
+    /// A bridge stream this connection opened is up.
+    case bridgeOpened(BridgeOpened)
+    /// Downstream bytes of a bridge stream.
+    case bridgeData(BridgeData)
+    /// A bridge stream ended.
+    case bridgeClosed(BridgeClose)
+
     case error(WireError)
     case pong
     /// An unrecognized future message tag (forward-compat); the client ignores it.
@@ -582,6 +606,8 @@ private enum EnvelopeKey: String, CodingKey {
     case view
     // Live lanes (B5 §4.1).
     case lane
+    // Bridged direct (HYDRANGEA_BRIDGED_DIRECT_PLAN.md §3).
+    case bridge
 }
 
 extension ClientMsg: Codable {
@@ -788,6 +814,10 @@ extension ClientMsg: Codable {
         case "laneAck": self = .laneAck(try c.decode(LaneAck.self, forKey: .lane))
         case "laneRoleSwitch":
             self = .laneRoleSwitch(try c.decode(LaneRoleSwitch.self, forKey: .lane))
+        case "bridgeOffer": self = .bridgeOffer(try c.decode(BridgeOffer.self, forKey: .bridge))
+        case "bridgeOpen": self = .bridgeOpen(try c.decode(BridgeOpen.self, forKey: .bridge))
+        case "bridgeData": self = .bridgeData(try c.decode(BridgeData.self, forKey: .bridge))
+        case "bridgeClose": self = .bridgeClose(try c.decode(BridgeClose.self, forKey: .bridge))
         case let other:
             throw DecodingError.dataCorruptedError(
                 forKey: .t, in: c, debugDescription: "Unknown ClientMsg \(other)")
@@ -1038,6 +1068,14 @@ extension ClientMsg: Codable {
             try c.encode("laneAck", forKey: .t); try c.encode(ack, forKey: .lane)
         case .laneRoleSwitch(let roleSwitch):
             try c.encode("laneRoleSwitch", forKey: .t); try c.encode(roleSwitch, forKey: .lane)
+        case .bridgeOffer(let offer):
+            try c.encode("bridgeOffer", forKey: .t); try c.encode(offer, forKey: .bridge)
+        case .bridgeOpen(let open):
+            try c.encode("bridgeOpen", forKey: .t); try c.encode(open, forKey: .bridge)
+        case .bridgeData(let data):
+            try c.encode("bridgeData", forKey: .t); try c.encode(data, forKey: .bridge)
+        case .bridgeClose(let close):
+            try c.encode("bridgeClose", forKey: .t); try c.encode(close, forKey: .bridge)
         }
     }
 }
@@ -1173,6 +1211,11 @@ extension HostMsg: Codable {
             self = .viewFrames(try c.decode(LiveViewFrameBatch.self, forKey: .view))
         case "viewClosed": self = .viewClosed(try c.decode(LiveViewClosed.self, forKey: .view))
         case "laneFrame": self = .laneFrame(try c.decode(LaneFrame.self, forKey: .lane))
+        case "bridgeOfferReply":
+            self = .bridgeOfferReply(try c.decode(BridgeOfferReply.self, forKey: .bridge))
+        case "bridgeOpened": self = .bridgeOpened(try c.decode(BridgeOpened.self, forKey: .bridge))
+        case "bridgeData": self = .bridgeData(try c.decode(BridgeData.self, forKey: .bridge))
+        case "bridgeClosed": self = .bridgeClosed(try c.decode(BridgeClose.self, forKey: .bridge))
         case "error": self = .error(try WireError(from: decoder))
         case "pong": self = .pong
         default: self = .unknown(tag)  // forward-compatible
@@ -1327,6 +1370,14 @@ extension HostMsg: Codable {
             try c.encode("viewClosed", forKey: .t); try c.encode(closed, forKey: .view)
         case .laneFrame(let frame):
             try c.encode("laneFrame", forKey: .t); try c.encode(frame, forKey: .lane)
+        case .bridgeOfferReply(let reply):
+            try c.encode("bridgeOfferReply", forKey: .t); try c.encode(reply, forKey: .bridge)
+        case .bridgeOpened(let opened):
+            try c.encode("bridgeOpened", forKey: .t); try c.encode(opened, forKey: .bridge)
+        case .bridgeData(let data):
+            try c.encode("bridgeData", forKey: .t); try c.encode(data, forKey: .bridge)
+        case .bridgeClosed(let close):
+            try c.encode("bridgeClosed", forKey: .t); try c.encode(close, forKey: .bridge)
         case .error(let e):
             try c.encode("error", forKey: .t); try e.encode(to: encoder)
         case .pong:

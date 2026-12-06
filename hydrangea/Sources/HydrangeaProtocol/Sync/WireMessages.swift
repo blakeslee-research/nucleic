@@ -436,6 +436,12 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// only, never `Hello` (`WireClientCapabilities` does not carry it). It gates only what ships in the same build.
     /// Encoded only when true; omitted means false.
     public let canHostVaultExecutors: Bool
+    /// Bridged direct (hydrangea/docs/HYDRANGEA_BRIDGED_DIRECT_PLAN.md §3): this node forwards
+    /// bridge streams between its clients and the Macs it reaches over a non-relay link, and
+    /// accepts a bridged leg for a relay session of its own. A client sends `bridgeOffer` and
+    /// `bridgeOpen` only to a host that set it (an older host throws on the unknown tags). Forced
+    /// from the node like `canHoldGuests`. Encoded only when true; omitted means false.
+    public let canBridge: Bool
 
     public init(
         canModifyToolInput: Bool, allowAlwaysScopes: [AlwaysScope],
@@ -480,7 +486,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         canHoldGuests: Bool = false,
         canEnforceGuests: Bool = false,
         canHoldVaultEntries: Bool = false,
-        canHostVaultExecutors: Bool = false
+        canHostVaultExecutors: Bool = false,
+        canBridge: Bool = false
     ) {
         self.canModifyToolInput = canModifyToolInput
         self.allowAlwaysScopes = allowAlwaysScopes
@@ -533,6 +540,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canEnforceGuests = canEnforceGuests
         self.canHoldVaultEntries = canHoldVaultEntries
         self.canHostVaultExecutors = canHostVaultExecutors
+        self.canBridge = canBridge
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -572,6 +580,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         case canEnforceGuests
         case canHoldVaultEntries
         case canHostVaultExecutors
+        case canBridge
     }
 
     public init(from decoder: Decoder) throws {
@@ -667,6 +676,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canHoldVaultEntries = try c.decodeIfPresent(Bool.self, forKey: .canHoldVaultEntries) ?? false
         self.canHostVaultExecutors =
             try c.decodeIfPresent(Bool.self, forKey: .canHostVaultExecutors) ?? false
+        self.canBridge = try c.decodeIfPresent(Bool.self, forKey: .canBridge) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -749,6 +759,9 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         }
         if canHostVaultExecutors {
             try c.encode(true, forKey: .canHostVaultExecutors)
+        }
+        if canBridge {
+            try c.encode(true, forKey: .canBridge)
         }
     }
 }

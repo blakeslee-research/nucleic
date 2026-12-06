@@ -19,6 +19,21 @@ Topology: `peerA ── natA ── inet(STUN) ── natB ── peerB`, privat
 **not** cross-routed so the only path between peers is through their public reflexive
 addresses (a genuine punch).
 
+### Two hosts behind one home NAT (`two-hosts.sh`)
+
+The home-cluster case from `hydrangea/docs/HYDRANGEA_BRIDGED_DIRECT_PLAN.md` §2: one client
+punching two hosts that share a port-preserving home NAT, both at once.
+
+```sh
+sudo scripts/nat-sim/two-hosts.sh cellular   # client behind a random-port (carrier-grade) NAT
+sudo scripts/nat-sim/two-hosts.sh cone       # client behind a port-preserving NAT
+```
+
+`cellular` expects the client to classify symmetric and **both hosts to behave the same** (with
+Linux conntrack's address-and-port filtering, both punches fail). `cone` expects both punches to
+succeed. A field report of "one home Mac went direct, the others did not" is therefore not
+explained by the NATs alone; read the per-attempt `mesh-direct` log lines (D1) on each Mac.
+
 ## What it validates
 
 - **STUN discovery + NAT classification** against real NATs: `cone` mode is detected as

@@ -340,6 +340,26 @@ public actor SyncClient {
         Task { for await frame in stream { await sink(frame) } }
     }
 
+    // MARK: - Bridge events (HYDRANGEA_BRIDGED_DIRECT_PLAN.md §3)
+
+    // Like lane frames, bridge replies and bytes are not `Event`s: only the bridge machinery
+    // reads them. Unlike lane frames they are never dropped while a sink is installed (the
+    // stream is unbounded): a bridge stream must stay gap-free, and its producer is already
+    // bounded by the far mux's retransmit cap and the bridge's per-stream buffer.
+    private var bridgeSink: AsyncStream<BridgeClientEvent>.Continuation?
+
+    /// Delivers every bridge message on this connection to `sink`, in order, until the
+    /// connection ends. Replaces any earlier sink; nil removes it. Without a sink they are
+    /// dropped, and a stream the client opened then times out.
+    public func setBridgeSink(_ sink: (@Sendable (BridgeClientEvent) async -> Void)?) {
+        bridgeSink?.finish()
+        bridgeSink = nil
+        guard let sink else { return }
+        let (stream, continuation) = AsyncStream<BridgeClientEvent>.makeStream()
+        bridgeSink = continuation
+        Task { for await event in stream { await sink(event) } }
+    }
+
     /// Sends one heartbeat ping and returns its send instant. Before the session is up nothing is
     /// sealed or queued, so no pong can ever pair with it.
     @discardableResult
@@ -385,6 +405,8 @@ public actor SyncClient {
         // A sink outlives no connection: a later session installs its own.
         laneFrameSink?.finish()
         laneFrameSink = nil
+        bridgeSink?.finish()
+        bridgeSink = nil
         // Before `.closed` is yielded, so a caller that reacts to it by sending sees `.noSession`.
         connectionEnded = true
         emit?.yield(.closed)
@@ -590,6 +612,10 @@ public actor SyncClient {
             case .viewFrames(let batch): deliverLiveViewFrames(batch)
             case .viewClosed(let closed): liveViewClosed(closed)
             case .laneFrame(let frame): laneFrameSink?.yield(frame)
+            case .bridgeOfferReply(let reply): bridgeSink?.yield(.offerReply(reply))
+            case .bridgeOpened(let opened): bridgeSink?.yield(.opened(opened))
+            case .bridgeData(let data): bridgeSink?.yield(.data(data))
+            case .bridgeClosed(let close): bridgeSink?.yield(.closed(close))
             case .error(let e): emit?.yield(.wireError(e))
             case .pong: notePong()
             case .unknown: break

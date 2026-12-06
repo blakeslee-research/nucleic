@@ -711,10 +711,17 @@ public struct PeerSummary: Sendable, Codable, Equatable {
     /// Whether this peer currently has a live connection to the reporting host.
     public let online: Bool
     public let lastSeenAt: Date?
+    /// Bridged direct (HYDRANGEA_BRIDGED_DIRECT_PLAN.md §3.2): the non-relay transport the
+    /// reporting host currently reaches this peer over (`.lan`, `.tailnet`, or a punched
+    /// `.direct`), so a client can bridge to the peer through the reporting host. Nil when the
+    /// host reaches it only over the relay, through a bridge itself, or not at all. Omitted when
+    /// nil, so every older encoding is unchanged.
+    public let bridgeTransport: SyncTransportHint?
 
     public init(
         deviceID: String, label: String, kind: PeerKind,
-        capabilities: PeerCapabilities = .none, online: Bool = false, lastSeenAt: Date? = nil
+        capabilities: PeerCapabilities = .none, online: Bool = false, lastSeenAt: Date? = nil,
+        bridgeTransport: SyncTransportHint? = nil
     ) {
         self.deviceID = deviceID
         self.label = label
@@ -722,10 +729,11 @@ public struct PeerSummary: Sendable, Codable, Equatable {
         self.capabilities = capabilities
         self.online = online
         self.lastSeenAt = lastSeenAt
+        self.bridgeTransport = bridgeTransport
     }
 
     private enum CodingKeys: String, CodingKey {
-        case deviceID, label, kind, capabilities, online, lastSeenAt
+        case deviceID, label, kind, capabilities, online, lastSeenAt, bridgeTransport
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -735,6 +743,9 @@ public struct PeerSummary: Sendable, Codable, Equatable {
         self.capabilities = try c.decodeIfPresent(PeerCapabilities.self, forKey: .capabilities) ?? .none
         self.online = try c.decodeIfPresent(Bool.self, forKey: .online) ?? false
         self.lastSeenAt = try c.decodeIfPresent(Date.self, forKey: .lastSeenAt)
+        // A transport this build does not know reads as "not bridgeable", never as a bad peer.
+        self.bridgeTransport =
+            (try? c.decodeIfPresent(SyncTransportHint.self, forKey: .bridgeTransport)) ?? nil
     }
 }
 

@@ -75,6 +75,20 @@ None of these can be confirmed from the code: nothing records the outcome of an 
 attempt (`DirectDebug` only writes to stderr behind `NUCLEIC_DIRECT_DEBUG=1`, which can't be
 set on iOS). The first deliverable is therefore instrumentation.
 
+**Confirmed defect behind hypothesis 3 (found 2026-12-06, fixed in D2).** `SyncHost` kept a
+connection's `DirectHostUpgrader` in `directUpgraders` until the connection closed, and
+`handleDirectOffer` refused every offer while one was present. So each relay connection got
+exactly **one** direct attempt: the client's second and third attempts were always declined
+("direct upgrade unavailable"), and after a failback the session could never go direct again.
+A host attempt that never got a `select` also kept its UDP sockets open until disconnect. One
+unlucky first attempt (a phone's radio waking, a slow STUN answer) therefore left that Mac on
+the relay until the next reconnect, which fits "one Mac direct, the others relay" with no
+network difference at all.
+
+**NAT simulation (D3, 2026-12-06).** `scripts/nat-sim/two-hosts.sh` on the scratch kernel
+(legacy iptables NAT, GNU bash): `cone` — both hosts punched; `cellular` — client classified
+symmetric, both hosts failed. Two hosts behind one router behave the same, as §2.2 predicts.
+
 ### 2.4 Diagnosis work
 
 - **D1. Record attempt outcomes (both ends).** One `Logger` line per attempt on the client and
@@ -199,19 +213,66 @@ unknown message silently (`.unknown`) rather than declining it, so an ungated of
 time out. Either way the session stays on the relay. The `NUCLEIC_DIRECT=off` kill switch also turns bridging off;
 bridging can also be switched off alone.
 
+### 3.8 As built (2026-12-06)
+
+Where the implementation settled, including where it departs from §3.2–3.6:
+
+- **Dedicated verbs, not live views.** Live views were considered (the A6/C5 precedent avoids new
+  message kinds) and rejected: a credit window of at most 8 frames, a shared connection byte
+  budget (8 MiB/s wide area, 64 KiB/s relayed), and `busy` rejection of inputs past 64 queued
+  would throttle or drop a stream that must stay gap-free. The eight `bridge*` discriminators are
+  a reviewed ABI exception (corpus README, 288 files).
+- **All opens are client → host.** A uses its own outbound `PeerClient` session to B, so the
+  forwarding verbs exist only as `ClientMsg` upstream / `HostMsg` downstream (the "direction
+  note" in §3.3 is moot). Host replies reach clients through `SyncClient.setBridgeSink`, not
+  `Event`, like lane frames.
+- **Transport label.** A bridged leg reports the existing `.direct` hint;
+  `MultipathFrameChannel.directLegBridgeDeviceID` says which Mac it goes through. No new
+  `SyncTransportHint` case (it would reach pairing codes, settings and every exhaustive switch).
+- **Order of attempts.** The session-long driver punches first and tries a bridge
+  (`runForSession(fallback:)`) only after a failed punch. RTT choice applies to **bridge vs
+  relay** (the owner's question), not to punched vs bridged; a punched path keeps priority. The
+  mux still holds one non-relay leg at a time.
+- **RTT rule (`BridgePathChoice`).** After the leg verifies, the client takes 3 interleaved
+  `rttProbe`/`rttEcho` samples per leg (new HMAC'd mux control kinds 0x07/0x08) and switches
+  unless the bridge's median exceeds the relay's × 1.2 + 15 ms; an unmeasured relay favours the
+  bridge, an unmeasured bridge loses. While bridged, the driver re-measures each 30 s poll and
+  fails back after 3 consecutive slower readings; that failback counts toward the backoff.
+- **The target follows.** B attaches the leg and calls `followPeerSwitch()`: it never decides,
+  it moves its outbound when C's SWITCH arrives, so the two ends cannot disagree. Choosing the
+  relay is a lossless `failbackToRelay()`, never a one-sided detach.
+- **Failback hardening.** A RESYNC toward a side that already let go of its leg used to sit
+  unanswered for 10 s and close the whole session (reachable today when a punched leg fails
+  verification on one side only). That side now answers with its count at once.
+- **Candidate selection.** Peer lists are pulled (on welcome and refresh), so A's
+  `bridgeTransport` can be stale. The planner prefers candidates whose list shows the target
+  reachable, then LAN over Tailnet over punched; it also tries a bridge-capable candidate whose
+  list does not (A answers `unreachable` at the cost of a round trip), and re-requests the top
+  candidates' lists on every attempt. A bridge candidate coming up off the relay, or a list that
+  newly shows a target reachable, pokes the other relay sessions' drivers; a list that adds
+  nothing does not (each attempt re-requests lists, so poking on every list would loop).
+- **Bridge-side rules.** A refuses to forward when the client's own link to it rides the relay
+  or a bridged leg (no double relay, no chains), when it has no non-relay, non-bridged session to
+  the target, and past 16 streams per connection; it closes a stream with `overflow` when either
+  side's queue passes 8 MiB. Guests are refused every bridge verb.
+- **Settings.** `BridgePathSetting` (`NUCLEIC_BRIDGE` / `nucleic.sync.bridge`, default on) and the
+  direct-path kill switch both turn bridging off. There is no UI toggle yet.
+- **Test seam.** `PeerClient.Config.punchEnabled` (package) skips the punch so a loopback test
+  exercises the bridge alone.
+
 ## 4. Milestones
 
-| # | Work | Tests |
-|---|---|---|
-| D1–D2 | Attempt-outcome logging + Mesh Info line; retry beyond 3 attempts | unit tests for the outcome model; driver retry schedule |
-| D3 | `cellular-home` NAT-sim scenario | the sim run in a privileged scratch container |
-| D4 | Canary repro with the owner; decide on the root-cause fix | owner logs |
-| B1 | Wire: `canBridge`, `PeerSummary.bridgeTransport`, bridge verbs, ABI fixtures | `ProtocolABIFixtureTests`, coding round trips |
-| B2 | `BridgedFrameChannel` + forwarding at A (limits, rules) | three-node loopback (C, A, B in memory) incl. overflow and bridge death → RESYNC |
-| B3 | Mux: second non-relay leg, RTT sampling, switch rule | `MultipathFrameChannel` tests with injected delay per leg; ordering under switch |
-| B4 | Mac client planner + UI | `PeerClientTests` three-node scenario |
-| B5 | iPhone planner + UI | RemoteStore unit tests; manual cellular test |
-| B6 | Real-world check: phone on cellular, two home Macs | owner run, reading the D1 lines |
+| # | Work | Tests | Status |
+|---|---|---|---|
+| D1–D2 | Attempt-outcome logging + Mesh Info line; retry beyond 3 attempts | unit tests for the outcome model; driver retry schedule | **Done** (2026-12-06): `DirectAttemptOutcome`, `mesh-direct` log category on Mac host, Mac client and iPhone, Mesh Viewer / Mesh Info line, `DirectUpgradeDriver.runForSession`, host supersedes stale attempts (`DirectOfferAdmission`, 5 s pacing) |
+| D3 | `cellular-home` NAT-sim scenario | the sim run in a privileged scratch container | **Done**: `scripts/nat-sim/two-hosts.sh`, both modes pass |
+| D4 | Canary repro with the owner; decide on the root-cause fix | owner logs | Waiting on a canary build with D1–D2 |
+| B1 | Wire: `canBridge`, `PeerSummary.bridgeTransport`, bridge verbs, ABI fixtures | `ProtocolABIFixtureTests`, coding round trips | **Done**: `BridgeMessagesTests`, corpus 288 files (both copies) |
+| B2 | `BridgedFrameChannel` + forwarding at A (limits, rules) | three-node loopback (C, A, B in memory) incl. overflow and bridge death → RESYNC | **Done**: `SyncHost+Bridge.swift`, `BridgedDirectMeshTests` (bridged switch, traffic, failback when A's link goes, unreachable bridge). Overflow is coded, not yet tested |
+| B3 | Mux: second non-relay leg, RTT sampling, switch rule | `MultipathFrameChannel` tests with injected delay per leg; ordering under switch | **Done, narrowed** (§3.8: bridge vs relay, one leg): `MultipathRoundTripTests` |
+| B4 | Mac client planner + UI | `PeerClientTests` three-node scenario | **Done**: `PeerClient.bridgeAttempt`, `BridgeUplink`, Mesh Viewer names the bridge |
+| B5 | iPhone planner + UI | RemoteStore unit tests; manual cellular test | **Code done, compile-checked only**: `RemoteStore.bridgeAttempt`, `MeshReachability.bridged`. Needs the cellular run (B6) |
+| B6 | Real-world check: phone on cellular, two home Macs | owner run, reading the D1 lines | |
 
 D1–D2 can land on their own and help whatever the root cause turns out to be. B1–B4 are all
 testable on Linux, in the hydrangea package in a scratch container.
