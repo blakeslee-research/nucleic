@@ -156,12 +156,12 @@ struct ColumnFlow: Layout {
 struct HomeView: View {
     @EnvironmentObject var store: RemoteStore
     @EnvironmentObject var nav: NavigationModel
-    @Environment(\.showsPageNewChatButton) private var showsPageNewChat
+    @Environment(\.shellKind) private var shell
     @Environment(\.verticalBarEdge) private var verticalBarEdge
     @Environment(\.horizontalSizeClass) private var homeSizeClass
 
     /// Whether the picker composer is open — the shared model's state (⌘N, the sidebar's compose
-    /// button and the compact "+" all set it), so it survives a fold / unfold.
+    /// button and every page's "New Chat" toolbar item set it), so it survives a fold / unfold.
     private var showNewChat: Binding<Bool> {
         Binding(
             get: { nav.newChat != nil && nav.newChat?.project == nil },
@@ -295,22 +295,22 @@ struct HomeView: View {
                 }
                 .padding(.horizontal, PageLayout.margin)
                 .padding(.bottom, PageLayout.margin)
-                // The greeting stands in for the page's large title (same 34pt bold font), so
-                // reserve the large-title band above it. Without the system `.navigationTitle`,
-                // the bar collapses and the greeting would otherwise ride ~52pt higher than the
-                // large titles on the other tabs (Sessions/Projects/Settings). With the bars
-                // vertical (a Duo's side edge) there is no bar above the page to clear.
-                //
-                // In the split shell (iPad, an open Duo) the bar row above the page is real — the
-                // sidebar toggle sits in it — so the greeting follows it directly, as the other
-                // pages' large titles do, instead of leaving ~60 pt of air below the toggle.
-                .padding(.top, verticalBarEdge != nil ? 12 : (homeSizeClass == .regular ? 20 : 52))
+                // The greeting stands in for the page's large title (same 34pt bold font), and the
+                // page's "New Chat" toolbar item keeps a real bar row above it, so the greeting
+                // follows that row directly, as the other pages' large titles do. With the bars
+                // vertical on a closed Duo there is no row above the page (the toolbar is in the
+                // side column), so it keeps the deliberate top margin instead of starting at the
+                // display's rounded corners; on the open display the sidebar toggle's row sits above
+                // it, so it follows that row closely.
+                .padding(.top, verticalBarEdge != nil ? (homeSizeClass == .regular ? 12 : TopMargin.barless) : 20)
                 // Cap + center the dashboard so it reads like the Mac home rather than a stretched
                 // phone; wide enough for two columns, a no-op at phone width.
                 .readableColumn(PageLayout.maxWidth)
             }
+            // The greeting is the page's visual title, but the bar needs a real (inline) title of
+            // its own: a title-less bar is not drawn, and with it the "New Chat" toolbar item.
+            .navigationTitle("Home")
             .navigationBarTitleDisplayMode(.inline)
-            .compactTabBarInset()
             .scrollDismissesKeyboard(.interactively)
             .refreshable { store.refreshSessions() }
             // Chats opened from this page push on the Home stack (compact); the regular shell
@@ -318,11 +318,12 @@ struct HomeView: View {
             .navigationDestination(for: SessionID.self) { id in
                 SessionDetailView(sessionID: id)
             }
-            // The floating "+" opens the glass composer (iPad ⌘N opens the same). The structure is
-            // identical in every shell — only whether it is *enabled* changes — so a fold / unfold
-            // never swaps this page's identity. Disabled in the ordinary compact shell, which
-            // carries one shared "+" beside its tab bar (and hosts the composer itself).
-            .newChatAffordance(isPresented: showNewChat, enabled: showsPageNewChat)
+            // "New Chat" (a toolbar item on every pose) opens the glass composer; ⌘N opens the same.
+            // The structure is identical in every shell — only whether it is *enabled* changes — so
+            // a fold / unfold never swaps this page's identity. Enabled in the split; the compact
+            // shell hosts the composer itself, over its tab view.
+            .toolbar { NewChatToolbarItem() }
+            .newChatAffordance(isPresented: showNewChat, enabled: shell == .regular)
         }
     }
 

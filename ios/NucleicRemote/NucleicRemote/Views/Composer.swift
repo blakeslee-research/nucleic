@@ -1,7 +1,7 @@
 import SwiftUI
 import HydrangeaProtocol
 
-/// Start a new chat, revealed as a floating bar when the "+" is tapped (see `NewChatAffordance`).
+/// Start a new chat, revealed as a floating bar when "New Chat" is tapped (see `NewChatAffordance`).
 /// Styled as the same Liquid Glass composer bar the open session carries, for consistency.
 ///
 /// **Three rows, in reach order.** This composer used to stack up to six: project + Auto, a mesh
@@ -33,7 +33,7 @@ struct StartChatComposer: View {
     /// Called after a chat is kicked off, so the affordance can dismiss the composer.
     var onStart: (() -> Void)? = nil
     /// When set, the composer is scoped to this project and the picker is hidden — used by a
-    /// project page's "+", so the chat always lands in that project.
+    /// project page's "New Chat", so the chat always lands in that project.
     var lockedProject: WireProject? = nil
     @State private var projectID: ProjectID?
     /// Hydrangea (mesh work queue): run on the project's own Mac (false) or on Hydrangea (true) —
@@ -388,65 +388,61 @@ struct StartChatComposer: View {
     }
 }
 
-/// The floating "+" start-chat affordance: a Liquid Glass circle in the lower-right that reveals
-/// the glass `StartChatComposer` as a floating bar over the page — the same entry box the open
-/// session carries, not a full modal pane. Shared by Home, Sessions, and a project page (which
-/// scopes it to `project`), so all three offer the same control.
+/// The "New Chat" action of a screen that starts chats: a toolbar button — Mail's New Message, Notes'
+/// New Note — in the top bar, where the HIG puts a screen's essential creation action. The system
+/// lays it out in every pose (a trailing glass button on an ordinary iPhone; a vertical bar's
+/// primary slot on a closed iPhone Duo), so it never has to dodge Back, the title or the tab bar.
+/// Pinned and high priority, so a cramped or vertical bar folds everything else first; a `Label`, so
+/// it has the title AND symbol the system needs to place it vertically. Opens the composer a host
+/// (`NewChatAffordance`) presents; `project` locks it to that project (a project page).
+struct NewChatToolbarItem: ToolbarContent {
+    @EnvironmentObject var store: RemoteStore
+    @EnvironmentObject var nav: NavigationModel
+    var project: ProjectID? = nil
+
+    /// Only when this device can control a Mac and there is a project to start a chat in; otherwise
+    /// the composer it opens would be inert.
+    private var canStart: Bool {
+        store.canControl && (project != nil || !store.dashboard.projects.isEmpty)
+    }
+
+    var body: some ToolbarContent {
+        ToolbarItem(placement: .primaryPinned) {
+            Button { nav.beginNewChat(project: project) } label: {
+                Label("New Chat", systemImage: "square.and.pencil")
+            }
+            .disabled(!canStart)
+        }
+        .primaryActionPriority()
+    }
+}
+
+/// Hosts the glass `StartChatComposer` as a floating bar over its content, revealed by a screen's
+/// `NewChatToolbarItem` (or ⌘N) — the same entry box the open session carries, not a full modal
+/// pane. The compact shell hosts it once over the whole tab view; in the split, Home, the Projects
+/// list and a project page (which scopes it to `project`) each host their own.
 struct NewChatAffordance: ViewModifier {
     @EnvironmentObject var store: RemoteStore
-    /// Scopes the composer to one project (project page); nil offers the picker (Home, Sessions).
+    /// Scopes the composer to one project (project page); nil offers the picker (Home, Sessions,
+    /// Projects).
     var project: WireProject? = nil
-    /// Owned by the caller so it can also open the composer programmatically (iPad ⌘N on Home,
-    /// the compact shell's shared tab-bar "+").
+    /// Owned by the caller so it can also open the composer programmatically (⌘N, the sidebar's
+    /// New Chat, a page's toolbar button).
     @Binding var isPresented: Bool
-    /// Whether to draw the floating "+" disc. The compact shell hosts its own "+" beside the tab
-    /// bar and only wants the composer presentation, so it passes `false`; per-page callers (iPad)
-    /// keep their own disc.
-    var showsButton: Bool = true
-    /// Whether this instance hosts anything at all. A disabled instance draws no "+" and presents no
-    /// composer, but stays in the hierarchy — so a page keeps the same structure (and identity) in
-    /// every navigation shell, and a fold / unfold never swaps its content. Exactly one host is
-    /// enabled at a time (the compact shell's, or the page's).
+    /// Whether this instance hosts anything at all. A disabled instance presents no composer, but
+    /// stays in the hierarchy — so a page keeps the same structure (and identity) in every
+    /// navigation shell, and a fold / unfold never swaps its content. Exactly one host is enabled
+    /// at a time (the compact shell's, or the page's).
     var enabled: Bool = true
     /// Prompt text and its focus live here so the scrim tap and auto-focus can coordinate with the
     /// composer (whether it's empty, whether the keyboard is up).
     @State private var draft = ""
     @FocusState private var draftFocused: Bool
 
-    /// The button only makes sense when this device can control a Mac and there's a project to
-    /// start a chat in; otherwise the composer it opens would be inert.
-    private var canStart: Bool {
-        store.canControl && (project != nil || !store.dashboard.projects.isEmpty)
-    }
-
     private var isEmpty: Bool { draft.trimmingCharacters(in: .whitespaces).isEmpty }
 
     func body(content: Content) -> some View {
         content
-            // The "+" disc — hidden while the composer is up so it doesn't sit over the bar. A
-            // floating control: it rests 20 / 6 pt from the trailing / bottom edges of the safe area
-            // and is nudged clear of the camera cut-out and any fold crease.
-            .floatingControl(
-                alignment: .bottomTrailing,
-                padding: EdgeInsets(top: 0, leading: 0, bottom: 6, trailing: 20)
-            ) {
-                if enabled && showsButton && canStart && !isPresented {
-                    Button { isPresented = true } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 22, weight: .semibold))
-                            .foregroundStyle(Palette.accent)
-                            .frame(width: 56, height: 56)
-                            // The whole disc is the hit target — without this, taps on the
-                            // translucent glass outside the glyph fall through to the list row
-                            // behind the button.
-                            .contentShape(Circle())
-                            .glassCircle()
-                    }
-                    .buttonStyle(.plain)
-                    .transition(.scale.combined(with: .opacity))
-                    .accessibilityLabel("New chat")
-                }
-            }
             // The composer itself, floating up from the bottom over a light scrim — no modal pane,
             // no nav chrome, just the entry box.
             .overlay {
@@ -532,17 +528,14 @@ struct NewChatAffordance: ViewModifier {
 }
 
 extension View {
-    /// Add the floating "+" start-chat affordance (glass circle → glass composer sheet). See
-    /// `NewChatAffordance`.
-    /// `enabled: false` turns the affordance off (no "+", no composer) WITHOUT removing it from the
-    /// hierarchy — the compact shell hosts a single shared "+" beside its tab bar, so the per-page
-    /// discs (Home, a project page) are enabled only where pages carry their own (see
-    /// `\.showsPageNewChatButton`). The modifier is always applied, so the page's view identity does
-    /// not change when a fold / unfold flips `enabled`.
+    /// Host the new-chat composer over this view (glass bar over a scrim). See `NewChatAffordance`.
+    /// `enabled: false` turns the host off (no composer) WITHOUT removing it from the hierarchy — the
+    /// compact shell hosts the one composer over its tab view, so the per-page hosts (Home, Projects,
+    /// a project page) are enabled only in the split. The modifier is always applied, so a page's
+    /// view identity does not change when a fold / unfold flips `enabled`.
     func newChatAffordance(project: WireProject? = nil, isPresented: Binding<Bool>,
-                           showsButton: Bool = true, enabled: Bool = true) -> some View {
-        modifier(NewChatAffordance(project: project, isPresented: isPresented,
-                                   showsButton: showsButton, enabled: enabled))
+                           enabled: Bool = true) -> some View {
+        modifier(NewChatAffordance(project: project, isPresented: isPresented, enabled: enabled))
     }
 }
 

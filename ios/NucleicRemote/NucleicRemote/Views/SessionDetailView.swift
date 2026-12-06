@@ -428,11 +428,10 @@ struct SessionDetailView: View {
             // would be a second copy next to it).
             .toolbar(removing: verticalBarEdge != nil ? .title : nil)
             // With a session open the floating chat bar owns the bottom edge, so the compact
-            // shell's `NucleicTabBar` slides away while this detail is pushed — driven by the
-            // `open`/`closeOpen` below, which set `store.compactDetailPresented` (so the bar hides
-            // from any entry point, not just the Sessions list), not a per-navigation tab-bar
-            // toolbar hide (which restored the system bar late and made the "+" jump). A no-op in
-            // the iPad split, which has no tab bar.
+            // shell's system tab bar is hidden while this detail is pushed — `CompactRootView`
+            // derives that from the navigation stacks (`NavigationModel.compactChatPresented`), so
+            // it holds from any entry point and flips the instant a push or back-swipe begins. A
+            // no-op in the split, which has no tab bar.
             .toolbar {
                 chatToolbar
                 paneToolbar

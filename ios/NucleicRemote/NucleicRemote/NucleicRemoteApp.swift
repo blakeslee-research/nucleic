@@ -66,8 +66,6 @@ struct RootView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // The same non-release warning strip the Mac window carries (dev/canary/beta/rc).
-            BuildBanner()
             // A demo-mode strip so sample data is never mistaken for a live Mac connection.
             DemoBanner()
             Group {
@@ -76,13 +74,12 @@ struct RootView: View {
                     // sidebar+detail split on a regular-width iPad (see AdaptiveRootView).
                     AdaptiveRootView()
                 } else {
-                    PairingIntroView()
+                    PairingIntroView().errorBubble()
                 }
             }
         }
-        .modifier(ErrorBubbleHost())
-        // Measure the window (size, safe insets, camera / fold regions) once, for everything below —
-        // after the overlay above, so the error bubble reads it too.
+        // Measure the window (size, safe insets, camera / fold regions) once, for everything below,
+        // including the error bubble each screen hosts.
         .reservedLayoutTracking()
         .tint(Palette.accent)
         .preferredColorScheme((AppAppearance(rawValue: appearanceRaw) ?? .system).colorScheme)
@@ -93,20 +90,15 @@ struct RootView: View {
     }
 }
 
-/// Floats the error bubble over the app at the bottom edge. It rests above whatever the compact
-/// shell's bar currently occupies (`NavigationModel.chromeInsets` — measured, so there is no
-/// magic "clear the tab bar" number), beside the side column on a closed Duo, and is nudged clear
-/// of the camera / fold crease by `floatingControl`.
-private struct ErrorBubbleHost: ViewModifier {
-    @EnvironmentObject var nav: NavigationModel
-
-    func body(content: Content) -> some View {
-        let chrome = nav.chromeInsets
-        content.floatingControl(
+extension View {
+    /// Floats the error bubble over this view at its bottom edge, inside its safe area — so on a
+    /// compact tab page it rests above the system tab bar (or beside its side column on a closed
+    /// Duo) with no number of ours — and nudged clear of the camera / fold crease by
+    /// `floatingControl`. Applied to the pairing screen, the split shell and each compact tab page.
+    func errorBubble() -> some View {
+        floatingControl(
             alignment: .bottom,
-            padding: EdgeInsets(
-                top: 0, leading: 16 + chrome.leading, bottom: 12 + chrome.bottom,
-                trailing: 16 + chrome.trailing)
+            padding: EdgeInsets(top: 0, leading: 16, bottom: 12, trailing: 16)
         ) {
             ErrorBubble()
         }

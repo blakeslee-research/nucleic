@@ -10,12 +10,25 @@ struct ProjectsView: View {
     @EnvironmentObject var nav: NavigationModel
     @State private var showAddProject = false
     @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.shellKind) private var shell
     @Environment(\.verticalBarEdge) private var verticalBarEdge
 
-    /// A closed Duo: the compact shell's own tab bar is centred in the side column the system
-    /// reserves, which is also where the system draws this page's toolbar items — the page's
-    /// "+" came out half hidden behind the bar. There the action moves into the list instead.
-    private var barColumnIsTaken: Bool { sizeClass != .regular && verticalBarEdge != nil }
+    /// A closed Duo: the side column holds the tab bar and the toolbar, and with two toolbar items
+    /// as well as the five tabs there is not room — the system squeezes the tab bar down to its one
+    /// selected tab. The page's primary action (New Chat) keeps the toolbar; adding a project, the
+    /// lesser one, moves into the list there.
+    private var addProjectInList: Bool { sizeClass != .regular && verticalBarEdge != nil }
+
+    /// Whether the picker composer is open on this list — the shared model's state, set by this
+    /// page's "New Chat" toolbar item (and ⌘N), so it survives a fold / unfold. Hosted here only in
+    /// the split; the compact shell hosts the composer itself.
+    private var showNewChat: Binding<Bool> {
+        Binding(
+            get: { nav.newChat != nil && nav.newChat?.project == nil },
+            set: { on in
+                if on { nav.beginNewChat() } else if nav.newChat?.project == nil { nav.endNewChat() }
+            })
+    }
 
     var body: some View {
         NavigationStack(path: $nav.projectsPath) {
@@ -49,7 +62,6 @@ struct ProjectsView: View {
                         .padding(.vertical, PageLayout.gap)
                         .readableColumn(PageLayout.maxWidth)
                     }
-                    .compactTabBarInset()
                 } else {
                     List {
                         ForEach(store.dashboard.projects) { project in
@@ -68,15 +80,14 @@ struct ProjectsView: View {
                                 }
                             }
                         }
-                        if barColumnIsTaken, store.canCreateProject {
+                        if addProjectInList, store.canCreateProject {
                             Section {
                                 Button { showAddProject = true } label: {
-                                    Label("Add Project", systemImage: "plus")
+                                    Label("Add Project", systemImage: "folder.badge.plus")
                                 }
                             }
                         }
                     }
-                    .compactTabBarInset()
                 }
             }
             .navigationTitle("Projects")
@@ -95,19 +106,21 @@ struct ProjectsView: View {
                 }
             }
             .toolbar {
+                // The page's primary action is starting a chat (any project); adding a project
+                // follows it. Both are Labels (title + symbol, so they can go vertical).
+                NewChatToolbarItem()
                 // "Add a project" (CLOUD_RUNTIME §4.3): clone a git URL on a connected host —
                 // how a fresh Hydrangea runner gets its first project. Hidden when no live
                 // host advertises `canCreateProjects` (an older Mac would reject the verb).
-                // A Label (title + symbol, so it can go vertical), pinned as the page's primary action.
-                if store.canCreateProject, !barColumnIsTaken {
-                    ToolbarItem(placement: .primaryPinned) {
+                if store.canCreateProject, !addProjectInList {
+                    ToolbarItem(placement: .topBarTrailing) {
                         Button { showAddProject = true } label: {
-                            Label("Add Project", systemImage: "plus")
+                            Label("Add Project", systemImage: "folder.badge.plus")
                         }
                     }
-                    .primaryActionPriority()
                 }
             }
+            .newChatAffordance(isPresented: showNewChat, enabled: shell == .regular)
             .sheet(isPresented: $showAddProject) {
                 AddProjectSheet()
             }
@@ -279,7 +292,7 @@ private struct ProjectHeader: View {
 struct ProjectDetailView: View {
     @EnvironmentObject var store: RemoteStore
     @EnvironmentObject var nav: NavigationModel
-    @Environment(\.showsPageNewChatButton) private var showsPageNewChat
+    @Environment(\.shellKind) private var shell
     @Environment(\.horizontalSizeClass) private var sizeClass
     let project: WireProject
 
@@ -361,11 +374,11 @@ struct ProjectDetailView: View {
             .navigationTitle(project.name)
         .navigationBarTitleDisplayMode(.inline)
         .scrollDismissesKeyboard(.interactively)
-        .compactTabBarInset()
-        // A floating "+" scoped to this project — the glass composer opens pre-locked to it. Only
-        // where pages carry their own "+" (the split); on compact the shared tab-bar "+" (project
-        // picker) covers new chats. The modifier is applied in every shell — only `enabled`
-        // changes — so a fold / unfold never swaps this page's identity.
-        .newChatAffordance(project: project, isPresented: showNewChat, enabled: showsPageNewChat)
+        // "New Chat" scoped to this project — the glass composer opens pre-locked to it. Hosted by
+        // this page in the split; the compact shell hosts the same composer over its tab view. The
+        // modifier is applied in every shell — only `enabled` changes — so a fold / unfold never
+        // swaps this page's identity.
+        .toolbar { NewChatToolbarItem(project: project.id) }
+        .newChatAffordance(project: project, isPresented: showNewChat, enabled: shell == .regular)
     }
 }

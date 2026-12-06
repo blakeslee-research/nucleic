@@ -49,6 +49,10 @@ Or open `NucleicRemote.xcodeproj` in Xcode and run. To pair, start the sync serv
 (Nucleic ▸ Settings ▸ Add iPhone shows the QR), then scan it. Pairing over LAN needs both devices
 on the same Wi‑Fi; the QR can also carry a tailnet or relay hint, which work from anywhere.
 
+Which build you are running — channel (Local Development / Canary / Public Beta / Release Candidate /
+Release), version and build number, and the short git commit — is in **Settings ▸ About** (`BuildInfo`
+in `Views/BuildBanner.swift`). There is no build-channel banner across the top of the app.
+
 ## iPhone Duo (foldable) — build, run, test
 
 The app lays itself out from the window it actually has (size, safe area, the system's reserved
@@ -58,6 +62,14 @@ outer display, the open inner display, half-folded poses and Split View. See `Vi
 `Views/SessionSidePane.swift` (the chat's side pane). Rules in force: no `UIScreen.main`, no
 `horizontalSizeClass` override, no orientation lock, no `ignoresSafeArea` on interactive content,
 toolbar items are `Label`s, and biometric copy is never hard-coded (the Duo has Touch ID).
+
+Navigation is the system's. The compact shell (every iPhone, the closed Duo) is a `TabView` on the
+**system tab bar** — Home, Sessions, Projects, To-dos, Settings — so the system puts it along the bottom
+of an ordinary iPhone and in the vertical side column of a closed Duo; there is no custom bar. **New
+chat is a toolbar item** ("New Chat", `square.and.pencil`, pinned and high priority — `NewChatToolbarItem`
+in `Views/Composer.swift`) on Home, Sessions, Projects and a project page (which locks the chat to that
+project), in both shells; the sidebar's button and ⌘N do the same in the split. Not in the tab bar: the HIG
+keeps tab bars for navigation, not actions.
 
 **Needs Xcode 27.1+ and the iOS 27.1 simulator runtime** (`xcodebuild -downloadPlatform iOS`; the 27.1
 runtime only offers the iPhone Duo device type, so regression runs on other iPhones / iPads use the
@@ -87,10 +99,12 @@ a screen without tapping, since the simulator cannot long-press or pull-to-refre
 
 | Variable | Effect |
 |---|---|
-| `NUCLEIC_TAB=0…4` | Open on Home / Sessions / Projects / Settings / To-dos (To-dos has no tab in the compact shell, so `4` shows Home there). |
+| `NUCLEIC_TAB=0…4` | Open on Home / Sessions / Projects / Settings / To-dos (the compact shell's tab bar lists them Home, Sessions, Projects, To-dos, Settings; the indices are the launch flag's own). |
+| `NUCLEIC_SETTINGS_PUSH=mesh` | Open Settings with Mesh info pushed, so one screenshot shows Back, the title, the new-chat action and the tab bar together (the row is below the fold, which a scripted pointer cannot scroll to). |
 | `NUCLEIC_DEMO_SESSION=<id>` | Open that chat. `c1`…`c12` are the long-title chats; `c1` is "VC Agent Pitch Deck…". |
 | `NUCLEIC_DETAIL_TAB=1` | Open the Changes panel (a sheet on the closed Duo; in the open shell it did not open a pane with the sidebar visible — tap Changes instead). |
 | `NUCLEIC_SIDEBAR=hidden` | Start the regular shell with the sidebar collapsed. |
+| `NUCLEIC_DEMO_BANNER=hidden` | Serve demo data without the grey "Demo — sample data" strip, so a screenshot shows the screen's real top edge (the strip is itself a top inset; a real, paired app never has it). |
 | `NUCLEIC_DEMO_PANELS=1` | Let the demo chat serve the live Files / Terminal / Shell / Screen panels so their toolbar items appear. |
 
 Capturing a run (what the Duo checks were done with): Device Hub's bottom bar is Closed / Half-folded /

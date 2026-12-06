@@ -5,8 +5,17 @@ import HydrangeaProtocol
 import HydrangeaTailnet
 import UIKit
 
+/// A page pushed from Settings.
+private enum SettingsDestination: Hashable {
+    case meshInfo
+}
+
 struct SettingsView: View {
     @EnvironmentObject var store: RemoteStore
+    /// Offline UI previews: NUCLEIC_SETTINGS_PUSH=mesh opens Settings with Mesh info pushed, so a
+    /// screenshot can show Back, the title and the bars together without tapping (below the fold).
+    @State private var path: [SettingsDestination] =
+        ProcessInfo.processInfo.environment["NUCLEIC_SETTINGS_PUSH"] == "mesh" ? [.meshInfo] : []
     @State private var showScanner = false
     @State private var showManualPair = false
     @State private var showAddDevice = false
@@ -22,7 +31,7 @@ struct SettingsView: View {
     @AppStorage(ColorVisionMode.storageKey) private var colorVisionRaw = ColorVisionMode.standard.rawValue
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             Form {
                 if store.demoMode {
                     Section {
@@ -96,9 +105,7 @@ struct SettingsView: View {
                     if store.isPaired {
                         // Read-only diagnostics view of the mesh — the iOS analogue of the Mac's
                         // Hydrangea Mesh Viewer.
-                        NavigationLink {
-                            MeshInfoView()
-                        } label: {
+                        NavigationLink(value: SettingsDestination.meshInfo) {
                             Label("Mesh info", systemImage: "point.3.connected.trianglepath.dotted")
                         }
                     }
@@ -211,19 +218,33 @@ struct SettingsView: View {
                 } footer: {
                     Text("")
                 }
+
+                // Which build this is — channel, version and the git commit it came from. The app
+                // used to show this as a strip across the top of every screen on non-release builds.
+                Section("About") {
+                    let build = BuildInfo.current
+                    LabeledContent("Version", value: build.versionDescription)
+                    LabeledContent("Channel", value: build.channel.displayName)
+                    LabeledContent("Commit", value: build.buildLabel)
+                        .font(.footnote.monospaced())
+                }
             }
             // Explicitly the inset-grouped look (rounded cards on the grouped background): in the
             // open display's split detail the Form otherwise came out as flat, square-cornered rows
             // running edge to edge.
             .formStyle(.grouped)
             .navigationTitle("Settings")
+            .navigationDestination(for: SettingsDestination.self) { destination in
+                switch destination {
+                case .meshInfo: MeshInfoView()
+                }
+            }
             // On the open display the rows sit in a ~640 pt column instead of pushing every label
             // ~800 pt from its value; the grouped background stays full-bleed. (A grouped Form is
             // the right control for settings — two columns of it would only put a label and its
             // value further apart — so the open display gets the narrower, centred card column that
             // iPad Settings uses, not a second column.)
             .groupedColumn(640)
-            .compactTabBarInset()
             // An ended pairing attempt's message is read once: leaving Settings clears it, so it
             // is not still there the next time (the same on starting another attempt, above).
             .onDisappear { store.clearEndedPairingAttempt() }
@@ -266,7 +287,7 @@ struct PairingIntroView: View {
 
     var body: some View {
         // Scrolls (only when it must — closed landscape is far shorter than the stack) and keeps a
-        // readable column on the open display. It still fills the window so the banners stay pinned.
+        // readable column on the open display. It still fills the window.
         GeometryReader { proxy in
             ScrollView {
                 intro

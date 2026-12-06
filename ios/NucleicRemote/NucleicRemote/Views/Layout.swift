@@ -36,6 +36,18 @@ extension View {
     }
 }
 
+// MARK: Top margin
+
+/// The clear space above a page's first line of content when nothing sits above it. With the system's
+/// bars vertical (a closed iPhone Duo, either orientation) the status indicator, camera and toolbar
+/// live in a side column, so a page that draws no navigation title of its own (Home) starts right at
+/// the window's top edge, under the display's rounded corners. This is the margin it keeps there — the
+/// same optical distance a large navigation title sits from the top on the other pages. Ordinary
+/// iPhones and iPads do not use it: their content already sits below the status bar / navigation bar.
+enum TopMargin {
+    static let barless: CGFloat = 24
+}
+
 // MARK: Pane budget
 
 /// The width budget for "list + chat" or "chat + side pane" arrangements. These are *comfort
@@ -96,13 +108,12 @@ struct LayoutRegion: Equatable, Identifiable {
     var reservesSpace: Bool { kind == .occlusion || isActive }
 }
 
-/// What the system reports about the window: its size, its safe-area insets and its reserved
-/// regions. Published by `reservedLayoutTracking()` at the app root and read anywhere through
-/// `@Environment(\.reservedLayout)`. Sizes and insets are whole points, and the value is
-/// debounced (see `ReservedLayoutTracker`) because safe-area values are transient mid-fold.
+/// What the system reports about the window: its size and its reserved regions. Published by
+/// `reservedLayoutTracking()` at the app root and read anywhere through
+/// `@Environment(\.reservedLayout)`. Sizes are whole points, and the value is debounced (see
+/// `ReservedLayoutTracker`) because the readings are transient mid-fold.
 struct ReservedLayout: Equatable {
     var size: CGSize = .zero
-    var safeInsets = EdgeInsets()
     var regions: [LayoutRegion] = []
 
     static let empty = ReservedLayout()
@@ -140,10 +151,6 @@ struct ReservedLayout: Equatable {
     static func measure(_ proxy: GeometryProxy) -> ReservedLayout {
         var layout = ReservedLayout()
         layout.size = CGSize(width: proxy.size.width.rounded(), height: proxy.size.height.rounded())
-        let insets = proxy.safeAreaInsets
-        layout.safeInsets = EdgeInsets(
-            top: insets.top.rounded(), leading: insets.leading.rounded(),
-            bottom: insets.bottom.rounded(), trailing: insets.trailing.rounded())
         if #available(iOS 27.1, *) {
             var next = 0
             func collect(_ regions: [ReservedRegion], as kind: LayoutRegion.Kind) {
@@ -172,7 +179,7 @@ private struct ReservedLayoutKey: EnvironmentKey {
 }
 
 extension EnvironmentValues {
-    /// The window's size, safe-area insets and reserved regions — published by the app root.
+    /// The window's size and reserved regions — published by the app root.
     var reservedLayout: ReservedLayout {
         get { self[ReservedLayoutKey.self] }
         set { self[ReservedLayoutKey.self] = newValue }
@@ -186,18 +193,6 @@ extension EnvironmentValues {
         if #available(iOS 27.1, *) { return toolbarVerticalEdge }
         return nil
     }
-}
-
-extension HorizontalEdge {
-    /// The matching alignment (layout-direction aware, like the edge itself).
-    var alignment: Alignment { self == .leading ? .leading : .trailing }
-    var edgeSet: Edge.Set { self == .leading ? .leading : .trailing }
-    var opposite: HorizontalEdge { self == .leading ? .trailing : .leading }
-}
-
-extension EdgeInsets {
-    /// The inset on a single horizontal edge.
-    func value(on edge: HorizontalEdge) -> CGFloat { edge == .leading ? leading : trailing }
 }
 
 /// Publishes `ReservedLayout` to the environment, measured from a full-window background that
@@ -354,7 +349,6 @@ private struct FloatingControlHost<Control: View>: ViewModifier {
     let alignment: Alignment
     let padding: EdgeInsets
     let kinds: ReservedRegionKinds
-    let safeAreaEdges: Edge.Set
     let control: Control
 
     @Environment(\.reservedLayout) private var layout
@@ -396,7 +390,6 @@ private struct FloatingControlHost<Control: View>: ViewModifier {
                         .offset(x: layoutDirection == .rightToLeft ? -offset.width : offset.width,
                                 y: offset.height)
                 }
-                .ignoresSafeArea(.container, edges: safeAreaEdges)
                 .onGeometryChange(for: CGRect.self) { $0.frame(in: .global).integral } action: {
                     containerFrame = $0
                 }
@@ -407,23 +400,21 @@ private struct FloatingControlHost<Control: View>: ViewModifier {
 extension View {
     /// Pin a floating / custom control at `alignment` over this view and keep it clear of the
     /// reserved regions (the camera cut-out, an active fold crease). Use it for anything that
-    /// floats — a "+" disc, a toast, a custom bar — instead of `.overlay(alignment:)`. A no-op
-    /// pre iOS 27.1 and on every display with no reserved region, where it is exactly an overlay.
+    /// floats — a toast, a banner over the content — instead of `.overlay(alignment:)`. (Bars are the
+    /// system's: tab bars and toolbars go to the side of a closed Duo by themselves, so a custom
+    /// bar is never built from this.) A no-op pre iOS 27.1 and on every display with no reserved
+    /// region, where it is exactly an overlay.
     ///
     /// - Parameters:
     ///   - padding: the control's resting inset from the container's edges.
     ///   - kinds: which regions to dodge (default: camera and crease).
-    ///   - safeAreaEdges: edges where the container extends into the safe area — a custom *side
-    ///     bar* lives in the column the system reserves for its own bars, so it passes the
-    ///     horizontal edges; ordinary controls pass nothing.
     func floatingControl<Control: View>(
         alignment: Alignment, padding: EdgeInsets = EdgeInsets(),
-        kinds: ReservedRegionKinds = .all, safeAreaEdges: Edge.Set = [],
+        kinds: ReservedRegionKinds = .all,
         @ViewBuilder control: () -> Control
     ) -> some View {
         modifier(FloatingControlHost(
-            alignment: alignment, padding: padding, kinds: kinds,
-            safeAreaEdges: safeAreaEdges, control: control()))
+            alignment: alignment, padding: padding, kinds: kinds, control: control()))
     }
 }
 

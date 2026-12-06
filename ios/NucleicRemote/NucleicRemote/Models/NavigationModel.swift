@@ -3,8 +3,8 @@ import HydrangeaProtocol
 
 // MARK: - Shared navigation state
 //
-// The app has two navigation shells (see `AdaptiveRootView`): a tab shell for compact width and a
-// sidebar + detail split for regular width. Folding or unfolding an iPhone Duo flips the width
+// The app has two navigation shells (see `AdaptiveRootView`): a tab shell (the system tab bar) for
+// compact width and a sidebar + detail split for regular width. Folding or unfolding an iPhone Duo flips the width
 // class on the SAME scene, which swaps one shell for the other — two separate view trees. So that
 // nothing the user was doing is lost, every piece of navigation state lives HERE, in one observable
 // model both shells bind to, and the open chat's subscription lifecycle is independent of which
@@ -14,13 +14,12 @@ import HydrangeaProtocol
 //
 //   compact (tabs)                              regular (sidebar + detail)
 //   ─────────────────────────────────────────   ─────────────────────────────────────────────
-//   Home / Projects / Settings tab              sidebar Home / Projects / Settings
+//   Home / Projects / To-dos / Settings tab     sidebar Home / Projects / To-dos / Settings
 //   Sessions tab, chat pushed on top      ⇄     sidebar session selected, chat in the detail
 //   Sessions tab, list only                ⇄    "Select a chat" detail, sessions in the sidebar
 //   chat pushed from Home or Projects      →    that chat selected in the sidebar (and back as a
 //                                                push on the Sessions tab: Back → the list)
-//   shared "+" composer open               ⇄    the same composer, on Home (or the project page)
-//   (no To-dos tab)                        ←    sidebar To-dos → Home tab
+//   "New Chat" composer open               ⇄    the same composer, on Home / Projects (or the project page)
 //
 // The chat's own @State (scroll position, keyboard focus, half-typed approval answers, sheets)
 // lives in the chat view, which is remounted by the flip; the chat's DATA — transcript, wire
@@ -47,9 +46,9 @@ extension EnvironmentValues {
     }
 }
 
-/// A top-level destination. The compact shell shows `home`, `sessions`, `projects`, `settings` as
-/// tabs; the regular shell shows `home`, `projects`, `todos`, `settings` in the sidebar and the
-/// sessions as sidebar rows (`sessions` = "a chat is selected" there).
+/// A top-level destination. The compact shell shows `home`, `sessions`, `projects`, `todos`,
+/// `settings` as tabs; the regular shell shows `home`, `projects`, `todos`, `settings` in the
+/// sidebar and the sessions as sidebar rows (`sessions` = "a chat is selected" there).
 enum AppSection: Hashable {
     case home, sessions, projects, todos, settings
 }
@@ -69,8 +68,8 @@ enum ProjectsRoute: Hashable {
     case session(SessionID)
 }
 
-/// An open new-chat composer: `project == nil` is the project-picker composer (Home / the shared
-/// "+"), otherwise the composer is locked to that project (a project page's "+").
+/// An open new-chat composer: `project == nil` is the project-picker composer (Home, Sessions,
+/// Projects), otherwise the composer is locked to that project (a project page's "New Chat").
 struct NewChatRequest: Hashable {
     var project: ProjectID?
 }
@@ -107,9 +106,6 @@ final class NavigationModel: ObservableObject {
     @Published private(set) var shell: ShellKind = .compact
     /// The window's size in whole points, debounced (set by `AdaptiveRootView`).
     @Published private(set) var containerSize: CGSize = .zero
-    /// Insets the compact shell's floating bar occupies, for floating UI outside the shell (the
-    /// error bubble) to stay clear of. Zero in the regular shell and while the bar is hidden.
-    @Published var chromeInsets = EdgeInsets()
 
     // MARK: Side pane (chat + pane, never three panes)
 
@@ -150,7 +146,7 @@ final class NavigationModel: ObservableObject {
         case 1: section = .sessions
         case 2: section = .projects
         case 3: section = .settings
-        case 4: section = .todos  // regular shell only (the compact shell has no To-dos tab)
+        case 4: section = .todos
         default: section = .home
         }
         if let raw = env["NUCLEIC_DEMO_SESSION"], !raw.isEmpty {
@@ -161,27 +157,7 @@ final class NavigationModel: ObservableObject {
         if env["NUCLEIC_SIDEBAR"] == "hidden" { sidebarVisibility = .detailOnly }
     }
 
-    // MARK: Compact (tab) view of the state
-
-    /// The compact tab index (Home 0, Sessions 1, Projects 2, Settings 3).
-    var tabIndex: Int {
-        get {
-            switch section {
-            case .home, .todos: 0
-            case .sessions: 1
-            case .projects: 2
-            case .settings: 3
-            }
-        }
-        set {
-            switch newValue {
-            case 1: section = .sessions
-            case 2: section = .projects
-            case 3: section = .settings
-            default: section = .home
-            }
-        }
-    }
+    // MARK: Focus
 
     /// The chat the user is looking at in whichever shell, or nil: the top of the current
     /// destination's stack.
@@ -195,8 +171,8 @@ final class NavigationModel: ObservableObject {
         }
     }
 
-    /// Whether a chat fills the compact shell right now (the floating tab bar yields to the chat's
-    /// own bar). Derived from the stacks, so it flips the instant a back-swipe begins.
+    /// Whether a chat fills the compact shell right now (the tab bar yields to the chat's own
+    /// bar). Derived from the stacks, so it flips the instant a back-swipe begins.
     var compactChatPresented: Bool { focusedSession != nil }
 
     // MARK: Regular (sidebar) view of the state
@@ -252,10 +228,12 @@ final class NavigationModel: ObservableObject {
     }
 
     /// Open the new-chat composer, locked to `project` or with the project picker. In the regular
-    /// shell this also selects the destination that hosts it (Home, or Projects) — ⌘N, the
-    /// sidebar's compose button.
+    /// shell this also selects the destination that hosts it — Home, or the Projects list itself
+    /// when that is where the request came from — for ⌘N and the sidebar's compose button.
     func beginNewChat(project: ProjectID? = nil) {
-        if shell == .regular, project == nil { section = .home }
+        if shell == .regular, project == nil, !(section == .projects && projectsPath.isEmpty) {
+            section = .home
+        }
         newChat = NewChatRequest(project: project)
     }
 
@@ -284,15 +262,14 @@ final class NavigationModel: ObservableObject {
                 if let project = request.project {
                     section = .projects
                     if projectsPath.last != .project(project) { projectsPath = [.project(project)] }
-                } else if section != .home {
+                } else if section != .home, !(section == .projects && projectsPath.isEmpty) {
                     section = .home
                 }
             }
         case .compact:
-            // There is no To-dos tab; its closest home is Home. Everything else maps one to one:
-            // a selected session is the Sessions tab with that chat pushed.
-            if section == .todos { section = .home }
-            chromeInsets = EdgeInsets()
+            // Every destination is a tab, so it maps one to one: a selected session is the
+            // Sessions tab with that chat pushed.
+            break
         }
         // A side pane belongs to the split; leaving it hands the sidebar back.
         if kind == .compact, sidePaneOpen { closeSidePane() }

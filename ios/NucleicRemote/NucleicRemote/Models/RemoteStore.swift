@@ -665,13 +665,6 @@ final class RemoteStore: ObservableObject {
               let summary = sessions.first(where: { $0.sessionID == id }) else { return false }
         return summary.status == .awaitingApproval || summary.pendingApprovalCount > 0
     }
-    /// Whether the compact (iPhone) Sessions tab currently has a session detail pushed. Distinct
-    /// from `openSessionID`, which is the *data* subscription and is only torn down on the detail's
-    /// `onDisappear` — and SwiftUI fires that at the *end* of the pop transition, so keying the
-    /// floating tab bar's visibility off it left the bar sliding back up 1–2s after a back-swipe.
-    /// `SessionsView` sets this straight from its navigation path, which flips the instant the pop
-    /// begins, so the bar reflows immediately while the transcript state survives the animation.
-    @Published var compactDetailPresented = false
     /// The open session's full diff (the Mac Diff tab's patch), fetched on demand when the
     /// user opens the Diff tab and the host advertises `canFetchDiff`. Nil until it arrives.
     @Published private(set) var openDiff: WireSessionDiff?
@@ -2420,7 +2413,6 @@ final class RemoteStore: ObservableObject {
     /// aggregate and spin the embedded Tailscale node down.
     private func finishUnpairIfEmpty() {
         openSessionID = nil
-        compactDetailPresented = false
         openSessionHostID = nil
         discardPendingOpenEvents()
         openEvents = []; openApprovals = []; openDiff = nil; diffLoading = false
@@ -2458,7 +2450,6 @@ final class RemoteStore: ObservableObject {
         demoTasks.forEach { $0.cancel() }
         demoTasks.removeAll()
         openSessionID = nil
-        compactDetailPresented = false
         openSessionHostID = nil
         discardPendingOpenEvents()
         openEvents = []
@@ -2490,12 +2481,6 @@ final class RemoteStore: ObservableObject {
     @discardableResult
     func open(_ sessionID: SessionID) -> Int {
         openGeneration += 1
-        // Hide the compact shell's floating tab bar the instant a session view opens — from *any*
-        // entry point (Sessions, Home, Projects, a notification tap), since every one funnels
-        // through here. Tied to the session view opening rather than the Sessions list being
-        // navigated away from, so the bar slides out even when the chat wasn't launched from that
-        // list. `SessionsView` still clears it early on back-swipe for a responsive re-show.
-        compactDetailPresented = true
         markOpened(sessionID)
         // A second mount of the already-open session (see `openGeneration`): the transcript,
         // approvals, and wire subscription are live and already this session's — keep them,
@@ -2983,10 +2968,6 @@ final class RemoteStore: ObservableObject {
         guard openSessionID == target else { return }
         connection(owningSession: target)?.openSessionID = nil
         openSessionID = nil
-        // Session view closed — restore the compact tab bar (the counterpart to `open`'s hide).
-        // On the Sessions tab the back-swipe has usually already cleared this early for a snappy
-        // re-show; this is the catch-all for the other entry points and programmatic closes.
-        compactDetailPresented = false
         openSessionHostID = nil
         // Persist the final transcript before clearing it, so it's warm for the next open / offline.
         // Buffered streaming deltas are part of that transcript — publish them first.

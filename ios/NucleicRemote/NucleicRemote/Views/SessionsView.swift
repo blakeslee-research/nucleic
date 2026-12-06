@@ -9,7 +9,7 @@ struct SessionsView: View {
     // The push path lives in the shared navigation model (typed, not `NavigationPath`, so
     // `NavigationModel.open(session:)` can see what's already pushed — a deep link to the chat on
     // top must land on it, not stack a duplicate detail over it). Hoisted so the pushed chat
-    // survives a fold / unfold, and so the tab bar can hide off the same state.
+    // survives a fold / unfold, and so the tab bar can hide off the same state (`CompactRootView`).
     @EnvironmentObject var nav: NavigationModel
     @State private var archivedExpanded = false
 
@@ -96,13 +96,15 @@ struct SessionsView: View {
                     }
                     .listStyle(.insetGrouped)
                     .refreshable { store.refreshSessions() }
-                    .compactTabBarInset()
                 }
             }
             .navigationTitle("Sessions")
             .navigationDestination(for: SessionID.self) { id in
                 SessionDetailView(sessionID: id)
             }
+            // "New Chat" — the screen's primary action, in the bar (the composer it opens is hosted
+            // by the compact shell).
+            .toolbar { NewChatToolbarItem() }
             // Offline UI previews (NUCLEIC_DEMO_SESSION) and notification / Live Activity routes are
             // applied by `NavigationModel` / `AdaptiveRootView`, which also own the tab bar's
             // visibility: it is derived from the stacks' push depth, so it hides and re-shows the
