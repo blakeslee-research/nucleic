@@ -1196,11 +1196,11 @@ struct SessionDetailView: View {
                                     text: $draft, axis: .vertical)
                                     .textFieldStyle(.plain)
                                     .lineLimit(1...4)
-                                    // The field's height is its content's height at the width it is
-                                    // really given: a chat remounted by a fold with a draft in it came
-                                    // back four lines tall (the vertical field had measured the text
-                                    // before it had a width), a card with a tall empty gap in it.
-                                    .fixedSize(horizontal: false, vertical: true)
+                                    // Deliberately no `.fixedSize(vertical:)`: it was added to stop a
+                                    // remounted chat's field measuring four lines tall, but it is the
+                                    // prime suspect for typed text going invisible (caret still
+                                    // moving) in this field inside the bar's ScrollView. If the tall
+                                    // empty gap on remount returns, fix it another way.
                                     .padding(.vertical, 3)
                                     // Locked while another device is typing here — the
                                     // mesh-wide "one typer per session" contract.
