@@ -146,13 +146,15 @@ public struct ACPAgent: Sendable, Equatable {
     ///   flags, and its tools arrive as standard ACP `mcpServers`.
     /// - It runs in the sandbox like every other agent (`supportsContainerizedRuns`; the sandbox
     ///   images install the official binary).
-    /// - Nucleic never reads, copies, seeds or proxies an Antigravity OAuth token. On the Mac `agy`
-    ///   keeps its sign-in in the Keychain. In a container (no D-Bus session bus) `agy` falls back
-    ///   to its own file store under the session's `$HOME` (seen on 1.5.25: "Using file-based token
-    ///   storage because no D-Bus session bus detected"). Unlike the Codex/Grok logins, nothing is
-    ///   copied in from the host (`containerHomeDirs` empty: the host's `~/.gemini` could hold a
-    ///   token file) and nothing is synced back. `credentialFile` is nil because Nucleic doesn't
-    ///   look.
+    /// - Nucleic never reads, copies, seeds or proxies an Antigravity OAuth token. In a container
+    ///   (no D-Bus session bus) `agy` keeps its sign-in in a plain file,
+    ///   `$HOME/.gemini/antigravity-cli/antigravity-oauth-token`. `agy` writes it itself, during a
+    ///   one-click sign-in that runs `agy`'s own browser login in a short-lived container, into a
+    ///   per-Mac store that only Antigravity containers mount. Each session's entry is a symlink to
+    ///   that file (the host does this; see `AntigravitySignIn.swift`). Unlike the Codex/Grok
+    ///   logins, nothing is copied in from the host's `~/.gemini` (`containerHomeDirs` empty) and
+    ///   nothing is synced back or shared over the mesh. `credentialFile` is nil because the generic
+    ///   probe doesn't apply: the host checks only that the store's file exists.
     /// - The handshake never starts a sign-in (`authenticatesOnHandshake` false). `agy` lists every
     ///   method even when signed in, with browser OAuth first, and answers a signed-out
     ///   `session/new` with `-32000 Authentication required`.

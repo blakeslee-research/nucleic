@@ -1013,6 +1013,9 @@ struct TranscriptRow: View, Equatable {
             || m.contains("please run `/login`")
             || m.contains("run /login")
             || m.contains("run `grok login`")
+            // ACP agents answer a signed-out session with JSON-RPC -32000 "Authentication required"
+            // (Antigravity's `agy`), whose Log in row starts `agy`'s own sign-in.
+            || m.contains("authentication required")
     }
 
     /// Whether an event, rendered on its own, is an auth-failure "log in" prompt row (either an

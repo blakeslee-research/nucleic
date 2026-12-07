@@ -57,6 +57,8 @@ public enum ProviderAvailability {
         /// Cheap, prompt-free auth heuristic; the env-var branch is checked first so a
         /// configured key short-circuits before any keychain/disk access.
         let isAuthenticated: @Sendable () -> Bool
+        /// Overrides the host PATH probe for a CLI that runs only in the sandbox image.
+        var isInstalled: (@Sendable () -> Bool)? = nil
     }
 
     private static var probes: [Probe] {
@@ -89,7 +91,8 @@ public enum ProviderAvailability {
         // any auth env var present, else the CLI's on-disk credential file. Listed after the
         // native providers, in `ACPAgent.configured` order.
         + ACPAgent.configured.map { agent in
-            Probe(backend: agent.backend, name: agent.displayName, executable: agent.executable,
+            if agent.backend == .antigravity { return antigravityProbe(agent) }
+            return Probe(backend: agent.backend, name: agent.displayName, executable: agent.executable,
                   isAuthenticated: {
                       agent.authenticationIsManagedByAgent
                           || agent.authEnvVars.contains(where: envKeyPresent)
@@ -98,12 +101,29 @@ public enum ProviderAvailability {
         }
     }
 
+    /// Antigravity's `agy` ships in the sandbox image and runs only there, so "installed" means the
+    /// container service is on. It's signed in when `GEMINI_API_KEY` is set or `agy` has a stored
+    /// sign-in in Nucleic's store (the token file exists; it is never read).
+    private static func antigravityProbe(_ agent: ACPAgent) -> Probe {
+        Probe(
+            backend: agent.backend, name: agent.displayName, executable: agent.executable,
+            isAuthenticated: {
+                agent.authEnvVars.contains(where: envKeyPresent) || AntigravitySignInStore.standard.isSignedIn
+            },
+            isInstalled: { ContainerServiceSettings.serviceEnabled })
+    }
+
     /// Probe every provider concurrently, returning their statuses in display order.
     public static func probeAll(processHost: ProcessHost = ProcessHost()) async -> [ProviderStatus] {
         await withTaskGroup(of: (Int, ProviderStatus).self) { group in
             for (index, probe) in probes.enumerated() {
                 group.addTask {
-                    let installed = await isInstalled(probe.executable, processHost: processHost)
+                    let installed: Bool
+                    if let check = probe.isInstalled {
+                        installed = check()
+                    } else {
+                        installed = await isInstalled(probe.executable, processHost: processHost)
+                    }
                     return (index, ProviderStatus(
                         backend: probe.backend, name: probe.name, executable: probe.executable,
                         installed: installed, authenticated: probe.isAuthenticated()))
