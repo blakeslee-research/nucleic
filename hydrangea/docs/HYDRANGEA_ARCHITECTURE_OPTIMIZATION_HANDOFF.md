@@ -1,0 +1,505 @@
+# Hydrangea Architecture & SDK/API Optimization Handoff
+
+Status: **PROPOSED HANDOFF (not yet scheduled in `HYDRANGEA_PLATFORM_PLAN.md`)**, 2026-12-07.
+Audited read-only against HEAD `5b4b32144` across all 33 Swift targets in `hydrangea/` (745 production files / 287,144 LOC; 686 test files / 255,977 LOC), `hydrangea/os/` (3,841 LOC), `hydrangea/shell/` (5,307 LOC), `Sources/NucleicCore/` + `Sources/NucleicApp/` integration, and all specifications in `hydrangea/docs/`.
+
+Purpose: Give a long-running orchestrator agent a self-contained, file-and-line-grounded architectural review, target design blueprint, owner-decision gate table, and phased work-package catalog (`OPT-0.*` through `OPT-3.*`) ready to integrate directly into [`HYDRANGEA_PLATFORM_PLAN.md`](HYDRANGEA_PLATFORM_PLAN.md) without re-scouting.
+
+---
+
+## 1. Orchestrator Intake Protocol
+
+When integrating this handoff into the active roadmap:
+
+1. **Triage by Gate Class before dispatching workers:**
+   * **`Autonomous (No Owner Gate)`**: Pure bug fixes, internal hot-path performance fixes, actor/file decompositions, internal storage/I/O optimizations, and wire-compatible transport fixes that add zero public SDK declarations and break zero ABI fixtures. Dispatch immediately in **Phase 0** and **Phase 1**.
+   * **`Owner-Gated (OD-1 … OD-12)`**: Any change adding or modifying `public` SDK APIs, wire capabilities/envelopes, protocol versions, or repository/licensing splits (per project conventions `OwnerCapabilityGating` and `PackageAccessKeepsHelpersOutOfTheSDK`). Batch the relevant `OD-*` rows from [§4 Owner Decision Register](#4-owner-decision-register) into a single structured owner-decision ask *before* dispatching Phase 2 / Phase 3 waves, while executing all `Autonomous` items in parallel.
+2. **Respect every compatibility & safety invariant in [§10 Non-Negotiable Invariants](#10-non-negotiable-invariants):**
+   * Never rename frozen on-disk/on-wire literals listed in [`../README.md`](../README.md) (`nucleic.carbon.*`, `refs/nucleic/carbon/*`, `canServeCarbon`, `carbon*` v1 tags, `<Application Support>/carbon/`, etc.).
+   * Any wire addition follows `HYDRANGEA_RUNNER.md §11.4` additive rules + ABI corpus fixtures; never break v1/v2 frozen corpora.
+   * Run heavy Linux builds/tests in a scratch container with `--scratch-path hydrangea/.build/<dir>` on the worktree mount (container root disk is ~8 GB); run Darwin targets and app builds in a macOS VM (and suspend/stop the VM immediately when idle); verify static musl `nucleicd` and iOS compilation on every cross-cutting wave.
+3. **Avoid treating symptoms while these work packages are open:**
+   * Do **not** add more custom JSON caching/splicing to `HydrangeaShardStore`, new `can*` booleans to `WireCapabilities` (unless owner-approved), new `Delegates` post-init `var` slots on `HydrangeaNode`, new ad-hoc guest/grant checks outside a centralized policy helper, or new `package`-only duplicates across `HydrangeaCore` and `NucleicCore`. Route new work into the target patterns below.
+
+---
+
+## 2. Quantitative Baseline & Systemic Root Causes
+
+### 2.1 Codebase Baseline Snapshot (HEAD `5b4b32144`)
+
+| Area / Target | Files | Prod LOC | Primary Architectural / Performance Pressure |
+|---|---:|---:|---|
+| `HydrangeaNode` | 121 | 53,511 | Single `actor HydrangeaNode` holds **124 stored properties**, **121 public methods across 22 files**, **17+ public Error types**, **60 `@unchecked Sendable` types**, ~15 manual reentrancy fences. `Convergence/HydrangeaNodeLanes.swift` alone is **10,370 LOC**. |
+| `HydrangeaCore` | 54 | 51,293 | `HydrangeaShardStore.swift` (**8,755 LOC**), `@MainActor HydrangeaService.swift` (**4,988 LOC**), `HostGitHardening.swift` + `HostGitProfile.swift` + `GitRunner.swift` (**10,528 LOC**), `HydrangeaSnapshotter.swift` (3,547 LOC), `HydrangeaSyncCoordinator.swift` (2,582 LOC). |
+| `HydrangeaProtocol` | 118 | 35,825 | Triple-tree CBOR encoder, copying decoder, asymmetric `Data` encoding, 83 `ClientMsg` + 62 `HostMsg` flat enum cases, 52 `WireCapabilities` + 28 `WireClientCapabilities` bools, UI/product types (`ActivityScale`, `StreakState`, `"nucleic_review_plan"`). |
+| `HydrangeaMesh` | 36 | 18,900 | `ConnectionHandler.swift` (4,419 LOC) + `PeerClient.swift` (4,271 LOC) + `SyncHost.swift` (1,522 LOC); monolithic stream HoL blocking; serial fan-out; N× full-file roster persists. |
+| `HydrangeaWorkspacesDarwin` | 35 | 16,328 | `VZWorkspaceEngine` monolith (**12,958 LOC** across 25 files, incl. 7,786 LOC Vision-OCR/MDM `MacOSBase/`); dead `HydrangeaCore` dep; vsock sleep-polling & `usleep`. |
+| `HydrangeaWorkspaces` | 74 | 12,739 | Mixes 6 layers (model, container manager, gate, leases, VM specs, ES pump); `WorkspaceHost` god-protocol (7 `associatedtype`s, 42 methods); `CoreGraphics`/`ImageIO` leak. |
+| `HydrangeaConvergence` | 19 | 12,610 | `LaneReplica.swift` (5,082 LOC), `LaneCapturer`/`LanePublisher` (2,892 LOC); separate chunk cache from `HydrangeaShardStore`; full `chunkHomes` rebuild per edit. |
+| `HydrangeaVault` (+ `Tools`/`Conformance`/`PSL`) | 31 | 21,704 | Depends on `HydrangeaMesh` solely for `EnumerableSecretStore`; forces internal `HydrangeaVaultTools`; core APIs (`VaultBroker`, `VaultExecutorRegistry`) all `package`-private; hardcoded `"nucleic.*"` X2 shortcut; piggybacks on `CredentialKind("vault-entry/")`. |
+| `HydrangeaRuntime` + `PluginKit` + 4 Plugins + `ToolServer` | 109 | 27,171 | `PluginKit` lacks shared `ToolGatePipeline`/`WorkspaceRunSession`/`WarmProcessPool`; 400–600 LOC duplicated per plugin with live drift; per-request `URLSession` in `ClaudeTokenProxy`; per-tool `python3`/`node` spawns. |
+| `HydrangeadCore` + `Control` + `hydrangead` | 41 | 12,393 | Plugin registration hardcoded in 5 files; per-turn container wipe on UDS unlink; long-poll `sessionEvents` disconnect task leak; no server-push streaming or JSON-lines mode. |
+| `Sources/NucleicCore` + `NucleicApp` glue | 25+ | 10,223+ | `AppStore+HydrangeaNode.swift` (**3,287 LOC**) bypasses public `HydrangeaNode` via 25-arg `serverDependencies:`; `NucleicCore` imports 20 `Hydrangea*` modules; 19,682 LOC of agent/runtime adapters still app-side; 21,716 LOC of duplicated `HostGit*` code. |
+
+### 2.2 Seven Systemic Root Causes
+
+1. **Whole-file JSON metadata + loose file-per-shard + disabled `.full` GC:** Shipping GC is locked to `.orphanOnly`, so checkpoints every 32 snapshots grow `heads.json`/`retention-roots.json` unboundedly (production telemetry: **70,000 roots / 15.4 MB per head**, 13–19 MB JSON files, **117 GB / 292,342 loose manifests** in one project). Roughly **13.4k LOC** of custom JSON splicing, binary GC graph caches, temp-owner sidecars, and deferred directory walks exist solely to survive this storage model.
+2. **Single monolithic Noise stream + triple-tree CBOR + missing `TCP_NODELAY` + asymmetric `Data` encoding:** Client→Host binary frames encode `Data` as CBOR integer arrays (**1.9× wire bloat + ~48× heap blowup**, doubled on Bridged Direct). Bulk 2–4 MiB traffic shares one sequential-nonce stream with 100 ms B6 failover heartbeats while Darwin LAN runs with Nagle enabled and `MultipathFrameChannel` only ACKs every 32 frames.
+3. **Facade & actor consolidation inversions:** `HydrangeaNode` accumulated 124 properties and 17 delegate slots (plus 4 hidden `as?` downcasts and closures/live objects violating [`HYDRANGEA_SDK_DESIGN.md`](HYDRANGEA_SDK_DESIGN.md) §4), `HydrangeaService` still executes durability work on `@MainActor`, and `AppStore` bypasses the facade via raw `SyncHostBridge`/`HydrangeaNodeMigrationHook` leases — making Stage 2 (`hydrangead-control/v2`) a 44-day structural rewrite instead of a thin IPC layer.
+4. **Seven overlapping replication pipelines:** Durability Shards, Live Lanes (B5/B9/C5), Transfer 2PC, Transcript Mirrors, Track S Shared State, Credential Mesh, and a sibling C3 Trace Store independently chunk, encrypt, cache, and transfer overlapping bytes.
+5. **Host-UID virtiofs sharing of `.git` and session metadata:** Sharing host-owned `.git` admin directories and the sessions root read-write into host-UID containers caused Track H to explode past **135+ eng-days** and **29.2k LOC** of userspace git emulation (duplicated between `HydrangeaCore` and `NucleicCore` with 13 declared divergences), disabled `core.fsmonitor`/`index.threads`/`splitIndex` globally, and still required OS confinement in landing 1b.
+6. **Fragmented procedural authorization:** Security is enforced across **8 overlapping, non-composing engines** and **495+ check sites** (coarse `DeviceScope`, `GuestGrant`, 80 boolean capability flags, `clients.json`, Vault tables X/B/V, Gateway OAuth/Mandates/`GatewayStartPermit`, `HydrangeaApprovalBroker`, tainted profiles), causing repeated multi-round critic defects, negative-polarity hacks (`confirm.exempt`), and spec-vs-code contradictions.
+7. **Unfinished plugin-kit extraction & hot-path runtime waste:** Duplicated plugin orchestration caused live stage-order drift, explicit-decision cache bypasses, dropped extensions on resume, and dead Linux container loss-detection; meanwhile `ClaudeTokenProxy` creates a fresh `URLSession` per LLM call and `hydrangeaos_gate.c` executes `kmalloc(4096)` + `d_path()` + 2–3 global spinlocks on every `open()`.
+
+---
+
+## 3. Target System Architecture Blueprint
+
+### 3.1 Target Module Dependency DAG
+
+```mermaid
+flowchart BT
+    Base["HydrangeaFoundation\n(IDs, SecretStore, PeerPrincipal,\nConcurrency/Timeout, CBOR/Noise)"]
+    Wire["HydrangeaProtocol\n(Wire DTOs, RPC/Stream Envelope,\nFeatureSet Capabilities, Policy)"]
+    Net["HydrangeaTransport\n(NW/NIO TCP + QUIC, Relay,\nControlSocketServer)"]
+    Mesh["HydrangeaMesh\n(PeerSession, Router, Roster,\nHappy-Eyeballs Dialer)"]
+    Store["HydrangeaStorage\n(SQLite WAL + Unified Chunk/Blob Store,\nCrypto, GC, LockLedger, Safety/Git)"]
+    Conv["HydrangeaConvergence\n(LaneServer, LaneFollower, Mirrors,\nStagingAdoption, DeltaTransfer)"]
+    Vault["HydrangeaVault\n(Entries, Broker, Replicator,\nHostTools — NO Mesh dep)"]
+    WSModel["HydrangeaWorkspaceModel\n(Pure Foundation types + Protocols)"]
+    WSEngines["HydrangeaWorkspaces{Darwin,Linux,Windows}\n+ HydrangeaWorkspacesMacOSBase (separate)"]
+    Runtime["HydrangeaRuntime + PluginKit\n(AgentBackend, ToolGatePipeline,\nMCPServerCore/ToolServer, Plugins)"]
+    Node["HydrangeaNodeClient Protocol\n(In-Process HydrangeaNode Sub-Actors\n↔ Out-of-Process HydrangeadClient)"]
+    Apps["hydrangead / NucleicApp / 3rd-Party Hosts"]
+
+    Wire --> Base
+    Net --> Base
+    Mesh --> Wire & Net
+    Store --> Wire
+    Conv --> Store & Wire
+    Vault --> Wire & Base
+    WSModel --> Wire
+    WSEngines --> WSModel
+    Runtime --> Wire & WSModel & Net
+    Node --> Mesh & Store & Conv & Vault & WSModel
+    Apps --> Node & Runtime & WSEngines
+```
+
+Key dependency cleanups enforced by this graph:
+* **Severed:** `HydrangeaVault → HydrangeaMesh` (delete internal `HydrangeaVaultTools`), `HydrangeaToolServer → HydrangeaPluginKit`, `HydrangeaWorkspacesDarwin → {HydrangeaCore, HydrangeaRuntime, NIOPosix}`, `HydrangeaPluginGrok → HydrangeaPluginACP`, `HydrangeaWorkspaces → {CoreGraphics, ImageIO}`, `HydrangeaNodeTests → {HydrangeadCore, HydrangeadControl}`.
+* **Retired / Consolidated:** `NucleicRemoteProjection` (cut over to `HydrangeaRemoteProjection`), `HydrangeaTailnet` / `TailscaleKit`, `Joannis/swift-nio-ssl` fork (once upstream Windows PR #567 merges).
+* **Split out of proprietary `hydrangea/` (F6):** `hydrangeaos-kernel` (GPL-2.0 `hydrangeaos_gate` + kernel build scripts) and `HydrangeaPublicSuffixData` (MPL-2.0 SwiftPM package).
+
+### 3.2 Target `HydrangeaNodeClient` Facade & Stage-2 Parity Surface
+
+Both in-process `HydrangeaNode` and out-of-process Stage-2 `HydrangeadNodeClient` conform to **one** protocol-backed, sub-service facade so consumers (including `AppStore` and tests) never code against concrete node actors or internal leases:
+
+```swift
+public protocol HydrangeaNodeClient: Sendable {
+    var mesh: any HydrangeaMeshService { get }             // peers, pairing, presence, roster
+    var durability: any HydrangeaDurabilityService { get } // heads, restore, GC, eviction, locks
+    var continuity: any HydrangeaContinuityService { get } // dispatch, transfer, evacuation, standby
+    var lanes: any HydrangeaLanesService { get }           // convergence, mirrors, parked edits
+    var leases: any HydrangeaWorkspaceLeaseService { get } // cross-host workspace leases
+    var vault: any HydrangeaVaultService { get }           // entries, fill broker, executors
+    var trace: any HydrangeaTraceService { get }           // trace ingest, query, redo summary
+    var diagnostics: any HydrangeaDiagnosticsService { get } // strictly read-only typed snapshots & logs
+
+    func start() async throws(HydrangeaError)
+    func stop() async
+    func reconfigure(_ patch: NodeRuntimePatch) async throws(HydrangeaError)
+
+    /// Bounded multi-subscriber topic stream (matching HydrangeaProjectionStore.changes())
+    func events(topics: Set<NodeEventTopic>, buffering: EventBuffering) -> AsyncStream<NodeEvent>
+}
+```
+
+* **Internal decomposition:** Replace `HydrangeaNode`'s 124 stored properties with focused internal actors (`MeshCoordinator`, `DurabilityCoordinator`, `ContinuityCoordinator`, `LaneServer`, `LaneFollower`, `LaneMirrorManager`, `LaneStagingAdoption`, `LaneLeaseCoordinator`, `LeaseCoordinator`, `VaultCoordinator`) orchestrated by a slim lifecycle shell.
+* **Construction ergonomics:** Replace the 19-field `Configuration` + 17-field `Delegates` + 4 hidden `as?` downcasts + 25-arg `serverDependencies:` with grouped `Codable` sub-configs (`IdentityConfig`, `TransportConfig`, `ContinuityConfig`, `StorageConfig`) and explicit capability registration on `HydrangeaNodeBuilder`.
+* **Strict §4 DTO boundary:** Zero closures (`leasePresenceProbe`, `nativePlacement`) and zero live handles (`treeChangeSource`, `sleepAssertionPort`, `dispatchStore`, `vaultSecretStore`, `SyncHostBridge`) crossing public delegates — making Stage 2 `hydrangead-control/v2` a mechanical CBOR/UDS transport over the exact same protocol.
+
+### 3.3 Target Security & Principal Model (`PeerPrincipal` + `AuthorizationPolicy`)
+
+```swift
+public struct PeerPrincipal: Sendable, Equatable {
+    public let deviceID: DeviceID
+    public let peerKind: PeerKind
+    public let trust: Trust              // .member(scope) | .guest(VerifiedGuestPolicy)
+    public let features: FeatureSet      // versioned feature groups, replacing 80 individual bools
+    public let connectionEpoch: UInt64   // bumped on revocation/grant change -> atomic disconnect
+}
+```
+
+* Threaded from `ConnectionHandler` through `SyncAppMessagePeer`, `SyncHostBridge`, live-view routers, and `HydrangeaNode` (eliminating per-message async `committedPin` lookups and TOCTOU windows).
+* One centralized `AuthorizationPolicy.evaluate(principal:action:resource:)` table governs RPC verbs, broadcasts, cast channels, live-view namespaces, and vault actions.
+* **Unforgeable human confirmation:** Replace bare `VaultApprovalPort` closures with `HumanApprovalAuthority` vending a module-sealed `HumanConfirmedPermit` (impossible to construct from cached/auto decisions), unified with `GatewayStartPermit` under one `SignedActionPermit` + `SpentPermitStore`.
+* **Structural taint:** `SessionProvenance.taint: TaintOrigin?` enforces container-only execution, disables host/VM/`linux_container`/host-git escapes, and propagates across Orchestra supervisor/child derivation centrally.
+
+### 3.4 Target Storage & Replication Consolidation (7 Pipelines → 3)
+
+| Current (7 Overlapping Pipelines) | Target (3 Clean Primitives) |
+|---|---|
+| 1. `HydrangeaShardStore` loose files + 13–19 MB JSON metadata + `.gc-graph-cache` + `.shard-maintenance` + `HydrangeaPersistenceCoordinator` 10–12 I/O dual-writes<br>7. Sibling C3 `hydrangea-trace` store | **1. Unified SQLite WAL Metadata + Content-Addressed Chunk/Blob Store:** All metadata (`heads`, `retention_roots`, `manifests`, GC graph edges, `writer_epochs`, `holding_ledger`, `usage_accounts`, `lock_ledger`, node persistence tables, trace segment index) in SQLite WAL; immutable encrypted chunks/blobs on disk shared across snapshots, live lanes, and traces; `.full` rolling-K retention retirement enabled. |
+| 2. Live Lanes (B5/B9/C5) with separate `LaneChunkCache`<br>3. Transfer 2PC (`git bundle create` from scratch)<br>4. `HydrangeaMirror` 90 s transcript pull loop | **2. Unified Streaming Lane & Delta Transfer Engine:** Live lanes write into the shared chunk store; `HydrangeaTransfer` sends only deltas (refs/commits + ops past `laneCursor`) whenever destination holds a warm B6 standby or B9 mirror; `TranscriptMirrorStore` is fed by live lane push with pull only on sequence gap. |
+| 5. Track S (2 copy-pasted 2 s polling views)<br>6. Credential Mesh (+ piggybacked `vault-entry/`) | **3. Event-Driven Typed State & Dedicated Vault Sync:** One event-driven `org.hydrangea.shared.values` view (zero 2 s polling) + a dedicated bidirectional authenticated Vault sync/fill stream with separated metadata & secret storage and full AEAD AAD authentication. |
+
+---
+
+## 4. Owner Decision Register
+
+Items below require owner approval under `OwnerCapabilityGating`, `PackageAccessKeepsHelpersOutOfTheSDK`, or licensing policy before implementation of their gated waves. **All `Autonomous` items in Phase 0 and Phase 1 can proceed immediately without waiting on these decisions.**
+
+| ID | Topic | Recommended Decision | Unblocks |
+|---|---|---|---|
+| **OD-1** | **F6 Copyleft Break-Out & `projections.toml`** | Extract GPL-2.0 `hydrangea/os/kernel/hydrangeaos_gate/` (+ kernel build scripts) into public `hydrangeaos-kernel` repo; extract MPL-2.0 `HydrangeaPublicSuffixData` into a standalone public SwiftPM package; fix `hydrangea/os/LICENSE`; flip `projections.toml` `visibility_policy` for `hydrashell`/`hydrangeaos`/`nucleic-brush`/`containerization` to `"private"`. | `OPT-0.12`, any child-repo or external binary release |
+| **OD-2** | **Client→Host Byte-String Capability** | Add `canReceiveByteStrings` to `WireCapabilities` (matching existing `WireClientCapabilities.canReceiveByteStrings`), or wrap `BridgeData.bytes` and `TransferChunk.data` in `CBORByteString`, and enable `.dataAsByteString` on `SyncClient.send`. | `OPT-0.1` (eliminates 1.9× wire bloat & 48× heap blowup on all Client→Host binary traffic) |
+| **OD-3** | **Batched Non-Waiting Implicit Lock RPC** | Add additive `tryAcquire: Bool` + multi-path batch support to `HydrangeaLockRequest` (gated by capability bit / feature tag), plus optional `FetchManifestChain` batch ancestor walk RPC. | `OPT-1.5`, `OPT-1.3` |
+| **OD-4** | **Gateway G1 TLS Strategy (Drop ClientHello Pre-Parser)** | Ship G1 with **DNS-01 only** (zero custom internet-exposed TLS ClientHello parser on port 443) until native ALPN inspection lands in upstream `apple/swift-nio-ssl`, and drop the `Joannis/swift-nio-ssl` fork once Windows PR #567 merges. | `OPT-2.7`, eliminates port-443 parser-differential attack surface & 4 SwiftPM conflict warnings |
+| **OD-5** | **Guest Vault Fill Spec vs. Code Contradiction** | Reconcile [`HYDRANGEA_PLATFORM_PLAN.md`](HYDRANGEA_PLATFORM_PLAN.md#L2262) (guests with `credentials.receive` allowed on `org.hydrangea.vault.fill`) vs [`HydrangeaNode+VaultFill.swift`](../Sources/HydrangeaNode/Vault/HydrangeaNode+VaultFill.swift#L18-L19) (all guests hard-refused; `.control` required). **Recommended:** keep guests hard-refused directly on `org.hydrangea.vault.fill` and route connector fills strictly through the Mac-hosted broker forwarding path (Gateway D5). | `OPT-2.3`, Vault V4 & Gateway G8 |
+| **OD-6** | **Public Vault SDK Surface & Dedicated Vault Sync** | Promote `VaultBroker`, `VaultExecutorRegistry`, `VaultFillPayloadCoding`, `VaultHostTools`, host-extensible `VaultBrowserAllowlist` (incl. Chrome), and `HydrangeaNode.vault` to `public`; replace hardcoded `"nucleic.*"` X2 auto-admission with host-injected `trustedExecutorClasses`; separate vault metadata from secret blobs and migrate off `CredentialKind("vault-entry/")` to a dedicated bidirectional authenticated stream. | `OPT-2.3`, third-party Vault executors |
+| **OD-7** | **`HydrangeaNodeClient` Protocol Facade & Delegate Cleanup** | Approve refactoring `HydrangeaNode` into a protocol-backed sub-service facade (`HydrangeaNodeClient`), unified `HydrangeaError`, typed diagnostics enums, multi-subscriber bounded `events(topics:)`, split `HydrangeaHostControlDelegate` (moving Nucleic's `autoShip`/`shipBranch` to opaque facets), and removing closures/live objects from public delegates **before** freezing `hydrangead-control/v2`. | `OPT-2.4`, Track T Stage 2 (T10–T15) |
+| **OD-8** | **Open `BackendID`, Plugin Factory & `RunSpec` Cleanup** | Change `BackendID` to an open `RawRepresentable` string struct (wire-compatible string encoding); change `LinkedAgentPlugin.Factory` to `(BackendID, SessionID, PluginRuntimeContext) -> any AgentBackend`; move Nucleic's 7 `allow*VM*`/`allowHostExec` flags out of `RunSpec` into `RunExtensions`; add `.defer`/`.updateInput` to `PreToolUseDecision` and open `AgentStepCheckpoint.Boundary`. | `OPT-2.5` |
+| **OD-9** | **Shared SDK System-Safety Module (Track H Unification)** | Export one shared `HostGitHardening` / `DescriptorFileOpen` / `SpawnSignalMask` surface from `HydrangeaCore` (or `@_spi(NucleicInternal)` / `HydrangeaSystemSafety`) so `NucleicCore` deletes its 21.7k-LOC divergent duplicate and `HYDRANGEA_HOSTGIT_PROFILE_ROOT` env smuggling. | `OPT-2.6`, Track H landing 1b / H2 |
+| **OD-10** | **SQLite WAL Metadata Store & `.full` GC Activation** | Approve SQLite WAL as the authoritative metadata/index store for `HydrangeaShardStore` and fresh `hydrangead` nodes (with zero-data-loss one-time import from `heads.json`/`retention-roots.json`, keeping opt-in legacy compatibility only for downgradable macOS channels) and flipping `.full` rolling-K retention retirement on once fleet floor passes. | `OPT-1.2` |
+| **OD-11** | **QUIC Transport & Protocol v3 RPC/Stream Envelope + Tailnet Removal** | Approve migrating LAN/Direct/Lease mesh transport to QUIC (`NWProtocolQUIC` + NIO-QUIC, retiring `RUDPFrameChannel`, `MultipathFrameChannel`, and `HydrangeaTailnet`/`TailscaleKit`), introducing Protocol v3 multiplexed RPC/Stream envelope + `FeatureSet` capability negotiation + `ClientMsg.unknown`, and retiring v1/`carbon*` dual-emit on fleet-floor clearance. | `OPT-3.1`, `OPT-3.2` |
+| **OD-12** | **Hydrangea-Native API Agent Loop & `HydrangeadControl` Push/JSONL** | Approve (a) adding bidirectional server-push streaming + opt-in JSON-lines/schema mode on `HydrangeadControl` v1.1/v2, and (b) promoting `HydrangeaPluginClaude/Translation/`'s Anthropic/OpenAI/xAI codecs into an optional Hydrangea-native API agent loop backend (for deterministic checkpoints and resilience against upstream CLI regressions). | `OPT-3.4`, `OPT-3.5` |
+
+---
+
+## 5. Phase 0: Immediate High-ROI Bug, Perf & Licensing Stops
+
+All items below except `OPT-0.1` (half gated by `OD-2`), `OPT-0.10` (shared validator is internal), and `OPT-0.12` (`OD-1`) are **wire-compatible and immediately dispatchable**.
+
+### `OPT-0.1` — Fix Asymmetric `Data` CBOR Encoding, `TCP_NODELAY`, `Multipath` ACK Starvation & `UDPSocket` Polling
+* **Track Integration:** Prerequisite to **B4/B6** (sub-second LAN failover drills), **B5/B9** (lane bandwidth), and **Bridged Direct**.
+* **Gate Class:** Mostly `Autonomous` (`canReceiveByteStrings` on `WireCapabilities` is `OD-2`; wrapping `BridgeData.bytes` and fixing `TCP_NODELAY`/`Multipath`/`UDPSocket`/`FrameAccumulator`/`RelayWebSocket`/`NoiseError` are `Autonomous`).
+* **Defects & Anchors:**
+  1. Missing `tcp.noDelay = true` on Darwin LAN: `hydrangea/Sources/HydrangeaMesh/LANTransport.swift:200-206`, `PeerDialer.swift:166-173` (40–200 ms Nagle stalls breaking B6 `p99 <= 5 ms`).
+  2. `SyncClient.send` (`hydrangea/Sources/HydrangeaProtocol/Sync/SyncClient.swift:270`) never passes `encoderOptions: .dataAsByteString` or `maxFrameSize` and has no `OutboundByteBudget`. Every Client→Host `TransferChunk` (`TransferMessages.swift:908,954`) and `BridgeData` (`BridgeMessages.swift:114`) inflates 1.9× wire / 48× RAM (twice on Bridged Direct).
+  3. `MultipathFrameChannel.handleDirectFrame` (`Direct/MultipathFrameChannel.swift:505-513`) only ACKs when `directInboundSinceAck >= 32` (no byte threshold, no timer) → 1–31 idle frames fail back after 15 s; 5 × 2 MiB shards blow `retransmitCap = 8 MiB` (`:174,216`) mid-transfer.
+  4. `UDPSocket.receive` (`Direct/UDPSocket.swift:187-202`) busy-sleeps 50 ms on `Task.sleep`; `RUDPFrameChannel.timerTick` (`Direct/RUDPFrameChannel.swift:175-202`) unconditionally re-blasts all 256 unacked packets every 200 ms with no per-packet timestamps/RTO + 1:1 ACK storm.
+  5. `FrameAccumulator.push` (`CBOR/WireFraming.swift:34-48`) does O(N²) `buffer.removeSubrange` per frame; `HydrangeaHeadsAssembly.add` (`PeerClient.swift:1573,3863-3865`) re-encodes every decoded page back into CBOR to count bytes; `ConnectionHandler.sendHydrangeaHeads` (`:1774-1942`) encodes 4× and `sendUnsolicited` (`:2643-2691`) encodes 3×; `ConnectionHandler.kindName` (`:3207`) and `WireRefusalLog.caseName` (`DisplayContentBounding.swift:422`) call `Mirror(reflecting:)` on hot paths.
+  6. Linux `RelayWebSocket` (`RelayTransport.swift:575-588,681-690`) never checks pongs and lacks a `maxFrameSize` cap on `.continuation` fragments (OOM vector); `SyncClient.messageLoop` (`SyncClient.swift:546-554`) ignores `NoiseError.decryptFailed` instead of tearing down; `MeshRosterMerge.apply` (`MeshRosterMerge.swift:212-219`) triggers N serial double-write+readback `FilePairedDeviceStore.persist()` calls (`FilePairedDeviceStore.swift:237-262`) even on `lastSeenAt`-only bumps.
+* **Implementation Spec:** Set `tcp.noDelay = true`; add 256 KiB byte threshold + 200 ms delayed-ACK timer to `MultipathFrameChannel`; convert `UDPSocket` to `DispatchSourceRead`/`kqueue`/`epoll` and add per-packet RTO + delayed ACK to `RUDPFrameChannel`; add head-offset + compaction floor to `FrameAccumulator`; pass `plaintext.count` to `HydrangeaHeadsAssembly.add`; cache encoded bytes in `ConnectionHandler` and replace `Mirror` with `ProtocolJSON.tag(of:)`; cap Linux WS continuation buffers + check pongs; tear down `SyncClient` on `SecureSession.isAuthenticationFailure`; batch/debounce `FilePairedDeviceStore` writes inside `MeshRosterMerge.apply`; enable `.dataAsByteString` + `maxFrameSize` on `SyncClient.send` once `OD-2` clears.
+* **Exit Criteria:** `HydrangeaProtocolTests` + `HydrangeaMeshTests` green on Linux & Darwin; new regression tests covering 1-frame idle + 10 MiB shard multipath direct stability, `NoiseError` client teardown, Linux WS oversized continuation rejection, and LAN ping p99 < 2 ms in loopback/LAN benchmark.
+
+### `OPT-0.2` — Fix Permanent Environment-Taint Bug in `HydrangeaTraceSummarizer`
+* **Track Integration:** **B7** (Redo Policy) & **C3** (Trace).
+* **Gate Class:** `Autonomous`.
+* **Anchor:** `hydrangea/Sources/HydrangeaTrace/HydrangeaTraceSummarizer.swift:123-140, 172`.
+* **Defect:** `coverageByEnvironment` accumulates every environment ever seen in a session with no detach/step scoping; one `host_exec` or macOS VM call in Turn 0 permanently downgrades coverage to `shellOnly` for every future step, making B7 answer `.ask` forever.
+* **Implementation Spec:** Scope `coverageByEnvironment` to environments actually active during the target `(turn, step)` slice (track explicit environment detach/active-set transitions or intersect only environments referenced by slice events plus the session's current primary workspace).
+* **Exit Criteria:** `HydrangeaTraceTests` proves a Turn 0 `host_exec` does **not** taint a Turn 1 pure containerized step; B7 redo drill passes.
+
+### `OPT-0.3` — Fix `hydrangeaos_gate.c` Stack-Recursion Crash & Read-Path Short-Circuit
+* **Track Integration:** **C3 / hydrangeaOS Kernel Gate**.
+* **Gate Class:** `Autonomous`.
+* **Anchor:** `hydrangea/os/kernel/hydrangeaos_gate/hydrangeaos_gate.c:259-370, 476-502, 576-591, 746`.
+* **Defects:** (1) `hg_events_read` (`:746`) recursively calls `return hg_events_read(...)` after `wait_event_interruptible` (kernel stack overflow hazard); (2) `hg_file_open` allocates `kmalloc(4096)` + `d_path()` + 2–3 global `hg_lock` acquisitions on *every* read-only open even when zero read rules exist; (3) `hg_socket_connect` (`:576-591`) formats all IPv4/IPv6 sockets as `tcp4`/`tcp6` without checking `sock->type`.
+* **Implementation Spec:** Replace recursion at `:746` with a `goto retry` loop; split `hg_nr_read_rules` vs `hg_nr_write_rules` counters and immediately return `0` in `hg_file_open` for read-only opens when `atomic_read(&hg_nr_read_rules) == 0`; inspect `sock->type` to emit `udp4`/`udp6` vs `tcp4`/`tcp6`; raise `HG_RING_CAP` from `2048` to `16384` (full RCU rewrite follows in `OPT-1.6`).
+* **Exit Criteria:** QEMU kernel gate tests (`hydrangea/os/tests/`) pass with new tests for concurrent readers, UDP socket labeling, and zero `kmalloc` on read opens when no read rules exist.
+
+### `OPT-0.4` — Pool Upstream `URLSession` / HTTP Client in `ClaudeTokenProxy`
+* **Track Integration:** **A2** / **Vault E1** / **Model Routing Latency**.
+* **Gate Class:** `Autonomous`.
+* **Anchor:** `hydrangea/Plugins/HydrangeaPluginClaude/ClaudeTokenProxy.swift:1655-1671`, `Translation/TranslatingUpstream.swift:392-396`, `Sources/NucleicCore/Claude/ApprovalServerRegistry.swift:36,44,355`.
+* **Defect:** `StreamingUpstreamTask.response(for:)` instantiates `URLSession(configuration: .ephemeral, ...)` on **every single model call**, forcing a fresh TCP+TLS handshake per step, zero HTTP/2 multiplexing, `Accept-Encoding: identity` (`:1096`), and 32 MiB full-body buffering on Linux. Also `ApprovalServerRegistry.swift` gates NIO container token proxies behind `#if canImport(Network)` instead of `canImport(Network) || os(Linux)`.
+* **Implementation Spec:** Maintain a long-lived pooled upstream `URLSession` (with delegate router keyed by `taskIdentifier`) or NIO `HTTPClient` per proxy actor with proper teardown on `shutdown()`; fix `#if canImport(Network) || os(Linux)` in `ApprovalServerRegistry.swift`.
+* **Exit Criteria:** `HydrangeaPluginClaudeTests` verifies TCP connection reuse across consecutive proxy requests on both Darwin and Linux, and zero leaked `URLSession` tasks on cancel/shutdown.
+
+### `OPT-0.5` — Fix `HydrangeadContainerExecProvider` Per-Turn Container Destruction & Linux Plugin Attach
+* **Track Integration:** **D1 / D2** (`hydrangead` rung 2).
+* **Gate Class:** `Autonomous`.
+* **Anchors:** `hydrangea/Sources/HydrangeaToolServer/Server/ToolEndpointServer.swift:182-185,352`, `hydrangea/Sources/HydrangeadCore/Workspaces/HydrangeadContainerExecProvider.swift:85-112,174-198`, all 5 plugins' `#if os(macOS)` guards (`ClaudeCodeBackend.swift:572,1040,1803,1834`, `CodexAppServerBackend.swift:94,537,896,1066`, `CodexExecBackend.swift:67,309,503,527`, `GrokBuildBackend.swift:68,267,528,559`, `ACPBackend.swift:97,298,606,641`).
+* **Defects:** (1) Releasing a turn's tool lease unlinks `<container>.sock`, causing the next turn's new inode to trigger `HydrangeadContainerExecProvider` to stop & recreate the entire `crun` container on every turn; (2) `#if os(macOS)` disables `workspaces.attachRun` in all 5 plugins on Linux, making `HydrangeadContainerExecProvider`'s loss-polling dead code; (3) `ToolEndpointServer.swift:352` and `MCPApprovalServer.swift:2125` force `Connection: close` on every SSE `tools/call`; (4) `ControlSocketServer.eventLoopGroup` (`HydrangeaPluginKit/Endpoint/ControlSocketServer.swift:32`) hardcodes 2 NIO threads globally.
+* **Implementation Spec:** Bind container UDS listeners to container lifetime (not single-turn lease lifetime); remove `#if os(macOS)` around `workspaces.attachRun`/loss delivery in all 5 plugins; keep HTTP keep-alive for non-blocking `tools/call`; scale `ControlSocketServer.eventLoopGroup` to `min(System.coreCount, 4)`.
+* **Exit Criteria:** `HydrangeadCoreTests` proves multi-turn sessions reuse the same container without restart and receive container-loss notifications on Linux.
+
+### `OPT-0.6` — Fix Nucleic's 4 Broken `resumeRun` Overrides (Data-Loss Bug on Resume)
+* **Track Integration:** **A2** follow-up.
+* **Gate Class:** `Autonomous`.
+* **Anchors:** `Sources/NucleicCore/Codex/CodexBackends+Nucleic.swift:46-74,147-175`, `Sources/NucleicCore/ACP/ACPBackend+Nucleic.swift:44-72`, `Sources/NucleicCore/Grok/GrokBuildBackend+Nucleic.swift:40-64`.
+* **Defect:** Manual field-by-field legacy `RunSpec(...)` initializers silently drop `knowledge`, `obsidian`, `obsidianEvents`, `pullRequestReview`, and (for Codex/ACP) `monitorEventSink` on every resumed turn, even though `plainResumeRun` already forwards `extensions: resume.extensions`.
+* **Implementation Spec:** Delete the 4 manual `resumeRun` overrides and delegate to `plainResumeRun`, preserving all 16 `NucleicRunExtensions`.
+* **Exit Criteria:** Unit tests in `NucleicCoreTests` assert all 16 `RunExtensions` survive `resumeRun` across Claude, Codex (both), Grok, and ACP.
+
+### `OPT-0.7` — Fix C5 Workspace Lease Stdin Storm, Deferred Admission Inversion & Remote Routing Bugs
+* **Track Integration:** **C5** (Workspace Leases) & **M5**.
+* **Gate Class:** `Autonomous`.
+* **Anchors:** `HydrangeaNode/Lease/HydrangeaLeaseBorrower.swift:289-304,356-366,816-840`, `HydrangeaNode/Lease/HydrangeaLeaseGrantor.swift:813-816`, `HydrangeaWorkspaceRuntime/WorkspaceLeaseServer.swift:108-115,142-172`, `HydrangeaWorkspaceRuntime/WorkspaceExecAdapter.swift:132,140,241,247`, `HydrangeaWorkspaces/Lease/LeaseExecRing.swift:116`, `HydrangeaWorkspacesLinux/{MicroVM/MicroVMContainerEngine.swift:166-170,HostKernel/HostKernelContainerEngine.swift:133-138}`.
+* **Defects:** (1) `grantorHoldsStdin` re-sends ALL unacked `sentStdin` (up to 16 MiB) on every 5 s heartbeat and every `noteForwardApplied`; (2) `LeaseExecRing.acknowledge` does O(N) `Data.removeFirst`; (3) `WorkspaceLeaseServer.acquire` returns synthetic hold before verifying capacity (breaking grantor failover); (4) `WorkspaceExecAdapter` routes `probeControlPlane`/`requestRecovery`/`diagnoseAbnormalExit` to the **local** provider instead of remote; (5) cancellation races in `ensureChannel` and both Linux engines (`defer { starting[name] = nil }` in caller instead of inside task); (6) `LiveViewMux` caps lease frames to 25.6 KiB / 6.4 KiB (~4 MB/s LAN / ~256 KB/s relay).
+* **Implementation Spec:** Retransmit `sentStdin` only on reconnect/resume or when `age > max(2 * rtt, 500ms)`; convert `LeaseExecRing` to a circular head-index buffer; reserve admission capacity synchronously in `WorkspaceLeaseServer.acquire`; route `WorkspaceExecAdapter` lifecycle calls via `providerForWorkspace` with a bounded released-lease tombstone map; move `defer` cleanup inside `Task` in `ensureChannel`, `MicroVMContainerEngine`, and `HostKernelContainerEngine`; add immediate-flush + higher append cap / window (1 MiB LAN / 256 KiB relay, window 32) for SDK namespace `org.hydrangea.workspace.lease`.
+* **Exit Criteria:** `HydrangeaNodeTests` + `HydrangeaWorkspaceRuntimeTests` + `HydrangeaWorkspacesLinuxTests` pass with regression tests for zero duplicate stdin on normal heartbeats, capacity-refusal failover, remote `diagnoseAbnormalExit`, and cancel-during-start concurrency.
+
+### `OPT-0.8` — Fix `HydrangeadControl` Concurrency/DoS Hazards & `HydrangeadHostLauncher`
+* **Track Integration:** **D1 / Track T (T1–T4)**.
+* **Gate Class:** `Autonomous`.
+* **Anchors:** `HydrangeadCore/Control/HydrangeadControlEndpoint.swift:133-136,948-997`, `HydrangeadControlListener.swift:120,215,230`, `HydrangeadControl/ControlClient.swift:348,362`, `HydrangeadCore/Workspaces/HydrangeadHostLauncher.swift:99-118,171,248-267`, `HydrangeadCore/Runtime/HydrangeadRuntimeHost.swift:203-246`.
+* **Defects:** (1) `sessionEvents` long-poll does NOT cancel on client disconnect (leaks task + long-poll slot for 60 s); (2) `admitConnection` spawns an unbounded detached OS thread per unauthorized peer (`lingerThenClose` local DoS); (3) `ControlClient.exchange` runs blocking POSIX `send()` on Swift's cooperative thread pool; (4) `HydrangeadHostLauncher` scans lines O(N²) via `firstIndex(of: 0x0A)` instead of `LineSplitter` and fails Darwin `PATH` resolution; (5) `HydrangeadProcessSupervision` ignores `tree: true` and busy-polls at 10 ms.
+* **Implementation Spec:** Register `sessionEvents` with `cancelsOnClose: true`; handle refuse+close asynchronously on a single timer/event loop without per-refusal threads; move `ControlClient` writes off cooperative threads onto a dedicated writer queue/NIO channel; switch `HydrangeadHostLauncher` to `LineSplitter` + `PATH` lookup; delegate `HydrangeadProcessSupervision.terminate` to `ProcessHandle.terminate`/`terminateTree`.
+* **Exit Criteria:** `HydrangeadControlTests` + `HydrangeadCoreTests` verify instant disconnect cancellation of `sessionEvents`, bounded thread count under 1,000 unauthorized connects, and tree termination.
+
+### `OPT-0.9` — Fix Claude A4/A5 Checkpoint Path-Traversal & Integrity Validation
+* **Track Integration:** **A4 / A5 / B2** (must land before enabling `stepBoundaries` flags).
+* **Gate Class:** `Autonomous`.
+* **Anchors:** `hydrangea/Plugins/HydrangeaPluginClaude/ClaudeStepBoundary.swift:267-336`, `hydrangea/Plugins/HydrangeaPluginCodex/CodexStepBoundary.swift:147-151,235-261`.
+* **Defects:** Unlike Codex, `ClaudeStepBoundary.localTranscriptPath` performs zero path-traversal validation on peer-supplied `checkpoint.native.relativePath`; `resumePlan` never checks `byteLength` or `sha256`; `hasDeferMarker` uses raw substring match instead of JSON parsing.
+* **Implementation Spec:** Extract one shared strict path validator into `HydrangeaPluginKit` used by both Claude and Codex; enforce `byteLength` + `sha256` verification in `ClaudeStepBoundary.resumePlan`; decode JSON fields in `hasDeferMarker`.
+* **Exit Criteria:** `HydrangeaPluginClaudeTests` rejects `../` traversal, truncated/tampered transcripts, and spoofed marker substrings.
+
+### `OPT-0.10` — Finish Phase 13 Cutover (`HydrangeaRemoteProjection`) & Fix NIO Manifest Symmetry
+* **Track Integration:** **SDK Phase 13 cleanup**.
+* **Gate Class:** `Autonomous`.
+* **Anchors:** `Package.swift:107-137`, `hydrangea/Package.swift:40-68,160-162,312-314,438-439,527`.
+* **Implementation Spec:** Point root `Package.swift` targets (`NucleicCore`, `NucleicApp`, Windows DLL, Linux contract tests) to `hydrangea("HydrangeaRemoteProjection")` and delete the duplicate `NucleicRemoteProjection` target; add `.when(platforms: [.macOS, .linux, .windows])` to `swift-nio` dependencies in `HydrangeaPluginKit`, `HydrangeaToolServer`, and `HydrangeaPluginClaudeTests` so SwiftPM package-wide narrowing never drifts; fix `HydrangeaWorkspacesMDM` `_CryptoExtras` condition.
+* **Exit Criteria:** Full Linux + Darwin + iOS builds green; `tools/hydrangea-convergence/check.py` updated to retire the duplicate projection group.
+
+### `OPT-0.11` — Fix CI Blind Spots (Static Musl, iOS Build, `Package.resolved` Lockstep)
+* **Track Integration:** **Build & CI Hygiene** (prevents silent 2-month regressions like musl `nucleicd` breaking from 09-18 to 11-24).
+* **Gate Class:** `Autonomous`.
+* **Implementation Spec:** Add required CI checks for (a) static musl `nucleicd` build, (b) iOS scheme compile (+ minimal iOS projection/protocol test target), (c) `Package.resolved` parity check between root and `hydrangea/`, and (d) extend `tools/hydrangea-purity/check.py` to scan `HydrangeaVault` and `HydrangeaMesh` for new brand leaks.
+* **Exit Criteria:** CI fails closed on musl/iOS breakages or new brand leaks.
+
+### `OPT-0.12` — Execute F6 Copyleft Break-Out & Licensing Hygiene
+* **Track Integration:** **Track F (F6)** — gates all external visibility / child-repo sync.
+* **Gate Class:** `Owner-Gated: OD-1`.
+* **Anchors:** `hydrangea/os/kernel/hydrangeaos_gate/hydrangeaos_gate.c`, `hydrangea/os/LICENSE`, `hydrangea/Sources/HydrangeaPublicSuffixData/`, `tools/subtree-sync/projections.toml:14-115`.
+* **Implementation Spec:** Extract `hydrangeaos_gate` + kernel build scripts to standalone public `hydrangeaos-kernel` repo; extract `HydrangeaPublicSuffixData` (MPL-2.0) to standalone public SwiftPM package; update `hydrangea/os/LICENSE` and generate Debian/Cargo license inventory; set `visibility_policy = "private"` for proprietary projections in `projections.toml`.
+* **Exit Criteria:** Zero GPL/LGPL/MPL source files remain inside proprietary `hydrangea/`; `hydrangea/` builds cleanly against the external `HydrangeaPublicSuffixData` package.
+
+---
+
+## 6. Phase 1: Storage, Sync, Wire & Tracing Hot-Path Overhaul
+
+### `OPT-1.1` — Zero-Copy Streaming CBOR + Single-Copy Noise Framing + Priority/Backpressure Mesh
+* **Track Integration:** **B4/B6** (sub-second LAN failover), **B5/B9** (lane throughput), **Bridged Direct**.
+* **Gate Class:** `Autonomous` (wire format stays 100% byte-identical to frozen v1/v2 corpora!).
+* **Anchors:** `HydrangeaProtocol/CBOR/{CBOREncoder.swift,CBORDecoder.swift,CBORValue.swift,WireFraming.swift}`, `HydrangeaProtocol/JSONValue.swift:18-36`, `HydrangeaProtocol/Noise/NoisePrimitives.swift:36-52`, `HydrangeaMesh/{ConnectionHandler.swift:1058-1075,2969-3010,SyncHost.swift:1086-1328,PeerClient.swift:1030-1063,2472-2523}`, `HydrangeaNode/Resuscitation/HydrangeaPathQualification.swift:211-268`.
+* **Implementation Spec:**
+  1. Replace `CBOREncoder`'s 3-pass `Node → CBORValue → [UInt8] → Data` tree with a single-buffer streaming CBOR writer (pre-sorted canonical key tables for fixed `CodingKeys`; direct `Data` byte-string append without `[UInt8]` copies).
+  2. Replace `CBORDecoder`'s `Array(data)` + per-integer `take()` allocations with a slice-based zero-copy parser; rewrite `JSONValue.init(from:)` to dispatch directly on CBOR major type (zero `try?` `DecodingError` throws).
+  3. Stack-allocate the 12-byte Noise nonce in `CipherState` and write `length(4) || ciphertext || tag(16)` directly into one NIO `ByteBuffer` / `Data` (5–7 copies → 1 copy).
+  4. Insert a pre-seal priority scheduler (`Lane 0`: heartbeats/approvals/locks; `Lane 1`: interactive events/input; `Lane 2`: live lanes; `Lane 3`: bulk shards/transfers/bridge) with `OutboundByteBudget` admission *before* `session.seal()`, bounded inbound `AsyncStream` + NIO `autoRead` / NW receive pacing, and concurrent bounded dispatch tasks in `ConnectionHandler` so slow git/diff/disk handlers never block `.ping → .pong` or `.approvalRespond`.
+  5. Fan out `SyncHost` broadcasts concurrently (bounded `TaskGroup`), switch `PeerClient.manage` to Happy-Eyeballs staggered dialing, unify NIO onto `MultiThreadedEventLoopGroup.singleton`, and replace `HydrangeaPathQualifier`'s per-100 ms 600-element sort with an incremental ring/histogram.
+* **Exit Criteria:** All 288 v1+v2 ABI corpus fixtures pass byte-for-byte; benchmark suite shows ≥3× CBOR encode/decode speedup, ≥5× fewer heap allocations on 1 MiB frames, and <2 ms p99 ping latency under concurrent 2 MiB shard transfer.
+
+### `OPT-1.2` — SQLite WAL Metadata Store, `.full` Retention Retirement & Headless Persistence Fast Path
+* **Track Integration:** **Durability / ShardStore / Track D (D2) / Track T Stage 2**.
+* **Gate Class:** `Owner-Gated: OD-10` (fresh headless persistence cleanup + parallel startup gates in `HydrangeaPersistenceCoordinator` can start immediately as `Autonomous`).
+* **Anchors:** `HydrangeaCore/{HydrangeaShardStore.swift:62-250,5236-5341,6025-7207,8094-8096; HydrangeaShardStoreGC.swift; HydrangeaShardStoreGCGraphCache.swift; HydrangeaShardTempMaintenance.swift; HydrangeaDurableFileWriter.swift:264-339}`, `HydrangeaNode/Persistence/{HydrangeaPersistenceCoordinator.swift:228-276,1167-1183; HydrangeaRootedPersistence.swift:29-58}`.
+* **Implementation Spec:**
+  1. Introduce a per-store SQLite WAL metadata DB (`hydrangea-meta.sqlite`) storing `heads`, `retention_roots`, `manifests` (metadata + parent/shard graph edges), `writer_epochs`, `holding_ledger`, `usage_accounts`, `compaction_judgements`, `lock_ledger`, and `HydrangeaPersistenceCoordinator`'s 8 node tables. One-time zero-data-loss importer reads existing `heads.json`/`retention-roots.json` + existing node JSON files on upgrade and verifies row counts/digests before flipping the SQLite commit marker.
+  2. Write immutable content-addressed shard blobs without per-blob double `F_FULLFSYNC` — issue the durability barrier once at the SQLite WAL head commit (unreferenced blobs lost on power cut are harmless by content-addressing).
+  3. Enable `.full` rolling-K retention retirement once the fleet attestation floor clears, bounding root lists to O(1) instead of 70,000 entries.
+  4. Give `HydrangeaPersistenceRuntime.live(root:)` (fresh `hydrangead` and post-rollback macOS installs) a direct single-store path without `legacy/` file duplication, dummy `UserDefaults`, or `DualWriteVerifiedSecretStore` writing secrets twice to the same store; parallelize the 8 startup gates where legacy import is still active.
+  5. Delete ~13.4k LOC of obsolete workarounds (`EncodedJSONArray` splicer, `.gc-graph-cache-v1.bin`, `.shard-maintenance/owners/`, deferred usage-walk delta replay).
+* **Exit Criteria:** Zero-data-loss migration tests across Canary-scale synthetic fixtures (70k roots / 50k manifests); `reconcile.prereqs` startup drops from ~23 s to <50 ms; single-row persistence write drops from 10–12 fsyncs to 1 WAL commit (<1 ms); GC pass on 300k manifests completes in <1 s and <50 MB RAM.
+
+### `OPT-1.3` — Move `HydrangeaService` off `@MainActor`, Offload `HydrangeaShardStore` I/O & Fix `HydrangeaSyncCoordinator`
+* **Track Integration:** **Durability / Main-Thread Performance / B6**.
+* **Gate Class:** `Autonomous` (`FetchManifestChain` batch RPC is `OD-3`).
+* **Anchors:** `HydrangeaCore/{HydrangeaService.swift:132-133,4442-4484; HydrangeaShardStore.swift:81,301-304,5236-5253; HydrangeaSyncCoordinator.swift:1529-1687; HydrangeaCrypto.swift:150,173; HydrangeaSnapshotter.swift:408-412,1006-1017}`, `HydrangeaMesh/PeerClient.swift:1630-1665`, `HydrangeaMirror/TranscriptMirrorStore.swift:216-224`.
+* **Implementation Spec:**
+  1. Convert `HydrangeaService` from `@MainActor` to a dedicated `actor`.
+  2. Keep `HydrangeaShardStore` for metadata coordination while executing file reads/writes, FastCDC, and AES-GCM/SHA-256 on concurrent I/O executors.
+  3. In `HydrangeaSyncCoordinator.holdShards`, replace both `store.shard(id:)` full-disk SHA-256 reads with `store.hasShard(id:)` (trusting verified-on-write `putShard` and verify-on-read at restore/serve).
+  4. Stream incoming shards directly to disk per received frame in `PeerClient.fetchHydrangeaBlobBatch` / `HydrangeaSyncCoordinator` (cap in-flight bytes at 16–32 MiB instead of buffering 256–512 MiB in RAM).
+  5. In `HydrangeaCrypto.seal`, use incremental `HMAC.update` (deleting `header + plaintext` copy) and pass precomputed `blobID` into `putShard` (checking `fileExists` first); in `HydrangeaCrypto.open`, avoid copying when `blob.startIndex == 0`.
+  6. Stream `packObjects` via `HydrangeaPayload.shard(fileURL:)` in `snapshotWorktree` and `captureStableRootCheckout`; seek from EOF in `TranscriptMirrorStore.tailSeq` instead of reading whole files.
+* **Exit Criteria:** Main thread zero-block profile during producer ticks + GC; sync RAM peak ≤ 32 MiB during 512 MiB catch-up; 2× fewer disk reads during shard replication.
+
+### `OPT-1.4` — Eliminate `GitRunner` Thread Storms, Double Root Re-Hash & Read-Plumbing Spawns
+* **Track Integration:** **Durability / B5 / B9 / Track H**.
+* **Gate Class:** `Autonomous`.
+* **Anchors:** `HydrangeaCore/Support/{GitRunner.swift:46-47,697-718,2073-2185,2464-2499; HostGitHardening.swift:133-164}`, `HydrangeaCore/HydrangeaSnapshotter.swift:687-718,846-1043,3458-3475`, `HydrangeaTransfer/TransferRepository.swift:139-143`, `HydrangeaConvergence/{LaneCapturer.swift:652-872,1000-1041; LaneOpLog.swift:34,105,140; LaneChunkCache.swift:22-30,71; ProjectConvergenceFollower.swift:484-500}`.
+* **Implementation Spec:**
+  1. Replace `GitRunner`'s 3 dedicated OS `Foundation.Thread`s per git child with `DispatchIO`/`DispatchSourceRead` + `DispatchSourceProcess` (Darwin) and a shared `epoll`/`pidfd` loop (Linux).
+  2. Replace `TransferRepository.destinationFacts`'s N serial `git cat-file -e` spawns with one `git cat-file --batch-check`.
+  3. Extract `160000` gitlink paths directly from already-parsed `.git/index` bytes (`HydrangeaStagedTree.readIndex`) instead of spawning 256 MiB `git ls-files -z -s` in `GeneratedOutputGuard.stageAll` and `ProjectConvergenceFollower.addAll`.
+  4. Replace `captureStableRootCheckout`'s **39–41 spawns + 2× no-cache full-repo `.freshValidation` `git add -A` passes** with stat-cached capture + lightweight mtime/inode/HEAD/index stability check; evaluate a read-only native Git object/ref/index reader (Swift/libgit2) for read-only plumbing (`rev-parse`, `cat-file`, `for-each-ref`, `merge-base`, `ls-files`) to bypass H3's `core.fsmonitor=false` + 173-arg spawn overhead.
+  5. Fix `LaneCapturer` (incremental `chunkHomes` updates, share read results between `changedPaths()` and `capture()`, stream files > 4 MiB in `load()` instead of 256 MiB RAM load), switch `LaneOpLog` to a ring buffer, and add 2-hex fanout + O(1) LRU to `LaneChunkCache`.
+* **Exit Criteria:** Changed root capture spawns drop ≥75% and wall time drops ≥5× on 50k-file repos; zero OS thread spikes during concurrent git bursts; `HydrangeaCoreTests` + `HydrangeaConvergenceTests` green.
+
+### `OPT-1.5` — Fix Implicit Lock Fsync Storms & Authority Handover Safety
+* **Track Integration:** **Locking / B1 / B5**.
+* **Gate Class:** `Owner-Gated: OD-3` (batch `tryAcquire` wire flag; skipping remote `updateOnGrant` is `Autonomous`).
+* **Anchors:** `HydrangeaNode/Convergence/HydrangeaNodeImplicitLockPort.swift:32-56,88-118`, `HydrangeaNode/Lock/{HydrangeaLockAuthority.swift:78-94,117-144; HydrangeaLockAuthorityWire.swift:39,67-71,159; HydrangeaLockAuthorityHandover.swift:56-73,214-251}`.
+* **Implementation Spec:** Add batched non-waiting `tryAcquire(paths:)` to `HydrangeaLockRequest` so denied implicit locks never append `.queued` + `.released` (ending the **12 `F_FULLFSYNC`s + 2 RTTs per denied file every 2 s** storm); skip authority-side `updateOnGrant`/`lockContexts()`/`prepareWorktreesForLockGrant` when `sessionIsRemote`; cache `lockContexts()` with generation invalidation; add a monotonic handover epoch/lease fence to prevent concurrent split-brain `authorityChanged(gen+1)` during transient partitions.
+* **Exit Criteria:** Implicit-lock contention test verifies 0 disk writes and 1 batched RPC on denied paths; handover partition drill verifies fail-closed single authority.
+
+### `OPT-1.6` — RCU Kernel Gate, Incremental `BindExecSubject`, Async Trace Seal/Compact & Shell/VM I/O
+* **Track Integration:** **C1 / C3 / hydrangeaOS / hydrashell**.
+* **Gate Class:** `Autonomous`.
+* **Anchors:** `hydrangea/os/kernel/hydrangeaos_gate/hydrangeaos_gate.c`, `HydrangeaWorkspaces/Gate/HydrangeaGateCoordinator.swift:247-259,323-424`, `HydrangeaWorkspaces/Trace/WorkspaceTraceSink.swift:106-134`, `HydrangeaNode/Trace/{HydrangeaNodeTrace.swift:181-254,345; HydrangeaTraceProducer.swift:252-272,388-521}`, `HydrangeaTrace/{HydrangeaTraceSummarizer.swift:145-155,243-293; HydrangeaTraceCorrelator.swift:44-46,224-232}`, `hydrangea/shell/{hydrashell/src/main.rs:56-67; hydrashell-observe/src/journal.rs:109-139,199-250; hydrangeaos-init/src/main.rs:158}`, `HydrangeaWorkspacesDarwin/VM/{MacVMAgentClient.swift:209-238; MacVMExecChannel.swift:147-295}`, `HydrangeaWorkspacesLinux/{HostKernel/HostKernelContainerEngine.swift:213-214,270-274; MicroVM/HybridVsock.swift:54-65,116-133; MicroVM/MicroVMContainerEngine.swift:312,538}`.
+* **Implementation Spec:**
+  1. **Kernel Gate (`hydrangeaos_gate.c` + `vminitd`):** Convert `hg_subjects`/`hg_rules`/`hg_roots` to RCU read paths (zero spinlocks on LSM hooks) with a packed path arena (replacing `char path[4096]` per rule); add `ktime_ns`, `ppid`, `file_permission`, and `sb_umount`; replace `HydrangeaGateCoordinator.willStartExec`'s full-table `SetGatePolicy` push with incremental `BindExecSubject`.
+  2. **Trace pipeline:** Coalesce `fileWrite` at ingest; snapshot and run `HydrangeaTraceProducer.seal()` and `compact()` asynchronously per session off the ingest loop (removing double `encodedLine()` in `compact()`); batch `WorkspaceTraceSink` drain; rewrite `stepIndex` to O(N); prune `HydrangeaTraceStepClock` on turn end; replace O(N) eviction scans in `ResolverJoin`/`BindingTable` with ring/LRU.
+  3. **`hydrashell` & `hydrangeaos-init`:** Pass parsed AST from `try_parse` into `brush_shell` (eliminate double-parse); make `journal.rs` lock-free append + unlink-on-retire rotation; replace `hydrangeaos-init`'s 100 ms `waitpid` sleep loop with `sigwaitinfo`/`signalfd`; launch `/usr/sbin/hydrangeaos-init` directly as PID 1 on `hydrangeaOS` images (no `/bin/sh -c` spawning `hydrashell`).
+  4. **macOS VM & Linux containers:** Replace `MacVMAgentClient`/`MacVMExecChannel` sleep-polling and `usleep` with `DispatchSource`/NIO + `ProcessLineFramer` + proper write serialization + teardown lock fix + `hasByteStreams = true`; switch `HostKernelContainerEngine` rootfs cloning from `cp -a` to `overlayfs`; move `MicroVMContainerEngine` clone off cooperative pool + wire active balloon loop; replace `HybridVsock`'s thread-per-port with single `epoll`/NIO loop.
+* **Exit Criteria:** `hydrashell` `overhead.py` < 3% overhead *with journaling enabled*; `hydrangeaos-init` 0 idle wakeups/sec; trace ingest maintains zero `.ingestOverflow` during a 50k-file build with concurrent compaction; `MacVMExecChannel` binary round-trip test passes byte-exact with <2 ms RPC latency.
+
+---
+
+## 7. Phase 2: SDK/API Ergonomics & Unified Security (Pre-Stage-2 Gate)
+
+Complete Phase 2 **before** freezing `hydrangead-control/v2` (Track T Stage 2) and ahead of Vault V4 / Tenancy T5b / Gateway G4 so those tracks build on clean, unified primitives instead of expanding legacy workarounds.
+
+### `OPT-2.1` — Clean Module Dependency Graph & Split God Targets
+* **Track Integration:** **SDK Hygiene / C1 Completion / Track V**.
+* **Gate Class:** Mostly `Autonomous` (new public module boundaries if exported require `OD-6`/`OD-7`).
+* **Implementation Spec:**
+  1. Move `SecretStore` / `EnumerableSecretStore` / `SecretStoreFailure` out of `HydrangeaMesh` into `HydrangeaProtocol` (or `HydrangeaFoundation`); drop `HydrangeaMesh` from `HydrangeaVault`; fold `HydrangeaVaultTools` into `HydrangeaVault`; replace `DeviceIdentity.hostID(ofStaticKey:)` SHA-256 hack in `VaultLocalState.swift:72` with `SHA256.hash`.
+  2. Extract `ControlSocketServer` out of `HydrangeaPluginKit` so `HydrangeaToolServer` drops `HydrangeaPluginKit`.
+  3. Strip dead `HydrangeaCore`, 2-helper `HydrangeaRuntime`, and 1-line `NIOPosix` from `HydrangeaWorkspacesDarwin`; move `CoreGraphics`/`ImageIO` helpers out of `HydrangeaWorkspaces/VM/Engine/MacVMSurface.swift` into `HydrangeaWorkspacesDarwin`; move `GrokToolNames` into `HydrangeaPluginKit` (removing `Grok → ACP`).
+  4. Split `WorkspaceHost` (`HydrangeaWorkspaces/Host/WorkspaceHost.swift`) into composable protocols (`WorkspaceHostCore` with 0 `associatedtype`s, `WorkspaceControlSurface`, `MacOSBaseImageHost`); split `HydrangeaWorkspaces` (74 files) into `HydrangeaWorkspaceModel` + runtime/lease/gate modules; carve `MacOSBase/` (7,786 LOC) out of `VZWorkspaceEngine` into `HydrangeaWorkspacesMacOSBase`; move `WslcContainerEngine` into `HydrangeaWorkspacesWindows`.
+  5. Decompose `HydrangeaNodeLanes.swift` (10,370 LOC) into 5 focused internal actors (`LaneServer`, `LaneFollower`, `LaneMirrorManager`, `LaneStagingAdoption`, `LaneLeaseCoordinator`).
+* **Exit Criteria:** `swift package show-dependencies` matches §3.1 DAG; zero `CoreGraphics`/`ImageIO` imports in `HydrangeaWorkspaces`; zero files > 2,500 LOC in `HydrangeaNode/Convergence/`.
+
+### `OPT-2.2` — Unified `PeerPrincipal`, `AuthorizationPolicy`, Unforgeable `HumanConfirmedPermit` & Structural Taint
+* **Track Integration:** **Track T (T5a/T5b) / Track V (V4) / Track G (G4)**.
+* **Gate Class:** `Owner-Gated: OD-5, OD-7` (internal refactor of `ConnectionHandler`/`SyncAppMessagePeer` is `Autonomous`).
+* **Anchors:** `HydrangeaMesh/{ConnectionHandler.swift:1554-1692,3473-3877; GuestServingPolicy.swift; MeshRosterFilter.swift}`, `HydrangeaNode/LiveViews/HydrangeaSDKLiveViewRouting.swift:27-39`, `HydrangeaNode/Vault/HydrangeaNode+VaultFill.swift:355-362`, `HydrangeaVault/VaultBroker.swift:131`, `HydrangeaVaultTools/VaultApprovalAdapter.swift:8-68`.
+* **Implementation Spec:**
+  1. Thread immutable `PeerPrincipal` (`deviceID`, `peerKind`, `trust`, `features`, `connectionEpoch`) end-to-end across `SyncAppMessagePeer`, `SyncHostBridge`, live views, and `HydrangeaNode`; delete per-message async `committedPin` re-lookups.
+  2. Consolidate scattered authorization switches into one `AuthorizationPolicy.evaluate(principal:action:resource:)` table; replace negative-polarity `confirm.exempt` with structured `GuestPolicy` where older UIs preserve unknown policy fields read-only.
+  3. Replace bare `VaultApprovalPort` closure with `HumanApprovalAuthority` returning module-sealed `HumanConfirmedPermit`; add native `withTaskCancellationHandler` support to `HydrangeaApprovalBroker.waitForDecision` (deleting `VaultApprovalAdapter`'s 40×50 ms polling loop); unify `GatewayStartPermit` + Vault per-use approvals onto one `SignedActionPermit` + `SpentPermitStore`.
+  4. Attach `taint: TaintOrigin?` structurally to `SessionProvenance`/`RunSpec`, enforcing container-only + no host/VM/`linux_container`/host-git escapes + supervisor taint propagation centrally.
+* **Exit Criteria:** Single centralized authorization test matrix covers all 8 prior layers; zero `committedPin` calls inside live-view message handlers; cancellation of pending vault approval completes in <5 ms with 0 polling.
+
+### `OPT-2.3` — Public Vault SDK Surface & Dedicated Bidirectional Vault Sync
+* **Track Integration:** **Track V (V4–V8) / Track G (G8)**.
+* **Gate Class:** `Owner-Gated: OD-5, OD-6`.
+* **Anchors:** `HydrangeaVault/{VaultBroker.swift,VaultExecutorRegistry.swift:48-49,181-185,VaultFillChecks.swift:21,430-450,VaultEntryStore.swift:51-104,VaultLocalState.swift:15-64,VaultReplicator.swift}`, `HydrangeaNode/Vault/HydrangeaNode+VaultFill.swift:18-19,170,195,248,355-362`, `HydrangeaVaultExecutorConformance/HydrangeaVaultExecutorConformance.swift:86,221-223`.
+* **Implementation Spec:**
+  1. Promote `VaultBroker`, `VaultExecutorRegistry`, `VaultFillPayloadCoding`, `VaultHostTools`, `VaultConformanceScriptable`, host-extensible `VaultBrowserAllowlist` (adding Chrome), and `HydrangeaNode.vault` to `public`; replace hardcoded `"nucleic.macos-guest-ax"`/`"nucleic.linux-guest-atspi"` X2 auto-admission with host-injected `trustedExecutorClasses`; make `fill-element-changed` conformance fail loudly instead of silently reporting `passed: true` when unscripted.
+  2. Separate non-secret vault metadata (label, bindings, grant, limits, clock, digest) from secret blobs (fixing R13 so `credentials_list` never decrypts secrets); migrate vault replication off `CredentialKind("vault-entry/")` onto a dedicated bidirectional authenticated sync/fill channel authenticating `entryID + version + clock + updatedAt` in AEAD AAD (fixing R9 and enabling Mac hosts to fill into `hydrangead` executors that dialed them); reconcile guest fill admission per `OD-5`.
+  3. Push executor inventory updates rather than querying `listExecutors` per fill, and calibrate B5's 2 s attest RTT cap for WAN/relay hops (relying on single-use nonce + executor pre-fill re-attestation).
+* **Exit Criteria:** External test package importing only `HydrangeaVault` + `HydrangeaVaultExecutorConformance` (no `@testable`, no `package`) registers an executor, runs the full conformance suite with zero skipped passes, and completes a bidirectional Mac↔`hydrangead` fill.
+
+### `OPT-2.4` — Refactor `HydrangeaNode` to `HydrangeaNodeClient` Protocol Facade & Retire `AppStore` Bypass
+* **Track Integration:** **Prerequisite to Track T Stage 2 (T10–T15)** — slashes Stage 2 risk and replaces 3,287 LOC of `AppStore+HydrangeaNode.swift` glue.
+* **Gate Class:** `Owner-Gated: OD-7`.
+* **Anchors:** `HydrangeaNode/{HydrangeaNode.swift:57-350,582-653,730-772; HydrangeaNodeConfiguration.swift:122-406; HydrangeaNodeDiagnostics.swift:880-884,1526-1710; HydrangeaHostDelegate.swift:105-264; HydrangeaConvergenceHostDelegate.swift:250-408; HydrangeaCredentialDelegate.swift:70-184; Server/HydrangeaServerLifecycle.swift:178-264}`, `Sources/NucleicCore/AppStore+HydrangeaNode.swift`.
+* **Implementation Spec:**
+  1. Split `HydrangeaNode`'s 124 properties into sub-actors behind the slim `HydrangeaNodeClient` protocol (§3.2) + `HydrangeaNodeBuilder` with grouped `Codable` sub-configs (eliminating post-init `var` mutation and all 4 hidden `as?` downcasts).
+  2. Replace single-consumer unbounded `HydrangeaNode.events` with bounded multi-subscriber `events(topics:buffering:)` (deleting `HydrangeadDaemon.startNodeEventDrain`, `viewChanges`, and duplicate pairing delivery); add per-host delta emission to `HydrangeaProjectionStore`.
+  3. Replace prose-string `offReason`/`lastTeardownReason` with typed enums; unify the 17+ public error types into `HydrangeaError`; remove mutators from `HydrangeaDiagnostics`; remove `startDetachingServerCommitFollowUp()` once main-actor work is off `start()`.
+  4. Split `HydrangeaHostControlDelegate` (32 methods) into core session control vs optional project/git/preferences protocols (moving `setSessionAutoShip`/`setSessionShipBranch` to opaque facets); extract Track S shared settings out of `HydrangeaConvergenceHostDelegate`; retire deprecated unauthenticated overloads on `HydrangeaCredentialDelegate`.
+  5. Remove every closure and live object handle from public delegates (`nativePlacement`, `treeChangeSource`, `sleepAssertionPort`, `dispatchStore`, `vaultSecretStore`, `leasePresenceProbe`, `HydrangeaLiveViewProducer`) and retire `AppStore`'s raw `SyncHostBridge` / `HydrangeaNodeMigrationHook` / `HydrangeaNodeServerLease` bypass so `AppStore` uses the public `HydrangeaNodeClient` API exclusively.
+* **Exit Criteria:** `AppStore` runs on public `HydrangeaNodeClient` with zero `serverDependencies:` bypass; `HydrangeadNodeControl` drops from 23 throwing stubs to 0; `HydrangeaNodeTests` public-API test coverage rises from 4/175 to >80%.
+
+### `OPT-2.5` — Build Real `HydrangeaPluginKit` Engine & Extensible Plugin Contracts
+* **Track Integration:** **A2 / A3 / D1 / D2 / T7**.
+* **Gate Class:** `Owner-Gated: OD-8` (internal `ToolGatePipeline`/`WorkspaceRunSession`/`WarmProcessPool` extraction is `Autonomous`).
+* **Anchors:** `HydrangeaRuntime/{Backend/AgentBackend.swift,Specs/RunSpec.swift,Host/HydrangeaRuntimeHost.swift,Host/ToolEndpoint.swift,Host/WorkspaceExec.swift,Host/BackendHostFactory.swift}`, `HydrangeaPluginKit/{Backend/AgentBackendHost.swift,Backend/AgentHostPolicy.swift,Plugin/AgentPluginRegistry.swift,Steps/StepResumeError.swift}`, `HydrangeaToolServer/Server/{ToolEndpointServer.swift:407-448,MCPServerCore.swift}`, `HydrangeadCore/{Plugins/HydrangeadPluginRegistry.swift,Runtime/HydrangeadRunLeaseFactory.swift,Runtime/HydrangeadCredentialLaunch.swift}`.
+* **Implementation Spec:**
+  1. Implement `HydrangeaPluginKit`'s shared `ToolGatePipeline` (single tested 8-stage gate fixing stage-order drift, Codex/ACP explicit-decision cache bypass, dead `risk` checks, and dual `editGate`/`arbitrateEdit`), `WorkspaceRunSession`, `WarmProcessPool` (synthesized `Equatable` keys including `sandbox`/`approvalPolicy`/`extensions`), `StderrTail`, `SpawnAttempt` watchdog (out of `HydrangeaPluginClaude`), and mandatory `AgentEventPort`.
+  2. Collapse `AgentBackendHost` + `AgentHostPolicy` + `*HostData` into one coherent `PluginRuntimeContext`; retire `AgentLeaseAdoption` (A3); deduplicate `HydrangeaToolEndpointPort`'s lease-vs-session methods and unify `ToolEndpointServer` onto `MCPServerCore`; move Nucleic's 7 `allow*VM*`/`allowHostExec` fields out of `RunSpec` into `RunExtensions` (restoring `extensions: RunExtensions = .init()`); add `approvalPolicy`/`sandbox`/`extraEnv`/`extraArgs` to `ResumeSpec`.
+  3. Open `BackendID` as a `RawRepresentable` string struct; change `LinkedAgentPlugin.Factory` to `(BackendID, SessionID, PluginRuntimeContext) -> any AgentBackend` (deleting `unboundSession` + per-session registry cloning); declare `credentialKind`/`envKeys` on `AgentPluginManifest` so `HydrangeadCore` deletes all 5 hardcoded plugin switches (including `HydrangeadRunLeaseFactory`); call `credentials.agentEnvironment` directly inside plugins (deleting `HydrangeadCredentialLaunch`'s 165-LOC wrappers).
+  4. Add `.defer`/`.updateInput` to `HydrangeaRuntime.PreToolUseDecision` and serve `/claude-pre-tool-use` on `ToolEndpointServer` (unlocking Claude A4/A5 on `hydrangead`), wire `approvals.outstandingRequests()` into `AgentStepCheckpoint.pendingApprovals`, open `AgentStepCheckpoint.Boundary`, and replace Grok's per-tool `python3` / Codex's per-tool `node` hooks with native HTTP hooks or a tiny <1 ms static UDS hook shim.
+  5. Purge remaining Nucleic leaks (`"nucleic_review_plan"` from `HydrangeaProtocol/PlanReview.swift`, macOS UI wording from `TranslatingUpstream.swift:168`, provider-specific cases from `StepResumeError`).
+* **Exit Criteria:** Total plugin LOC cut ~40–50%; zero duplicated gate/prewarm/stderr implementations; `HydrangeadCore` has zero hardcoded `BackendID` switches; a mock 6th plugin with a custom `BackendID` registers and runs end-to-end without editing any SDK file.
+
+### `OPT-2.6` — Unify Track H Safety Primitives & Close Virtiofs Metadata Root Cause
+* **Track Integration:** **Track H (landing 1b, H2, rest of H1)**.
+* **Gate Class:** `Owner-Gated: OD-9` (H2 session-root isolation & landing 1b OS confinement are already owner-approved).
+* **Anchors:** `HydrangeaCore/Support/{HostGitHardening.swift,HostGitProfile.swift}`, `HydrangeaCore/Transcript/TranscriptFileOpen.swift`, `Sources/NucleicCore/Git/HostGit*.swift`, `Sources/NucleicCore/Storage/SessionFileOpen.swift`, `HYDRANGEA_HOST_GIT_HARDENING_PLAN.md:3546-3654`.
+* **Implementation Spec:** Prioritize H2 (stop mounting the sessions root into shared Control containers; prefer per-session containers) and landing 1b OS confinement (`sandbox-exec`/Landlock + separating host-owned `.git`/admin metadata outside agent-writable mounts); unify `HostGitHardening`, `DescriptorFileOpen` (`TranscriptFileOpen` + `SessionFileOpen`), and `SpawnSignalMask` into one shared SDK safety module, deleting the ~7.5k+ duplicate LOC, 13 behavioral divergences, and `HYDRANGEA_HOSTGIT_PROFILE_ROOT` env smuggling.
+* **Exit Criteria:** Zero duplicate `HostGit*`/`FileOpen`/`SpawnSignalMask` implementations; Linux glibc + musl + Darwin builds all green.
+
+### `OPT-2.7` — Gateway G1 Without Custom TLS ClientHello Pre-Parser
+* **Track Integration:** **Track G (G1)** & **Dependency Hygiene**.
+* **Gate Class:** `Owner-Gated: OD-4`.
+* **Anchors:** `HYDRANGEA_EXTERNAL_AGENT_GATEWAY_PLAN.md:304-312`, `docs/spikes/GATEWAY_G0_RESULTS.md:322-339`, `hydrangea/Package.swift:748-750`.
+* **Implementation Spec:** Ship G1 with DNS-01 only (no hand-rolled Swift NIO TLS ClientHello parser on public port 443); track upstream `apple/swift-nio-ssl` Windows PR #567 + native `SSL_CTX_set_select_certificate_cb` ALPN callback to re-enable TLS-ALPN-01 safely and retire the `Joannis/swift-nio-ssl` fork; fuzz the actual Swift NIO + BoringSSL stack in G9 (not Go `crypto/tls`).
+* **Exit Criteria:** G1 passes TLS 1.3 + `tlsfuzzer` against the real Swift NIO + BoringSSL binary with zero custom TLS record parsing.
+
+---
+
+## 8. Phase 3: Platform Consolidation & Next-Gen Transport
+
+### `OPT-3.1` — QUIC Mesh & Lease Transport + Tailnet Retirement
+* **Track Integration:** **B4/B6**, **C5**, **Bridged Direct**, **Tailscale Phase-Out** (owner decision 2026-11-11).
+* **Gate Class:** `Owner-Gated: OD-11`.
+* **Implementation Spec:**
+  1. Introduce QUIC (`NWProtocolQUIC` on Apple, NIO-QUIC on Linux/Windows) authenticated to `DeviceIdentity` for LAN, Direct, and C5 Workspace Leases — assigning dedicated streams to heartbeats/control, approvals/locks, live lanes, workspace lease stdio, and bulk shards (zero HoL blocking, native SACK/congestion control, connection migration, eliminating Bridged Direct triple-encryption and `LiveViewMux`'s 25.6 KiB lease ceiling).
+  2. Retire `RUDPFrameChannel`, `MultipathFrameChannel`, `HydrangeaTailnet`, `TailnetTransport.swift`, `FDFrameChannel.swift`, and `TailscaleKit.xcframework` manifest logic (preserving `.tailnet` raw string tolerance on persisted decode).
+  3. Collapse the remaining 4 TCP `FrameChannel`s to 2 (one NW, one NIO on `.singleton`).
+* **Exit Criteria:** B6 LAN failover achieves <500 ms end-to-end under simultaneous 50 MB/s shard/lane transfer; C5 LAN lease throughput exceeds 100 MB/s (up from ~4 MB/s); ~4,000+ LOC of custom transport code deleted.
+
+### `OPT-3.2` — Protocol v3 Multiplexed RPC/Stream Envelope & v1/`carbon*` Retirement
+* **Track Integration:** **SDK §7.4 Step 5 / Protocol Evolution**.
+* **Gate Class:** `Owner-Gated: OD-11`.
+* **Implementation Spec:** Introduce a unified RPC + Stream envelope (`request(id, verb, payload)`, `response(id, result)`, `cancel(id)`, `stream*`), make `ClientMsg` tolerate `.unknown(String)`, replace 80 individual `can*` booleans with versioned `FeatureSet` negotiation, eliminate string-matched errors (`fetchDiff` `noDiffMessage`), and execute §7.4 step 5 retirement of v1/`carbon*` dual-emit once fleet decode telemetry clears.
+* **Exit Criteria:** Adding a new wire verb requires ≤2 files instead of 9; zero ad-hoc correlation waiter maps in `PeerClient`.
+
+### `OPT-3.3` — Consolidate the 7 Replication Pipelines to 3
+* **Track Integration:** **B5 / B6 / B9 / Track S**.
+* **Gate Class:** `Autonomous` (Track S single view was already designed in `HYDRANGEA_SHARED_STATE_S_PLAN.md §3`).
+* **Implementation Spec:**
+  1. Share one content-addressed chunk store between `HydrangeaShardStore` and `HydrangeaConvergence` (retiring the separate `LaneChunkCache` and eliminating 2× chunking/encrypting/shipping).
+  2. Add delta transfer over warm B6/B9 lanes in `HydrangeaTransfer` (skipping `git bundle create` + full transcript transfer when the destination lane is already caught up).
+  3. Fold `HydrangeaMirror` into the live transcript stream (pull only as gap catch-up).
+  4. Merge copy-pasted `HydrangeaProjectSettingsView` (350 LOC) and `HydrangeaSharedPreferencesView` (313 LOC) into one event-driven `org.hydrangea.shared.values` view (eliminating 2 s polling).
+* **Exit Criteria:** Zero duplicate chunking/encryption between snapshots and live lanes; warm-standby transfer sends <5% bytes of cold bundle transfer; zero 2 s Track S polling timers.
+
+### `OPT-3.4` — `HydrangeadControl` Bidirectional Push Streaming & Multi-Language JSONL/Schema Mode
+* **Track Integration:** **Track T Stage 2 (`hydrangead-control/v2`) & External SDK Adoption**.
+* **Gate Class:** `Owner-Gated: OD-12`.
+* **Implementation Spec:** Add multiplexed server-push `event` frames and bidirectional daemon→client delegate RPC frames over the existing peercred UDS (retiring 60 s long-poll loops), collapse paired `sessions`/`sessionsQuery` verbs into single optional-query verbs, and provide an opt-in peercred JSON-lines / HTTP+SSE mode + generated JSON Schema / CDDL for non-Swift clients.
+* **Exit Criteria:** Reference Python/TypeScript client integrates against `hydrangead` in <100 LOC; `AppStore` Stage-2 projection fold meets the ≤5 ms budget via per-host `meshDelta` pushes.
+
+### `OPT-3.5` — Optional Hydrangea-Native API Agent Loop Backend
+* **Track Integration:** **Track A (A4/A5 resilience & F4 fallback insurance)**.
+* **Gate Class:** `Owner-Gated: OD-12`.
+* **Implementation Spec:** Promote the Anthropic Messages / OpenAI Responses / xAI streaming and tool-accumulator codecs already maintained in `HydrangeaPluginClaude/Translation/` into an optional `HydrangeaPluginNativeLoop` backend (selectable directly or as automatic fallback when vendor CLI updates break A4/A5 hooks): persistent in-process tool dispatch, zero per-turn CLI spawn, zero `python3`/`node` hook subprocesses, deterministic checkpoints with full `pendingApprovals`, and instant mid-turn cancel/move.
+* **Exit Criteria:** Mid-turn live move between two Macs completes with deterministic checkpoint restore and zero CLI version coupling.
+
+### `OPT-3.6` — C6 Custom VM / Process Checkpointing Readiness Seams
+* **Track Integration:** **Track C (C6)**.
+* **Gate Class:** `Autonomous` (internal seams ahead of C6 implementation).
+* **Implementation Spec:** Make `hydrangeaos_gate` subject bindings re-keyable by logical cgroup path (`exec-<execID>`) rather than ephemeral `cgroup_id` inodes; add a reconnectable in-guest stdio/control-bridge ring in `hydrangeaos-init`/`vminitd`; wire `vm.snapshot`/`vm.restore` into `CloudHypervisorAPIClient`; add `.checkpointed`/`.migrated` transitions to `WorkspaceLease` and flush/seal `HydrangeaNodeTrace` segments inside the checkpoint barrier.
+* **Exit Criteria:** Prototype Linux microVM checkpoint/restore preserves open exec stdio, kernel gate enforcement, and gap-free trace continuity across restore.
+
+---
+
+## 9. Recommended Dependency DAG & Wave Placement in `HYDRANGEA_PLATFORM_PLAN.md`
+
+```mermaid
+flowchart LR
+    P0["Phase 0 (OPT-0.1..0.11)\nImmediate Bug/Perf Stops"]
+    OD["Owner Batch Ask\n(OD-1..OD-12)"]
+    F6["OPT-0.12 (F6 Licensing)"]
+    P1["Phase 1 (OPT-1.1..1.6)\nZero-Copy CBOR, SQLite WAL,\nOff-MainActor, RCU Gate, Shell/VM"]
+    P2["Phase 2 (OPT-2.1..2.7)\nClean DAG, PeerPrincipal, Public Vault,\nHydrangeaNodeClient, PluginKit, Track H"]
+    S2["Existing Roadmap:\nV4, T5b, G1-G4, Stage 2 (T10-T15)"]
+    P3["Phase 3 (OPT-3.1..3.6)\nQUIC + Proto v3, 7→3 Pipelines,\nControl Push/JSONL, Native Loop, C6"]
+
+    P0 --> P1
+    OD --> F6
+    OD --> P1
+    P1 --> P2
+    OD --> P2
+    P2 --> S2
+    S2 --> P3
+```
+
+**Why this sequencing cuts total conversion time instead of inflating it:**
+* Landing **Phase 0 + Phase 1** ahead of B6/B9 two-Mac acceptance drills removes the exact LAN Nagle, HoL blocking, multipath failback, permanent trace-taint, and main-thread starvation defects that otherwise cause endless soak rounds.
+* Landing **Phase 2** ahead of **T5b, V4, G1–G4, and Stage 2 (T10–T15)** eliminates building `hydrangead-control/v2` over leaked `AppStore` closures/objects, avoids writing a throwaway TLS ClientHello parser in G1, prevents more multi-round critic churn across scattered auth checks, and stops maintaining 29k LOC of duplicated Track H code.
+* **Phase 3** runs cleanly after Stage 2 stabilizes, consolidating transports (QUIC), replication pipelines (7→3), and long-term extensibility (native API loop + C6).
+
+---
+
+## 10. Non-Negotiable Invariants & Validation Checklist
+
+Every worker dispatched from this handoff MUST preserve:
+
+1. **Frozen Compatibility Strings ([`../README.md`](../README.md)):** Never rename `nucleic.carbon.enc.v1`, `nucleic.carbon.siv.v1`, `nucleic.carbon.projectKey`, `refs/nucleic/carbon/<id>/{wt,idx}`, `nucleic-carbon-index`, `canServeCarbon`/`canMirrorCarbon`, v1 `carbon*` wire tags, `covalenceOriginDeviceID`, `nucleic.covalenceSessionMirror`, `nucleic.carbon.*` settings keys, or `<Application Support>/carbon/` without fleet-floor dual-read/dual-write gating (`HYDRANGEA_SDK_DESIGN.md §7`).
+2. **Zero-Data-Loss In-Place Upgrades:** Every SQLite WAL or persistence migration must be idempotent, verify digests/row counts before committing the cutover marker, and leave rollback safety intact until verified.
+3. **Wire & ABI Hygiene:** Run `HydrangeaProtocolTests` ABI fixture suites across both v1 and v2 corpora on every wire/codec edit; never mutate frozen v1 fixtures.
+4. **Build & Test Discipline:**
+   * Linux SDK builds/tests: run inside a scratch `linux_container` with `--scratch-path hydrangea/.build/<dir>` (never `/tmp` and never in the session container).
+   * Static musl `nucleicd` build + iOS build + `tools/hydrangea-purity/check.py` + `tools/hydrangea-convergence/check.py` must stay green.
+   * Darwin targets (`HydrangeaWorkspacesDarwin`, `NucleicCore`, `NucleicApp`) and two-Mac continuity drills run in a macOS VM (suspended/stopped immediately once idle) or CI.
+   * Restore `Package.resolved` if Linux SwiftPM drops Darwin-only pins (Sparkle) before committing (`F3RepoConsolidation`).
