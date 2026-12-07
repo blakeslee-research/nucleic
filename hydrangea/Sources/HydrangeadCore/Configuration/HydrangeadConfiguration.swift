@@ -328,7 +328,7 @@ public struct HydrangeadConfiguration: Codable, Sendable, Equatable {
         }
 
         /// Executable (a name on `PATH` or an absolute path) per backend id (`claudeCode`, `codex`,
-        /// `codexExec`, `grok`, `opencode`, `openclaw`, `hermes`, `cursorAgent`, `acp`). A backend
+        /// `codexExec`, `grok`, `opencode`, `openclaw`, `hermes`, `cursorAgent`, `antigravity`, `acp`). A backend
         /// with no entry runs its plugin's default command.
         public var executables: [String: String] = [:]
         public var acp: ACPAgentSettings = ACPAgentSettings()

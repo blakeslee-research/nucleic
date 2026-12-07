@@ -30,6 +30,7 @@ enum ModelCatalog {
         "openclaw",
         "hermes",
         "cursor-agent",
+        "antigravity",
         "acp-agent",
     ]
 
@@ -93,7 +94,8 @@ enum ModelCatalog {
     /// expose a `reasoning_effort`-style thinking level), Claude "Effort".
     static func effortNoun(for sku: String) -> String {
         switch BackendID.forModel(sku) {
-        case .codex, .grok, .opencode, .openclaw, .hermes, .cursorAgent, .acp: return "Reasoning"
+        case .codex, .grok, .opencode, .openclaw, .hermes, .cursorAgent, .antigravity, .acp:
+            return "Reasoning"
         default: return "Effort"
         }
     }
@@ -142,6 +144,7 @@ enum ModelCatalog {
         case .openclaw: return modelBackend == .openclaw
         case .hermes: return modelBackend == .hermes
         case .cursorAgent: return modelBackend == .cursorAgent
+        case .antigravity: return modelBackend == .antigravity
         case .acp: return modelBackend == .acp
         }
     }
@@ -215,6 +218,7 @@ enum ModelCatalog {
         case "openclaw": return "OpenClaw"
         case "hermes": return "Hermes"
         case "cursor-agent": return "Cursor Agent"
+        case "antigravity": return "Antigravity"
         case "acp-agent": return "Custom ACP"
         default: return prettify(sku)
         }
@@ -377,6 +381,7 @@ enum ModelCatalog {
         (.openclaw, "openclaw", "auto"),
         (.hermes, "hermes", "auto"),
         (.cursorAgent, "cursor-agent", "auto"),
+        (.antigravity, "antigravity", "auto"),
         (.acp, "acp-agent", "auto"),
     ]
 
@@ -428,7 +433,7 @@ enum ModelCatalog {
         // ACP wrapper agents are model-agnostic; use a conservative default window for the
         // composer's usage indicator until a live capture pins each one.
         if sku.hasPrefix("opencode") || sku.hasPrefix("openclaw") || sku.hasPrefix("hermes")
-            || sku.hasPrefix("cursor") || sku == "acp-agent" {
+            || sku.hasPrefix("cursor") || sku.hasPrefix("antigravity") || sku == "acp-agent" {
             return 200_000
         }
         return 200_000

@@ -168,13 +168,14 @@ import HydrangeaPluginClaude
                 "XAI_API_KEY": "ambient-xai", "OPENCODE_API_KEY": "opencode",
                 "CURSOR_API_KEY": "  ", "OPENAI_API_KEY": "ambient-openai",
                 "ANTHROPIC_API_KEY": "ambient-anthropic", "HERMES_API_KEY": "hermes",
+                "GEMINI_API_KEY": "gemini",
             ])
         let expected: [String: String] = [
             // Grok's mode key overrides the forwarded ambient one, and sets the per-model variable.
             "XAI_API_KEY": "xai-mode", "GROK_CODE_XAI_API_KEY": "xai-mode",
             "OPENAI_API_KEY": "sk-codex", "CODEX_API_KEY": "sk-codex",
             // Forwarded only when set and not blank; an ambient OpenAI/Anthropic key never is.
-            "OPENCODE_API_KEY": "opencode", "HERMES_API_KEY": "hermes",
+            "OPENCODE_API_KEY": "opencode", "HERMES_API_KEY": "hermes", "GEMINI_API_KEY": "gemini",
         ]
         #expect(port.containerCredentialEnvironment(sharedContainer: false) == expected)
         var shared = expected
@@ -255,6 +256,7 @@ import HydrangeaPluginClaude
     @Test func modelProxyRelayDecisionMatchesTheLegacyExpression() {
         let backends: [BackendID] = [
             .claudeCode, .codex, .codexExec, .grok, .opencode, .hermes, .cursorAgent, .openclaw, .acp,
+            .antigravity,
         ]
         for backend in backends {
             for shared in [false, true] {
@@ -527,6 +529,7 @@ import HydrangeaPluginClaude
             "CURSOR_API_KEY": CredentialPortE1Tests.sentinel("cursor"),
             "HERMES_API_KEY": CredentialPortE1Tests.sentinel("hermes"),
             "NOUS_API_KEY": CredentialPortE1Tests.sentinel("nous"),
+            "GEMINI_API_KEY": CredentialPortE1Tests.sentinel("gemini"),
         ]
         func port(loginProxied: Bool = true) -> NucleicCredentialPort {
             CredentialPortE1Tests.port(

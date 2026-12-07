@@ -14,8 +14,73 @@ import HydrangeaTestSupport
     private let session = SessionID(rawValue: "acp-host-session")
 
     @Test func theBuiltInProfilesKeepTheirOrderAndIds() {
-        #expect(ACPAgent.all.map(\.backend) == [.opencode, .openclaw, .hermes, .cursorAgent])
-        #expect(ACPAgent.all.allSatisfy { $0.launchArgs == ["acp"] })
+        #expect(
+            ACPAgent.all.map(\.backend) == [.opencode, .openclaw, .hermes, .cursorAgent, .antigravity])
+        #expect(ACPAgent.all.filter { $0.backend != .antigravity }.allSatisfy { $0.launchArgs == ["acp"] })
+    }
+
+    /// Antigravity's terms forbid using its OAuth tokens outside its runtime, so the profile must
+    /// never give the host a reason to touch that login: no credential file, no seeded home dirs,
+    /// no handshake-driven sign-in. It runs the unmodified `agy` in its documented ACP mode, in the
+    /// sandbox like every other agent.
+    @Test func antigravityNeverHandlesItsOwnLogin() {
+        let agent = ACPAgent.antigravity
+        #expect(agent.backend == .antigravity)
+        #expect(agent.executable == "agy")
+        #expect(agent.launchArgs == ["acp", "--process-per-session"])
+        #expect(agent.sku == "antigravity")
+        #expect(BackendID.forModel(agent.sku) == .antigravity)
+        #expect(agent.containerHomeDirs.isEmpty)
+        #expect(agent.credentialFile == nil)
+        #expect(agent.authenticationIsManagedByAgent)
+        #expect(!agent.authenticatesOnHandshake)
+        #expect(agent.supportsContainerizedRuns)
+        #expect(
+            agent.apiKeyAuthentication
+                == .init(environmentVariable: "GEMINI_API_KEY", methodID: "gemini-api-key"))
+    }
+
+    /// `agy acp`'s real `initialize` reply (1.5.25) lists every method even when signed in, with
+    /// browser OAuth first.
+    private static let antigravityInitialize: JSONValue = .object([
+        "authMethods": .array(
+            ["oauth-personal", "oauth-business", "gemini-api-key", "agent-platform"].map {
+                .object(["id": .string($0)])
+            })
+    ])
+
+    @Test func antigravityHandshakeNeverStartsASignIn() {
+        #expect(
+            ACPProtocol.handshakeAuthMethod(
+                agent: .antigravity, initializeResult: Self.antigravityInitialize,
+                launchEnvironment: [:]) == nil)
+        #expect(
+            ACPProtocol.handshakeAuthMethod(
+                agent: .antigravity, initializeResult: Self.antigravityInitialize,
+                launchEnvironment: ["GEMINI_API_KEY": "  \n"]) == nil)
+    }
+
+    @Test func antigravityHandshakeSelectsTheAPIKeyMethodWhenTheKeyIsPresent() {
+        #expect(
+            ACPProtocol.handshakeAuthMethod(
+                agent: .antigravity, initializeResult: Self.antigravityInitialize,
+                launchEnvironment: ["GEMINI_API_KEY": "k"]) == "gemini-api-key")
+        // A method the agent didn't advertise is never sent.
+        #expect(
+            ACPProtocol.handshakeAuthMethod(
+                agent: .antigravity,
+                initializeResult: .object(["authMethods": .array([.object(["id": .string("oauth-personal")])])]),
+                launchEnvironment: ["GEMINI_API_KEY": "k"]) == nil)
+    }
+
+    @Test func otherAgentsStillTakeTheFirstAdvertisedMethod() {
+        #expect(
+            ACPProtocol.handshakeAuthMethod(
+                agent: .opencode, initializeResult: Self.antigravityInitialize,
+                launchEnvironment: [:]) == "oauth-personal")
+        #expect(
+            ACPProtocol.handshakeAuthMethod(
+                agent: .opencode, initializeResult: .object([:]), launchEnvironment: [:]) == nil)
     }
 
     @Test func theCustomProfileComesFromTheHostsValues() {

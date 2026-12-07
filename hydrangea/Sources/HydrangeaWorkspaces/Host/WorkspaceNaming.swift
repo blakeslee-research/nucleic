@@ -24,7 +24,7 @@ public struct WorkspaceNaming: Sendable, Equatable {
     /// The per-family shared control containers, used when a host splits them by backend so agents
     /// of different families never share a sandbox.
     public enum ControlFamily: String, Sendable, CaseIterable {
-        case claude, codex, xai, opencode, openclaw, hermes, cursor
+        case claude, codex, xai, opencode, openclaw, hermes, cursor, google
 
         /// The family a backend's sessions share a control container with; `nil` for a backend
         /// that always uses the primary shared container.
@@ -37,6 +37,7 @@ public struct WorkspaceNaming: Sendable, Equatable {
             case .openclaw: self = .openclaw
             case .hermes: self = .hermes
             case .cursorAgent: self = .cursor
+            case .antigravity: self = .google
             case .acp: return nil
             }
         }

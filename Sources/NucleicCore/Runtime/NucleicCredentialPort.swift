@@ -45,7 +45,7 @@ public struct NucleicCredentialPort: HydrangeaCredentialPort {
     /// machines the mesh transfers credentials to).
     public static let forwardedAmbientKeys = [
         "XAI_API_KEY", "GROK_CODE_XAI_API_KEY",
-        "OPENCODE_API_KEY", "CURSOR_API_KEY", "HERMES_API_KEY", "NOUS_API_KEY",
+        "OPENCODE_API_KEY", "CURSOR_API_KEY", "HERMES_API_KEY", "NOUS_API_KEY", "GEMINI_API_KEY",
     ]
 
     /// Every variable the port can put in a container's environment that carries a provider credential

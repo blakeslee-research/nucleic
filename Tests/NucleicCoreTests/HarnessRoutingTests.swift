@@ -25,6 +25,7 @@ import Testing
         "openclaw",
         "hermes",
         "cursor-agent",
+        "antigravity",
         "acp-agent",
     ]
 

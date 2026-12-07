@@ -29,6 +29,25 @@ public enum ACPProtocol {
         ])
     }
 
+    /// The ACP `authenticate` method the handshake selects, or nil to send none.
+    ///
+    /// An API-key method the agent advertises wins when its variable is in `launchEnvironment`.
+    /// Otherwise a profile that authenticates on the handshake takes the first advertised method;
+    /// one that doesn't (Antigravity) keeps whatever sign-in the agent already holds.
+    public static func handshakeAuthMethod(
+        agent: ACPAgent, initializeResult: JSONValue, launchEnvironment: [String: String]
+    ) -> String? {
+        let advertised = (initializeResult["authMethods"]?.arrayValue ?? [])
+            .compactMap { $0["id"]?.stringValue }
+        if let apiKey = agent.apiKeyAuthentication?.methodID(in: launchEnvironment),
+            advertised.contains(apiKey)
+        {
+            return apiKey
+        }
+        guard agent.authenticatesOnHandshake else { return nil }
+        return advertised.first
+    }
+
     /// `session/new` params: the working directory and the session-scoped MCP descriptors
     /// (`MCPClientConfig.acpServers`).
     public static func sessionNewParams(cwd: String, mcpServers: JSONValue) -> JSONValue {

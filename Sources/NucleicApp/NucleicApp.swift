@@ -56,7 +56,7 @@ struct NucleicApp: App {
         }
         // Same for the other ACP wrapper agents that prefer an API-key env var over their CLI
         // login (OpenCode/Cursor); purge any blank inherited key so a login isn't shadowed.
-        for key in ["OPENCODE_API_KEY", "CURSOR_API_KEY", "HERMES_API_KEY"] {
+        for key in ["OPENCODE_API_KEY", "CURSOR_API_KEY", "HERMES_API_KEY", "GEMINI_API_KEY"] {
             if SessionController.isBlankAPIKey(ProcessInfo.processInfo.environment[key]) {
                 unsetenv(key)
             }

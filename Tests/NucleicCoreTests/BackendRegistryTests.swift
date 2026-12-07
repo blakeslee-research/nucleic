@@ -74,7 +74,8 @@ import Testing
             codex: Self.codex, grok: Self.grok, acp: Self.acp)
         #expect(registry.availability(.grok) == .installed(plugin: "grok"))
         #expect(type(of: try registry.makeBackend(.grok)).id == .grok)
-        #expect(ACPPlugin.manifest.backends == [.opencode, .openclaw, .hermes, .cursorAgent, .acp])
+        #expect(
+            ACPPlugin.manifest.backends == [.opencode, .openclaw, .hermes, .cursorAgent, .antigravity, .acp])
         for id in ACPPlugin.manifest.backends {
             #expect(registry.availability(id) == .installed(plugin: "acp"))
             #expect(try registry.makeBackend(id) is ACPBackend)
@@ -85,7 +86,7 @@ import Testing
     @Test func aRemovedGrokOrACPPluginAnswersNotInstalled() {
         let log = RecordingLog()
         let registry = NucleicBackendRegistry.linked(codex: Self.codex, log: log)
-        for id in [BackendID.grok, .opencode, .openclaw, .hermes, .cursorAgent, .acp] {
+        for id in [BackendID.grok, .opencode, .openclaw, .hermes, .cursorAgent, .antigravity, .acp] {
             #expect(registry.availability(id) == .notInstalled(id))
             #expect(throws: NucleicBackendRegistry.Error.notInstalled(id)) {
                 _ = try registry.makeBackend(id)
@@ -121,9 +122,9 @@ import Testing
             claude: Self.claude, codex: Self.codex, grok: Self.grok, acp: Self.acp)
         #expect(registry.availability(.claudeCode) == .installed(plugin: "claude"))
         #expect(type(of: try registry.makeBackend(.claudeCode)).id == .claudeCode)
-        #expect(registry.installed.count == 9)
+        #expect(registry.installed.count == 10)
         #expect(Set(registry.installed) == [
-            .claudeCode, .codex, .codexExec, .grok, .opencode, .openclaw, .hermes, .cursorAgent,
+            .claudeCode, .codex, .codexExec, .grok, .opencode, .openclaw, .hermes, .cursorAgent, .antigravity,
             .acp,
         ])
     }

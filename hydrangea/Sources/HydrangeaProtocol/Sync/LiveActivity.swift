@@ -237,6 +237,7 @@ extension LiveActivitySnapshot {
         case .openclaw: return "openclaw"
         case .hermes: return "hermes"
         case .cursorAgent: return "cursor"
+        case .antigravity: return "antigravity"
         case .acp: return "acp"
         }
     }

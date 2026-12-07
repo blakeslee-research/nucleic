@@ -67,6 +67,12 @@ public enum BackendID: String, Sendable, Codable {
     /// prompts over WebSocket to a running OpenClaw Gateway, so a reachable Gateway is a
     /// prerequisite for a turn to succeed. Host-only in v1.
     case openclaw
+    /// **Google Antigravity** over ACP (`agy acp`), for Google's Gemini models. ACP sibling on the
+    /// shared `ACPBackend`. Google's Antigravity terms (§6) permit wrapping the *unmodified* harness
+    /// in a third-party UI via ACP but forbid using its OAuth tokens outside the Antigravity
+    /// runtime, so this backend only ever launches `agy` (in the sandbox, like every agent) and
+    /// never reads, copies, seeds or proxies its sign-in, which `agy` keeps in its own store.
+    case antigravity
     /// A user-configured ACP-compatible agent. Its executable and ACP-mode arguments live in
     /// Nucleic's agent settings; the stable backend id survives persistence and mesh sync without
     /// requiring a new protocol enum case for every ACP implementation.
@@ -75,7 +81,7 @@ public enum BackendID: String, Sendable, Codable {
     /// Infer the backend from a model SKU so the model picker doubles as the backend
     /// selector: Claude SKUs → `claudeCode`, OpenAI/Codex SKUs (`gpt-*`, `o3*`, `o4*`, or
     /// anything containing `codex`) → `codex`, xAI SKUs (`grok-*`) → `grok`, and each ACP wrapper
-    /// agent by its own SKU (`opencode`/`openclaw`/`hermes`/`cursor-agent`). `nil` when unrecognized, so
+    /// agent by its own SKU (`opencode`/`openclaw`/`hermes`/`cursor-agent`/`antigravity`). `nil` when unrecognized, so
     /// callers fall back to the project/app default.
     public static func forModel(_ model: String?) -> BackendID? {
         guard let model = model?.lowercased() else { return nil }
@@ -85,6 +91,7 @@ public enum BackendID: String, Sendable, Codable {
         if model.hasPrefix("openclaw") { return .openclaw }
         if model.hasPrefix("hermes") { return .hermes }
         if model.hasPrefix("cursor") { return .cursorAgent }
+        if model.hasPrefix("antigravity") { return .antigravity }
         if model == "acp-agent" { return .acp }
         if model.hasPrefix("gpt") || model.hasPrefix("o3") || model.hasPrefix("o4")
             || model.contains("codex")
@@ -102,7 +109,8 @@ public enum BackendID: String, Sendable, Codable {
     public var isCodexFamily: Bool {
         switch self {
         case .codex, .codexExec: return true
-        case .claudeCode, .grok, .opencode, .openclaw, .hermes, .cursorAgent, .acp: return false
+        case .claudeCode, .grok, .opencode, .openclaw, .hermes, .cursorAgent, .antigravity, .acp:
+            return false
         }
     }
 }

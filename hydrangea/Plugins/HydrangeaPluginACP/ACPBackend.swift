@@ -277,6 +277,9 @@ public actor ACPBackend: AgentBackend {
             defer { hostManagedGitCleanup() }
 
             let handle: any ProcessHandle
+            // The environment the agent process sees, for the handshake's API-key auth choice
+            // (`ACPAgent.apiKeyAuthentication`). Only consulted, never sent.
+            var launchEnvironment: [String: String] = [:]
             if containerized, let cspec = run.container {
                 // The host's tool endpoint is leased BEFORE the container comes up: the lease picks the
                 // server (the shared Control container's, or one of its own), and
@@ -311,6 +314,7 @@ public actor ACPBackend: AgentBackend {
                 // Container-local servers are spawned by the ACP agent, which inherits this
                 // environment; the descriptors name the holders, never the secret values.
                 env.merge(MCPClientConfig.harnessEnvironment(of: lease.servers).env) { _, new in new }
+                launchEnvironment = env
                 handle = try await workspaces.launch(
                     ProcessSpec(
                         executable: configuration.executable, args: configuration.agent.launchArgs,
@@ -320,6 +324,8 @@ public actor ACPBackend: AgentBackend {
                 let lease = try await leaseTools(run, placement: .host, on: resolveToolEndpoint())
                 var hostEnv = run.extraEnv.merging(hostManagedGitEnv) { _, new in new }
                 hostEnv.merge(MCPClientConfig.harnessEnvironment(of: lease.servers).env) { _, new in new }
+                // A host run inherits the host's environment beneath its own variables.
+                launchEnvironment = ProcessInfo.processInfo.environment.merging(hostEnv) { _, new in new }
                 let spec = ProcessSpec(
                     executable: configuration.executable,
                     args: configuration.agent.launchArgs,
@@ -361,8 +367,13 @@ public actor ACPBackend: AgentBackend {
             let agentCaps = initResult["agentCapabilities"] ?? .object([:])
             let supportsLoad = agentCaps["loadSession"]?.boolValue ?? false
             // If the agent advertises auth methods, it isn't authenticated yet — pick the first
-            // (best-effort; grok with a prior login or XAI_API_KEY reports none).
-            if let methodID = initResult["authMethods"]?.arrayValue?.first?["id"]?.stringValue {
+            // (best-effort; grok with a prior login or XAI_API_KEY reports none). A profile that
+            // opts out (Antigravity) keeps its own cached sign-in and is never driven to sign in;
+            // it is only pointed at its API-key method when that key is in its environment.
+            if let methodID = ACPProtocol.handshakeAuthMethod(
+                agent: configuration.agent, initializeResult: initResult,
+                launchEnvironment: launchEnvironment)
+            {
                 _ = try? await rpc.request("authenticate", params: .object(["methodId": .string(methodID)]))
             }
 
