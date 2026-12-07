@@ -91,7 +91,9 @@ public enum BackendID: String, Sendable, Codable {
         if model.hasPrefix("openclaw") { return .openclaw }
         if model.hasPrefix("hermes") { return .hermes }
         if model.hasPrefix("cursor") { return .cursorAgent }
-        if model.hasPrefix("antigravity") { return .antigravity }
+        // Google's Gemini models run only through the Antigravity harness (`agy`), which picks the
+        // model per session from these SKUs (`gemini-4-neon`, …); `antigravity` is agy's own default.
+        if model.hasPrefix("antigravity") || model.hasPrefix("gemini-") { return .antigravity }
         if model == "acp-agent" { return .acp }
         if model.hasPrefix("gpt") || model.hasPrefix("o3") || model.hasPrefix("o4")
             || model.contains("codex")

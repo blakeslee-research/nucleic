@@ -19,12 +19,16 @@ import Testing
     private let allLevels = IntelligenceLevel.allCases
     private let allPurposes = PromptPurpose.allCases
     private let fallback = (model: "claude-opus-5-5", effort: "high")
-    private let routedLanes: [BackendID] = [.claudeCode, .codex, .grok]
-    private let connectedCombos: [Set<BackendID>] = [
-        [], [.claudeCode], [.codex], [.grok],
-        [.claudeCode, .codex], [.claudeCode, .grok], [.codex, .grok],
-        [.claudeCode, .codex, .grok],
-    ]
+    private let routedLanes: [BackendID] = [.claudeCode, .codex, .antigravity, .grok]
+    /// Every subset of the routed lanes, the empty set first.
+    private let connectedCombos: [Set<BackendID>] = {
+        let lanes: [BackendID] = [.claudeCode, .codex, .antigravity, .grok]
+        return (0..<(1 << lanes.count)).map { mask in
+            Set(lanes.enumerated().filter { mask & (1 << $0.offset) != 0 }.map(\.element))
+        }
+    }()
+    /// Every routed lane connected — a fresh account signed in everywhere.
+    private let allLanes: Set<BackendID> = [.claudeCode, .codex, .antigravity, .grok]
 
     // MARK: Matrix shape
 
@@ -41,8 +45,9 @@ import Testing
         }
     }
 
-    /// In-session presentation follows matrix presence. Grok is a graded, first-class backend;
-    /// only generic ACP wrappers remain auto-only.
+    /// In-session presentation follows matrix presence. Grok is a graded, first-class backend, and
+    /// Antigravity's Gemini SKUs are routed (graded through agy's ACP session options); only the
+    /// generic ACP wrappers remain auto-only.
     @Test func inSessionRoutingEligibilityMatchesMatrixLanes() {
         #expect(!EffortLadder.autoReasoningBackends.contains(.grok))
         for backend in routedLanes + [.codexExec] {
@@ -51,7 +56,7 @@ import Testing
                 "\(backend) should retain the Intelligence rail")
         }
         for backend in [
-            BackendID.opencode, .openclaw, .hermes, .cursorAgent, .antigravity, .acp,
+            BackendID.opencode, .openclaw, .hermes, .cursorAgent, .acp,
         ] {
             #expect(
                 !IntelligenceRouter.supportsInSessionRouting(on: backend),
@@ -171,9 +176,16 @@ import Testing
     /// Opus 5.5 at `high` or above is more capable than any Astra variant. Wherever Opus runs
     /// at `high`, `xhigh` or `max`, it must outscore and outrank every Astra candidate in the
     /// same cell, whatever effort Astra runs at.
+    ///
+    /// Two rows are exempt by name, both added in December 2026 on independent evidence that
+    /// Astra leads Opus on that kind of work: `analysis` (AA-Omniscience accuracy 68.6 vs 65.5,
+    /// AutomationBench-AA 77.2 vs 69.5, GDP.pdf 29.8 vs 26.2) and `mathScience` (HLE-Diamond
+    /// 72.2 vs 67.9, Terminal-Bench-Science 78.1 vs 59.0, CritPt 71.5 vs 68.0). See
+    /// docs/research/GEMINI4_ROUTING_2026-12.md. Every other row still holds the rule.
     @Test func opusAtHighOrAboveOutclassesEveryAstraVariant() {
         let heavy: Set<String> = ["high", "xhigh", "max"]
-        for (purpose, row) in IntelligenceRouter.matrix {
+        let astraLedRows: Set<PromptPurpose> = [.analysis, .mathScience]
+        for (purpose, row) in IntelligenceRouter.matrix where !astraLedRows.contains(purpose) {
             for (level, cell) in row {
                 for (opusRank, opus) in cell.enumerated()
                 where opus.sku == "claude-opus-5-5" && heavy.contains(opus.effort) {
@@ -218,7 +230,7 @@ import Testing
             guard cell.contains(where: { $0.sku == "claude-haiku-5-5" }) else { continue }
             let full = IntelligenceRouter.route(
                 purpose: purpose, level: .quick,
-                connected: [.claudeCode, .codex, .grok], fallback: fallback)
+                connected: allLanes, fallback: fallback)
             #expect(full.model == "claude-haiku-5-5", "\(purpose)/quick routes to \(full.model)")
             #expect(full.effort == "high")
             let codexOnly = IntelligenceRouter.route(
@@ -300,8 +312,8 @@ import Testing
         let pressures: [IntelligenceRouter.Limits] = [
             .init(),
             .init(
-                providerUtilization: [.claudeCode: 95, .codex: 0, .grok: 0],
-                providerResets: [.claudeCode: halfway, .codex: halfway, .grok: halfway],
+                providerUtilization: [.claudeCode: 95, .codex: 0, .antigravity: 0, .grok: 0],
+                providerResets: [.claudeCode: halfway, .codex: halfway, .antigravity: halfway, .grok: halfway],
                 asOf: now),
         ]
         for level in allLevels {
@@ -326,7 +338,7 @@ import Testing
             for limits in pressures {
                 let r = IntelligenceRouter.route(
                     purpose: .frontendImpl, level: level,
-                    connected: [.claudeCode, .codex, .grok], limits: limits, fallback: fallback)
+                    connected: allLanes, limits: limits, fallback: fallback)
                 #expect(
                     BackendID.forModel(r.model) == .claudeCode,
                     "frontendImpl/\(level) routed off Claude to \(r.model)")
@@ -345,11 +357,11 @@ import Testing
         let pressures: [IntelligenceRouter.Limits] = [
             .init(),
             .init(
-                providerUtilization: [.claudeCode: 95, .codex: 95, .grok: 0],
-                providerResets: [.claudeCode: halfway, .codex: halfway, .grok: halfway],
+                providerUtilization: [.claudeCode: 95, .codex: 95, .antigravity: 95, .grok: 0],
+                providerResets: [.claudeCode: halfway, .codex: halfway, .antigravity: halfway, .grok: halfway],
                 asOf: now),
         ]
-        let primaryCombos = connectedCombos.filter { !$0.isDisjoint(with: [.claudeCode, .codex]) }
+        let primaryCombos = connectedCombos.filter { !$0.isDisjoint(with: [.claudeCode, .codex, .antigravity]) }
         for purpose in allPurposes {
             for level in allLevels {
                 let cell = IntelligenceRouter.matrix[purpose]?[level] ?? []
@@ -360,7 +372,7 @@ import Testing
                 }
                 for connected in primaryCombos {
                     for limits in pressures {
-                        for degraded in [Set<BackendID>(), [.claudeCode, .codex]] {
+                        for degraded in [Set<BackendID>(), [.claudeCode, .codex, .antigravity]] {
                             let r = IntelligenceRouter.route(
                                 purpose: purpose, level: level, connected: connected,
                                 degraded: degraded, limits: limits, fallback: fallback)
@@ -377,7 +389,7 @@ import Testing
     /// …but it still carries a Grok-only account, a Grok pin, and an account whose primary
     /// lanes are out of quota.
     @Test func grokStillCarriesRoutesThePrimaryLanesCannot() {
-        let all: Set<BackendID> = [.claudeCode, .codex, .grok]
+        let all = allLanes
         for purpose in allPurposes {
             for level in allLevels {
                 let grokOnly = IntelligenceRouter.route(
@@ -389,11 +401,11 @@ import Testing
                     purpose: purpose, level: level, connected: all, pinned: .grok,
                     fallback: fallback)
                 #expect(pinned.model == "grok-4.7")
-                #expect(!pinned.reason.contains("no Anthropic or OpenAI model is available"))
+                #expect(!pinned.reason.contains("no Anthropic, OpenAI or Google model is available"))
 
                 let exhausted = IntelligenceRouter.route(
                     purpose: purpose, level: level, connected: all,
-                    limits: .init(providers: [.claudeCode, .codex]), fallback: fallback)
+                    limits: .init(providers: [.claudeCode, .codex, .antigravity]), fallback: fallback)
                 #expect(exhausted.model == "grok-4.7")
                 #expect(exhausted.reason.contains("usage limit"))
             }
@@ -419,7 +431,7 @@ import Testing
             for level in allLevels {
                 let r = IntelligenceRouter.route(
                     purpose: purpose, level: level,
-                    connected: [.claudeCode, .codex, .grok], fallback: fallback)
+                    connected: allLanes, fallback: fallback)
                 let routesSonnet = r.model.hasPrefix("claude-sonnet")
                 #expect(
                     routesSonnet == (expected[purpose]?.contains(level) ?? false),
@@ -512,6 +524,14 @@ import Testing
                 modelUtilization: ["claude-opus-5-5": 99, "claude-fable-5-2": 99],
                 modelResets: ["claude-opus-5-5": halfway, "claude-fable-5-2": halfway],
                 asOf: now),
+            // The Google lane under pressure, and the other two pressured while it is not.
+            .init(
+                providerUtilization: [.antigravity: 99],
+                providerResets: [.antigravity: halfway], asOf: now),
+            .init(
+                providerUtilization: [.claudeCode: 99, .codex: 99, .antigravity: 0],
+                providerResets: [.claudeCode: halfway, .codex: halfway, .antigravity: halfway],
+                asOf: now),
         ]
         for purpose in allPurposes {
             for level in allLevels {
@@ -524,7 +544,7 @@ import Testing
                 for limits in pressures {
                     let r = IntelligenceRouter.route(
                         purpose: purpose, level: level,
-                        connected: [.claudeCode, .codex, .grok], limits: limits,
+                        connected: allLanes, limits: limits,
                         fallback: fallback)
                     // A route that fell through to a *lower* cell (its whole level was
                     // quota-blocked) is the documented fallback path, not a band violation.
@@ -695,12 +715,14 @@ import Testing
     /// lands on, so effort never falls while the lane stays on one model.
     @Test func adversarialReviewHoldsTheTopAnalyticalModelAtEveryStop() {
         var expected: [BackendID: [IntelligenceLevel: String]] = [
-            .claudeCode: [:], .codex: [:], .grok: [:],
+            .claudeCode: [:], .codex: [:], .antigravity: [:], .grok: [:],
         ]
         for level in allLevels {
             expected[.claudeCode]?[level] = "claude-opus-5-5"
             expected[.grok]?[level] = "grok-4.7"
             expected[.codex]?[level] = level == .quick ? "gpt-6.1-sol" : "gpt-6-astra"
+            // The Google lane's strongest analytical model at every stop: no Hydrogen here.
+            expected[.antigravity]?[level] = "gemini-4-neon"
         }
         for lane in routedLanes {
             var previousEffort = -1

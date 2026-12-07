@@ -27,8 +27,13 @@ public enum EffortLadder {
     ]
 
     /// SKUs that expose a graded reasoning ladder. Both Grok entries use the first-class
-    /// headless backend, which passes the selected level through `--reasoning-effort`.
-    public static let gradedReasoningModels: Set<String> = ["grok-4.7", "grok-build"]
+    /// headless backend, which passes the selected level through `--reasoning-effort`. The Gemini 4
+    /// SKUs run on the Antigravity ACP backend, which selects the model and its thinking level
+    /// through agy's ACP session options (`ACPProtocol.modelSelectionRequests`); the generic
+    /// `antigravity` SKU stays "Auto" (agy's own default model and level).
+    public static let gradedReasoningModels: Set<String> = [
+        "grok-4.7", "grok-build", "gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen",
+    ]
 
     /// The effort levels `sku` actually supports for this account. ACP wrappers expose only
     /// "Auto" (except `gradedReasoningModels`); GPT-6-and-later models support "max"
@@ -67,6 +72,10 @@ public enum EffortLadder {
         // does carry the full ladder (the matrix routes it at "xhigh" and "max" on the analytical
         // rows), so the cap is per-SKU rather than per-lane.
         if sku == "grok-build" { return "high" }
+        // Gemini 4 thinking levels as Antigravity offers them (antigravity.google/docs/models):
+        // Neon and Hydrogen go up to Extra (`xhigh`); Carbon stops at High. None has a `max`.
+        if sku == "gemini-4-neon" || sku == "gemini-4-hydrogen" { return "xhigh" }
+        if sku == "gemini-4-carbon" { return "high" }
         return BackendID.forModel(sku) == .codex ? "xhigh" : nil
     }
 
@@ -135,7 +144,7 @@ public struct RoutingNote: Sendable, Equatable {
 ///   synthesis is the thing being bought. It outranks Astra there; its T3 price is what lets
 ///   Astra win the in-band swap.
 /// - **Grok 4.7** is a fallback lane only (`fallbackLanes`). It is ranked last in every cell
-///   and is never eligible while an Anthropic or OpenAI candidate in the cell is usable, so
+///   and is never eligible while an Anthropic, OpenAI or Google candidate in the cell is usable, so
 ///   neither its cheaper tier nor quota pace can swap it in ahead of them. It resolves only
 ///   for Grok-only or Grok-pinned accounts, or when the primary lanes are out of quota.
 /// - **Sonnet 5.5** (September 2026) is the execution specialist: at or above Opus 5.5 on
@@ -217,7 +226,7 @@ public enum IntelligenceRouter {
     /// as much a misroute as routing Max debugging to Luna, just in the expensive direction.
     public static let marginalCompetenceBand = 4
 
-    /// Lanes the router only resolves to when no Anthropic or OpenAI candidate in the cell is
+    /// Lanes the router only resolves to when no Anthropic, OpenAI or Google candidate in the cell is
     /// usable — an unconnected provider, a quota limit, a backend lock, or a pin. Their
     /// competence scores and cheaper tier never win a swap against a primary lane; they exist
     /// so a single-provider (or primary-exhausted) account still gets a route.
@@ -291,6 +300,7 @@ public enum IntelligenceRouter {
         public init(
             claudeUsage: SubscriptionUsage?, codexUsage: CodexUsage?,
             grokUsage: GrokUsage? = nil,
+            antigravityUsage: AntigravityUsage? = nil,
             claudeRateLimit: RateLimit?, now: Date,
             claudePlan: SubscriptionPlan? = nil, codexPlan: SubscriptionPlan? = nil
         ) {
@@ -365,6 +375,33 @@ public enum IntelligenceRouter {
                 }
             }
 
+            // Antigravity meters Gemini models with a Weekly and a Five Hour window, like Claude's
+            // pair, so the binding one is chosen the same way: exhausted first, otherwise the one
+            // furthest ahead of its own period's sustainable pace. The Claude-model windows agy
+            // also reports are dropped by `AntigravityUsage.parse`; Nucleic runs Claude through
+            // Claude Code.
+            if let antigravityUsage {
+                let windows: [(Double, ResetHorizon?)] = antigravityUsage.windows.map { window in
+                    (Self.clampedUtilization(window.utilization),
+                     window.resetsAt.map { ResetHorizon(resetsAt: $0, windowLength: window.windowLength) })
+                }
+                if let binding = windows.min(by: {
+                    let lhsReached = $0.0 >= 100
+                    let rhsReached = $1.0 >= 100
+                    if lhsReached != rhsReached { return lhsReached }
+                    let lhsScore = Self.pacingScore(utilization: $0.0, horizon: $0.1, asOf: now)
+                    let rhsScore = Self.pacingScore(utilization: $1.0, horizon: $1.1, asOf: now)
+                    if abs(lhsScore - rhsScore) > 0.000_001 { return lhsScore < rhsScore }
+                    return $0.0 > $1.0
+                }) {
+                    providerUtilization[.antigravity] = binding.0
+                    providerResets[.antigravity] = binding.1
+                }
+                // A model the plan doesn't include (Neon and Carbon need a paid plan) is a standing
+                // exclusion, so the router falls to the nearest model this account can run.
+                models.formUnion(antigravityUsage.unavailableModels.filter(IntelligenceRouter.routedModels.contains))
+            }
+
             if reached(claudeUsage?.fiveHour) || reached(claudeUsage?.sevenDay) {
                 providers.insert(.claudeCode)
             } else if !hasPreciseClaudeUsage,
@@ -402,6 +439,9 @@ public enum IntelligenceRouter {
             }
             if providerUtilization[.grok] ?? 0 >= 100 {
                 providers.insert(.grok)
+            }
+            if providerUtilization[.antigravity] ?? 0 >= 100 {
+                providers.insert(.antigravity)
             }
             var planWeights = [BackendID: Double]()
             planWeights[.claudeCode] = claudePlan?.weight
@@ -558,18 +598,47 @@ public enum IntelligenceRouter {
     /// Astra is listed explicitly rather than left to the T2 default: it is the most expensive
     /// GPT SKU, and pinning it here documents that it is priced *with* Opus and Sol rather than
     /// with Fable, which is what keeps it swappable against Opus inside the band.
+    ///
+    /// Gemini 4 by its Gemini API list price (December 2026): Hydrogen ($1.50 / $7.50 per 1M
+    /// tokens) is priced under Sonnet and sits with it in T1; Neon ($3 / $15) sits between Sonnet
+    /// and Opus and is placed with Opus in T2, the conservative side; Carbon ($4 / $20) is Opus's
+    /// price, T2.
     public static func costTier(of sku: String) -> Int {
         if sku.hasPrefix("claude-haiku") || sku == "gpt-6-luna" { return 0 }
         if sku.hasPrefix("claude-sonnet") || sku.hasPrefix("grok-") { return 1 }
+        if sku == "gemini-4-hydrogen" { return 1 }
         if sku.hasPrefix("claude-fable") { return 3 }
         if sku == "gpt-6-astra" { return 2 }
+        if sku == "gemini-4-neon" || sku == "gemini-4-carbon" { return 2 }
         return 2
     }
 
     /// The routing matrix. Per cell: ranked candidates, preferred lane first, each carrying
     /// the `competence` this (model, effort) pair shows on *this* kind of work. Claude lane uses
-    /// haiku-5-5/sonnet-5-5/opus-5-5/fable-5.2; GPT lane uses luna/sol/astra; the xAI lane is
-    /// grok-4.7.
+    /// haiku-5-5/sonnet-5-5/opus-5-5/fable-5.2; GPT lane uses luna/sol/astra; the Google lane
+    /// (Antigravity) uses gemini-4-hydrogen/gemini-4-neon; the xAI lane is grok-4.7.
+    ///
+    /// **The Google lane (December 2026).** Gemini 4 joined as a primary lane: it takes part in
+    /// the swap like Claude and Codex. Every Gemini score was placed by one rule, applied the same
+    /// way in every cell (docs/research/GEMINI4_ROUTING_2026-12.md has the evidence and the
+    /// per-cell arithmetic):
+    /// - Anchor to the Claude and GPT candidates already in the cell, using evidence that
+    ///   measures both sides the same way: Artificial Analysis's own runs (Intelligence Index per
+    ///   effort level, Terminal-Bench 4.x, FrontierCode-AA, HLE-Diamond, Terminal-Bench-Science,
+    ///   CritPt, AutomationBench-AA, GDP.pdf, AA-Briefcase, AA-Omniscience) and Arena's human
+    ///   preference boards, the one source that ranks the routed GPT-6 Astra and GPT-6.1 Sol
+    ///   alongside Gemini and Claude. Existing Claude/GPT scores are not re-litigated.
+    /// - Vendor tables (Google's included) count only where independent data is silent, at
+    ///   half weight. Developer sentiment moves a score by at most one point, and only for a
+    ///   report repeated across sources (Neon: hallucinated values across tool calls and
+    ///   regressions on bug hunts; Gemini 4: arithmetic slips on math-heavy work).
+    /// - No credit for unverified claims. Nothing measures Gemini 4 on system architecture, so
+    ///   `planning` gives it none.
+    /// The outcome: Neon is a near-peer of Opus and Astra on the reasoning-heavy stops and is
+    /// ranked first only where the independent data puts it first (`analysis`); Astra leads
+    /// `mathScience`; Claude keeps `frontendImpl` (WebDev Arena) and `writing` (AA-Briefcase).
+    /// Hydrogen is the lane's Quick and Light model. Carbon is offered in the picker but routed
+    /// nowhere: Neon matches or beats it on most independent evals at a lower cost per task.
     ///
     /// The Quick-stop Haiku scores are the cell's old Sonnet-`low` score plus one (AA index 38 vs
     /// 36), or one over Luna where Luna had led Sonnet. Review is a tie: there is no independent
@@ -584,31 +653,40 @@ public enum IntelligenceRouter {
     /// never reorders a cell by competence; it only uses competence to decide whether a *swap*
     /// is free.
     static let matrix: [PromptPurpose: [IntelligenceLevel: [Candidate]]] = [
+        // Google lane: reasoning evidence only (AA index per level, HLE-Diamond, Arena Work index).
+        // Nothing measures Gemini 4 on system architecture, so it gets no credit for it: Hydrogen
+        // matches Haiku/Sonnet's cells on reasoning at a T1 price, Neon ties Opus at Balanced and
+        // sits with Astra at Deep, and trails Fable at Max (Arena Work 1310 vs 1431).
         .planning: [
-            .quick:    [.init("claude-haiku-5-5", "high", competence: 68),   .init("gpt-6-luna", "max", competence: 65),          .init("grok-4.7", "low", competence: 62)],
+            .quick:    [.init("gemini-4-hydrogen", "medium", competence: 69), .init("claude-haiku-5-5", "high", competence: 68),   .init("gpt-6-luna", "max", competence: 65),          .init("grok-4.7", "low", competence: 62)],
             // Sonnet 5.5 takes the Light plan outright: near-Opus on the knowledge-work evals
             // (GDPval-AA 1844 vs 1846) and clear of Luna by more than the band. From Balanced up
             // the row is hard reasoning, where Opus still leads it (HLE 67.7 vs 64.5).
-            .light:    [.init("claude-sonnet-5-5", "medium", competence: 78), .init("gpt-6-luna", "max", competence: 72),         .init("grok-4.7", "medium", competence: 70)],
-            .balanced: [.init("claude-opus-5-5", "medium", competence: 88),  .init("gpt-6-astra", "medium", competence: 87),      .init("gpt-6.1-sol", "high", competence: 83),         .init("grok-4.7", "high", competence: 78)],
-            .deep:     [.init("claude-opus-5-5", "high", competence: 95),    .init("gpt-6-astra", "high", competence: 94),        .init("gpt-6.1-sol", "xhigh", competence: 88),        .init("grok-4.7", "high", competence: 82)],
+            .light:    [.init("claude-sonnet-5-5", "medium", competence: 78), .init("gemini-4-hydrogen", "high", competence: 78),  .init("gpt-6-luna", "max", competence: 72),         .init("grok-4.7", "medium", competence: 70)],
+            .balanced: [.init("claude-opus-5-5", "medium", competence: 88),  .init("gemini-4-neon", "medium", competence: 88),    .init("gpt-6-astra", "medium", competence: 87),      .init("gpt-6.1-sol", "high", competence: 83),         .init("grok-4.7", "high", competence: 78)],
+            .deep:     [.init("claude-opus-5-5", "high", competence: 95),    .init("gpt-6-astra", "high", competence: 94),        .init("gemini-4-neon", "high", competence: 94),      .init("gpt-6.1-sol", "xhigh", competence: 88),        .init("grok-4.7", "high", competence: 82)],
             // The one surviving Fable cell: long-horizon synthesis at the top of the planning row
             // is the single thing it still leads the Claude lane on, and it outranks Astra here. The
             // two sit inside the band, though, and Fable's T3 price hands Astra the swap on a fresh
             // connected account — so Fable is what a Claude-pinned account, or a pressured Codex
             // window, gets.
-            .max:      [.init("claude-fable-5-2", "max", competence: 99),    .init("gpt-6-astra", "max", competence: 97),         .init("grok-4.7", "high", competence: 84)],
+            .max:      [.init("claude-fable-5-2", "max", competence: 99),    .init("gpt-6-astra", "max", competence: 97),         .init("gemini-4-neon", "xhigh", competence: 95),     .init("grok-4.7", "high", competence: 84)],
         ],
         // Sonnet 5.5's home row: agentic execution is where it matches or beats Opus 5.5
         // (Terminal-Bench 70.6 vs 66.4, AutomationBench 44.7 vs 42.5) at half the price, so it
         // carries Light and Balanced. Deep and Max stay on Opus, which still leads the hard end
         // (SWE-Bench Pro 89.9 vs 81.3, FrontierCode 54.4 vs 52.1).
+        // Google lane: agentic-coding evidence. Neon leads Terminal-Bench 4.1 (65.2 vs Opus 59.1),
+        // Opus leads FrontierCode-AA (46.9 vs 44.4) and Arena's agent coding index (1381 vs 1317);
+        // Neon carries the one-point sentiment penalty for repeated reports of values hallucinated
+        // across tool calls. Hydrogen trails Sonnet on terminal work (TB 4.1 55.1 vs 65.2; Vibe
+        // Code Bench 87.8 vs 92.4), so it sits inside the band behind Sonnet, not ahead of it.
         .backendImpl: [
-            .quick:    [.init("claude-haiku-5-5", "high", competence: 78),   .init("gpt-6-luna", "max", competence: 75),          .init("grok-4.7", "low", competence: 70)],
-            .light:    [.init("claude-sonnet-5-5", "medium", competence: 87), .init("gpt-6-luna", "max", competence: 82),         .init("gpt-6.1-sol", "low", competence: 80),          .init("grok-4.7", "medium", competence: 78)],
-            .balanced: [.init("claude-sonnet-5-5", "high", competence: 91),  .init("gpt-6.1-sol", "medium", competence: 87),        .init("grok-4.7", "high", competence: 84)],
-            .deep:     [.init("claude-opus-5-5", "high", competence: 95),    .init("gpt-6-astra", "high", competence: 93),        .init("gpt-6.1-sol", "xhigh", competence: 90),        .init("grok-4.7", "high", competence: 85)],
-            .max:      [.init("claude-opus-5-5", "xhigh", competence: 98),   .init("gpt-6-astra", "max", competence: 96),         .init("gpt-6.1-sol", "max", competence: 92, ultraEligible: true), .init("grok-4.7", "high", competence: 86)],
+            .quick:    [.init("gemini-4-hydrogen", "medium", competence: 79), .init("claude-haiku-5-5", "high", competence: 78),   .init("gpt-6-luna", "max", competence: 75),          .init("grok-4.7", "low", competence: 70)],
+            .light:    [.init("claude-sonnet-5-5", "medium", competence: 87), .init("gemini-4-hydrogen", "high", competence: 85),  .init("gpt-6-luna", "max", competence: 82),         .init("gpt-6.1-sol", "low", competence: 80),          .init("grok-4.7", "medium", competence: 78)],
+            .balanced: [.init("claude-sonnet-5-5", "high", competence: 91),  .init("gemini-4-neon", "medium", competence: 90),    .init("gpt-6.1-sol", "medium", competence: 87),        .init("grok-4.7", "high", competence: 84)],
+            .deep:     [.init("claude-opus-5-5", "high", competence: 95),    .init("gemini-4-neon", "high", competence: 94),      .init("gpt-6-astra", "high", competence: 93),        .init("gpt-6.1-sol", "xhigh", competence: 90),        .init("grok-4.7", "high", competence: 85)],
+            .max:      [.init("claude-opus-5-5", "xhigh", competence: 98),   .init("gpt-6-astra", "max", competence: 96),         .init("gemini-4-neon", "xhigh", competence: 96),     .init("gpt-6.1-sol", "max", competence: 92, ultraEligible: true), .init("grok-4.7", "high", competence: 86)],
         ],
         // The one row where the Claude lane leads at every level, and by more than the swap band
         // at each of them. UI work is what Claude measures furthest ahead on, and a near-tie on a
@@ -616,60 +694,74 @@ public enum IntelligenceRouter {
         // purpose, to put this row out of reach of the cost swap rather than merely ahead on rank.
         // Sonnet 5.5 carries it through Deep at `xhigh` — a few points under Opus on CursorBench
         // (53.1 at xhigh vs 57.8) at half the price — and Opus keeps Max.
+        // Google lane: anchored to the GPT candidates through WebDev Arena, the board that ranks
+        // both — Neon and Carbon 1759 vs GPT-6 Astra 1763 and GPT-6.1 Sol 1747; Hydrogen 1701. That
+        // puts Gemini level with the GPT lane here, and the Claude lead (WebDev 1818 / 1772) stands.
         .frontendImpl: [
-            .quick:    [.init("claude-sonnet-5-5", "medium", competence: 80), .init("gpt-6-luna", "max", competence: 70),         .init("grok-4.7", "low", competence: 65)],
-            .light:    [.init("claude-sonnet-5-5", "high", competence: 88),  .init("gpt-6-luna", "max", competence: 76),          .init("grok-4.7", "medium", competence: 74)],
-            .balanced: [.init("claude-sonnet-5-5", "high", competence: 93),  .init("gpt-6.1-sol", "medium", competence: 84),        .init("grok-4.7", "high", competence: 81)],
-            .deep:     [.init("claude-sonnet-5-5", "xhigh", competence: 95), .init("gpt-6-astra", "high", competence: 90),        .init("gpt-6.1-sol", "xhigh", competence: 89),        .init("grok-4.7", "high", competence: 84)],
-            .max:      [.init("claude-opus-5-5", "xhigh", competence: 99),   .init("gpt-6-astra", "max", competence: 94),         .init("gpt-6.1-sol", "max", competence: 91, ultraEligible: true), .init("grok-4.7", "high", competence: 86)],
+            .quick:    [.init("claude-sonnet-5-5", "medium", competence: 80), .init("gemini-4-hydrogen", "medium", competence: 73), .init("gpt-6-luna", "max", competence: 70),         .init("grok-4.7", "low", competence: 65)],
+            .light:    [.init("claude-sonnet-5-5", "high", competence: 88),  .init("gemini-4-hydrogen", "high", competence: 79),   .init("gpt-6-luna", "max", competence: 76),          .init("grok-4.7", "medium", competence: 74)],
+            .balanced: [.init("claude-sonnet-5-5", "high", competence: 93),  .init("gemini-4-neon", "medium", competence: 86),    .init("gpt-6.1-sol", "medium", competence: 84),        .init("grok-4.7", "high", competence: 81)],
+            .deep:     [.init("claude-sonnet-5-5", "xhigh", competence: 95), .init("gpt-6-astra", "high", competence: 90),        .init("gemini-4-neon", "high", competence: 90),      .init("gpt-6.1-sol", "xhigh", competence: 89),        .init("grok-4.7", "high", competence: 84)],
+            .max:      [.init("claude-opus-5-5", "xhigh", competence: 99),   .init("gpt-6-astra", "max", competence: 94),         .init("gemini-4-neon", "xhigh", competence: 94),     .init("gpt-6.1-sol", "max", competence: 91, ultraEligible: true), .init("grok-4.7", "high", competence: 86)],
         ],
         // A contained fix is the one ask where a T0 price buys an equivalent answer, so the row
         // never leaves the cheap models' band. Haiku 5.5 takes the Quick stop with Luna in band;
         // from Light up Luna leads, with Sonnet 5.5 — the strongest Claude model on well-scoped
         // fixes — inside the band to absorb the row when Codex is pressured.
+        // Google lane: Hydrogen at `medium` throughout — between Sonnet and the T0 pair on contained
+        // fixes, and ranked behind the T0 models because this row's whole point is the cheap band.
         .quickFix: [
-            .quick:    [.init("claude-haiku-5-5", "high", competence: 81),   .init("gpt-6-luna", "max", competence: 80),          .init("grok-4.7", "low", competence: 75)],
-            .light:    [.init("gpt-6-luna", "max", competence: 85),          .init("claude-sonnet-5-5", "medium", competence: 87), .init("grok-4.7", "medium", competence: 82)],
+            .quick:    [.init("claude-haiku-5-5", "high", competence: 81),   .init("gpt-6-luna", "max", competence: 80),          .init("gemini-4-hydrogen", "medium", competence: 82), .init("grok-4.7", "low", competence: 75)],
+            .light:    [.init("gpt-6-luna", "max", competence: 85),          .init("claude-sonnet-5-5", "medium", competence: 87), .init("gemini-4-hydrogen", "medium", competence: 86), .init("grok-4.7", "medium", competence: 82)],
             // Balanced, Deep and Max are the same cell. Past Balanced a quick fix wants care, not
             // scope: more model would only invite the out-of-scope refactor that is the measured
             // past-peak failure mode on this row.
-            .balanced: [.init("gpt-6-luna", "max", competence: 88),          .init("gpt-6.1-sol", "low", competence: 85),           .init("claude-sonnet-5-5", "medium", competence: 90), .init("grok-4.7", "high", competence: 83)],
-            .deep:     [.init("gpt-6-luna", "max", competence: 88),          .init("gpt-6.1-sol", "low", competence: 85),           .init("claude-sonnet-5-5", "medium", competence: 90), .init("grok-4.7", "high", competence: 83)],
-            .max:      [.init("gpt-6-luna", "max", competence: 88),          .init("gpt-6.1-sol", "low", competence: 85),           .init("claude-sonnet-5-5", "medium", competence: 90), .init("grok-4.7", "high", competence: 83)],
+            .balanced: [.init("gpt-6-luna", "max", competence: 88),          .init("gpt-6.1-sol", "low", competence: 85),           .init("claude-sonnet-5-5", "medium", competence: 90), .init("gemini-4-hydrogen", "medium", competence: 89), .init("grok-4.7", "high", competence: 83)],
+            .deep:     [.init("gpt-6-luna", "max", competence: 88),          .init("gpt-6.1-sol", "low", competence: 85),           .init("claude-sonnet-5-5", "medium", competence: 90), .init("gemini-4-hydrogen", "medium", competence: 89), .init("grok-4.7", "high", competence: 83)],
+            .max:      [.init("gpt-6-luna", "max", competence: 88),          .init("gpt-6.1-sol", "low", competence: 85),           .init("claude-sonnet-5-5", "medium", competence: 90), .init("gemini-4-hydrogen", "medium", competence: 89), .init("grok-4.7", "high", competence: 83)],
         ],
+        // Google lane: the backend row's agentic-coding placement plus one point, at half weight,
+        // for long-context retrieval — Google's own GraphWalks table (256K–1M: Neon 95.2, Opus 66.8,
+        // Astra 71.8) is the only measurement there, so it counts as vendor evidence, not proof.
         .refactor: [
-            .quick:    [.init("claude-haiku-5-5", "high", competence: 80),   .init("gpt-6-luna", "max", competence: 78),          .init("grok-4.7", "medium", competence: 75)],
+            .quick:    [.init("claude-haiku-5-5", "high", competence: 80),   .init("gemini-4-hydrogen", "medium", competence: 80), .init("gpt-6-luna", "max", competence: 78),          .init("grok-4.7", "medium", competence: 75)],
             // A scoped Light refactor is execution work Sonnet 5.5 leads. From Balanced up the row
             // turns on sustained judgement across a large codebase — Sonnet's weakest area
             // (ProgramBench long-context reconstruction 79.7 vs Opus's 91.2) — so Opus takes over.
-            .light:    [.init("claude-sonnet-5-5", "medium", competence: 87), .init("gpt-6.1-sol", "low", competence: 84),          .init("gpt-6-luna", "max", competence: 82),         .init("grok-4.7", "high", competence: 80)],
-            .balanced: [.init("claude-opus-5-5", "medium", competence: 92),  .init("gpt-6.1-sol", "medium", competence: 88),        .init("grok-4.7", "high", competence: 85)],
-            .deep:     [.init("claude-opus-5-5", "high", competence: 96),    .init("gpt-6-astra", "high", competence: 94),        .init("gpt-6.1-sol", "xhigh", competence: 90),        .init("grok-4.7", "high", competence: 86)],
+            .light:    [.init("claude-sonnet-5-5", "medium", competence: 87), .init("gemini-4-hydrogen", "high", competence: 85),  .init("gpt-6.1-sol", "low", competence: 84),          .init("gpt-6-luna", "max", competence: 82),         .init("grok-4.7", "high", competence: 80)],
+            .balanced: [.init("claude-opus-5-5", "medium", competence: 92),  .init("gemini-4-neon", "medium", competence: 92),    .init("gpt-6.1-sol", "medium", competence: 88),        .init("grok-4.7", "high", competence: 85)],
+            .deep:     [.init("claude-opus-5-5", "high", competence: 96),    .init("gemini-4-neon", "high", competence: 95),      .init("gpt-6-astra", "high", competence: 94),        .init("gpt-6.1-sol", "xhigh", competence: 90),        .init("grok-4.7", "high", competence: 86)],
             // Repository-scale refactoring is the archetypal long-context ask, and the one where
             // Opus's flat pricing across its 1M window is worth the most: Astra is two points back
             // *and* billing long-context rates on every token past 272K.
-            .max:      [.init("claude-opus-5-5", "xhigh", competence: 99),   .init("gpt-6-astra", "max", competence: 97),         .init("grok-4.7", "high", competence: 88)],
+            .max:      [.init("claude-opus-5-5", "xhigh", competence: 99),   .init("gpt-6-astra", "max", competence: 97),         .init("gemini-4-neon", "xhigh", competence: 97),     .init("grok-4.7", "high", competence: 88)],
         ],
         // Reproduce-and-fix is terminal work, where Sonnet 5.5 measures at or above Opus, so it
         // carries Light and Balanced. Deep and Max are the hypothesis-heavy end, which Opus keeps.
+        // Google lane: the backend row's placement, with the Neon sentiment point applied for the
+        // repeated reports of regressions introduced while hunting bugs.
         .debugging: [
-            .quick:    [.init("claude-haiku-5-5", "high", competence: 81),   .init("gpt-6-luna", "max", competence: 79),          .init("grok-4.7", "medium", competence: 77)],
-            .light:    [.init("claude-sonnet-5-5", "medium", competence: 87), .init("gpt-6.1-sol", "medium", competence: 85),       .init("grok-4.7", "high", competence: 82)],
-            .balanced: [.init("claude-sonnet-5-5", "high", competence: 92),  .init("gpt-6-astra", "medium", competence: 90),      .init("gpt-6.1-sol", "high", competence: 87),         .init("grok-4.7", "high", competence: 85)],
-            .deep:     [.init("claude-opus-5-5", "high", competence: 95),    .init("gpt-6-astra", "high", competence: 94),        .init("gpt-6.1-sol", "xhigh", competence: 90),        .init("grok-4.7", "high", competence: 87)],
-            .max:      [.init("claude-opus-5-5", "xhigh", competence: 99),   .init("gpt-6-astra", "max", competence: 97),         .init("gpt-6.1-sol", "max", competence: 93, ultraEligible: true), .init("grok-4.7", "high", competence: 89)],
+            .quick:    [.init("claude-haiku-5-5", "high", competence: 81),   .init("gemini-4-hydrogen", "medium", competence: 81), .init("gpt-6-luna", "max", competence: 79),          .init("grok-4.7", "medium", competence: 77)],
+            .light:    [.init("claude-sonnet-5-5", "medium", competence: 87), .init("gpt-6.1-sol", "medium", competence: 85),       .init("gemini-4-hydrogen", "high", competence: 85),  .init("grok-4.7", "high", competence: 82)],
+            .balanced: [.init("claude-sonnet-5-5", "high", competence: 92),  .init("gpt-6-astra", "medium", competence: 90),      .init("gemini-4-neon", "medium", competence: 89),    .init("gpt-6.1-sol", "high", competence: 87),         .init("grok-4.7", "high", competence: 85)],
+            .deep:     [.init("claude-opus-5-5", "high", competence: 95),    .init("gpt-6-astra", "high", competence: 94),        .init("gemini-4-neon", "high", competence: 94),      .init("gpt-6.1-sol", "xhigh", competence: 90),        .init("grok-4.7", "high", competence: 87)],
+            .max:      [.init("claude-opus-5-5", "xhigh", competence: 99),   .init("gpt-6-astra", "max", competence: 97),         .init("gemini-4-neon", "xhigh", competence: 96),     .init("gpt-6.1-sol", "max", competence: 93, ultraEligible: true), .init("grok-4.7", "high", competence: 89)],
         ],
         // No independent code-review numbers for Sonnet 5.5 yet, so it only replaces Sonnet 5 as
         // the light-stop Claude lane here; Opus keeps Balanced and up. Haiku 5.5 has none either,
         // so it ties Luna at Quick rather than claiming an edge.
+        // Google lane: still no independent code-review data for anyone, so Gemini is placed from
+        // factual recall (AA-Omniscience accuracy: Neon 60.5, Sol 61.6, Opus 65.5) against its far
+        // lower hallucination rate (non-hallucination 85.6 vs Opus 49.7, Sol 44.6). The two pull in
+        // opposite directions for explaining code; they net out level with Opus, a point under Sol.
         .review: [
-            .quick:    [.init("claude-haiku-5-5", "high", competence: 76),   .init("gpt-6-luna", "max", competence: 76),          .init("grok-4.7", "low", competence: 72)],
-            .light:    [.init("gpt-6.1-sol", "low", competence: 82),           .init("gpt-6-luna", "max", competence: 80),          .init("claude-sonnet-5-5", "medium", competence: 81), .init("grok-4.7", "medium", competence: 78)],
-            .balanced: [.init("gpt-6.1-sol", "medium", competence: 88),        .init("claude-opus-5-5", "medium", competence: 85),  .init("grok-4.7", "high", competence: 86)],
-            .deep:     [.init("gpt-6.1-sol", "xhigh", competence: 92),         .init("claude-opus-5-5", "high", competence: 91),    .init("grok-4.7", "xhigh", competence: 89)],
+            .quick:    [.init("claude-haiku-5-5", "high", competence: 76),   .init("gpt-6-luna", "max", competence: 76),          .init("gemini-4-hydrogen", "medium", competence: 76), .init("grok-4.7", "low", competence: 72)],
+            .light:    [.init("gpt-6.1-sol", "low", competence: 82),           .init("gpt-6-luna", "max", competence: 80),          .init("claude-sonnet-5-5", "medium", competence: 81), .init("gemini-4-hydrogen", "high", competence: 81), .init("grok-4.7", "medium", competence: 78)],
+            .balanced: [.init("gpt-6.1-sol", "medium", competence: 88),        .init("gemini-4-neon", "medium", competence: 87),    .init("claude-opus-5-5", "medium", competence: 85),  .init("grok-4.7", "high", competence: 86)],
+            .deep:     [.init("gpt-6.1-sol", "xhigh", competence: 92),         .init("claude-opus-5-5", "high", competence: 91),    .init("gemini-4-neon", "high", competence: 91),      .init("grok-4.7", "xhigh", competence: 89)],
             // Reviewing a whole repository is the other place Opus's flat long-context pricing
             // pays for itself outright.
-            .max:      [.init("claude-opus-5-5", "xhigh", competence: 96),   .init("gpt-6.1-sol", "max", competence: 94, ultraEligible: true), .init("grok-4.7", "max", competence: 91)],
+            .max:      [.init("claude-opus-5-5", "xhigh", competence: 96),   .init("gemini-4-neon", "xhigh", competence: 95),     .init("gpt-6.1-sol", "max", competence: 94, ultraEligible: true), .init("grok-4.7", "max", competence: 91)],
         ],
         // The one row that does not cheapen at the low stops. Everywhere else the slider buys a
         // smaller model for a smaller ask; here the ask is "find what's wrong with this", and a
@@ -678,33 +770,84 @@ public enum IntelligenceRouter {
         // analytical lane at every stop and the level buys reasoning depth on it. Astra leads at
         // Light; from Balanced up Opus leads (at `medium` on Balanced, then `xhigh`),
         // with Astra as the Codex lane's answer. Grok stays the tertiary lane.
+        // Google lane: Neon at every stop (the row's rule: the strongest analytical model per
+        // lane, with the level buying depth). Level with Astra on HLE-Diamond (71.3 vs 72.2) but well
+        // behind on CritPt (60.5 vs Astra 71.5, Opus 68.0), and carrying the sentiment point for
+        // regressions introduced on bug hunts — so it sits behind Opus and Astra at every stop.
         .adversarialReview: [
-            .quick:    [.init("gpt-6.1-sol", "medium", competence: 80),        .init("claude-opus-5-5", "low", competence: 78),     .init("grok-4.7", "medium", competence: 75)],
-            .light:    [.init("gpt-6-astra", "low", competence: 88),         .init("claude-opus-5-5", "medium", competence: 85),  .init("gpt-6.1-sol", "high", competence: 82),         .init("grok-4.7", "high", competence: 80)],
-            .balanced: [.init("claude-opus-5-5", "medium", competence: 93),  .init("gpt-6-astra", "medium", competence: 93),      .init("gpt-6.1-sol", "xhigh", competence: 87),        .init("grok-4.7", "high", competence: 83)],
-            .deep:     [.init("claude-opus-5-5", "xhigh", competence: 98),   .init("gpt-6-astra", "high", competence: 97),        .init("gpt-6.1-sol", "max", competence: 91),          .init("grok-4.7", "xhigh", competence: 86)],
-            .max:      [.init("claude-opus-5-5", "xhigh", competence: 99),   .init("gpt-6-astra", "max", competence: 97),         .init("gpt-6.1-sol", "max", competence: 92, ultraEligible: true), .init("grok-4.7", "max", competence: 89)],
+            .quick:    [.init("gpt-6.1-sol", "medium", competence: 80),        .init("gemini-4-neon", "medium", competence: 80),    .init("claude-opus-5-5", "low", competence: 78),     .init("grok-4.7", "medium", competence: 75)],
+            .light:    [.init("gpt-6-astra", "low", competence: 88),         .init("gemini-4-neon", "medium", competence: 87),    .init("claude-opus-5-5", "medium", competence: 85),  .init("gpt-6.1-sol", "high", competence: 82),         .init("grok-4.7", "high", competence: 80)],
+            .balanced: [.init("claude-opus-5-5", "medium", competence: 93),  .init("gpt-6-astra", "medium", competence: 93),      .init("gemini-4-neon", "medium", competence: 91),    .init("gpt-6.1-sol", "xhigh", competence: 87),        .init("grok-4.7", "high", competence: 83)],
+            .deep:     [.init("claude-opus-5-5", "xhigh", competence: 98),   .init("gpt-6-astra", "high", competence: 97),        .init("gemini-4-neon", "xhigh", competence: 95),     .init("gpt-6.1-sol", "max", competence: 91),          .init("grok-4.7", "xhigh", competence: 86)],
+            .max:      [.init("claude-opus-5-5", "xhigh", competence: 99),   .init("gpt-6-astra", "max", competence: 97),         .init("gemini-4-neon", "xhigh", competence: 96),     .init("gpt-6.1-sol", "max", competence: 92, ultraEligible: true), .init("grok-4.7", "max", competence: 89)],
         ],
         // Sonnet 5.5 matches Opus on professional-writing Elo (GDPval-AA 1844 vs 1846,
         // AA-Briefcase 1811 vs 1822), so it carries Light and Balanced. Opus keeps Deep and Max,
         // where the writing leans on factual recall — Sonnet's weak spot (AA-Omniscience 32 vs 46).
+        // Google lane: AA-Briefcase (professional documents, Elo) puts Neon 1697 under Sonnet 1810
+        // and Opus 1794 but over Astra 1641 and Sol 1611; Text Arena (open chat) has Neon level with
+        // Opus (1512 vs 1507). Net: Gemini between the Claude and GPT lanes, Claude still leading.
         .writing: [
-            .quick:    [.init("claude-haiku-5-5", "high", competence: 73),   .init("gpt-6-luna", "max", competence: 70),          .init("grok-4.7", "low", competence: 68)],
-            .light:    [.init("claude-sonnet-5-5", "medium", competence: 82), .init("gpt-6-luna", "max", competence: 77),         .init("grok-4.7", "medium", competence: 75)],
-            .balanced: [.init("claude-sonnet-5-5", "high", competence: 91),  .init("gpt-6.1-sol", "medium", competence: 84),        .init("grok-4.7", "high", competence: 86)],
-            .deep:     [.init("claude-opus-5-5", "high", competence: 95),    .init("gpt-6.1-sol", "high", competence: 88),          .init("grok-4.7", "xhigh", competence: 91)],
-            .max:      [.init("claude-opus-5-5", "xhigh", competence: 98),   .init("gpt-6-astra", "max", competence: 92),         .init("grok-4.7", "max", competence: 94)],
+            .quick:    [.init("claude-haiku-5-5", "high", competence: 73),   .init("gemini-4-hydrogen", "medium", competence: 71), .init("gpt-6-luna", "max", competence: 70),          .init("grok-4.7", "low", competence: 68)],
+            .light:    [.init("claude-sonnet-5-5", "medium", competence: 82), .init("gemini-4-hydrogen", "high", competence: 78),  .init("gpt-6-luna", "max", competence: 77),         .init("grok-4.7", "medium", competence: 75)],
+            .balanced: [.init("claude-sonnet-5-5", "high", competence: 91),  .init("gemini-4-neon", "medium", competence: 87),    .init("gpt-6.1-sol", "medium", competence: 84),        .init("grok-4.7", "high", competence: 86)],
+            .deep:     [.init("claude-opus-5-5", "high", competence: 95),    .init("gemini-4-neon", "high", competence: 92),      .init("gpt-6.1-sol", "high", competence: 88),          .init("grok-4.7", "xhigh", competence: 91)],
+            .max:      [.init("claude-opus-5-5", "xhigh", competence: 98),   .init("gemini-4-neon", "xhigh", competence: 94),     .init("gpt-6-astra", "max", competence: 92),         .init("grok-4.7", "max", competence: 94)],
         ],
         // The conservative row every failed classification lands on, so "we couldn't tell" can
         // never mean a specialist at max or a light model on a hard task. Sonnet 5.5 is the safest
         // all-rounder at the middle stops (Artificial Analysis Intelligence Index 56, two under
         // Opus 5.5 and eight over Sol).
+        // Google lane: Arena's agent index (human preference on real agent work; the only board with
+        // all three primary lanes' routed models) is the anchor — Neon 1314 vs Opus 1348, Astra
+        // 1282, Sonnet 1281, Opus at high 1276; Hydrogen 1262 vs Sol 1238 — with the AA index per
+        // level as the reasoning check and the Neon sentiment point applied.
         .general: [
-            .quick:    [.init("claude-haiku-5-5", "high", competence: 77),   .init("gpt-6-luna", "max", competence: 75),          .init("grok-4.7", "low", competence: 70)],
-            .light:    [.init("claude-sonnet-5-5", "medium", competence: 87), .init("gpt-6-luna", "max", competence: 82),         .init("gpt-6.1-sol", "low", competence: 76),          .init("grok-4.7", "medium", competence: 78)],
-            .balanced: [.init("claude-sonnet-5-5", "high", competence: 90),  .init("gpt-6.1-sol", "medium", competence: 87),        .init("grok-4.7", "high", competence: 84)],
-            .deep:     [.init("claude-opus-5-5", "high", competence: 93),    .init("gpt-6-astra", "high", competence: 92),        .init("gpt-6.1-sol", "high", competence: 89),         .init("grok-4.7", "high", competence: 87)],
-            .max:      [.init("claude-opus-5-5", "xhigh", competence: 97),   .init("gpt-6-astra", "max", competence: 96),         .init("grok-4.7", "high", competence: 89)],
+            .quick:    [.init("claude-haiku-5-5", "high", competence: 77),   .init("gemini-4-hydrogen", "medium", competence: 77), .init("gpt-6-luna", "max", competence: 75),          .init("grok-4.7", "low", competence: 70)],
+            .light:    [.init("claude-sonnet-5-5", "medium", competence: 87), .init("gemini-4-hydrogen", "high", competence: 85),  .init("gpt-6-luna", "max", competence: 82),         .init("gpt-6.1-sol", "low", competence: 76),          .init("grok-4.7", "medium", competence: 78)],
+            .balanced: [.init("claude-sonnet-5-5", "high", competence: 90),  .init("gemini-4-neon", "medium", competence: 89),    .init("gpt-6.1-sol", "medium", competence: 87),        .init("grok-4.7", "high", competence: 84)],
+            .deep:     [.init("claude-opus-5-5", "high", competence: 93),    .init("gemini-4-neon", "high", competence: 93),      .init("gpt-6-astra", "high", competence: 92),        .init("gpt-6.1-sol", "high", competence: 89),         .init("grok-4.7", "high", competence: 87)],
+            .max:      [.init("claude-opus-5-5", "xhigh", competence: 97),   .init("gpt-6-astra", "max", competence: 96),         .init("gemini-4-neon", "xhigh", competence: 95),     .init("grok-4.7", "high", competence: 89)],
+        ],
+        // Data and document analysis (December 2026). The independent evidence (AA's own runs):
+        //   AutomationBench-AA: Neon 79.3, Carbon 77.8, Astra 77.2, Hydrogen 76.1, Sonnet 71.8,
+        //     Sol 71.3, Opus 69.5
+        //   GDP.pdf:            Sol 30.0, Astra 29.8, Carbon 28.4, Neon 28.0, Hydrogen 27.6,
+        //     Opus 26.2, Sonnet 25.8 (a tight spread)
+        //   AA-Omniscience accuracy: Astra 68.6, Opus 65.5, Sol 61.6, Neon 60.5, Carbon 58.3,
+        //     Sonnet 51.5, Hydrogen 50.5; non-hallucination: Hydrogen 91.5, Carbon 88.6,
+        //     Neon 85.6, Sonnet 56.7, Opus 49.7, Sol 44.6, Astra 40.9
+        //   Arena Work index (human preference): Fable 1431, Opus 1318, Neon 1310
+        // Neon leads the automation eval and is far less prone to inventing an answer, Astra leads
+        // recall and documents, Opus leads human preference but trails the automation eval. So
+        // Neon ranks first here by a point over Astra; this is the one row where independent data
+        // puts the Google lane first. Opus at `high` and above scores *under* Astra here, an
+        // explicit, evidence-backed exception to the matrix-wide Opus-over-Astra rule.
+        .analysis: [
+            .quick:    [.init("gemini-4-hydrogen", "medium", competence: 72), .init("claude-haiku-5-5", "high", competence: 70),   .init("gpt-6-luna", "max", competence: 67),          .init("grok-4.7", "low", competence: 64)],
+            .light:    [.init("gemini-4-hydrogen", "high", competence: 82),  .init("gpt-6.1-sol", "low", competence: 79),           .init("claude-sonnet-5-5", "medium", competence: 78), .init("grok-4.7", "medium", competence: 74)],
+            .balanced: [.init("gemini-4-neon", "medium", competence: 90),    .init("gpt-6-astra", "medium", competence: 89),      .init("claude-opus-5-5", "medium", competence: 87),  .init("gpt-6.1-sol", "medium", competence: 86),        .init("grok-4.7", "high", competence: 82)],
+            .deep:     [.init("gemini-4-neon", "high", competence: 94),      .init("gpt-6-astra", "high", competence: 93),        .init("claude-opus-5-5", "high", competence: 92),    .init("gpt-6.1-sol", "xhigh", competence: 89),        .init("grok-4.7", "high", competence: 85)],
+            .max:      [.init("gemini-4-neon", "xhigh", competence: 97),     .init("gpt-6-astra", "max", competence: 96),         .init("claude-opus-5-5", "xhigh", competence: 95),   .init("gpt-6.1-sol", "max", competence: 92, ultraEligible: true), .init("grok-4.7", "high", competence: 86)],
+        ],
+        // Math and science reasoning (December 2026). The independent evidence (AA's own runs):
+        //   HLE-Diamond:            Astra 72.2, Neon 71.3, Carbon 69.1, Opus 67.9, Sol 64.0,
+        //     Hydrogen 58.8, Sonnet 53.3
+        //   Terminal-Bench-Science: Astra 78.1, Neon 70.0, Sol 67.6, Carbon 64.8, Opus 59.0,
+        //     Sonnet 53.3, Hydrogen 49.5
+        //   CritPt v2 (hard):       Astra 71.5, Carbon 69.0, Opus 68.0, Hydrogen 66.0, Sol 62.5,
+        //     Neon 60.5, Sonnet 59.0
+        // Astra leads all three, so the Codex lane ranks first from Light up; Neon is second (minus
+        // the sentiment point for arithmetic slips on math-heavy work); Opus third, ahead of Sol.
+        // Sonnet's science numbers are the weakest of the primary models, so the Claude lane's
+        // Light stop sits outside Astra's band. Opus under Astra is the same evidence-backed
+        // exception as in `analysis`.
+        .mathScience: [
+            .quick:    [.init("gemini-4-hydrogen", "medium", competence: 72), .init("claude-haiku-5-5", "high", competence: 69),   .init("gpt-6-luna", "max", competence: 67),          .init("grok-4.7", "low", competence: 64)],
+            .light:    [.init("gpt-6-astra", "low", competence: 84),         .init("gemini-4-hydrogen", "high", competence: 82),  .init("claude-sonnet-5-5", "medium", competence: 74), .init("grok-4.7", "medium", competence: 72)],
+            .balanced: [.init("gpt-6-astra", "medium", competence: 91),      .init("gemini-4-neon", "medium", competence: 89),    .init("claude-opus-5-5", "medium", competence: 86),  .init("gpt-6.1-sol", "high", competence: 86),         .init("grok-4.7", "high", competence: 80)],
+            .deep:     [.init("gpt-6-astra", "high", competence: 95),        .init("gemini-4-neon", "high", competence: 92),      .init("claude-opus-5-5", "high", competence: 90),    .init("gpt-6.1-sol", "xhigh", competence: 89),        .init("grok-4.7", "high", competence: 83)],
+            .max:      [.init("gpt-6-astra", "max", competence: 98),         .init("gemini-4-neon", "xhigh", competence: 95),     .init("claude-opus-5-5", "xhigh", competence: 93),   .init("gpt-6.1-sol", "max", competence: 91, ultraEligible: true), .init("grok-4.7", "high", competence: 85)],
         ],
     ]
 
@@ -778,10 +921,19 @@ public enum IntelligenceRouter {
             return "matches Luna at its top rung, for a fraction of Sonnet's cost"
         }
         if sku.hasPrefix("claude-haiku") { return "light model — plenty for prose and lookups" }
+        if sku == "gemini-4-neon" {
+            return effort == "xhigh"
+                ? "Google's frontier model at its top thinking level, least prone to inventing answers"
+                : "near-Opus reasoning that rarely invents an answer, via Antigravity"
+        }
+        if sku == "gemini-4-hydrogen" {
+            return "Google's fast tier — strong reasoning per credit, via Antigravity"
+        }
+        if sku == "gemini-4-carbon" { return "Google's long-context frontier model, via Antigravity" }
         if sku.hasPrefix("grok-") {
             return effort == "low"
                 ? "leads pass-at-one on contained fixes, at the best tokens-per-second"
-                : "xAI lane — routed only as a fallback behind Anthropic and OpenAI"
+                : "xAI lane — routed only as a fallback behind Anthropic, OpenAI and Google"
         }
         return "closest available match"
     }
@@ -1013,7 +1165,7 @@ public enum IntelligenceRouter {
         if isFallbackLane(candidateLane(pick)), !preferredWasLimited, !pinBypassedForLimit,
             !(honorsPin && isFallbackLane(pinnedLane)), !isFallbackLane(lockedLane)
         {
-            reason += " (fallback lane — no Anthropic or OpenAI model is available for this route)"
+            reason += " (fallback lane — no Anthropic, OpenAI or Google model is available for this route)"
         }
         if demoted { reason += " (preferred lane has a provider incident)" }
         return Resolution(

@@ -2193,6 +2193,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// the first successful fetch (and held at the last good value if a later one fails).
     public private(set) var grokUsage: GrokUsage?
 
+    /// Antigravity's Gemini quota (Weekly and Five Hour windows), from `agy usage --json` run in
+    /// the Antigravity login container (`AntigravityLoginCoordinator.usage()`), polled with the
+    /// other quotas. Nil until the first readable answer, then held at the last good value. Only
+    /// polled while agy holds a stored sign-in: an API-key setup has no plan quota to read.
+    public private(set) var antigravityUsage: AntigravityUsage?
+    private var lastAntigravityUsageFetchAt: Date?
+
     /// The Claude account's subscription tier, from the OAuth profile endpoint — the usage
     /// endpoint reports percentages but never says what they're percentages *of*. Fetched
     /// alongside `subscriptionUsage` on the same hourly poll (a plan changes far more slowly
@@ -2222,6 +2229,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     public var intelligenceRoutingLimits: IntelligenceRouter.Limits {
         IntelligenceRouter.Limits(
             claudeUsage: subscriptionUsage, codexUsage: codexUsage, grokUsage: grokUsage,
+            antigravityUsage: antigravityUsage,
             claudeRateLimit: latestRateLimit, now: now(),
             claudePlan: claudePlan, codexPlan: codexPlan)
     }
@@ -5204,6 +5212,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         case .signedIn:
             await noteToOpenSession(
                 "Antigravity sign-in complete \u{2014} retry your message to continue.", icon: "checkmark.seal.fill")
+            await refreshAntigravityUsage(minInterval: 0)
         case .signedOut:
             break
         case .failed(let message):
@@ -5226,6 +5235,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let coordinator = AntigravityLoginCoordinator(manager: containerManager, openURL: Self.openInBrowser)
         if case .failed(let message) = await coordinator.signOut() {
             lastError = message
+        } else {
+            antigravityUsage = nil
+            lastAntigravityUsageFetchAt = nil
+            refreshRemoteIntelligenceCatalog()
         }
         #endif
     }
@@ -19630,6 +19643,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         lastFullQuotaPollAt = now
         await refreshClaudeProfile()
         await refreshGrokUsage(minInterval: grokRetryDue ? 0 : 90)
+        await refreshAntigravityUsage()
     }
 
     /// How long the poll loop sleeps before its next pass: to the next minute-01 boundary, or to
@@ -21400,6 +21414,29 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// unconstrained lane. Any failure leaves the last good value in place, so the card never
     /// blanks on a transient error. `.noToken` is treated as configuration rather than fault:
     /// most installs have no Grok credential at all, and no amount of retrying invents one.
+    /// Read Antigravity's Gemini quota once, throttled to `minInterval` (each read execs `agy` in a
+    /// container, so on-demand refreshes must not stack). A failure keeps the last good value; the
+    /// hourly poll is the retry. Skipped entirely without a stored agy sign-in or a container service.
+    public func refreshAntigravityUsage(minInterval: TimeInterval = 900) async {
+        #if canImport(Network)
+        guard let containerManager, AntigravitySignInStore.standard.isSignedIn else { return }
+        let now = Date()
+        if let last = lastAntigravityUsageFetchAt, now.timeIntervalSince(last) < minInterval { return }
+        lastAntigravityUsageFetchAt = now
+        let coordinator = AntigravityLoginCoordinator(manager: containerManager, openURL: { _ in false })
+        switch await coordinator.usage() {
+        case .success(let usage):
+            if usage != antigravityUsage {
+                antigravityUsage = usage
+                refreshRemoteIntelligenceCatalog()
+            }
+        case .failure(let error):
+            quotaLog.notice(
+                "antigravity usage unavailable: \(String(describing: error), privacy: .public)")
+        }
+        #endif
+    }
+
     public func refreshGrokUsage(minInterval: TimeInterval = 90) async {
         let now = Date()
         if let backoff = grokUsageBackoffUntil, now < backoff { return }

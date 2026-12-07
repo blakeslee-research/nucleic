@@ -595,10 +595,18 @@ struct SessionControllerTests {
             let rest = lines[index][range.upperBound...]
             return rest.firstIndex(of: ")").map { String(rest[..<$0]) }
         }
+        // The fifth `agentLogin` is Antigravity's token link to the per-Mac sign-in store.
         #expect(steps == [
             "seeding", "configSeed", "agentLogin", "agentLogin", "agentLogin", "agentLogin",
-            "agentSeeding", "hookPassthrough", "hookPassthrough", "sshConfig", "gitCredentials",
+            "agentLogin", "agentSeeding", "hookPassthrough", "hookPassthrough", "sshConfig",
+            "gitCredentials",
         ])
+        // …and the link is made directly after its re-check.
+        let antigravityLink = indexes(containing: "AntigravitySessionLink.link(")
+        #expect(antigravityLink.count == 1)
+        for index in antigravityLink {
+            #expect(index > 0 && trimmed(index - 1) == recheck(".agentLogin"))
+        }
 
         // The seeding's re-check follows the check that verified the home.
         let recheckSeeding = try #require(indexes(containing: recheck(".seeding")).first)

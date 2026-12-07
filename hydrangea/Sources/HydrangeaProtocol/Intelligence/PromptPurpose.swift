@@ -72,9 +72,10 @@ public enum IntelligenceLevel: Int, CaseIterable, Codable, Sendable, Comparable,
 }
 
 /// What a prompt is *for* — the routing key the purpose classifier produces. The eight
-/// `classifiable` cases are the model layers' fixed label set (mutually distinguishable by
-/// keyword and structural signals); the other two are reachable only from the deterministic
-/// heuristic, at opposite ends of the ladder. `general` is the conservative fallback bucket
+/// `classifiable` cases are the bundled Core ML model's trained labels; `modelLabels` adds the
+/// two purposes split out in December 2026 (`analysis`, `mathScience`), which the keyword layer
+/// and the language-model layers can name but the Core ML model cannot. The remaining two are
+/// reachable only from the deterministic heuristic, at opposite ends of the ladder. `general` is the conservative fallback bucket
 /// whose routing row is deliberately mid-tier, so a failed classification can never mean
 /// "Fable at max" or "Haiku on a hard task". `adversarialReview` is the opposite case: an
 /// explicit, unambiguous framing whose row is deliberately top-tier at every stop.
@@ -103,22 +104,42 @@ public enum PromptPurpose: String, CaseIterable, Codable, Sendable {
     case writing
     /// Fallback only — not a classifier label (see type comment).
     case general
+    /// Working *with data and documents* to reach findings: a CSV or spreadsheet, metrics,
+    /// survey or log data treated as data, financial or business reports, charts. Split out of
+    /// `review` (which reads code) and `writing` (which produces prose) in December 2026 because
+    /// the independent evidence ranks models differently here (AutomationBench-AA, GDP.pdf,
+    /// AA-Omniscience; see docs/research/GEMINI4_ROUTING_2026-12.md). Not a trained label of the
+    /// bundled Core ML model (see `classifiable`); the keyword layer and the LLM layers name it.
+    case analysis
+    /// Math and science reasoning: proofs and derivations, numerical methods, statistics theory,
+    /// physics or chemistry problems, scientific computing. Split out of `planning` and `backendImpl`
+    /// in December 2026 because independent science evals (HLE-Diamond, Terminal-Bench-Science,
+    /// CritPt) rank models differently from the agentic-coding rows. Same reachability as
+    /// `analysis`.
+    case mathScience
 
-    /// The labels the model-backed classifier may answer with (`general` excluded — it
-    /// exists so "no idea" routes conservatively, not so a model can shrug; and
-    /// `adversarialReview` excluded — an explicit framing the keyword layer reads directly,
-    /// which the bundled Core ML model isn't trained for and shouldn't be guessed at, since
-    /// a false positive spends the top tier).
+    /// The labels the bundled Core ML purpose classifier was trained on, in its logit order.
+    /// `PurposeMLClassifier` refuses to load unless its calibration labels equal this list
+    /// exactly, so a new purpose must NOT be added here until the model is retrained with it;
+    /// add it to `modelLabels` instead. (`general` is excluded because it exists so "no idea"
+    /// routes conservatively, not so a model can shrug; `adversarialReview` because it is an
+    /// explicit framing the keyword layer reads directly, and a false positive spends the top
+    /// tier.)
     public static let classifiable: [PromptPurpose] = [
         .planning, .backendImpl, .frontendImpl, .quickFix,
         .refactor, .debugging, .review, .writing,
     ]
 
+    /// The labels the language-model layers (Apple Intelligence, the delegated and cloud
+    /// classifiers, an Orchestra supervisor) may answer with: the trained labels plus the purposes
+    /// added since, which those layers can name from their descriptions alone.
+    public static let modelLabels: [PromptPurpose] = classifiable + [.analysis, .mathScience]
+
     /// The purposes that name the work definitely enough to *act* on — a route worth offering,
-    /// a switch worth proposing. That is a different question from `classifiable`, which is the
+    /// a switch worth proposing. That is a different question from `modelLabels`, which is the
     /// model layers' menu: `general` is off this list because it means "we couldn't tell", while
     /// `adversarialReview` is on it because the user said so in as many words.
-    public static let actionable: [PromptPurpose] = classifiable + [.adversarialReview]
+    public static let actionable: [PromptPurpose] = modelLabels + [.adversarialReview]
 
     /// Human-readable noun phrase for the resolved-chip tooltip and session info.
     public var displayName: String {
@@ -133,6 +154,8 @@ public enum PromptPurpose: String, CaseIterable, Codable, Sendable {
         case .adversarialReview: return "Adversarial review"
         case .writing: return "Writing / docs"
         case .general: return "General"
+        case .analysis: return "Data analysis"
+        case .mathScience: return "Math & science"
         }
     }
 
@@ -153,6 +176,8 @@ public enum PromptPurpose: String, CaseIterable, Codable, Sendable {
         case .adversarialReview: return "ADVERSARIAL"
         case .writing: return "WRITING"
         case .general: return "GENERAL"
+        case .analysis: return "ANALYSIS"
+        case .mathScience: return "MATHSCIENCE"
         }
     }
 
@@ -160,7 +185,7 @@ public enum PromptPurpose: String, CaseIterable, Codable, Sendable {
     /// `GENERAL`/unknown → nil, so callers fall back explicitly rather than silently.
     public static func fromClassifierToken(_ raw: String) -> PromptPurpose? {
         let token = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        return classifiable.first { $0.classifierToken == token }
+        return modelLabels.first { $0.classifierToken == token }
     }
 }
 
@@ -282,6 +307,28 @@ public enum HeuristicPurposeClassifier {
          ["readme", "docs", "documentation", "changelog", "comment", "docstring", "blog",
           "summarize", "summary", "translate", "reword", "proofread"],
          ["commit message", "release notes", "write up", "doc comment", "pull request description"]),
+        // Data and documents as the subject, not code. Deliberately no bare "analyze"/"analysis"
+        // (people "analyze this function", which is review), no "regression" (a debugging word),
+        // and no file formats such as "csv" ("implement the CSV export" is backend work); the words
+        // below rarely mean anything but data work.
+        (.analysis,
+         ["dataset", "datasets", "spreadsheet", "spreadsheets", "dataframe", "pandas",
+          "statistics", "statistical", "cohort", "cohorts", "kpi", "kpis", "survey", "pivot",
+          "forecast", "churn", "retention", "revenue"],
+         ["data analysis", "analyze the data", "analyse the data", "analyze this data",
+          "exploratory analysis", "summary statistics", "find trends", "find patterns",
+          "a/b test", "conversion rate", "time series", "pivot table", "financial report",
+          "quarterly report", "what does the data"]),
+        // Mathematics and science as the subject. "prove" alone is excluded (adversarial phrases
+        // like "prove me wrong" are matched before this bucket is read anyway), as are words code
+        // uses constantly ("matrix", "optimize").
+        (.mathScience,
+         ["theorem", "lemma", "proof", "proofs", "derive", "derivation", "integral", "integrals",
+          "eigenvalue", "eigenvalues", "calculus", "probability", "physics", "chemistry",
+          "quantum", "differential", "stochastic", "combinatorics", "topology", "thermodynamics"],
+         ["prove that", "show that", "closed form", "closed-form", "numerical method",
+          "finite element", "monte carlo", "solve for", "partial differential", "linear algebra",
+          "error bound", "convergence rate", "big-o proof", "expected value"]),
     ]
 
     /// Framings that ask a review to *attack* rather than describe. Multi-word and idiomatic:
@@ -362,9 +409,10 @@ public enum HeuristicPurposeClassifier {
         if wordCount <= 8, hits.isEmpty || (hits.count == 1 && hits.keys.first == .quickFix) {
             hits[.quickFix, default: 0] += 1
         }
-        // A pure question with no implementation signal reads as review/explain.
+        // A pure question with no implementation signal reads as review/explain — unless it is
+        // a question about data or about mathematics, which those buckets already name.
         if trimmed.hasSuffix("?"), hits[.backendImpl] == nil, hits[.frontendImpl] == nil,
-            hits[.debugging] == nil {
+            hits[.debugging] == nil, hits[.analysis] == nil, hits[.mathScience] == nil {
             hits[.review, default: 0] += 1
         }
 

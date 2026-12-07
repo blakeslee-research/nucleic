@@ -48,6 +48,116 @@ public enum ACPProtocol {
         return advertised.first
     }
 
+    // MARK: - Model selection (ACP session config options)
+
+    /// One option the agent offers for a session setting.
+    public struct ConfigChoice: Sendable, Equatable {
+        public let configId: String
+        public let value: String
+        /// Whether `value` already carries the requested effort (a combined slug such as
+        /// `gemini-4-neon-high`), so no separate thinking-level option needs setting.
+        public let includesEffort: Bool
+        /// Whether the agent already has this value selected.
+        public let isCurrent: Bool
+    }
+
+    /// The model option to select for `model` (and `effort`), from a `configOptions` array as an ACP
+    /// agent returns it from `session/new`, `session/load` or `session/set_config_option`.
+    ///
+    /// Antigravity documents both shapes, so both are matched: separate "Model" and "Thinking level"
+    /// pickers (an option whose value is `model`), and combined slugs (`<model>-<effort>`, as `agy
+    /// models` lists them). A combined slug for the exact effort wins; otherwise the bare model. An
+    /// effort of `xhigh` also matches agy's "extra" spelling. Nil when the agent offers no matching
+    /// model, so the caller leaves the agent's own choice alone rather than guess.
+    public static func modelOptionChoice(
+        configOptions: JSONValue?, model: String, effort: String?
+    ) -> ConfigChoice? {
+        let target = model.lowercased()
+        let efforts = effortSpellings(effort)
+        for option in configOptions?.arrayValue ?? [] where isModelOption(option) {
+            guard let configId = option["id"]?.stringValue else { continue }
+            let current = option["currentValue"]?.stringValue
+            let values = optionValues(option)
+            if let combined = values.first(where: { value in
+                efforts.contains { value.lowercased() == "\(target)-\($0)" }
+            }) {
+                return ConfigChoice(
+                    configId: configId, value: combined, includesEffort: true, isCurrent: current == combined)
+            }
+            if let bare = values.first(where: { $0.lowercased() == target }) {
+                return ConfigChoice(configId: configId, value: bare, includesEffort: false, isCurrent: current == bare)
+            }
+        }
+        return nil
+    }
+
+    /// The thinking-level option to select for `effort`, or nil when the agent offers none, the
+    /// effort is "auto", or no option matches.
+    public static func thoughtLevelChoice(configOptions: JSONValue?, effort: String?) -> ConfigChoice? {
+        let efforts = effortSpellings(effort)
+        guard !efforts.isEmpty else { return nil }
+        for option in configOptions?.arrayValue ?? [] where isThoughtLevelOption(option) {
+            guard let configId = option["id"]?.stringValue else { continue }
+            let current = option["currentValue"]?.stringValue
+            if let value = optionValues(option).first(where: { efforts.contains($0.lowercased()) }) {
+                return ConfigChoice(configId: configId, value: value, includesEffort: true, isCurrent: current == value)
+            }
+        }
+        return nil
+    }
+
+    /// The `session/set_model` model id for `model`/`effort` from an agent's `models` record
+    /// (`availableModels` / `currentModelId`), for agents that offer that method instead of config
+    /// options. Same matching as ``modelOptionChoice(configOptions:model:effort:)``.
+    public static func setModelChoice(models: JSONValue?, model: String, effort: String?) -> String? {
+        let target = model.lowercased()
+        let efforts = effortSpellings(effort)
+        let ids = (models?["availableModels"]?.arrayValue ?? []).compactMap {
+            $0["modelId"]?.stringValue ?? $0["id"]?.stringValue
+        }
+        if let combined = ids.first(where: { id in
+            efforts.contains { id.lowercased() == "\(target)-\($0)" }
+        }) {
+            return combined
+        }
+        return ids.first { $0.lowercased() == target }
+    }
+
+    /// `session/set_config_option` params.
+    public static func setConfigOptionParams(sessionId: String, choice: ConfigChoice) -> JSONValue {
+        .object([
+            "sessionId": .string(sessionId),
+            "configId": .string(choice.configId),
+            "value": .string(choice.value),
+        ])
+    }
+
+    private static func effortSpellings(_ effort: String?) -> [String] {
+        guard let effort = effort?.lowercased(), !effort.isEmpty, effort != "auto" else { return [] }
+        return effort == "xhigh" ? ["xhigh", "extra", "extra-high", "extra_high"] : [effort]
+    }
+
+    private static func isModelOption(_ option: JSONValue) -> Bool {
+        option["category"]?.stringValue == "model" || option["id"]?.stringValue?.lowercased() == "model"
+    }
+
+    private static func isThoughtLevelOption(_ option: JSONValue) -> Bool {
+        let category = option["category"]?.stringValue?.lowercased() ?? ""
+        let id = option["id"]?.stringValue?.lowercased() ?? ""
+        return category == "thought_level" || id.contains("thinking") || id.contains("thought")
+            || id.contains("effort") || id.contains("reasoning")
+    }
+
+    /// An option's selectable values as the agent spells them, whether listed flat or in groups.
+    private static func optionValues(_ option: JSONValue) -> [String] {
+        (option["options"]?.arrayValue ?? []).flatMap { entry -> [String] in
+            if let nested = entry["options"]?.arrayValue {
+                return nested.compactMap { $0["value"]?.stringValue }
+            }
+            return [entry["value"]?.stringValue].compactMap { $0 }
+        }
+    }
+
     /// `session/new` params: the working directory and the session-scoped MCP descriptors
     /// (`MCPClientConfig.acpServers`).
     public static func sessionNewParams(cwd: String, mcpServers: JSONValue) -> JSONValue {

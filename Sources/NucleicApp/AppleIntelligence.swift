@@ -59,7 +59,7 @@ private struct SessionTitleGen {
 @Generable
 private struct PurposeVerdictGen {
     @Guide(description:
-        "Exactly one of: PLANNING, BACKEND, FRONTEND, QUICKFIX, REFACTOR, DEBUGGING, REVIEW, WRITING")
+        "Exactly one of: PLANNING, BACKEND, FRONTEND, QUICKFIX, REFACTOR, DEBUGGING, REVIEW, WRITING, ANALYSIS, MATHSCIENCE")
     let label: String
     @Guide(description: "Exactly one of: HIGH, MEDIUM, LOW — how sure you are of the label")
     let confidence: String
@@ -332,6 +332,8 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
                 DEBUGGING — diagnosing a failure, crash, stack trace, or regression
                 REVIEW — reviewing, explaining, or answering questions about existing code
                 WRITING — docs, commit messages, summaries, or other prose
+                ANALYSIS — analyzing data or documents: CSVs, spreadsheets, metrics, reports, charts
+                MATHSCIENCE — math or science reasoning: proofs, derivations, numerical or physics problems
 
                 Pick the label for what the request is FOR. Confidence is HIGH only when one \
                 label clearly fits; use LOW when the request is vague or mixes several kinds.
@@ -383,6 +385,8 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
                 DEBUGGING — diagnosing a failure, crash, stack trace, or regression
                 REVIEW — reviewing, explaining, or answering questions about existing code
                 WRITING — docs, commit messages, summaries, or other prose
+                ANALYSIS — analyzing data or documents: CSVs, spreadsheets, metrics, reports, charts
+                MATHSCIENCE — math or science reasoning: proofs, derivations, numerical or physics problems
 
                 When the message reports finishing one kind of work and says it is moving to \
                 another, label the work it is moving to — what the agent says it will do NEXT \

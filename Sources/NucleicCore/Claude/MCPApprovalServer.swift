@@ -1138,14 +1138,16 @@ public actor MCPApprovalServer {
     /// falls back to classifying the task text, rather than pin the deliberately mid-tier general row.
     static let taskPurposeSchema: JSONValue = .object([
         "type": .string("string"),
-        "enum": .array(PromptPurpose.classifiable.map { .string($0.classifierToken) }),
+        "enum": .array(PromptPurpose.modelLabels.map { .string($0.classifierToken) }),
         "description": .string(
             "What kind of work this task IS — the single best fit: PLANNING (architecture, "
                 + "design, strategy), BACKEND (server, API, data, algorithms), FRONTEND (UI, "
                 + "views, styling), QUICKFIX (a typo, a one-liner, a contained tweak), REFACTOR "
                 + "(restructuring with no behavior change), DEBUGGING (diagnosing a failure), "
                 + "REVIEW (reading, explaining, auditing, exploring, researching), WRITING "
-                + "(docs and prose). You decomposed the work, so you already know this; state it "
+                + "(docs and prose), ANALYSIS (analyzing data or documents: CSVs, spreadsheets, "
+                + "metrics, reports), MATHSCIENCE (proofs, derivations, numerical or scientific "
+                + "reasoning). You decomposed the work, so you already know this; state it "
                 + "rather than making Nucleic infer it from your prompt. Nucleic picks the "
                 + "worker's model from it — you do not choose models, and the same label can "
                 + "resolve differently depending on the user's providers and quota."),

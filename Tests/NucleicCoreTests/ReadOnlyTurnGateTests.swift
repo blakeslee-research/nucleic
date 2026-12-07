@@ -309,8 +309,10 @@ struct ReadOnlyTurnGateTests {
         // ContainerControlPlane: the backend's bring-up from a RunSpec's container.
         // NucleicPlatformTools: the agent's own tools, inside a running turn.
         // The rest start no session container: the product manager's own forwarding
-        // (ContainerManager+Product), macOS VMs (MacVM) and the tailnet node (AppStore).
+        // (ContainerManager+Product), macOS VMs (MacVM), the tailnet node (AppStore), and the
+        // Antigravity login box, which mounts only Nucleic's sign-in store and runs no turn.
         #expect(starts.sorted() == [
+            "Antigravity/AntigravityLogin.swift:bringUp",
             "AppStore.swift:bringUpTailnetNode",
             "Container/ContainerControlPlane.swift:bringUp",
             "Container/ContainerManager+Product.swift:ensureRunning",

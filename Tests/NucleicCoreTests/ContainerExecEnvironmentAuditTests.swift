@@ -260,6 +260,11 @@ struct ContainerExecEnvironmentAuditTests {
             // A VM, never a session container spec.
             "MacVM/MacVMManager.swift::exec": 2,
             "MacVM/MacVMWorkspaceExecProvider.swift::exec": 1,
+            // The Antigravity login box (no session's spec): agy's sign-in, sign-out and quota read,
+            // with an env built from `agentEnvironment` (HOME, PATH, DISPLAY, BROWSER) and never a
+            // credential variable; and the callback relay's bridge, with PATH alone.
+            "Antigravity/AntigravityLogin.swift::runInContainer": 1,
+            "Antigravity/AntigravityLogin.swift::pump": 1,
         ])
     }
 

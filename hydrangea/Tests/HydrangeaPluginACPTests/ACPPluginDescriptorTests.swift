@@ -7,15 +7,15 @@ import HydrangeaRuntime
 @testable import HydrangeaPluginACP
 
 /// The ACP plugin's manifest and its handshake, prompt and permission rendering (A2 P9c). One plugin
-/// serves the five ACP ids. Placement (host-only, since no built-in profile sets
-/// `supportsContainerizedRuns`) is a property of the host-side agent profiles and stays pinned
-/// app-side until those profiles move.
+/// serves the six ACP ids (Antigravity joined in December 2026). Placement is a property of the
+/// host-side agent profiles (`supportsContainerizedRuns`; only Antigravity sets it among the
+/// built-ins) and is pinned in `ACPHostDataTests`.
 @Suite struct ACPPluginDescriptorTests {
-    @Test func oneManifestServesTheFiveACPIds() {
+    @Test func oneManifestServesTheSixACPIds() {
         #expect(ACPPlugin.manifest.name == "acp")
         #expect(
             ACPPlugin.manifest.backends == [.opencode, .openclaw, .hermes, .cursorAgent, .antigravity, .acp])
-        #expect(Set(ACPPlugin.manifest.backends).count == 5)
+        #expect(Set(ACPPlugin.manifest.backends).count == 6)
         #expect(!ACPPlugin.manifest.backends.contains(.grok))
     }
 

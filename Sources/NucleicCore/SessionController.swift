@@ -1910,9 +1910,9 @@ public actor SessionController {
             // which only Antigravity containers mount (`antigravityStoreMount`). `agy` reads its
             // token through the link; the entry is re-pointed every turn, so a sign-out reaches
             // every session. A link at either of the two directories refuses the turn.
+            let storeTokenPath = AntigravitySignInStore.standard.tokenPath
             if refuseChangedHome(before: .agentLogin) { return nil }
-            let store = AntigravitySignInStore.standard
-            if AntigravitySessionLink.link(inHome: writableHost, storeTokenPath: store.tokenPath) == .refused {
+            if AntigravitySessionLink.link(inHome: writableHost, storeTokenPath: storeTokenPath) == .refused {
                 sessionHomeRefusalForTurn = SessionHomeRefusal(reason: .changed, sessionTag: session.id.short)
                 return nil
             }

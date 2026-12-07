@@ -51,6 +51,11 @@ public struct ACPAgent: Sendable, Equatable {
     /// The key reaches the agent only through its environment and is never sent over ACP. It is
     /// independent of `authenticatesOnHandshake`.
     public let apiKeyAuthentication: APIKeyAuthentication?
+    /// SKU prefix of the specific models this agent runs (`gemini-` for Antigravity). A run whose
+    /// model carries it has that model, and its effort, selected through the agent's ACP session
+    /// options after the session opens (`ACPProtocol.modelOptionChoice`); any other SKU (the
+    /// agent's own, such as `antigravity`) keeps the agent's default model.
+    public let modelSKUPrefix: String?
 
     /// An ACP auth method backed by an environment variable the agent reads itself.
     public struct APIKeyAuthentication: Sendable, Equatable {
@@ -74,7 +79,8 @@ public struct ACPAgent: Sendable, Equatable {
         backend: BackendID, displayName: String, executable: String, launchArgs: [String],
         sku: String, containerHomeDirs: [String], authEnvVars: [String], credentialFile: String?,
         authenticationIsManagedByAgent: Bool = false, supportsContainerizedRuns: Bool = false,
-        authenticatesOnHandshake: Bool = true, apiKeyAuthentication: APIKeyAuthentication? = nil
+        authenticatesOnHandshake: Bool = true, apiKeyAuthentication: APIKeyAuthentication? = nil,
+        modelSKUPrefix: String? = nil
     ) {
         self.backend = backend
         self.displayName = displayName
@@ -88,6 +94,7 @@ public struct ACPAgent: Sendable, Equatable {
         self.supportsContainerizedRuns = supportsContainerizedRuns
         self.authenticatesOnHandshake = authenticatesOnHandshake
         self.apiKeyAuthentication = apiKeyAuthentication
+        self.modelSKUPrefix = modelSKUPrefix
     }
 
     /// SST OpenCode — `opencode acp` (opencode.ai/docs/acp). Stores auth under
@@ -177,7 +184,10 @@ public struct ACPAgent: Sendable, Equatable {
         supportsContainerizedRuns: true,
         authenticatesOnHandshake: false,
         apiKeyAuthentication: APIKeyAuthentication(
-            environmentVariable: "GEMINI_API_KEY", methodID: "gemini-api-key"))
+            environmentVariable: "GEMINI_API_KEY", methodID: "gemini-api-key"),
+        // `gemini-4-neon` etc.: agy's model and thinking level are its own ACP session options,
+        // set after the session opens. The `antigravity` SKU keeps agy's default for the plan.
+        modelSKUPrefix: "gemini-")
 
     /// Built-in ACP profiles, in display order.
     public static let all: [ACPAgent] = [opencode, openclaw, hermes, cursorAgent, antigravity]
