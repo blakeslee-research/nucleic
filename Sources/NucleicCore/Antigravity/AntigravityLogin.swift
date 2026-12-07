@@ -107,6 +107,44 @@ public actor AntigravityLoginCoordinator {
         }
     }
 
+    // MARK: - Usage
+
+    public enum UsageError: Error, Equatable {
+        /// No stored sign-in to ask about (an API-key setup has no plan quota).
+        case notSignedIn
+        /// `agy usage` failed or printed nothing this parser can read.
+        case unreadable(String)
+    }
+
+    /// The plan's Gemini quota, from `agy usage --json`, agy's own quota subcommand, run in the login
+    /// container against the store. Nucleic reads what agy prints; it never calls Google's quota
+    /// service. The container is left on its idle timer so hourly polls don't recreate it.
+    public func usage() async -> Result<AntigravityUsage, UsageError> {
+        guard store.isSignedIn else { return .failure(.notSignedIn) }
+        do {
+            try await bringUp()
+            var env = Self.agentEnvironment(store: store)
+            env["DISPLAY"] = nil
+            env["BROWSER"] = nil
+            let handle = try await runInContainer(["agy", "usage", "--json"], env: env)
+            handle.closeStdin()
+            var output = Data()
+            for try await line in handle.stdoutLines {
+                output.append(line)
+                output.append(0x0A)
+            }
+            let status = await handle.wait()
+            await manager.finished(name: Self.containerName)
+            guard status == 0 else { return .failure(.unreadable("agy usage exited \(status)")) }
+            guard let usage = AntigravityUsage.parse(output) else {
+                return .failure(.unreadable("agy usage printed no Gemini quota this build can read"))
+            }
+            return .success(usage)
+        } catch {
+            return .failure(.unreadable(Self.describe(error)))
+        }
+    }
+
     // MARK: - The login container
 
     private struct AgentSession {
@@ -150,12 +188,37 @@ public actor AntigravityLoginCoordinator {
         ]
     }
 
-    private func startAgent() async throws -> AgentSession {
+    public enum BringUpError: Error, Equatable {
+        /// A store folder the box would mount is not a real directory (a link, or another kind).
+        case unsafeMountSource(String)
+    }
+
+    /// The one place the login box is started. Its mounts are Nucleic's own store folders under the
+    /// data root, never a project path; sessions mount only the innermost token folder, so no agent
+    /// can swap a folder this box mounts. That is checked, not assumed: each mount source must be a
+    /// real directory by `lstat` (no link) directly before the start, or the box is not started.
+    private func bringUp() async throws {
+        try store.prepare()
+        for mount in spec().mounts {
+            var info = stat()
+            guard lstat(mount.host, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR else {
+                throw BringUpError.unsafeMountSource(mount.host)
+            }
+        }
         _ = try await manager.ensureRunning(spec())
-        let handle = try await manager.exec(
-            name: Self.containerName, workdir: store.home,
-            env: Self.agentEnvironment(store: store), argv: ["agy", "acp"],
+    }
+
+    /// The one exec into the login box. `env` is built here from `agentEnvironment` (HOME, PATH and,
+    /// for sign-in, DISPLAY and BROWSER): never a session spec's env and never a credential variable.
+    private func runInContainer(_ argv: [String], env: [String: String]) async throws -> any ProcessHandle {
+        try await manager.exec(
+            name: Self.containerName, workdir: store.home, env: env, argv: argv,
             uid: Int(getuid()), gid: Int(getgid()))
+    }
+
+    private func startAgent() async throws -> AgentSession {
+        try await bringUp()
+        let handle = try await runInContainer(["agy", "acp"], env: Self.agentEnvironment(store: store))
         let rpc = JSONRPCConnection(handle: handle, includeVersionHeader: true)
         // agy sends nothing that needs answering during sign-in; refuse anything it asks.
         await rpc.start { [rpc] request in

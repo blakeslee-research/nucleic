@@ -241,7 +241,8 @@ public enum OrchestrationMode {
         # What each task is worth
 
         Every task takes a `purpose` — what kind of work it is (PLANNING, BACKEND, FRONTEND, \
-        QUICKFIX, REFACTOR, DEBUGGING, REVIEW, WRITING) — and an `effort`: how much capability it \
+        QUICKFIX, REFACTOR, DEBUGGING, REVIEW, WRITING, ANALYSIS for data or document analysis, \
+        MATHSCIENCE for math or science reasoning) — and an `effort`: how much capability it \
         deserves, from `low` for a throwaway lookup or trivial edit up to `max`. `high` is the \
         usual effort for implementation work — BACKEND, FRONTEND, REFACTOR, and DEBUGGING tasks, \
         substantial ones included. `xhigh` is for the rare task that is exceptionally hard or \

@@ -26,6 +26,9 @@ import Testing
         "hermes",
         "cursor-agent",
         "antigravity",
+        "gemini-4-neon",
+        "gemini-4-carbon",
+        "gemini-4-hydrogen",
         "acp-agent",
     ]
 

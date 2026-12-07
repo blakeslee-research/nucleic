@@ -31,6 +31,9 @@ enum ModelCatalog {
         "hermes",
         "cursor-agent",
         "antigravity",
+        "gemini-4-neon",
+        "gemini-4-carbon",
+        "gemini-4-hydrogen",
         "acp-agent",
     ]
 
@@ -219,6 +222,9 @@ enum ModelCatalog {
         case "hermes": return "Hermes"
         case "cursor-agent": return "Cursor Agent"
         case "antigravity": return "Antigravity"
+        case "gemini-4-neon": return "Gemini 4 Neon"
+        case "gemini-4-carbon": return "Gemini 4 Carbon"
+        case "gemini-4-hydrogen": return "Gemini 4 Hydrogen"
         case "acp-agent": return "Custom ACP"
         default: return prettify(sku)
         }
@@ -430,6 +436,10 @@ enum ModelCatalog {
         // work on Opus 5.5 instead (see `IntelligenceRouter`).
         if sku.hasPrefix("gpt-6") { return 350_000 }
         if sku.hasPrefix("grok") { return 256_000 }  // grok-build window (inferred)
+        // Gemini 4 has a 1M window on the Gemini API, but Antigravity documents Neon at "up to
+        // 512K tokens" inside its harness (antigravity.google/docs/models) and gives no figure for
+        // the others; use the documented harness window so the indicator never understates usage.
+        if sku.hasPrefix("gemini-4") { return 512_000 }
         // ACP wrapper agents are model-agnostic; use a conservative default window for the
         // composer's usage indicator until a live capture pins each one.
         if sku.hasPrefix("opencode") || sku.hasPrefix("openclaw") || sku.hasPrefix("hermes")

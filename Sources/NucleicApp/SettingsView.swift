@@ -3349,6 +3349,7 @@ private struct AgentsSettingsTab: View {
                         Text("Any connected").tag("")
                         Text("Claude only").tag(BackendID.claudeCode.rawValue)
                         Text("OpenAI only").tag(BackendID.codex.rawValue)
+                        Text("Google only").tag(BackendID.antigravity.rawValue)
                     }
                     .help("Restrict routing to one provider's models — e.g. to keep every "
                         + "chat on the subscription you prefer. \"Any connected\" picks the "

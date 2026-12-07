@@ -682,8 +682,11 @@ import HydrangeaTestSupport
         let tools = (try await post(
             ["jsonrpc": "2.0", "id": 1, "method": "tools/list"], port: port, token: "orchestra")
             .body?["result"]?["tools"]?.arrayValue ?? [])
+        // Every label a language-model layer may name, including ANALYSIS and MATHSCIENCE (which the
+        // Core ML model's trained `classifiable` set does not have).
         let purposeEnum = JSONValue.array(
-            PromptPurpose.classifiable.map { .string($0.classifierToken) })
+            PromptPurpose.modelLabels.map { .string($0.classifierToken) })
+        #expect(purposeEnum.arrayValue?.contains(.string("ANALYSIS")) == true)
         let effortEnum = JSONValue.array(EffortLadder.efforts.map { .string($0) })
 
         // The single-spawn tool. `purpose` is required of a supervisor — omitting it costs the

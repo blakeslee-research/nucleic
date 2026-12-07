@@ -405,7 +405,7 @@ extension HydrangeadSessionController {
         defer { client.close() }
         #expect(client.welcome.verbs.contains("sessionEvents"))
         let status = try await client.status()
-        #expect(status.plugins.count == 9)
+        #expect(status.plugins.count == 10)  // one per BackendID, Antigravity included
         #expect(status.plugins.allSatisfy { $0.availability == .installed })
 
         let id = try await client.startSession(

@@ -377,8 +377,10 @@ public actor ACPBackend: AgentBackend {
                 _ = try? await rpc.request("authenticate", params: .object(["methodId": .string(methodID)]))
             }
 
-            let sessionID = try await openSession(
+            let opened = try await openSession(
                 rpc: rpc, run: run, resumeSessionID: resumeSessionID, supportsLoad: supportsLoad)
+            let sessionID = opened.id
+            await applyModelSelection(rpc: rpc, sessionID: sessionID, sessionResult: opened.result, run: run)
             acpSessionID = sessionID
             backendSessionID = sessionID
             emit(
@@ -481,20 +483,57 @@ public actor ACPBackend: AgentBackend {
     /// file/command approvals still ride ACP's native permission request.
     private func openSession(
         rpc: JSONRPCConnection, run: RunSpec, resumeSessionID: String?, supportsLoad: Bool
-    ) async throws -> String {
+    ) async throws -> (id: String, result: JSONValue) {
         let mcpServers = MCPClientConfig.acpServers(
             endpoint: leasedMCPEndpoint, servers: leasedServers)
         if let resumeSessionID, supportsLoad {
-            _ = try await rpc.request(
+            let result = try await rpc.request(
                 "session/load",
                 params: ACPProtocol.sessionLoadParams(
                     sessionId: resumeSessionID, cwd: run.worktree, mcpServers: mcpServers))
-            return resumeSessionID
+            return (resumeSessionID, result)
         }
         let result = try await rpc.request(
             "session/new",
             params: ACPProtocol.sessionNewParams(cwd: run.worktree, mcpServers: mcpServers))
-        return result["sessionId"]?.stringValue ?? resumeSessionID ?? ""
+        return (result["sessionId"]?.stringValue ?? resumeSessionID ?? "", result)
+    }
+
+    /// Select the run's model and effort through the agent's ACP session options, for an agent that
+    /// runs specific models (`ACPAgent.modelSKUPrefix`). Every ACP turn starts a fresh process, so
+    /// this runs after each `session/new` and `session/load`. Best effort: an agent that offers no
+    /// matching option keeps its own current model, and a rejected request is not fatal.
+    private func applyModelSelection(
+        rpc: JSONRPCConnection, sessionID: String, sessionResult: JSONValue, run: RunSpec
+    ) async {
+        guard let prefix = configuration.agent.modelSKUPrefix, let model = run.model,
+            model.hasPrefix(prefix)
+        else { return }
+        var options = sessionResult["configOptions"]
+        if let choice = ACPProtocol.modelOptionChoice(configOptions: options, model: model, effort: run.effort) {
+            if !choice.isCurrent,
+                let updated = try? await rpc.request(
+                    "session/set_config_option",
+                    params: ACPProtocol.setConfigOptionParams(sessionId: sessionID, choice: choice))
+            {
+                // The answer carries the full option set, whose thinking levels can depend on the model.
+                options = updated["configOptions"] ?? options
+            }
+            if !choice.includesEffort,
+                let level = ACPProtocol.thoughtLevelChoice(configOptions: options, effort: run.effort),
+                !level.isCurrent
+            {
+                _ = try? await rpc.request(
+                    "session/set_config_option",
+                    params: ACPProtocol.setConfigOptionParams(sessionId: sessionID, choice: level))
+            }
+        } else if let modelID = ACPProtocol.setModelChoice(
+            models: sessionResult["models"], model: model, effort: run.effort)
+        {
+            _ = try? await rpc.request(
+                "session/set_model",
+                params: .object(["sessionId": .string(sessionID), "modelId": .string(modelID)]))
+        }
     }
 
     /// Lease this run's tools from the host and remember what the agent's client must be told. The

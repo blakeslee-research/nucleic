@@ -857,6 +857,10 @@ struct ScratchContainerMountsSelectionTests {
                 "let started = try await manager.ensureRunning(MacVMSpec(vm))"
             ],
             "Sources/NucleicCore/AppStore.swift": ["try await TailnetNode.shared.ensureRunning(config: config)"],
+            // The Antigravity login box: its mounts are Nucleic's own sign-in store folders under the data root,
+            // never a project path, and `bringUp` refuses unless each is a real directory (no link) right before
+            // this start.
+            "Sources/NucleicCore/Antigravity/AntigravityLogin.swift": ["_ = try await manager.ensureRunning(spec())"],
             "Sources/macvm-spike/main.swift": [
                 "let (name, ip) = try await engine.ensureRunning(spec)",
                 "let (name, ip) = try await engine.ensureRunning(spec)",

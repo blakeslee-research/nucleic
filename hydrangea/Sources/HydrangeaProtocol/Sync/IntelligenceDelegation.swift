@@ -258,6 +258,8 @@ public enum IntelligenceDelegate {
                     DEBUGGING — diagnosing a failure, crash, stack trace, or regression
                     REVIEW — reviewing, explaining, or answering questions about existing code
                     WRITING — docs, commit messages, summaries, or other prose
+                    ANALYSIS — analyzing data or documents: CSVs, spreadsheets, metrics, reports, charts
+                    MATHSCIENCE — math or science reasoning: proofs, derivations, numerical or physics problems
 
                     Reply with exactly one line: LABEL|CONFIDENCE|reason
                     CONFIDENCE is HIGH, MEDIUM, or LOW — how sure you are of the label. \
@@ -304,6 +306,8 @@ public enum IntelligenceDelegate {
                     DEBUGGING — diagnosing a failure, crash, stack trace, or regression
                     REVIEW — reviewing, explaining, or answering questions about existing code
                     WRITING — docs, commit messages, summaries, or other prose
+                    ANALYSIS — analyzing data or documents: CSVs, spreadsheets, metrics, reports, charts
+                    MATHSCIENCE — math or science reasoning: proofs, derivations, numerical or physics problems
 
                     When the message reports finishing one kind of work and says it is moving \
                     to another, label the work it is moving to — what the agent says it will \
