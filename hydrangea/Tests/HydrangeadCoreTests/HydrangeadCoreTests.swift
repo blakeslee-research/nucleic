@@ -123,13 +123,13 @@ import Testing
 }
 
 @Suite struct HydrangeadPluginRegistryTests {
-    @Test("manifests linked without constructors serve all nine ids once and build nothing")
+    @Test("manifests linked without constructors serve all ten ids once and build nothing")
     func manifestsLinkedNothingRunnable() {
         let registry = HydrangeadPluginRegistry()
         #expect(registry.plugins.map(\.name) == ["claude", "codex", "grok", "acp"])
         #expect(registry.plugins.map { $0.backends.map(\.rawValue) } == [
             ["claudeCode"], ["codex", "codexExec"], ["grok"],
-            ["opencode", "openclaw", "hermes", "cursorAgent", "acp"],
+            ["opencode", "openclaw", "hermes", "cursorAgent", "antigravity", "acp"],
         ])
         #expect(registry.plugins.allSatisfy { !$0.runnable })
         #expect(
@@ -137,7 +137,7 @@ import Testing
         // Pending manifests claim nothing: the SDK registry sees no installed id.
         #expect(registry.claims.isEmpty)
         #expect(registry.installed.isEmpty)
-        #expect(registry.report.count == 9)
+        #expect(registry.report.count == 10)
         for (id, availability) in registry.report {
             #expect(availability == .notInstalled(reason: "\(id.rawValue) is not installed on this host"))
         }
@@ -218,7 +218,7 @@ import Testing
         #expect(text.contains("linked codex: serves [codex, codexExec], not available"))
         #expect(text.contains("linked grok: serves [grok], not available"))
         #expect(text.contains(
-            "linked acp: serves [opencode, openclaw, hermes, cursorAgent, acp], not available"))
+            "linked acp: serves [opencode, openclaw, hermes, cursorAgent, antigravity, acp], not available"))
         #expect(text.contains("SDK tools: approve"))
         #if os(Linux)
         #expect(report.ladder.rungs.map(\.name) == ["microVM", "hostKernel", "shellOnly"])

@@ -160,14 +160,14 @@ extension HydrangeadSessionController {
         return (HydrangeadDaemon(configuration: configuration), configuration, root)
     }
 
-    @Test("the registry's real factories build all nine ids, each for its own id")
+    @Test("the registry's real factories build all ten ids, each for its own id")
     func realFactories() throws {
         let (daemon, _, root) = Self.daemon(agents: try FakeAgents.Directory(), executables: [:])
         defer { try? FileManager.default.removeItem(atPath: root) }
         let registry = daemon.plugins
         #expect(registry.plugins.map(\.name) == ["claude", "codex", "grok", "acp"])
         #expect(registry.plugins.allSatisfy { $0.runnable })
-        #expect(registry.installed.count == 9)
+        #expect(registry.installed.count == 10)
         #expect(registry.pending.isEmpty)
         let session = SessionID(rawValue: "S-factories")
         for id in HydrangeadPluginRegistry.allBackends {
@@ -191,7 +191,7 @@ extension HydrangeadSessionController {
         #expect(text.contains("linked claude: serves [claudeCode], installed"))
         #expect(text.contains("linked codex: serves [codex, codexExec], installed"))
         #expect(text.contains("linked grok: serves [grok], installed"))
-        #expect(text.contains("linked acp: serves [opencode, openclaw, hermes, cursorAgent, acp], installed"))
+        #expect(text.contains("linked acp: serves [opencode, openclaw, hermes, cursorAgent, antigravity, acp], installed"))
         #expect(text.contains("claudeCode: installed (claude)"))
         #expect(text.contains("acp: installed (acp)"))
         #expect(!text.contains("is not installed on this host"))

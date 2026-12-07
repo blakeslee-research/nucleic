@@ -215,6 +215,20 @@ RUN curl -fsSL https://x.ai/cli/install.sh | /usr/bin/bash.real \
     && ln -s /opt/grok/bin/agent /usr/local/bin/agent \
     && /opt/grok/bin/grok --version
 
+# Google Antigravity CLI (`agy`), unmodified, via Google's official installer: a single static
+# binary (linux_arm64 / linux_amd64), checksum-verified by the installer, written straight to
+# /usr/local/bin (`--dir`) so nothing agent-reachable lives under /root. Its trailing shell-profile
+# setup touches only root's dotfiles. Nucleic drives it through its documented ACP mode (`agy acp`);
+# see ACPAgent.antigravity for the terms-of-service constraints. With no D-Bus session bus in the
+# container, `agy` keeps its own sign-in in its file store under the session's $HOME (verified on
+# 1.5.25), and Nucleic never seeds, reads or copies it. As with Grok, the upstream script needs the
+# preserved real bash.
+RUN curl -fsSL -o /tmp/agy-install.sh https://antigravity.google/cli/install.sh \
+    && /usr/bin/bash.real /tmp/agy-install.sh --dir /usr/local/bin \
+    && rm -rf /tmp/agy-install.sh /root/.cache/antigravity \
+    && chmod a+rx /usr/local/bin/agy \
+    && agy --version
+
 # Headless browser tool — Playwright + bundled Chromium at the fixed world-readable
 # path, exactly as in nucleic-sandbox v7: any uid can launch it, and an agent's local
 # `npm install playwright` / `pip install playwright` reuses the browsers instead of

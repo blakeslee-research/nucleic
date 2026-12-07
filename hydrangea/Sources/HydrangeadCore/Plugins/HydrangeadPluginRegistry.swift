@@ -46,6 +46,7 @@ public struct HydrangeadPluginRegistry: AgentPluginRegistry {
     /// to compile here until it is listed.
     public static let allBackends: [BackendID] = [
         .claudeCode, .codex, .codexExec, .grok, .opencode, .hermes, .cursorAgent, .openclaw, .acp,
+        .antigravity,
     ]
 
     static func ordinal(of id: BackendID) -> Int {
@@ -59,6 +60,7 @@ public struct HydrangeadPluginRegistry: AgentPluginRegistry {
         case .cursorAgent: return 6
         case .openclaw: return 7
         case .acp: return 8
+        case .antigravity: return 9
         }
     }
 

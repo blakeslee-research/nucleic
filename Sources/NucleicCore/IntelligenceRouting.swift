@@ -23,7 +23,7 @@ public enum EffortLadder {
     /// agents, which don't take a `reasoning_effort`-style flag. Individual SKUs on those
     /// backends can still opt into a graded ladder (see `gradedReasoningModels`).
     public static let autoReasoningBackends: Set<BackendID> = [
-        .opencode, .openclaw, .hermes, .cursorAgent, .acp,
+        .opencode, .openclaw, .hermes, .cursorAgent, .antigravity, .acp,
     ]
 
     /// SKUs that expose a graded reasoning ladder. Both Grok entries use the first-class

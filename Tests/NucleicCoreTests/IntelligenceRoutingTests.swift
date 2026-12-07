@@ -51,7 +51,7 @@ import Testing
                 "\(backend) should retain the Intelligence rail")
         }
         for backend in [
-            BackendID.opencode, .openclaw, .hermes, .cursorAgent, .acp,
+            BackendID.opencode, .openclaw, .hermes, .cursorAgent, .antigravity, .acp,
         ] {
             #expect(
                 !IntelligenceRouter.supportsInSessionRouting(on: backend),
@@ -579,7 +579,7 @@ import Testing
         for grok in ["grok-4.7", "grok-build"] {
             #expect(!EffortLadder.efforts(for: grok, codexPro: true).contains("ultra"))
         }
-        for wrapper in ["opencode", "openclaw", "hermes", "cursor-agent", "acp-agent"] {
+        for wrapper in ["opencode", "openclaw", "hermes", "cursor-agent", "antigravity", "acp-agent"] {
             #expect(
                 EffortLadder.efforts(for: wrapper) == ["auto"],
                 "\(wrapper) should still expose only Auto")

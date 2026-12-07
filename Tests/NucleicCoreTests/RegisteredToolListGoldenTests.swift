@@ -186,6 +186,7 @@ import Testing
     @Test func everyLeasedBackendServesThePinnedToolList() async throws {
         let backends: [BackendID] = [
             .claudeCode, .codex, .codexExec, .grok, .opencode, .hermes, .cursorAgent, .openclaw, .acp,
+            .antigravity,
         ]
         let labels = ["all-grants", "no-grants", "worker-all-grants"]
         for backend in backends {

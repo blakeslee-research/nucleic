@@ -80,7 +80,7 @@ public struct HydrangeadSessionPlacement: Sendable {
         switch backend {
         case .codex, .codexExec: return .codexAuth
         case .grok: return .grokAuth
-        case .claudeCode, .opencode, .hermes, .cursorAgent, .openclaw, .acp: return nil
+        case .claudeCode, .opencode, .hermes, .cursorAgent, .openclaw, .antigravity, .acp: return nil
         }
     }
 

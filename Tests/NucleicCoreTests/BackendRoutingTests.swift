@@ -37,6 +37,8 @@ import Testing
         #expect(BackendID.forModel("hermes") == .hermes)
         #expect(BackendID.forModel("cursor-agent") == .cursorAgent)
         #expect(BackendID.forModel("Cursor-Agent") == .cursorAgent)  // case-insensitive
+        #expect(BackendID.forModel("antigravity") == .antigravity)
+        #expect(BackendID.forModel("Antigravity") == .antigravity)  // case-insensitive
         #expect(BackendID.forModel("acp-agent") == .acp)
     }
 
@@ -50,7 +52,7 @@ import Testing
     }
 
     @Test func acpWrapperAgentsAreNotCodexFamily() {
-        for backend in [BackendID.grok, .opencode, .openclaw, .hermes, .cursorAgent, .acp] {
+        for backend in [BackendID.grok, .opencode, .openclaw, .hermes, .cursorAgent, .antigravity, .acp] {
             #expect(backend.isCodexFamily == false)
         }
     }

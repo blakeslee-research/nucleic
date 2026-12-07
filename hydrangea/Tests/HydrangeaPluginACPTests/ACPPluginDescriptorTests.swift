@@ -13,7 +13,8 @@ import HydrangeaRuntime
 @Suite struct ACPPluginDescriptorTests {
     @Test func oneManifestServesTheFiveACPIds() {
         #expect(ACPPlugin.manifest.name == "acp")
-        #expect(ACPPlugin.manifest.backends == [.opencode, .openclaw, .hermes, .cursorAgent, .acp])
+        #expect(
+            ACPPlugin.manifest.backends == [.opencode, .openclaw, .hermes, .cursorAgent, .antigravity, .acp])
         #expect(Set(ACPPlugin.manifest.backends).count == 5)
         #expect(!ACPPlugin.manifest.backends.contains(.grok))
     }

@@ -1880,7 +1880,7 @@ public actor SessionController {
                     from: GrokAuthFile.hostAuthFileURL.path, inHome: writableHost,
                     sessionTag: session.id.short)
             }
-        case .opencode, .openclaw, .hermes, .cursorAgent, .acp:
+        case .opencode, .openclaw, .hermes, .cursorAgent, .antigravity, .acp:
             // ACP wrapper agents store auth as plain files under `$HOME`. Seed
             // each of the agent's known home dirs so a sandboxed run authenticates as the user.
             // Host-only in v1, so this path is exercised only if containers are enabled for them.

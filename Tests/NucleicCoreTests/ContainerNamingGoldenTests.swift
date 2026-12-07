@@ -24,7 +24,8 @@ struct ContainerNamingGoldenTests {
         SessionID(rawValue: "0123abcd"),
     ]
     private static let backends: [BackendID] = [
-        .claudeCode, .codex, .codexExec, .grok, .opencode, .openclaw, .hermes, .cursorAgent, .acp,
+        .claudeCode, .codex, .codexExec, .grok, .opencode, .openclaw, .hermes, .cursorAgent, .antigravity,
+        .acp,
     ]
 
     /// Every name this build produces, against the literal shapes.
@@ -50,16 +51,17 @@ struct ContainerNamingGoldenTests {
         #expect(ContainerManager.openclawControlContainerName == "nucleic-control-openclaw" + s)
         #expect(ContainerManager.hermesControlContainerName == "nucleic-control-hermes" + s)
         #expect(ContainerManager.cursorControlContainerName == "nucleic-control-cursor" + s)
+        #expect(ContainerManager.googleControlContainerName == "nucleic-control-google" + s)
         #expect(ContainerManager.allSharedControlContainerNames == [
             "nucleic-control" + s, "nucleic-control-claude" + s, "nucleic-control-codex" + s,
             "nucleic-control-xai" + s, "nucleic-control-opencode" + s,
             "nucleic-control-openclaw" + s, "nucleic-control-hermes" + s,
-            "nucleic-control-cursor" + s,
+            "nucleic-control-cursor" + s, "nucleic-control-google" + s,
         ])
         #expect(ContainerManager.randomizedControlNames == Set([
             "nucleic-control-claude" + s, "nucleic-control-codex" + s, "nucleic-control-xai" + s,
             "nucleic-control-opencode" + s, "nucleic-control-openclaw" + s,
-            "nucleic-control-hermes" + s, "nucleic-control-cursor" + s,
+            "nucleic-control-hermes" + s, "nucleic-control-cursor" + s, "nucleic-control-google" + s,
         ]))
         for word in ContainerManager.funWords {
             #expect(ContainerManager.physicalControlName(word: word) == "nucleic-control-\(word)\(s)")
@@ -70,6 +72,7 @@ struct ContainerNamingGoldenTests {
             .codexExec: "nucleic-control-codex", .grok: "nucleic-control-xai",
             .opencode: "nucleic-control-opencode", .openclaw: "nucleic-control-openclaw",
             .hermes: "nucleic-control-hermes", .cursorAgent: "nucleic-control-cursor",
+            .antigravity: "nucleic-control-google",
             .acp: "nucleic-control",
         ]
         for backend in Self.backends {
@@ -82,6 +85,7 @@ struct ContainerNamingGoldenTests {
             "nucleic-control-codex" + s: "Codex", "nucleic-control-xai" + s: "Grok",
             "nucleic-control-opencode" + s: "OpenCode", "nucleic-control-openclaw" + s: "OpenClaw",
             "nucleic-control-hermes" + s: "Hermes", "nucleic-control-cursor" + s: "Cursor",
+            "nucleic-control-google" + s: "Antigravity",
         ]
         for (name, label) in labels {
             #expect(ContainerManager.controlTypeLabel(forLogical: name) == label)

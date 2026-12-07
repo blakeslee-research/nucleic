@@ -57,6 +57,19 @@ RUN curl -fsSL https://x.ai/cli/install.sh | bash \
     && ln -s /opt/grok/bin/agent /usr/local/bin/agent \
     && /opt/grok/bin/grok --version
 
+# Google Antigravity CLI (`agy`), unmodified, via Google's official installer: a single static binary
+# (linux_arm64 / linux_amd64), checksum-verified by the installer. `--dir /usr/local/bin` puts it on
+# the global PATH where the non-root agent uid can run it; the staging cache is dropped. Nucleic
+# drives it through its documented ACP mode (`agy acp`); see ACPAgent.antigravity for the
+# terms-of-service constraints. Inside a container there is no D-Bus session bus, so `agy` keeps its
+# own sign-in in its file store under the session's $HOME (verified on 1.5.25). Nucleic never seeds,
+# reads or copies that login. `agy --version` fails the build loudly if the binary didn't land.
+RUN curl -fsSL -o /tmp/agy-install.sh https://antigravity.google/cli/install.sh \
+    && bash /tmp/agy-install.sh --dir /usr/local/bin \
+    && rm -rf /tmp/agy-install.sh /root/.cache/antigravity \
+    && chmod a+rx /usr/local/bin/agy \
+    && agy --version
+
 # The in-container control bridge (loopback TCP -> the vsock-relayed host control socket). The
 # container's root init launches it only when Nucleic relays a control socket in; it lets the agent
 # + interceptor shims reach the host approval server with no IP listener (no macOS network prompts).

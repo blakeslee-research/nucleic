@@ -225,6 +225,7 @@ extension ContainerManager {
     public static let openclawControlContainerName = WorkspaceNaming.nucleic.sharedControl(family: .openclaw)
     public static let hermesControlContainerName = WorkspaceNaming.nucleic.sharedControl(family: .hermes)
     public static let cursorControlContainerName = WorkspaceNaming.nucleic.sharedControl(family: .cursor)
+    public static let googleControlContainerName = WorkspaceNaming.nucleic.sharedControl(family: .google)
 
     /// Every shared control container name that can exist, primary first. Lifecycle sweeps
     /// (reconcile, teardown, status, recreate) iterate this so they stay correct no matter how the
@@ -266,6 +267,7 @@ extension ContainerManager {
         case openclawControlContainerName: return "OpenClaw"
         case hermesControlContainerName: return "Hermes"
         case cursorControlContainerName: return "Cursor"
+        case googleControlContainerName: return "Antigravity"
         default: return "Shared"
         }
     }

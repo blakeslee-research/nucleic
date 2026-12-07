@@ -153,7 +153,9 @@ public struct HydrangeadCredentialPort: HydrangeaCredentialPort {
         case .claudeCode: variable = (.anthropicAPIKey, "ANTHROPIC_API_KEY", .claudeOAuth, nil)
         case .codex, .codexExec: variable = (.openAIAPIKey, "OPENAI_API_KEY", .codexAuth, "CODEX_HOME")
         case .grok: variable = (.xaiAPIKey, "XAI_API_KEY", .grokAuth, "GROK_HOME")
-        case .opencode, .hermes, .cursorAgent, .openclaw, .acp: variable = nil
+        // Antigravity: never hand it a stored credential. Its terms forbid using its OAuth tokens
+        // outside its own runtime, and `agy` reads its sign-in from the keyring itself.
+        case .opencode, .hermes, .cursorAgent, .openclaw, .antigravity, .acp: variable = nil
         }
         guard let variable else { return [:] }
         if let key = await secret(variable.key) { return [variable.name: key] }

@@ -12,5 +12,5 @@ import HydrangeaProtocol
 /// host registers its own constructor under ``manifest``.
 public enum ACPPlugin {
     public static let manifest = AgentPluginManifest(
-        name: "acp", backends: [.opencode, .openclaw, .hermes, .cursorAgent, .acp])
+        name: "acp", backends: [.opencode, .openclaw, .hermes, .cursorAgent, .antigravity, .acp])
 }

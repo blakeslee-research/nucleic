@@ -40,11 +40,41 @@ public struct ACPAgent: Sendable, Equatable {
     public let authenticationIsManagedByAgent: Bool
     /// Whether this executable is present in the host's bundled Linux sandbox image.
     public let supportsContainerizedRuns: Bool
+    /// Whether the handshake calls ACP `authenticate` with the first method the agent advertises.
+    /// False for an agent that lists its auth methods even when already signed in and whose
+    /// methods would start an interactive sign-in (Antigravity's first is browser OAuth). Such an
+    /// agent uses its own cached sign-in, and a signed-out run fails with the agent's
+    /// "Authentication required" error.
+    public let authenticatesOnHandshake: Bool
+    /// An ACP auth method that reads an API key from the agent's own environment, selected during
+    /// the handshake only when that variable is present and non-blank in the launch environment.
+    /// The key reaches the agent only through its environment and is never sent over ACP. It is
+    /// independent of `authenticatesOnHandshake`.
+    public let apiKeyAuthentication: APIKeyAuthentication?
+
+    /// An ACP auth method backed by an environment variable the agent reads itself.
+    public struct APIKeyAuthentication: Sendable, Equatable {
+        public let environmentVariable: String
+        public let methodID: String
+        public init(environmentVariable: String, methodID: String) {
+            self.environmentVariable = environmentVariable
+            self.methodID = methodID
+        }
+
+        /// The method to select for `environment`, or nil when the variable is missing or blank.
+        public func methodID(in environment: [String: String]) -> String? {
+            guard let value = environment[environmentVariable],
+                !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            else { return nil }
+            return methodID
+        }
+    }
 
     public init(
         backend: BackendID, displayName: String, executable: String, launchArgs: [String],
         sku: String, containerHomeDirs: [String], authEnvVars: [String], credentialFile: String?,
-        authenticationIsManagedByAgent: Bool = false, supportsContainerizedRuns: Bool = false
+        authenticationIsManagedByAgent: Bool = false, supportsContainerizedRuns: Bool = false,
+        authenticatesOnHandshake: Bool = true, apiKeyAuthentication: APIKeyAuthentication? = nil
     ) {
         self.backend = backend
         self.displayName = displayName
@@ -56,6 +86,8 @@ public struct ACPAgent: Sendable, Equatable {
         self.credentialFile = credentialFile
         self.authenticationIsManagedByAgent = authenticationIsManagedByAgent
         self.supportsContainerizedRuns = supportsContainerizedRuns
+        self.authenticatesOnHandshake = authenticatesOnHandshake
+        self.apiKeyAuthentication = apiKeyAuthentication
     }
 
     /// SST OpenCode — `opencode acp` (opencode.ai/docs/acp). Stores auth under
@@ -99,8 +131,54 @@ public struct ACPAgent: Sendable, Equatable {
         authEnvVars: ["OPENCLAW_GATEWAY_TOKEN", "OPENCLAW_GATEWAY_PASSWORD"],
         credentialFile: ".openclaw/gateway.token")
 
+    /// Google Antigravity CLI: `agy acp` (antigravity.google/docs/cli/acp,
+    /// antigravity.google/docs/ide/extensions/acp), for Google's Gemini models.
+    ///
+    /// **Terms-of-service constraints (antigravity.google/terms §6, checked 2026-12-07).** Google
+    /// permits "running the unmodified Antigravity harness through its supported interfaces",
+    /// including "wrapping it with a third-party user interface (e.g., via agent client protocol)"
+    /// and configuring it through supported extension mechanisms (MCP servers among them). It
+    /// prohibits using "credentials (such as OAuth tokens) provided by the Antigravity service
+    /// directly within third-party software", "modifying or bypassing the Antigravity runtime", and
+    /// repurposing the harness "as a raw model proxy". Google enforces this by suspending accounts,
+    /// so every field below is deliberately conservative:
+    /// - `agy` is launched as shipped, in its documented ACP mode. Nucleic adds only documented
+    ///   flags, and its tools arrive as standard ACP `mcpServers`.
+    /// - It runs in the sandbox like every other agent (`supportsContainerizedRuns`; the sandbox
+    ///   images install the official binary).
+    /// - Nucleic never reads, copies, seeds or proxies an Antigravity OAuth token. On the Mac `agy`
+    ///   keeps its sign-in in the Keychain. In a container (no D-Bus session bus) `agy` falls back
+    ///   to its own file store under the session's `$HOME` (seen on 1.5.25: "Using file-based token
+    ///   storage because no D-Bus session bus detected"). Unlike the Codex/Grok logins, nothing is
+    ///   copied in from the host (`containerHomeDirs` empty: the host's `~/.gemini` could hold a
+    ///   token file) and nothing is synced back. `credentialFile` is nil because Nucleic doesn't
+    ///   look.
+    /// - The handshake never starts a sign-in (`authenticatesOnHandshake` false). `agy` lists every
+    ///   method even when signed in, with browser OAuth first, and answers a signed-out
+    ///   `session/new` with `-32000 Authentication required`.
+    /// - `GEMINI_API_KEY`, an AI Studio key, is what Google points third-party tools to. It is not an
+    ///   Antigravity entitlement. When it's in the launch environment, the handshake selects
+    ///   `agy`'s documented `gemini-api-key` method, and `agy` reads the key from its own environment.
+    ///
+    /// `--process-per-session` is documented as required for client-configured HTTP MCP servers,
+    /// which is how Nucleic's tool endpoint is advertised (`MCPClientConfig.acpServers`). Model and
+    /// thinking level are `agy`'s own session options, so the picker offers one SKU, as for the
+    /// other ACP agents. The handshake reports the host's real client name. Google offers
+    /// third-party models only to some named ACP clients, so never spoof another client.
+    public static let antigravity = ACPAgent(
+        backend: .antigravity, displayName: "Antigravity", executable: "agy",
+        launchArgs: ["acp", "--process-per-session"], sku: "antigravity",
+        containerHomeDirs: [],
+        authEnvVars: ["GEMINI_API_KEY"],
+        credentialFile: nil,
+        authenticationIsManagedByAgent: true,
+        supportsContainerizedRuns: true,
+        authenticatesOnHandshake: false,
+        apiKeyAuthentication: APIKeyAuthentication(
+            environmentVariable: "GEMINI_API_KEY", methodID: "gemini-api-key"))
+
     /// Built-in ACP profiles, in display order.
-    public static let all: [ACPAgent] = [opencode, openclaw, hermes, cursorAgent]
+    public static let all: [ACPAgent] = [opencode, openclaw, hermes, cursorAgent, antigravity]
 
     /// The user's catch-all ACP profile from its configured executable and argument string (where
     /// the host reads them from is the host's). Arguments use ordinary shell-style whitespace,

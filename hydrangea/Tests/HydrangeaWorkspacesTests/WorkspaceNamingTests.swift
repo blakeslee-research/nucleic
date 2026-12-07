@@ -36,12 +36,13 @@ struct WorkspaceNamingTests {
         #expect(beta.sharedControl(for: .codexExec, split: true) == "acme-control-codex-beta")
         #expect(beta.sharedControl(for: .grok, split: true) == "acme-control-xai-beta")
         #expect(beta.sharedControl(for: .cursorAgent, split: true) == "acme-control-cursor-beta")
+        #expect(beta.sharedControl(for: .antigravity, split: true) == "acme-control-google-beta")
         #expect(beta.sharedControl(for: .acp, split: true) == "acme-control-beta")
 
-        #expect(beta.allSharedControls.count == 8)
+        #expect(beta.allSharedControls.count == 9)
         #expect(beta.allSharedControls.first == beta.sharedControl)
-        #expect(Set(beta.allSharedControls).count == 8)
-        #expect(beta.randomizedControls.count == 7)
+        #expect(Set(beta.allSharedControls).count == 9)
+        #expect(beta.randomizedControls.count == 8)
         #expect(!beta.randomizedControls.contains(beta.sharedControl))
         #expect(beta.physicalControl(word: "wombat") == "acme-control-wombat-beta")
     }

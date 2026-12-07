@@ -18,7 +18,7 @@ public enum NucleicHeadless {
     ) {
         for key in [
             "ANTHROPIC_API_KEY", "XAI_API_KEY", "OPENCODE_API_KEY", "CURSOR_API_KEY",
-            "HERMES_API_KEY",
+            "HERMES_API_KEY", "GEMINI_API_KEY",
         ] where SessionController.isBlankAPIKey(environment[key]) {
             unsetenv(key)
         }

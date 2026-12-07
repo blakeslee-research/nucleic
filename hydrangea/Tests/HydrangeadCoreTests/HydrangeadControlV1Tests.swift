@@ -113,7 +113,7 @@ struct FixedPeerCredentials: HydrangeadPeerCredentialSource {
 
         let status = try await client.status()
         #expect(status.rung == "shellOnly")
-        #expect(status.plugins.count == 9)
+        #expect(status.plugins.count == 10)
         #expect(status.plugins.allSatisfy { $0.availability == .notInstalled })
         #expect(status.node.running)
         #expect(status.node.profile == "headless")
