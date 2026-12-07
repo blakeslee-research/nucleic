@@ -3278,7 +3278,7 @@ private struct AgentsSettingsTab: View {
     /// own their own auth, so no in-app button is offered for them.
     private static func canLogIn(_ backend: BackendID) -> Bool {
         switch backend {
-        case .claudeCode, .codex, .codexExec, .grok: return true
+        case .claudeCode, .codex, .codexExec, .grok, .antigravity: return true
         default: return false
         }
     }
@@ -3521,13 +3521,27 @@ private struct AgentsSettingsTab: View {
                         // browser sign-in (Claude/Codex OAuth). Re-probe after so the row updates.
                         if provider.installed, !provider.authenticated,
                            Self.canLogIn(provider.backend) {
-                            Button("Log in") {
+                            Button(provider.backend == .antigravity && store.antigravityLoginInProgress
+                                   ? "Signing in\u{2026}" : "Log in") {
                                 Task {
                                     await store.login(forBackend: provider.backend)
                                     providers = await ProviderAvailability.probeAll()
                                 }
                             }
                             .controlSize(.small)
+                            .disabled(provider.backend == .antigravity && store.antigravityLoginInProgress)
+                        }
+                        // Antigravity signs itself in (its terms forbid Nucleic holding its token), so
+                        // its sign-out is agy's own logout rather than a mesh credential delete.
+                        if provider.backend == .antigravity, AntigravitySignInStore.standard.isSignedIn {
+                            Button("Log out") {
+                                Task {
+                                    await store.logoutAntigravity()
+                                    providers = await ProviderAvailability.probeAll()
+                                }
+                            }
+                            .controlSize(.small)
+                            .disabled(store.antigravityLoginInProgress)
                         }
                         Text(Self.backendStatusText(provider))
                             .foregroundStyle(.secondary)

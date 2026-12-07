@@ -889,6 +889,29 @@ public actor SessionController {
     /// inside the container is `guestPath(of:)` of that string, which is the spelling the rest of the app compares an
     /// agent's paths with (`GitWorktreeManager.canonical`: on macOS without the `/private` that `realpath` puts before
     /// `/var`, `/tmp` and `/etc`; review C-12). The other mounts keep host path = container path, as before.
+    /// Whether a shared control session runs in its agent family's own container. Antigravity always
+    /// does, whatever the split setting: its sign-in store is mounted into its container, and a
+    /// container other agents share must never hold an Antigravity token (the terms forbid using it
+    /// outside the Antigravity runtime).
+    static func splitsSharedControl(
+        for backend: BackendID, splitSetting: Bool = ContainerServiceSettings.splitControlContainersByBackend
+    ) -> Bool {
+        splitSetting || backend == .antigravity
+    }
+
+    /// The Antigravity sign-in store's token directory, mounted read-write at its host path into an
+    /// Antigravity session's container (per-session, or the Antigravity-only control container), so
+    /// the token link in the session's home resolves; empty for every other backend. Read-write
+    /// because `agy` may refresh its token in place. The store is created on first use.
+    func antigravityStoreMount(store: AntigravitySignInStore = .standard) -> [ContainerSpec.Mount] {
+        Self.antigravityStoreMounts(backend: session.backend, store: store)
+    }
+
+    static func antigravityStoreMounts(backend: BackendID, store: AntigravitySignInStore) -> [ContainerSpec.Mount] {
+        guard backend == .antigravity, (try? store.prepare()) != nil else { return [] }
+        return [.init(host: store.tokenDirectory, container: store.tokenDirectory, readOnly: false)]
+    }
+
     static func chatContainerMounts(
         projectMounts: ProjectMounts, shared: Bool, controlBase: String, sessionsDir: String, sessionHome: String,
         plugins: String?, sharesPlugins: Bool
@@ -1880,7 +1903,20 @@ public actor SessionController {
                     from: GrokAuthFile.hostAuthFileURL.path, inHome: writableHost,
                     sessionTag: session.id.short)
             }
-        case .opencode, .openclaw, .hermes, .cursorAgent, .antigravity, .acp:
+        case .antigravity:
+            // Antigravity's terms forbid using its OAuth token outside its runtime, so nothing is
+            // copied in from the host and nothing is read. The session's token entry is a link to
+            // the per-Mac sign-in store, which `agy` wrote itself (Settings › Agents › Log in) and
+            // which only Antigravity containers mount (`antigravityStoreMount`). `agy` reads its
+            // token through the link; the entry is re-pointed every turn, so a sign-out reaches
+            // every session. A link at either of the two directories refuses the turn.
+            if refuseChangedHome(before: .agentLogin) { return nil }
+            let store = AntigravitySignInStore.standard
+            if AntigravitySessionLink.link(inHome: writableHost, storeTokenPath: store.tokenPath) == .refused {
+                sessionHomeRefusalForTurn = SessionHomeRefusal(reason: .changed, sessionTag: session.id.short)
+                return nil
+            }
+        case .opencode, .openclaw, .hermes, .cursorAgent, .acp:
             // ACP wrapper agents store auth as plain files under `$HOME`. Seed
             // each of the agent's known home dirs so a sandboxed run authenticates as the user.
             // Host-only in v1, so this path is exercised only if containers are enabled for them.
@@ -1978,7 +2014,7 @@ public actor SessionController {
                 refuseLinkedFolder(project)
                 return nil
             }
-            mounts = built
+            mounts = built + antigravityStoreMount()
             // The sessions dir is mounted at its identical path, so the writable claude-home is
             // visible inside the container at the very same path. Point claude at THIS session's
             // private claude-home via CLAUDE_CONFIG_DIR — that governs its settings, credentials,
@@ -2000,7 +2036,7 @@ public actor SessionController {
             // target it. Off → every backend shares `nucleic-control`.
             name = ContainerManager.sharedContainerName(
                 for: session.backend,
-                split: ContainerServiceSettings.splitControlContainersByBackend)
+                split: Self.splitsSharedControl(for: session.backend))
             image = ProjectSandbox.defaultImage
             cpus = ContainerServiceSettings.controlContainerCPUs
             memoryGiB = ContainerServiceSettings.controlContainerMemoryGiB
@@ -2021,7 +2057,7 @@ public actor SessionController {
                 return nil
             }
             writablePath = writableHost
-            mounts = built
+            mounts = built + antigravityStoreMount()
             env["CLAUDE_CONFIG_DIR"] = writablePath
             name = ContainerManager.containerName(for: session.id)
             image = sandbox.resolvedImage

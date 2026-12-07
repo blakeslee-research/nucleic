@@ -3604,6 +3604,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     public private(set) var codexLoginInProgress = false
     /// True while Nucleic is driving a Grok (x.ai) browser sign-in.
     public private(set) var grokLoginInProgress = false
+    /// True while `agy` is signing in to (or out of) Google Antigravity in its login container.
+    public private(set) var antigravityLoginInProgress = false
     /// The ChatGPT plan advertised by the current Codex OAuth login (`plus`, `pro`, …). This is
     /// account metadata decoded from `~/.codex/auth.json`, never inferred from quota size. Unknown
     /// and API-key auth stay nil so plan-gated UI is fail-closed.
@@ -5181,9 +5183,70 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         }
     }
 
-    /// Sign in for whichever provider backs `backend`, through Nucleic's mediated OAuth. Claude,
-    /// Codex, and Grok are the subscription providers Nucleic can drive; anything else is a no-op
-    /// (its CLI owns its own auth). Used by the in-chat "Log in" rows and Settings › Agents.
+    /// Sign in to Google Antigravity with one click. Unlike Claude, Codex and Grok, Nucleic does not
+    /// run this OAuth itself: Antigravity's terms forbid using its tokens outside its runtime, so
+    /// `agy` signs itself in from a short-lived container (``AntigravityLoginCoordinator``) and keeps
+    /// the token in a per-Mac store that only Antigravity containers mount. Nucleic opens the Google
+    /// page `agy` asks for and relays the browser's callback to it; it never sees the token, and the
+    /// sign-in is never shared over the mesh.
+    public func loginAntigravity() async {
+        guard !antigravityLoginInProgress else { return }
+        #if canImport(Network)
+        guard let containerManager else {
+            lastError = "Antigravity sign-in needs the container service, which is off."
+            return
+        }
+        antigravityLoginInProgress = true
+        defer { antigravityLoginInProgress = false }
+        await noteToOpenSession("Opening Antigravity sign-in in your browser\u{2026}", icon: "key.fill")
+        let coordinator = AntigravityLoginCoordinator(manager: containerManager, openURL: Self.openInBrowser)
+        switch await coordinator.signIn() {
+        case .signedIn:
+            await noteToOpenSession(
+                "Antigravity sign-in complete \u{2014} retry your message to continue.", icon: "checkmark.seal.fill")
+        case .signedOut:
+            break
+        case .failed(let message):
+            lastError = message
+            await noteToOpenSession(message, icon: "exclamationmark.triangle.fill")
+        }
+        #else
+        lastError = "Antigravity sign-in isn't available on this platform."
+        #endif
+    }
+
+    /// Sign `agy` out with its own ACP `logout`, which revokes and deletes the stored token. Every
+    /// Antigravity session links to that token, so they are all signed out from their next turn.
+    public func logoutAntigravity() async {
+        guard !antigravityLoginInProgress else { return }
+        #if canImport(Network)
+        guard let containerManager else { return }
+        antigravityLoginInProgress = true
+        defer { antigravityLoginInProgress = false }
+        let coordinator = AntigravityLoginCoordinator(manager: containerManager, openURL: Self.openInBrowser)
+        if case .failed(let message) = await coordinator.signOut() {
+            lastError = message
+        }
+        #endif
+    }
+
+    /// Open `url` in the default browser, as the credential brokers do without an injected opener.
+    private static let openInBrowser: @Sendable (URL) async -> Bool = { url in
+        #if os(macOS)
+        guard let handle = try? await ProcessHost().launch(ProcessSpec(
+            executable: "/usr/bin/open", args: [url.absoluteString],
+            cwd: FileManager.default.homeDirectoryForCurrentUser.path, stdinMode: .closed))
+        else { return false }
+        handle.closeStdin()
+        return await handle.wait() == 0
+        #else
+        return false
+        #endif
+    }
+
+    /// Sign in for whichever provider backs `backend`. Claude, Codex and Grok go through Nucleic's
+    /// mediated OAuth; Antigravity signs itself in (``loginAntigravity()``); anything else is a
+    /// no-op (its CLI owns its own auth). Used by the in-chat "Log in" rows and Settings › Agents.
     public func login(forBackend backend: BackendID) async {
         switch backend {
         case .codex, .codexExec:
@@ -5192,6 +5255,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             await loginClaude()
         case .grok:
             await loginGrok()
+        case .antigravity:
+            await loginAntigravity()
         default:
             break
         }
@@ -14650,7 +14715,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             activeSessions += 1
             if sharedBoxProjectIDs.contains(session.projectID) {
                 let box = Self.controlBoxAttribution(
-                    backend: session.backend, status: session.status, split: splitByBackend)
+                    backend: session.backend, status: session.status,
+                    split: SessionController.splitsSharedControl(
+                        for: session.backend, splitSetting: splitByBackend))
                 sessionsPerContainer[box.logicalName, default: 0] += 1
                 if box.agentRunning { busyPerContainer[box.logicalName, default: 0] += 1 }
             }
