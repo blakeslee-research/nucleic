@@ -72,14 +72,12 @@ struct NewChatComposer: View {
     @State private var preComposerOverrideIntelligenceLevel: IntelligenceLevel?
     @State private var branches: [String] = []
     @State private var selectedBranch: String?
-    /// Whether the chat cuts its own worktree: a plain on/off the user owns, defaulting on.
-    /// Persisted like the project pick, so the choice survives reopening the composer.
-    ///
-    /// Stored in the superseded tri-state's key and vocabulary so a preference set while the
-    /// control was Auto/Worktree/No worktree carries over rather than resetting: the
-    /// classifier-driven `auto` reads as on (which is what it resolved to for anything that might
-    /// write), and a pinned `never` stays off. Only `always`/`never` are ever written back.
-    @AppStorage("nucleic.newchat.worktreeMode") private var worktreeModeRaw = WorktreeMode.always.rawValue
+    /// Whether the chat cuts its own worktree: a plain on/off that applies to one chat only.
+    /// Deliberately *not* persisted — turning it off for one chat must not leave every later new
+    /// chat running unisolated in the main checkout. Every composer opens with it on, and a send
+    /// turns it back on (the floating panel and background sends keep this composer alive).
+    /// A stash pull can still restore an off setting for the prompt it brings back.
+    @State private var worktreeEnabled = true
     /// Hydrangea (mesh work queue): run the new chat Here (false) or on Hydrangea (true) — auto-routed
     /// to the best eligible host on the mesh *other than this Mac*, and kept on the optimal host
     /// between turns. The control is shown whenever the user has a session-owning host paired, and
@@ -1506,13 +1504,6 @@ struct NewChatComposer: View {
         .help("Base branch the new chat starts from")
     }
 
-    /// The worktree pin as the button reads and writes it. See `worktreeModeRaw` for why an
-    /// on/off is kept in the superseded tri-state's storage.
-    private var worktreeEnabled: Bool {
-        get { (WorktreeMode(rawValue: worktreeModeRaw) ?? .always) != .never }
-        nonmutating set { worktreeModeRaw = (newValue ? WorktreeMode.always : .never).rawValue }
-    }
-
     /// What the send paths hand to Core. Never `auto`: the button *is* the decision, so nothing is
     /// consulted at send and the chat does exactly what the row said it would.
     private var worktreeMode: WorktreeMode { worktreeEnabled ? .always : .never }
@@ -1651,7 +1642,7 @@ struct NewChatComposer: View {
         }
         // Either form restores the same on/off. An entry stashed while the control was tri-state
         // can carry `auto`, which resolved to a worktree for anything that might write — so it
-        // comes back on, the same reading the persisted preference gets.
+        // comes back on.
         if let mode = settings.worktreeMode {
             worktreeEnabled = mode != .never
         } else if let use = settings.useWorktree {
@@ -1788,6 +1779,7 @@ struct NewChatComposer: View {
             // local path below); otherwise the button is the whole decision, so the owner is told
             // an outright yes/no rather than an `auto` it would have to resolve for itself.
             let mode = branchChoiceApplies ? worktreeMode : .always
+            worktreeEnabled = true
             let ship = effectiveShip
             let mesh = runOnMesh && showsMeshSelector
             let here = runsRemoteProjectHere && remoteProjectHereAvailable
@@ -1859,6 +1851,8 @@ struct NewChatComposer: View {
         // composer's to choose — `createSession` picks the shared trunk or a scratch dir and ignores
         // the flag — so keep the historical `true` rather than showing a decision that means nothing.
         let worktree = !branchChoiceApplies || worktreeEnabled
+        // Per-chat, not sticky: the next chat from this same composer starts isolated again.
+        worktreeEnabled = true
         draft = ""
         attachments = []
         let text = SingularityPreparation.prepare(trimmed)
