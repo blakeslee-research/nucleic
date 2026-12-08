@@ -96,7 +96,13 @@ extension ClaudeHostData {
     ) -> ClaudeHostData {
         ClaudeHostData(
             resumeRun: { ClaudeCodeBackend.runSpec(forResume: $0) },
-            contextWindowArguments: { AgentContextWindowSettings.claudeLaunchArguments(for: $0) },
+            contextWindowArguments: { run in
+                // Orchestra always runs at 1M: the active supervisor, and every machine-spawned
+                // worker (the ask-supervisor handler is present only on a spawned worker's run).
+                AgentContextWindowSettings.claudeLaunchArguments(
+                    for: run.model,
+                    orchestra: run.orchestraActive || run.orchestraAskSupervisorHandler != nil)
+            },
             preAllowedHostTools: { ClaudeCodeBackend.preAllowedHostTools(for: $0) },
             preAllowAliases: ClaudeCodeBackend.preAllowAliases,
             permissionPromptTool: MCPApprovalServer.qualifiedToolName,

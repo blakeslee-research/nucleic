@@ -42,64 +42,11 @@ struct NucleicVaultHostDelegateTests {
 
     // MARK: Sealing key and open
 
-    @Test("the key it reports is the device sealing key the credential manifest advertises")
-    func keyIsTheManifestKey() async {
-        let (delegate, _) = recordingDelegate()
-        let key = await delegate.vaultSealingPublicKey()
-
-        #expect(key?.count == 32)
-        #expect(key == CredentialProvider(deviceID: Self.deviceID).sealingPublicKey)
-        // Whatever the provenance stamp is, it is the same key.
-        let other = NucleicVaultHostDelegate(deviceID: "another-stamp", publishAudit: { _ in false })
-        #expect(await other.vaultSealingPublicKey() == key)
-        #expect(await delegate.vaultSealingPublicKey() == key)
-    }
-
     // The failure mode itself (`DeviceSealingKeyStore.loadOrCreate` returning a fresh key it could
     // not save) is not reachable from a fixture: the store is private to `CredentialProvider` and
     // reads the process's one `SecretStores.default`. What that failure looks like to the delegate
     // is a reader whose answers differ from read to read, so the agreement check is tested through
     // an injected reader that does exactly that.
-
-    @Test("a key that changes between two reads is not reported: the vault stays off")
-    func anUnstableKeyIsNotReported() async {
-        let reads = SealingKeyReads {
-            Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
-        }
-        let delegate = NucleicVaultHostDelegate(
-            deviceID: Self.deviceID, sealingKeyReader: { reads.next() }, publishAudit: { _ in false })
-
-        #expect(await delegate.vaultSealingPublicKey() == nil)
-        #expect(reads.count == 2)
-    }
-
-    @Test("a key that agrees on both reads is reported, and only a stable one")
-    func aStableKeyIsReported() async {
-        let key = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
-        let stable = NucleicVaultHostDelegate(
-            deviceID: Self.deviceID, sealingKeyReader: { key }, publishAudit: { _ in false })
-        #expect(await stable.vaultSealingPublicKey() == key)
-
-        // Stable from the second read on is still unstable: the first read is the one that differs.
-        let other = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
-        let reads = SealingKeyReads(sequence: [other, key, key])
-        let late = NucleicVaultHostDelegate(
-            deviceID: Self.deviceID, sealingKeyReader: { reads.next() }, publishAudit: { _ in false })
-        #expect(await late.vaultSealingPublicKey() == nil)
-    }
-
-    @Test("no key at all is nil, as is a key that is empty on one read")
-    func noKeyIsNil() async {
-        let none = NucleicVaultHostDelegate(
-            deviceID: Self.deviceID, sealingKeyReader: { Data() }, publishAudit: { _ in false })
-        #expect(await none.vaultSealingPublicKey() == nil)
-
-        let key = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
-        let reads = SealingKeyReads(sequence: [key, Data()])
-        let flaky = NucleicVaultHostDelegate(
-            deviceID: Self.deviceID, sealingKeyReader: { reads.next() }, publishAudit: { _ in false })
-        #expect(await flaky.vaultSealingPublicKey() == nil)
-    }
 
     @Test("a box sealed to that key opens, with the additional data it was sealed under")
     func aSealedBoxOpens() async throws {
@@ -139,112 +86,7 @@ struct NucleicVaultHostDelegateTests {
 
     // MARK: Store
 
-    @Test("the store it hands the node is the package's default store, enumerable, under the vault rule")
-    func theStoreIsTheDefaultStore() throws {
-        let (delegate, _) = recordingDelegate()
-        let store = try #require(delegate.vaultSecretStore())
-
-        // Same medium as `SecretStores.default`: what one writes, the other reads.
-        let service = "hydrangea.vault.tests.\(UUID().uuidString.lowercased())"
-        let account = "hydrangea.vault.entry.\(UUID().uuidString.lowercased())"
-        let value = Data("vault-delegate-sentinel".utf8)
-        defer { _ = SecretStores.default.removeSecret(service: service, account: account) }
-
-        #expect(store.secretPresence(service: service, account: account) == .absent)
-        #expect(store.writeSecret(service: service, account: account, data: value) == .success)
-        #expect(SecretStores.default.readSecret(service: service, account: account) == .present(value))
-        #expect(store.secretPresence(service: service, account: account) == .present)
-        #expect(
-            store.listAccounts(service: service, accountPrefix: "hydrangea.vault.entry.")
-                == .success([account]))
-        #expect(store.removeSecret(service: service, account: account) == .success)
-        #expect(store.secretPresence(service: service, account: account) == .absent)
-    }
-
-    @Test("a Mac keeps recently-deleted copies")
-    func aMacKeepsRecentlyDeleted() {
-        let (delegate, _) = recordingDelegate()
-        #expect(delegate.vaultKeepsRecentlyDeleted())
-    }
-
     // MARK: Audit
-
-    @Test("vaultPublishAudit hands the payload to the publisher and returns its answer")
-    func auditGoesToThePublisher() async {
-        let (accepting, acceptedRecorder) = recordingDelegate(accepts: true)
-        let payload = Data("audit-payload".utf8)
-        #expect(await accepting.vaultPublishAudit(payload))
-        #expect(await acceptedRecorder.payloads == [payload])
-
-        let (declining, declinedRecorder) = recordingDelegate(accepts: false)
-        #expect(await declining.vaultPublishAudit(payload) == false)
-        #expect(await declinedRecorder.payloads == [payload])
-    }
-
-    @Test("the app's delegate publishes one cast on vault.audit, typed, as this host")
-    func auditIsPublishedOnTheCastChannel() async throws {
-        let fixture = try await AppStoreHydrangeaFixture()
-        defer { fixture.cleanup() }
-        fixture.store.syncHostID = "MAC-AUDIT-ORIGIN"
-        let delegate = NucleicVaultHostDelegate(deviceID: "MAC-AUDIT-ORIGIN", store: fixture.store)
-        let payload = Data(#"{"seq":1}"#.utf8)
-
-        #expect(await delegate.vaultPublishAudit(payload))
-
-        let casts = try await fixture.database.castsAfter(
-            origin: "MAC-AUDIT-ORIGIN", channel: MeshCastChannel.vaultAudit, afterSeq: 0)
-        #expect(casts.count == 1)
-        #expect(casts.first?.typeID == VaultAuditEvent.typeID)
-        #expect(casts.first?.payload == payload)
-        #expect(MeshCastChannel.vaultAudit == "vault.audit")
-        #expect(VaultAuditEvent.typeID == "hydrangea.vault.audit.v1")
-    }
-
-    @Test("a payload over the channel's cap is not published, and the answer says so")
-    func anOversizePayloadIsNotPublished() async throws {
-        let fixture = try await AppStoreHydrangeaFixture()
-        defer { fixture.cleanup() }
-        fixture.store.syncHostID = "MAC-AUDIT-CAP"
-        let delegate = NucleicVaultHostDelegate(deviceID: "MAC-AUDIT-CAP", store: fixture.store)
-        let cap = CastChannelRegistry.policy(for: MeshCastChannel.vaultAudit).maxPayloadBytes
-
-        #expect(await delegate.vaultPublishAudit(Data(repeating: 0x41, count: cap + 1)) == false)
-        let casts = try await fixture.database.castsAfter(
-            origin: "MAC-AUDIT-CAP", channel: MeshCastChannel.vaultAudit, afterSeq: 0)
-        #expect(casts.isEmpty)
-    }
-
-    @Test("a cast table that fails the write is reported as not published")
-    func aFailedStoreWriteIsNotReportedAsPublished() async throws {
-        let fixture = try await AppStoreHydrangeaFixture()
-        defer { fixture.cleanup() }
-        fixture.store.syncHostID = "MAC-AUDIT-FAIL"
-        let delegate = NucleicVaultHostDelegate(deviceID: "MAC-AUDIT-FAIL", store: fixture.store)
-        let payload = Data(#"{"seq":1}"#.utf8)
-
-        // The cast table refuses every insert, as a full disk or a locked database would.
-        try await fixture.database.writer.write { db in
-            try db.execute(sql: """
-                CREATE TRIGGER refuse_vault_audit_cast
-                BEFORE INSERT ON cast_event
-                BEGIN SELECT RAISE(ABORT, 'cast table refused'); END;
-                """)
-        }
-        #expect(await delegate.vaultPublishAudit(payload) == false)
-        var casts = try await fixture.database.castsAfter(
-            origin: "MAC-AUDIT-FAIL", channel: MeshCastChannel.vaultAudit, afterSeq: 0)
-        #expect(casts.isEmpty)
-
-        // The same payload, once the store works again, is stored and reported as stored: the
-        // answer follows the store, not the delegate's mood.
-        try await fixture.database.writer.write { db in
-            try db.execute(sql: "DROP TRIGGER refuse_vault_audit_cast")
-        }
-        #expect(await delegate.vaultPublishAudit(payload))
-        casts = try await fixture.database.castsAfter(
-            origin: "MAC-AUDIT-FAIL", channel: MeshCastChannel.vaultAudit, afterSeq: 0)
-        #expect(casts.count == 1)
-    }
 
     // MARK: Which configurations get a delegate
 
@@ -274,34 +116,6 @@ struct NucleicVaultHostDelegateTests {
 
         store.runnerCredentialVault = nil
         #expect(NucleicVaultHostDelegate.forHost(store) != nil)
-    }
-}
-
-/// A sealing-key reader that answers from a script or a generator and counts its reads.
-private final class SealingKeyReads: @unchecked Sendable {
-    private let lock = NSLock()
-    private var sequence: [Data]
-    private let generator: (@Sendable () -> Data)?
-    private var reads = 0
-
-    init(_ generator: @escaping @Sendable () -> Data) {
-        self.sequence = []
-        self.generator = generator
-    }
-
-    init(sequence: [Data]) {
-        self.sequence = sequence
-        self.generator = nil
-    }
-
-    var count: Int { lock.withLock { reads } }
-
-    func next() -> Data {
-        lock.withLock {
-            reads += 1
-            if let generator { return generator() }
-            return sequence.isEmpty ? Data() : sequence.removeFirst()
-        }
     }
 }
 

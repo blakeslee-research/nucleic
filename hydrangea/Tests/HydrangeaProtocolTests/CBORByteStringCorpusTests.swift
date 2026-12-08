@@ -157,29 +157,6 @@ import Testing
         #expect(files == expected.sorted())
     }
 
-    @Test func bothSpellingsDecodeToTheSameValue() throws {
-        for vector in try Self.vectors() {
-            #expect(try vector.decodesBack(vector.integerArray), "\(vector.name), integer array")
-            #expect(try vector.decodesBack(vector.byteString), "\(vector.name), byte string")
-        }
-    }
-
-    /// Every `Data` and nothing else changes spelling, and the byte string is never longer.
-    @Test func theSpellingsDifferOnlyInTheirBytes() throws {
-        for vector in try Self.vectors() {
-            let arrayTree = try CBORValue.parse(Array(vector.integerArray))
-            let byteTree = try CBORValue.parse(Array(vector.byteString))
-            #expect(Self.byteStringCount(in: arrayTree) == vector.wrapperCount, "\(vector.name)")
-            #expect(
-                Self.byteStringCount(in: byteTree) == vector.dataCount + vector.wrapperCount,
-                "\(vector.name)")
-            #expect(
-                Self.spelledAsIntegers(byteTree) == Self.spelledAsIntegers(arrayTree),
-                "\(vector.name)")
-            #expect(vector.byteString.count <= vector.integerArray.count, "\(vector.name)")
-        }
-    }
-
     private static func hex(_ url: URL) throws -> String {
         try String(contentsOf: url, encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines)

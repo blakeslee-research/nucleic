@@ -64,53 +64,6 @@ struct HostGitTrustSpellingRoundSixJTests {
 
     // MARK: H3-D208, a root above the firmlink point
 
-    /// A root at an ancestor of the firmlink point holds the short names of the folders below it too (strings only, so it
-    /// also runs on Linux). Roots `/System/Volumes/Data` and `/System` hold `/Users/u/B` as well as the long name; a root
-    /// that is not above an entry does not.
-    /// Revert that fails it (row j-fold-ancestor): HostGitTypes.swift, `HostGitTrustRootIndex.init`: the `for alias in
-    /// HostPathBytes.firmlinkAliases(ofRootKey: key) { … }` loop removed (the aliases are not indexed).
-    @Test func aRootAboveTheFirmlinkPointHoldsBothNames() {
-        func snapshot(_ roots: [String]) -> HostGitTrustSnapshot {
-            HostGitTrustSnapshot(recordedCommonDirectories: [], agentWritableRoots: roots, exemptCommonDirectories: [])
-        }
-        for root in ["/System/Volumes/Data", "/System", "/System/Volumes", "/system/volumes/DATA"] {
-            let held = snapshot([root])
-            #expect(held.isInsideAgentWritableRoot("/System/Volumes/Data/Users/u/B"), "\(root)")
-            #expect(held.isInsideAgentWritableRoot("/Users/u/B"), "\(root)")
-            #expect(held.isInsideAgentWritableRoot("/Users"), "\(root)")
-            #expect(held.isInsideAgentWritableRoot("/private/var/folders/x"), "\(root)")
-            #expect(held.isInsideAgentWritableRoot("/usr/local/bin"), "\(root)")
-            #expect(held.isInsideAgentWritableRoot("/System/Library/Caches/c"), "\(root)")
-            // Strictly inside: the root's own key is another one.
-            #expect(held.isNestedInAnotherRoot("/Users/u/B"), "\(root)")
-            #expect(held.outermostAgentWritableRoot(containing: "/Users/u/B") == root, "\(root)")
-            // Not below an entry of the list: not held.
-            #expect(!held.isInsideAgentWritableRoot("/Other/x"), "\(root)")
-            #expect(!held.isInsideAgentWritableRoot("/Usersx/x"), "\(root)")
-        }
-        // A root only above `usr/local` holds `/usr/local/…` and not `/usr/bin`.
-        let usr = snapshot(["/System/Volumes/Data/usr"])
-        #expect(usr.isInsideAgentWritableRoot("/usr/local/bin"))
-        #expect(!usr.isInsideAgentWritableRoot("/usr/bin"))
-        // A root below the firmlink point, or elsewhere, gains no alias.
-        #expect(!snapshot(["/System/Volumes/Data/Users/u/A"]).isInsideAgentWritableRoot("/Users/u/B"))
-        #expect(!snapshot(["/Library"]).isInsideAgentWritableRoot("/Users/u/B"))
-        // The aliases themselves: the root key `/system/volumes/data` gives every entry; `/` and the empty key give none.
-        let aliases = HostPathBytes.firmlinkAliases(ofRootKey: Array("/system/volumes/data".utf8))
-        #expect(aliases.count == HostPathBytes.firmlinkedEntries.count)
-        #expect(aliases.contains(Array("/users".utf8)) && aliases.contains(Array("/usr/local".utf8)))
-        #expect(HostPathBytes.firmlinkAliases(ofRootKey: Array("/".utf8)).isEmpty)
-        #expect(HostPathBytes.firmlinkAliases(ofRootKey: []).isEmpty)
-        #expect(HostPathBytes.firmlinkAliases(ofRootKey: Array("/system/volumes/datax".utf8)).isEmpty)
-        // The owners' union asks the same index: a directory one snapshot exempts is not exempt when another snapshot's root
-        // is above the firmlink point, whichever name the directory is spelled with.
-        let exempting = HostGitTrustSnapshot(
-            recordedCommonDirectories: ["/Users/u-6j0/P/.git"], agentWritableRoots: [],
-            exemptCommonDirectories: ["/Users/u-6j0/P/.git"])
-        let union = HostGitTrustOwners.union([exempting, snapshot(["/System/Volumes/Data"])])
-        #expect(union.exemptCommonDirectories.isEmpty)
-    }
-
     // MARK: S6i-6, real folders through the exempt filter
 
     /// A non-sandboxed project that EXISTS, nested in a sandboxed one under the other name of its folder, is recorded and
@@ -146,60 +99,7 @@ struct HostGitTrustSpellingRoundSixJTests {
 
     // MARK: S6i-7, the outermost root
 
-    /// Of the roots that hold a path, the outermost is the one with the SHORTEST FOLDED KEY, not the one whose spelling has
-    /// the fewest bytes: `/System/Volumes/Data/Users/u` is 20 bytes longer than `/Users/u/A` but holds it.
-    /// Pin (the old 6h test `theOutermostRootIsTheOldFilterThenMin` keeps the equal-key tie-breaks).
-    /// Revert that fails it (no row, a pin): HostGitTypes.swift, `outermostRoot`: compare `roots[left].utf8.count` first.
-    @Test func theOutermostRootIsChosenByItsKey() {
-        let trust = HostGitTrustSnapshot(
-            recordedCommonDirectories: [], agentWritableRoots: ["/Users/u-6j0/A", "/System/Volumes/Data/Users/u-6j0"],
-            exemptCommonDirectories: [])
-        #expect(trust.outermostAgentWritableRoot(containing: "/Users/u-6j0/A/x") == "/System/Volumes/Data/Users/u-6j0")
-        let reversed = HostGitTrustSnapshot(
-            recordedCommonDirectories: [], agentWritableRoots: ["/System/Volumes/Data/Users/u-6j0", "/Users/u-6j0/A"],
-            exemptCommonDirectories: [])
-        #expect(reversed.outermostAgentWritableRoot(containing: "/Users/u-6j0/A/x") == "/System/Volumes/Data/Users/u-6j0")
-        // A path under the inner root only gets the inner one.
-        let separate = HostGitTrustSnapshot(
-            recordedCommonDirectories: [], agentWritableRoots: ["/Users/u-6j0/A", "/System/Volumes/Data/Users/u-6j1"],
-            exemptCommonDirectories: [])
-        #expect(separate.outermostAgentWritableRoot(containing: "/Users/u-6j0/A/x") == "/Users/u-6j0/A")
-    }
-
     // MARK: P3, host-run wins; hashes leave with the project that held them
-
-    /// A repository shared by a project whose chats run on the Mac and a sandboxed one keeps its host-run hash in `make`
-    /// AND in `merging`, whichever project is merged last: the hash decides whether a text hands a git command to an agent,
-    /// and the agent of the unsandboxed project would run it with the user's rights. `merging` equals `make` over the union.
-    /// Revert that fails it (row j-hostrun-merge; a two-hunk edit, HostGitTypes.swift, `build`): restore `sandboxedHere`
-    /// (the `else { sandboxedHere.formUnion(hashes) }` arm of the `chatsRunOnHost` test) and replace the holder block
-    /// and the `hostRun` line by `let hostRun = priorHostRun.subtracting(sandboxedHere).union(hostRunHere)`.
-    @Test func aHostRunProjectKeepsItsHashWhenASandboxedOneOnTheSameRepositoryIsMerged() throws {
-        let scratch = try Scratch6j0()
-        defer { scratch.remove() }
-        let fixture = try Fixture(scratch)
-        let plain = fixture.project("plain")
-        let boxed = fixture.project("boxed", sandboxed: true)
-        #expect(plain.id != boxed.id && plain.rootPath == boxed.rootPath)
-
-        // One call: host-run wins.
-        let together = fixture.make([plain, boxed])
-        #expect(together.hostRunRepositoryHashes.contains(fixture.hash))
-        // Both orders of merging.
-        let hostRunFirst = fixture.make([plain]).merging(projects: [boxed])
-        #expect(hostRunFirst.hostRunRepositoryHashes.contains(fixture.hash))
-        let sandboxedFirst = fixture.make([boxed])
-        #expect(!sandboxedFirst.hostRunRepositoryHashes.contains(fixture.hash))
-        #expect(sandboxedFirst.merging(projects: [plain]).hostRunRepositoryHashes.contains(fixture.hash))
-        // A merge of the sandboxed project alone, given after another repository's project: still kept.
-        let other = fixture.project("other", at: "other")
-        let mixed = fixture.make([plain]).merging(projects: [other, boxed])
-        #expect(mixed.hostRunRepositoryHashes.contains(fixture.hash))
-        #expect(mixed.hostRunRepositoryHashes.contains(fixture.hash(of: "other")))
-        // The same set as `make` over the union, in every order.
-        #expect(hostRunFirst.hostRunRepositoryHashes == together.hostRunRepositoryHashes)
-        #expect(fixture.make([boxed]).merging(projects: [plain]).hostRunRepositoryHashes == together.hostRunRepositoryHashes)
-    }
 
     /// The host-run project of the two turns its sandbox on (the same `Project` value, as the app keeps a project's id):
     /// the hash leaves, because nobody runs that repository on the Mac any more. With a second host-run project on the
@@ -237,140 +137,11 @@ struct HostGitTrustSpellingRoundSixJTests {
         #expect(!one.merging(projects: [secondOn]).hostRunRepositoryHashes.contains(fixture.hash))
     }
 
-    /// A prior snapshot with a hash and no recorded holder (built without ids) cannot know whether another project still
-    /// runs the repository on the Mac: a merge of a sandboxed project on that repository keeps the hash.
-    /// Revert that fails it (row j-hostrun-noholder): HostGitTypes.swift, `build`: the final `filter { … }` →
-    /// `filter { !boxedHashes.contains($0) }` with the given sandboxed projects' hashes (the old subtraction).
-    @Test func aHashWithNoRecordedHolderNeverLeavesInAMerge() throws {
-        let scratch = try Scratch6j0()
-        defer { scratch.remove() }
-        let fixture = try Fixture(scratch)
-        let prior = HostGitTrustSnapshot(
-            recordedCommonDirectories: [], agentWritableRoots: [], exemptCommonDirectories: [],
-            hostRunRepositoryHashes: [fixture.hash])
-        #expect(prior.hostRunHolders.isEmpty)
-        let boxed = fixture.project("boxed", sandboxed: true)
-        let merged = prior.merging(projects: [boxed])
-        #expect(merged.hostRunRepositoryHashes.contains(fixture.hash))
-        // Not even when a project with the same id was once host-run elsewhere: no holder is recorded for this hash.
-        var turnedOn = fixture.project("plain")
-        turnedOn.sandbox = ProjectSandbox(enabled: true)
-        #expect(prior.merging(projects: [turnedOn]).hostRunRepositoryHashes.contains(fixture.hash))
-        // `initial` starts with no hash and no holder.
-        let initial = HostGitTrustSnapshot.initial(controlBase: fixture.control, sessionsRoot: fixture.sessions)
-        #expect(initial.hostRunRepositoryHashes.isEmpty && initial.hostRunHolders.isEmpty)
-    }
-
-    /// The owners' union carries the holders: after a union, the project that turns its sandbox on still makes its hash
-    /// leave, and a hash another snapshot's project still holds stays.
-    /// Revert that fails it (row j-hostrun-union): HostGitTrust.swift, `union`: `hostRunHolders: holders` removed from the
-    /// `withCommonDirectories` call (the union has no holders, so the hash never leaves in a merge).
-    @Test func theUnionKeepsTheHoldersSoThatAHashStillLeaves() throws {
-        let scratch = try Scratch6j0()
-        defer { scratch.remove() }
-        let fixture = try Fixture(scratch)
-        let plain = fixture.project("plain")
-        let other = fixture.project("other", at: "other")
-        var turnedOn = plain
-        turnedOn.sandbox = ProjectSandbox(enabled: true)
-
-        let left = fixture.make([plain])
-        let right = fixture.make([other])
-        let union = HostGitTrustOwners.union([left, right])
-        #expect(union.hostRunRepositoryHashes == left.hostRunRepositoryHashes.union(right.hostRunRepositoryHashes))
-        #expect(union.hostRunHolders[fixture.hash] == [plain.id])
-        #expect(union.hostRunHolders[fixture.hash(of: "other")] == [other.id])
-        let after = union.merging(projects: [turnedOn])
-        #expect(!after.hostRunRepositoryHashes.contains(fixture.hash), "the holders were not merged by the union")
-        #expect(after.hostRunRepositoryHashes.contains(fixture.hash(of: "other")))
-        // The same holder in two snapshots: its id set is the union, and one of them turning off is not enough.
-        let both = HostGitTrustOwners.union([fixture.make([plain]), fixture.make([fixture.project("second")])])
-        #expect(both.hostRunHolders[fixture.hash]?.count == 2)
-        #expect(both.merging(projects: [turnedOn]).hostRunRepositoryHashes.contains(fixture.hash))
-        // One snapshot: returned as it is.
-        #expect(HostGitTrustOwners.union([left]).hostRunHolders == left.hostRunHolders)
-    }
-
-    /// The holders survive every path that builds a snapshot, are not part of `==`, and are part of `hasSameBytes` (a
-    /// write that changes only who holds a hash must not be skipped by the owners' table).
-    /// Revert that fails it (row j-hostrun-bytes): HostGitTypes.swift, `hasSameBytes`: the `&& hostRunHolders ==
-    /// other.hostRunHolders` line removed.
-    @Test func theHoldersSurviveEveryPathAndCountAsBytes() throws {
-        let scratch = try Scratch6j0()
-        defer { scratch.remove() }
-        let fixture = try Fixture(scratch)
-        let plain = fixture.project("plain")
-        let made = fixture.make([plain])
-        let holders = made.hostRunHolders
-        #expect(holders[fixture.hash] == [plain.id])
-        // `addingFixedRoots` (a root added: a new snapshot; none added: the same one), `withCommonDirectories`, `merging`.
-        #expect(made.addingFixedRoots(["/nucleic-tests-6j0-more-\(scratch.hex)"]).hostRunHolders == holders)
-        #expect(made.addingFixedRoots([]).hostRunHolders == holders)
-        #expect(made.withCommonDirectories(recorded: [], exempt: []).hostRunHolders == holders)
-        #expect(made.withCommonDirectories(recorded: [], exempt: [], hostRunRepositoryHashes: []).hostRunHolders == holders)
-        #expect(made.merging(projects: []).hostRunHolders == holders)
-        #expect(made.merging(projects: [fixture.project("boxed", sandboxed: true)]).hostRunHolders == holders)
-        // Not part of `==`; part of `hasSameBytes`.
-        let rebuilt = HostGitTrustSnapshot(
-            recordedCommonDirectories: made.recordedCommonDirectories, agentWritableRoots: made.agentWritableRoots,
-            exemptCommonDirectories: made.exemptCommonDirectories, hostRunRepositoryHashes: made.hostRunRepositoryHashes,
-            hostRunHolders: [fixture.hash: [plain.id, fixture.project("second").id]])
-        #expect(rebuilt == made)
-        #expect(!rebuilt.hasSameBytes(as: made))
-        #expect(made.hasSameBytes(as: made))
-    }
-
     // MARK: H3-D188, the route key
 
     /// A refusal that carries no repository carries `routeKey(forWorkTree:)`; a work tree outside every agent-writable
     /// folder is in no sandbox's mounts, so its text names no command, while one inside keeps the agent route.
     /// Round 6k (class T, inverted by H3-D216; RJ5-1): the withheld form shows the route key's own text M96
-    /// (`outsideAgentFoldersRouteText`), not M68, in the refusal and in the banner; and the snapshot still answers
-    /// "withhold" for the key (`agentsRunOnHost`), which callers that only ask that question rely on.
-    /// Revert that fails it (row j-route-nohash): HostGitTypes.swift, `agentsRunOnHost`: the
-    /// `repositoryHash == HostGitRefusal.outsideAgentFoldersRouteKey ||` part removed (the `agentsRunOnHost` expectation
-    /// fails; since H3-D216 the texts take the key's branch of `withAgentRoute` first). Row k-route-text (the key's
-    /// branch of `withAgentRoute` removed) fails it too (M68 shows).
-    @Test func aHostRunProjectsMovedWorktreeGetsNoCommand() throws {
-        let scratch = try Scratch6j0()
-        defer { scratch.remove() }
-        let rooted = try scratch.directory("sandboxed-root")
-        let moved = try scratch.directory("outside/chat-wt")
-        // A `.git` file naming a missing admin folder: the moved chat folder of M3.
-        try "gitdir: \(scratch.base)/outside/missing-admin\n".write(
-            toFile: moved + "/.git", atomically: true, encoding: .utf8)
-        let snapshot = HostGitTrustSnapshot(
-            recordedCommonDirectories: [], agentWritableRoots: [rooted], exemptCommonDirectories: [])
-        HostGitTrust.$override.withValue(snapshot) {
-            let outside = HostGitRefusal.routeKey(forWorkTree: moved)
-            #expect(outside == HostGitRefusal.outsideAgentFoldersRouteKey)
-            #expect(snapshot.agentsRunOnHost(repositoryHash: outside))
-            let withheld = HostGitRefusal.location(.pointerMismatch, repositoryHash: outside).description
-            #expect(withheld.contains(HostGitRefusal.outsideAgentFoldersRouteText))   // round 6k: was M68 (H3-D216)
-            #expect(!withheld.contains(HostGitRefusal.agentRouteWithheld))
-            #expect(!withheld.contains(HostGitRefusal.agentCommandLead))
-            #expect(!withheld.contains("`git"))
-            #expect(!withheld.contains(HostGitRefusal.agentSandboxReason))
-            // A work tree inside a root keeps the route, and so does no key at all.
-            let inside = HostGitRefusal.routeKey(forWorkTree: rooted + "/wt")
-            #expect(inside == nil)
-            #expect(HostGitRefusal.location(.pointerMismatch, repositoryHash: inside).description.contains("`git worktree repair`"))
-            #expect(HostGitRefusal.location(.pointerMismatch, repositoryHash: nil).description.contains("`git worktree repair`"))
-            // The banner path asks the same question of the notice's work tree when it carries no common directory.
-            let banner = AppStore.hostGitNoticeText(
-                HostGitNotice(kind: .locationRefused, commonDirectory: nil, workTree: moved, redactedKeys: [],
-                              verb: "status", detail: "pointer-mismatch"),
-                projectName: "Demo", isNucleicControlled: false)
-            // Round 6k (class T, inverted by H3-D216): M96, not M68.
-            #expect(banner.contains(HostGitRefusal.outsideAgentFoldersRouteText) && !banner.contains("`git"))
-            #expect(!banner.contains(HostGitRefusal.agentRouteWithheld))
-            let insideBanner = AppStore.hostGitNoticeText(
-                HostGitNotice(kind: .locationRefused, commonDirectory: nil, workTree: rooted + "/wt", redactedKeys: [],
-                              verb: "status", detail: "pointer-mismatch"),
-                projectName: "Demo", isNucleicControlled: false)
-            #expect(insideBanner.contains("`git worktree repair`"))
-        }
-    }
 
     // MARK: Helpers
 

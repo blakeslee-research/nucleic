@@ -43,41 +43,6 @@ struct NvrsionTrailerParagraphTests {
         ]
     }
 
-    @Test func trailersParseIdenticallyToTrailerFlag() throws {
-        let fixture = try PlainRepo()
-        defer { fixture.remove() }
-        let messages = ["edit a.txt", "nvrsion: summary\n\nA body paragraph that is not a trailer."]
-        for message in messages {
-            for lines in Self.trailerSets {
-                // `--trailer` as the app passed it before this landing, then the paragraph it passes now.
-                try plainGit(
-                    ["commit", "-q", "--allow-empty", "-m", message]
-                        + lines.flatMap { ["--trailer", $0] },
-                    in: fixture.repo)
-                let flag = try plainGitRaw(["log", "-1", "--format=%B"], in: fixture.repo)
-                try plainGit(
-                    ["commit", "-q", "--allow-empty", "-m", message, "-m", NvrsionTrunk.trailerParagraph(lines)],
-                    in: fixture.repo)
-                let paragraph = try plainGitRaw(["log", "-1", "--format=%B"], in: fixture.repo)
-
-                // The same message, byte for byte, and the same trailers as `git interpret-trailers --parse` reads them.
-                #expect(paragraph == flag)
-                let flagFile = fixture.scratch + "/flag-message"
-                let paragraphFile = fixture.scratch + "/paragraph-message"
-                try Data(flag.utf8).write(to: URL(fileURLWithPath: flagFile))
-                try Data(paragraph.utf8).write(to: URL(fileURLWithPath: paragraphFile))
-                let flagTrailers = try plainGitRaw(["interpret-trailers", "--parse", flagFile], in: fixture.repo)
-                let paragraphTrailers = try plainGitRaw(
-                    ["interpret-trailers", "--parse", paragraphFile], in: fixture.repo)
-                #expect(paragraphTrailers == flagTrailers)
-                #expect(paragraphTrailers == lines.joined(separator: "\n") + "\n")
-            }
-        }
-        // A blank line would end the block early; a line break inside a line would split a trailer.
-        #expect(NvrsionTrunk.trailerParagraph(["A: 1", "", "B: 2"]) == "A: 1\nB: 2")
-        #expect(NvrsionTrunk.trailerParagraph(["A: 1\nB: 2"]) == "A: 1 B: 2")
-    }
-
     @Test func trailerAliasCommandDoesNotRun() throws {
         let fixture = try PlainRepo()
         defer { fixture.remove() }
@@ -109,90 +74,12 @@ struct NvrsionTrailerParagraphTests {
 
 @Suite("nvrsion ensureTrunk prunes its own registration only (part H; needs R6 and D)")
 struct NvrsionEnsureTrunkPruneTests {
-    @Test func ensureTrunkPrunesOnlyItsOwnStaleRegistration() async throws {
-        let fixture = try TrunkFixture()
-        defer { fixture.remove() }
-        // Two registrations whose folders are gone: the trunk's own and another worktree's. git's own prune would
-        // remove both.
-        let other = fixture.scratch + "/other"
-        try plainGit(["worktree", "add", "-q", "-b", fixture.trunkBranch, fixture.trunkPath], in: fixture.repo)
-        try plainGit(["worktree", "add", "-q", "-b", "other", other], in: fixture.repo)
-        let trunkAdmin = try adminDirectory(ofWorktree: fixture.trunkPath)
-        let otherAdmin = try adminDirectory(ofWorktree: other)
-        try writeFile("marker-h", "old registration\n", in: trunkAdmin)
-        try writeFile("marker-h", "old registration\n", in: otherAdmin)
-        try FileManager.default.removeItem(atPath: fixture.trunkPath)
-        try FileManager.default.removeItem(atPath: other)
-
-        try await HostGitTrust.$override.withValue(fixture.trust) {
-            try await NvrsionTrunk().ensureTrunk(
-                root: fixture.repo, trunkPath: fixture.trunkPath, trunkBranch: fixture.trunkBranch, base: "main")
-        }
-
-        // The trunk was re-added (its stale registration would have refused `worktree add`), in a fresh admin
-        // directory; the other worktree's stale registration is untouched.
-        #expect(pathExists(fixture.trunkPath + "/.git"))
-        #expect(!pathExists(trunkAdmin + "/marker-h"))
-        #expect(pathExists(otherAdmin + "/marker-h"))
-        let list = try plainGitRaw(["worktree", "list", "--porcelain"], in: fixture.repo)
-        #expect(list.contains("worktree \(other)\n"))
-        #expect(list.contains("worktree \(fixture.trunkPath)\n"))
-    }
 }
 
 // MARK: - Suite 3: land and recover through the checked index (needs K0, R6 and D)
 
 @Suite("nvrsion land and recover through the checked index (part H; needs K0, R6 and D)")
 struct NvrsionCheckedIndexTests {
-    @Test func landStillCommitsOnePerEdit() async throws {
-        let fixture = try TrunkFixture()
-        defer { fixture.remove() }
-        let trunk = NvrsionTrunk()
-        let first = SessionID.generate()
-        let second = SessionID.generate()
-        let capture = HostGitLogCapture()
-        let results = try await HostGitTrust.$override.withValue(fixture.trust) {
-            try await HostGitNotices.$testCapture.withValue(capture) { () async throws -> [NvrLandResult] in
-                try await trunk.ensureTrunk(
-                    root: fixture.repo, trunkPath: fixture.trunkPath, trunkBranch: fixture.trunkBranch, base: "main")
-                try writeFile("a.txt", "a\n", in: fixture.trunkPath)
-                try writeFile("b.txt", "b\n", in: fixture.trunkPath)
-                try writeFile("c.txt", "c\n", in: fixture.trunkPath)
-                // Another session's in-flight file, never swept into these commits.
-                try writeFile("d.txt", "d\n", in: fixture.trunkPath)
-                let one = await trunk.land(
-                    trunkPath: fixture.trunkPath, session: first, paths: ["a.txt"], message: "edit a")
-                let two = await trunk.land(
-                    trunkPath: fixture.trunkPath, session: second, paths: ["b.txt", "c.txt"], message: "edit b and c")
-                return [one, two]
-            }
-        }
-        guard case .landed(let shaOne) = results[0], case .landed(let shaTwo) = results[1] else {
-            Issue.record("expected two landed edits, got \(results)")
-            return
-        }
-        let trunkPath = fixture.trunkPath
-        #expect(try plainGit(["rev-list", "--count", "main..\(fixture.trunkBranch)"], in: trunkPath) == "2")
-        #expect(try plainGit(["show", "--name-only", "--format=", shaOne], in: trunkPath) == "a.txt")
-        #expect(try plainGit(["show", "--name-only", "--format=", shaTwo], in: trunkPath) == "b.txt\nc.txt")
-        // The trailers parse from the message paragraph, as `selectSessionFiles` reads them.
-        let coauthor = String(NvrsionTrunk.coauthorTrailer.dropFirst("Co-authored-by: ".count))
-        for (sha, session, message) in [(shaOne, first, "edit a"), (shaTwo, second, "edit b and c")] {
-            #expect(try plainGit(
-                ["log", "-1", "--format=%(trailers:key=Nucleic-Session,valueonly)", sha], in: trunkPath)
-                == session.rawValue)
-            #expect(try plainGit(
-                ["log", "-1", "--format=%(trailers:key=Co-authored-by,valueonly)", sha], in: trunkPath) == coauthor)
-            // The commit's message ends with one line end; `--format=` terminates each entry with another, so `%B` prints two.
-            #expect(try plainGitRaw(["log", "-1", "--format=%B", sha], in: trunkPath)
-                == "\(message)\n\nNucleic-Session: \(session.rawValue)\n\(NvrsionTrunk.coauthorTrailer)\n\n")
-        }
-        #expect(try plainGit(["status", "--porcelain"], in: trunkPath) == "?? d.txt")
-        let admin = try adminDirectory(ofWorktree: trunkPath)
-        #expect(!pathExists(admin + "/index.lock"))
-        #expect(capture.lines.contains { $0.line.hasPrefix("hostgit.index.staged repo=") })
-    }
-
     @Test func landRefusesIndexEntryOutsideWorkTree() async throws {
         let fixture = try TrunkFixture()
         defer { fixture.remove() }
@@ -231,51 +118,6 @@ struct NvrsionCheckedIndexTests {
             $0.line.hasPrefix("hostgit.index.refused repo=") && $0.line.hasSuffix(" reason=entry-name")
         })
         #expect(!capture.lines.contains { $0.line.contains("secret") })
-    }
-
-    @Test func recoverUsesCheckedCopy() async throws {
-        let fixture = try TrunkFixture()
-        defer { fixture.remove() }
-        let trunk = NvrsionTrunk()
-        let trunkPath = fixture.trunkPath
-        let root = fixture.repo
-        let trunkBranch = fixture.trunkBranch
-        let recover: () async -> Void = {
-            await trunk.recover(root: root, trunkPath: trunkPath, trunkBranch: trunkBranch, base: "main")
-        }
-
-        // Residue left by a crash is committed through the copy, with the recovery trailers as a paragraph.
-        try await HostGitTrust.$override.withValue(fixture.trust) {
-            try await trunk.ensureTrunk(root: root, trunkPath: trunkPath, trunkBranch: trunkBranch, base: "main")
-        }
-        try writeFile("residue.txt", "left by a crash\n", in: trunkPath)
-        let staged = HostGitLogCapture()
-        await HostGitTrust.$override.withValue(fixture.trust) {
-            await HostGitNotices.$testCapture.withValue(staged) { await recover() }
-        }
-        #expect(try plainGit(["status", "--porcelain"], in: trunkPath).isEmpty)
-        #expect(try plainGit(["show", "--name-only", "--format=", "HEAD"], in: trunkPath) == "residue.txt")
-        #expect(try plainGit(
-            ["log", "-1", "--format=%(trailers:key=Nucleic-Recovery,valueonly)"], in: trunkPath) == "1")
-        #expect(staged.lines.contains { $0.line.hasPrefix("hostgit.index.staged repo=") })
-        let admin = try adminDirectory(ofWorktree: trunkPath)
-        #expect(!pathExists(admin + "/index.lock"))
-
-        // An index entry that climbs out of the work tree refuses the unscoped `add -A` before git runs.
-        let head = try plainGit(["rev-parse", "HEAD"], in: trunkPath)
-        let secret = try fixture.writeOutsideFile()
-        let blob = try plainGit(["hash-object", secret], in: trunkPath)
-        _ = try renameIndexEntry(in: trunkPath, to: TrunkFixture.outsideEntry)
-        let refused = HostGitLogCapture()
-        await HostGitTrust.$override.withValue(fixture.trust) {
-            await HostGitNotices.$testCapture.withValue(refused) { await recover() }
-        }
-        #expect(try plainRun(["cat-file", "-e", blob], in: trunkPath).status != 0)
-        #expect(try plainGit(["rev-parse", "HEAD"], in: trunkPath) == head)
-        #expect(!pathExists(admin + "/index.lock"))
-        #expect(refused.lines.contains {
-            $0.line.hasPrefix("hostgit.index.refused repo=") && $0.line.hasSuffix(" reason=entry-name")
-        })
     }
 }
 

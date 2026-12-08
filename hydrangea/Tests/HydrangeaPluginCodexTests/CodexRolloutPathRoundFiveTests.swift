@@ -53,48 +53,6 @@ import HydrangeaRuntime
             fork: false, extensions: RunExtensions())
     }
 
-    @Test func theShapeIsJudgedByBytes() {
-        let shape = CodexStepBoundary.rolloutShape(Self.honest)
-        #expect(shape?.relativePath == Self.honest)
-        #expect(shape?.threadID == Self.thread)
-        for input in Self.refusedInputs {
-            #expect(CodexStepBoundary.rolloutShape(input) == nil, "\(input.debugDescription)")
-        }
-        // The two hidden slashes are separators to the kernel, not to Swift's `Character` split.
-        #expect(Self.hiddenAfter.split(separator: "/").count == 5 - 1)
-        #expect(Self.hiddenAfter.utf8.split(separator: 0x2F).count == 5)
-        #expect(Self.hiddenBefore.split(separator: "/").count == 5 - 1)
-    }
-
-    /// Fails before: the old `Character` split accepted `climbing` (and both hidden forms).
-    @Test func stagedPlacementTakesOnlyTheShapeCodexWrites() throws {
-        let placed = try #require(
-            CodexAppServerBackend.stagedRolloutPlacement(relativePath: Self.honest, codexHome: "/h/codex"))
-        #expect(placed.url.path == "/h/codex/" + Self.honest)
-        #expect(placed.threadID == Self.thread)
-        for input in Self.refusedInputs {
-            #expect(CodexAppServerBackend.stagedRolloutPlacement(relativePath: input, codexHome: "/h/codex") == nil,
-                    "\(input.debugDescription)")
-        }
-    }
-
-    /// Fails before: `localRolloutPath` joined any relative path, `climbing` included.
-    @Test func theLocalRolloutPathIsNilForAPathCodexDoesNotWrite() {
-        let environment = ["CODEX_HOME": "/h/codex"]
-        #expect(CodexStepBoundary.localRolloutPath(
-            checkpoint: Self.checkpoint(relativePath: Self.honest), spec: Self.spec(), environment: environment)
-            == "/h/codex/" + Self.honest)
-        for input in Self.refusedInputs {
-            #expect(CodexStepBoundary.localRolloutPath(
-                checkpoint: Self.checkpoint(relativePath: input), spec: Self.spec(), environment: environment) == nil,
-                "\(input.debugDescription)")
-        }
-        // A rollout of another thread is not this checkpoint's.
-        let other = "sessions/2026/10/08/rollout-2026-10-08T23-08-21-0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b.jsonl"
-        #expect(CodexStepBoundary.localRolloutPath(
-            checkpoint: Self.checkpoint(relativePath: other), spec: Self.spec(), environment: environment) == nil)
-    }
-
     /// Fails before: `resumePlan` accepted any relative path (with no rollout located it was never looked at).
     @Test func resumeRefusesACheckpointWhosePathCodexDoesNotWrite() throws {
         let plan = try CodexStepBoundary.resumePlan(

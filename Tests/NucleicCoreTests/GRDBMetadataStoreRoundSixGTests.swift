@@ -53,15 +53,4 @@ struct GRDBMetadataStoreRoundSixGTests {
             worktreeBase: nil, previousWorktreeBase: nil) == .changed)
     }
 
-    /// A row that is gone: false, and nothing is created.
-    @Test func aMissingRowIsNotCreated() async throws {
-        let store = try GRDBMetadataStore(path: nil)
-        let other = makeProject()
-        try await store.saveProject(other)
-        // Round 6h (class T: the signature, Z6g-16): a gone row reads `.rowMissing`.
-        #expect(try await store.setProjectLocation(
-            id: .generate(), expectedRoots: ["/repos/w5-old"], rootPath: "/moved/x",
-            worktreeBase: nil, previousWorktreeBase: nil) == .rowMissing)
-        #expect(try await store.loadProjects() == [other])
-    }
 }

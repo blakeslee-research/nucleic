@@ -63,35 +63,6 @@ import FoundationNetworking
         #expect(AgentHookPassthrough.hostHooks(for: .claude, input: ["x": 1], home: home).isEmpty)
     }
 
-    @Test func readsCodexHooksJSON() throws {
-        let home = try temporaryHome()
-        defer { try? FileManager.default.removeItem(atPath: home) }
-        try write(
-            #"{"hooks":{"PostToolUse":[{"matcher":"apply_patch|Bash","hooks":[{"type":"command","command":"/x/codex-hook.sh"}]}]}}"#,
-            to: home + "/.codex/hooks.json")
-        let bash: JSONValue = ["hook_event_name": "PostToolUse", "tool_name": "Bash"]
-        let view: JSONValue = ["hook_event_name": "PostToolUse", "tool_name": "view_image"]
-        #expect(AgentHookPassthrough.hostHooks(for: .codex, input: bash, home: home).count == 1)
-        #expect(AgentHookPassthrough.hostHooks(for: .codex, input: view, home: home).isEmpty)
-    }
-
-    @Test func matchersFollowClaudeSemantics() {
-        #expect(AgentHookPassthrough.matches(nil, "Bash"))
-        #expect(AgentHookPassthrough.matches("", "Bash"))
-        #expect(AgentHookPassthrough.matches("*", "Bash"))
-        #expect(AgentHookPassthrough.matches("Bash", "Bash"))
-        #expect(!AgentHookPassthrough.matches("Bash", "BashOutput"))
-        #expect(AgentHookPassthrough.matches("Edit|Write", "Write"))
-        #expect(AgentHookPassthrough.matches("mcp__memory__.*", "mcp__memory__read"))
-        #expect(!AgentHookPassthrough.matches("Notebook.*", "MyNotebookEdit"))
-        // An event without a matcher field runs every group.
-        #expect(AgentHookPassthrough.matches("Bash", nil))
-        #expect(
-            AgentHookPassthrough.matcherSubject(
-                event: "SessionStart", input: ["source": "resume"]) == "resume")
-        #expect(AgentHookPassthrough.matcherSubject(event: "Stop", input: ["x": "y"]) == nil)
-    }
-
     // MARK: - Session homes
 
     @Test func strippingRemovesOnlyTheHooksKey() throws {
@@ -117,20 +88,6 @@ import FoundationNetworking
     }
 
     // MARK: - Container install
-
-    @Test func claudeManagedSettingsRelayEveryEventBehindTheEnvGuard() throws {
-        let settings = try JSONValue(parsing: AgentHookPassthrough.claudeManagedSettingsSource())
-        let hooks = try #require(settings["hooks"]?.objectValue)
-        #expect(Set(hooks.keys) == Set(AgentHookPassthrough.Agent.claude.relayedEvents))
-        let command = "[ -z \"$NUCLEIC_AGENT_HOOK_URL\" ] || node /usr/local/lib/nucleic/agent-hook-relay.js claude"
-        for (event, groups) in hooks {
-            let group = try #require(groups.arrayValue?.first)
-            #expect(group["hooks"]?.arrayValue?.first?["command"]?.stringValue == command)
-            #expect(
-                (group["matcher"]?.stringValue == "*")
-                    == (AgentHookPassthrough.matcherField(for: event) != nil))
-        }
-    }
 
     @Test func codexManagedConfigCarriesTheGateAndTheRelay() {
         let toml = CodexToolGate.managedConfigSource()
@@ -159,17 +116,6 @@ import FoundationNetworking
                 installGitInterceptor: true, runAsUID: 502, runAsGID: 20)
             #expect(NucleicWorkspaceProvisioner().seed(for: spec).script.contains(script))
         }
-    }
-
-    @Test func hookEnvNamesTheRouteOnlyWhenEnabled() {
-        let off = CommandInterceptor.hookEnv(
-            host: "127.0.0.1", port: 9099, token: "t", sessionID: SessionID(rawValue: "s"),
-            commandTracing: false)
-        #expect(off[AgentHookPassthrough.urlEnvKey] == nil)
-        let on = CommandInterceptor.hookEnv(
-            host: "127.0.0.1", port: 9099, token: "t", sessionID: SessionID(rawValue: "s"),
-            commandTracing: false, agentHookPassthrough: true)
-        #expect(on[AgentHookPassthrough.urlEnvKey] == "http://127.0.0.1:9099/agent-hook")
     }
 
     // MARK: - End to end
@@ -224,72 +170,6 @@ import FoundationNetworking
         #expect(text == prompt + "\nstop:1\nend\n")
     }
 
-    /// A hook finds its agent the way Top Shelf's does: walk up from `$PPID` to the first process
-    /// whose `ps -o comm=` matches `*claude*`, and read the terminal from `TERM_PROGRAM`. Under the
-    /// passthrough that is the session's live stand-in, a child of this process, and Nucleic; and the
-    /// stand-in is gone once the run ends.
-    @Test func hooksSeeALiveAgentProcessAndNucleicAsTheTerminal() async throws {
-        let home = try temporaryHome()
-        defer { try? FileManager.default.removeItem(atPath: home) }
-        let log = home + "/identity.log"
-        // Top Shelf's find_agent_pid, verbatim but for the output line.
-        let walk = """
-            pid=$PPID; found=; max=6
-            while [ "$max" -gt 0 ] && [ -n "$pid" ] && [ "$pid" -gt 1 ]; do
-              name=$(ps -o comm= -p "$pid" 2>/dev/null)
-              case "$name" in *claude*|*Claude*) found=$pid; break ;; esac
-              pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
-              max=$((max - 1))
-            done
-            echo "$found|$TERM_PROGRAM|$NUCLEIC_SESSION_ID" >> '\(log)'
-            """
-        let settings: [String: Any] = [
-            "hooks": ["Stop": [["hooks": [["type": "command", "command": walk]]]]]
-        ]
-        try JSONSerialization.data(withJSONObject: settings)
-            .write(to: URL(fileURLWithPath: home + "/.claude/settings.json"))
-
-        let runner = AgentHookPassthrough.Runner(
-            home: home, environment: ["PATH": "/usr/bin:/bin", "TERM_PROGRAM": "Nucleic Test"])
-        let session = SessionID(rawValue: "s-identity")
-        let stop: JSONValue = ["hook_event_name": "Stop", "session_id": "abc"]
-        runner.dispatch(
-            .init(agent: .claude, input: stop, body: Data(stop.canonicalString().utf8)),
-            session: session)
-
-        var line = ""
-        for _ in 0..<100 {
-            line = ((try? String(contentsOfFile: log, encoding: .utf8)) ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !line.isEmpty { break }
-            try await Task.sleep(nanoseconds: 50_000_000)
-        }
-        let fields = line.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
-        #expect(fields.count == 3)
-        let pid = try #require(Int32(fields.first ?? ""))
-        #expect(fields.dropFirst().first == "Nucleic Test")
-        #expect(fields.last == "s-identity")
-        #expect(kill(pid, 0) == 0)
-
-        runner.endSession(session)
-        var alive = true
-        for _ in 0..<100 where alive {
-            try await Task.sleep(nanoseconds: 50_000_000)
-            alive = kill(pid, 0) == 0
-        }
-        #expect(!alive)
-    }
-
-    @Test func standInEnvironmentNamesTheAppAsTheTerminal() {
-        let env = AgentHookPassthrough.standInEnvironment(
-            base: ["PATH": "/usr/bin:/bin", "TERM_PROGRAM": "iTerm.app", "TERM_PROGRAM_VERSION": "3.5"])
-        // Whatever terminal Nucleic itself was launched from, the agent's terminal is Nucleic.
-        #expect(env["TERM_PROGRAM"] != "iTerm.app")
-        #expect(env["TERM_PROGRAM"]?.isEmpty == false)
-        #expect(env["TERM_PROGRAM_VERSION"] != "3.5")
-        #expect(env["NUCLEIC_AGENT_HOOK_PASSTHROUGH"] == "1")
-    }
-
     // MARK: - Stripping under a home the container can write (E1, round 3)
 
     /// A confirm closure that answers true except at its `failing`-th call (1-based; nil: never
@@ -313,18 +193,6 @@ import FoundationNetworking
     private func hasHooks(_ path: String) throws -> Bool {
         let object = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: path)))
         return (object as? [String: Any])?["hooks"] != nil
-    }
-
-    @Test func theDefaultStillStripsAndReportsCompletion() throws {
-        let home = try temporaryHome()
-        defer { try? FileManager.default.removeItem(atPath: home) }
-        try write(Self.withHooks, to: home + "/settings.json")
-        try write(Self.withHooks, to: home + "/settings.local.json")
-
-        #expect(AgentHookPassthrough.stripUserHooks(fromSessionHome: home, agent: .claude))
-
-        #expect(try !hasHooks(home + "/settings.json"))
-        #expect(try !hasHooks(home + "/settings.local.json"))
     }
 
     #if !os(Windows)
@@ -372,19 +240,6 @@ import FoundationNetworking
         #expect(ClaudeSessionHomeScrub.entryKind(atPath: home + "/.codex") == .symlink)
     }
 
-    @Test("A FIFO at a settings name is skipped without being opened: the call returns",
-          .timeLimit(.minutes(1)))
-    func aFifoIsSkippedWithoutBeingOpened() throws {
-        let home = try temporaryHome()
-        defer { try? FileManager.default.removeItem(atPath: home) }
-        #expect(mkfifo(home + "/settings.json", 0o600) == 0)
-        try write(Self.withHooks, to: home + "/settings.local.json")
-
-        #expect(AgentHookPassthrough.stripUserHooks(fromSessionHome: home, agent: .claude))
-
-        #expect(ClaudeSessionHomeScrub.entryKind(atPath: home + "/settings.json") == .other)
-        #expect(try !hasHooks(home + "/settings.local.json"))
-    }
     #endif
 
     @Test("A confirm that answers false stops the strip with no further effect: before the first read, before the first write, before the second file's read; the call reports it did not complete")

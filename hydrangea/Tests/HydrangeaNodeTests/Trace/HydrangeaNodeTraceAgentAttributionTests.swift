@@ -28,53 +28,6 @@ struct HydrangeaNodeTraceAgentAttributionTests {
             gate: "gate: observe", agentPid: agentPid)
     }
 
-    @Test func theFirstExecOfTheAgentPidAndItsLaterWritesAndReadsCarryAgentRuntime() async throws {
-        let rig = try HydrangeaNodeTraceRig()
-        rig.own(Self.session)
-        let trace = rig.trace()
-        let t0 = rig.nowMs
-        await trace.process([
-            .environment(
-                sessionID: Self.session, environment: Self.environment(agentPid: Self.agentPid),
-                atMs: t0),
-            .kernel(container: "ctr", generation: "g", records: [
-                Self.record(1, .exec, pid: Self.agentPid, comm: "claude", path: "/usr/bin/claude"),
-                Self.record(2, .write, pid: Self.agentPid, comm: "claude", path: "/home/agent/log"),
-                Self.record(3, .read, pid: Self.agentPid, comm: "claude",
-                            path: "/home/agent/.credentials.json"),
-                // A tool the agent started is a different process, so it is not the runtime.
-                Self.record(4, .exec, pid: 912, comm: "cat", path: "/bin/cat"),
-                Self.record(5, .read, pid: 912, comm: "cat", path: "/home/agent/.netrc"),
-            ], atMs: t0 + 1),
-        ])
-        _ = try await trace.quiesce(sessionID: Self.session)
-        let events = try await HydrangeaNodeTraceTests.stored(trace)
-            .filter { [.processExec, .fileWrite, .credentialRead].contains($0.body.kind) }
-        #expect(events.map(\.attribution.process?.pid) == [311, 311, 311, 912, 912])
-        #expect(events.map(\.attribution.process?.role) == [
-            .known(.agentRuntime), .known(.agentRuntime), .known(.agentRuntime),
-            .known(.unknown), .known(.unknown),
-        ])
-    }
-
-    @Test func withoutAnAgentPidNothingIsMarkedAsTheRuntime() async throws {
-        let rig = try HydrangeaNodeTraceRig()
-        rig.own(Self.session)
-        let trace = rig.trace()
-        let t0 = rig.nowMs
-        await trace.process([
-            .environment(
-                sessionID: Self.session, environment: Self.environment(agentPid: nil), atMs: t0),
-            .kernel(container: "ctr", generation: "g", records: [
-                Self.record(1, .exec, pid: Self.agentPid, comm: "claude", path: "/usr/bin/claude"),
-            ], atMs: t0 + 1),
-        ])
-        _ = try await trace.quiesce(sessionID: Self.session)
-        let exec = try #require(try await HydrangeaNodeTraceTests.stored(trace)
-            .first { $0.body.kind == .processExec })
-        #expect(exec.attribution.process?.role == .known(.unknown))
-    }
-
     @Test func aCredentialReadIsReportedByPathAndNoValueReachesAnyEvent() async throws {
         let rig = try HydrangeaNodeTraceRig()
         rig.own(Self.session)

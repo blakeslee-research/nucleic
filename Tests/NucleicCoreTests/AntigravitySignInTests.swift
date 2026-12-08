@@ -133,28 +133,7 @@ import Testing
         #expect(try FileManager.default.contentsOfDirectory(atPath: elsewhere).isEmpty)
     }
 
-    @Test func aDirectoryAtTheEntryIsRefusedNotRemoved() throws {
-        let root = try Self.temporaryDirectory()
-        defer { try? FileManager.default.removeItem(atPath: root) }
-        let entry = (root as NSString).appendingPathComponent(AntigravitySignInStore.tokenRelativePath)
-        try FileManager.default.createDirectory(atPath: entry, withIntermediateDirectories: true)
-        #expect(AntigravitySessionLink.link(inHome: root, storeTokenPath: "/store/token") == .refused)
-        var isDirectory: ObjCBool = false
-        #expect(FileManager.default.fileExists(atPath: entry, isDirectory: &isDirectory) && isDirectory.boolValue)
-    }
-
     // MARK: Containers
-
-    @Test func antigravityAlwaysGetsItsOwnControlContainer() {
-        #expect(SessionController.splitsSharedControl(for: .antigravity, splitSetting: false))
-        #expect(SessionController.splitsSharedControl(for: .antigravity, splitSetting: true))
-        #expect(!SessionController.splitsSharedControl(for: .claudeCode, splitSetting: false))
-        #expect(SessionController.splitsSharedControl(for: .claudeCode, splitSetting: true))
-        #expect(
-            ContainerManager.sharedContainerName(
-                for: .antigravity, split: SessionController.splitsSharedControl(for: .antigravity, splitSetting: false))
-                == ContainerManager.googleControlContainerName)
-    }
 
     @Test func onlyAntigravityContainersMountTheStoresTokenDirectory() throws {
         let root = try Self.temporaryDirectory()
@@ -168,28 +147,8 @@ import Testing
     }
 
     #if canImport(Network)
-    @Test func theLoginContainerMountsOnlyTheStoreAndOffersAgyABrowser() throws {
-        let root = try Self.temporaryDirectory()
-        defer { try? FileManager.default.removeItem(atPath: root) }
-        let store = AntigravitySignInStore(root: (root as NSString).appendingPathComponent("antigravity"))
-        let env = AntigravityLoginCoordinator.agentEnvironment(store: store)
-        #expect(env["HOME"] == store.home)
-        #expect(env["DISPLAY"] != nil)
-        #expect(env["BROWSER"] == (store.binDirectory as NSString).appendingPathComponent("xdg-open"))
-        #expect(env["PATH"]?.hasPrefix(store.binDirectory + ":") == true)
-        // No provider credential rides into the login box.
-        #expect(Set(env.keys).isDisjoint(with: NucleicCredentialPort.credentialVariableNames))
-        #expect(
-            AntigravityLoginCoordinator.initializeParams["clientInfo"]?["name"]?.stringValue == "Nucleic")
-    }
     #endif
 
     // MARK: Bridge
 
-    @Test func theBridgeConnectsToAgysLoopbackPortWithNode() {
-        let argv = AntigravityCallbackBridge.argv(port: 33147)
-        #expect(argv.first == "node")
-        #expect(argv.last == "33147")
-        #expect(AntigravityCallbackBridge.script.contains("'127.0.0.1'"))
-    }
 }

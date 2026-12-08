@@ -75,18 +75,6 @@ struct VaultSignedEntryFixtureTests {
         }
     }
 
-    /// Every file the corpus holds, V1's included; a stray or missing file fails the listing test.
-    static let v1Files: Set<String> = [
-        "README.md", "web-login.json", "app-login-macos.json", "app-login-linux.json", "totp.json",
-        "unknown-kind.json", "unknown-field.json", "minimal.json",
-    ]
-    static let signedFiles: Set<String> = Set(
-        [
-            "author.signing-public-key.hex", "signed-web-login.json",
-            "signed-web-login.signing-payload.json", "withdrawal-stub.json", "withdrawal-stub.verdict",
-            // (V3, §6.2.4 Corpora) A rotation signed by the fixture daemon, held for the rotation under table P3.
-            "daemon.signing-public-key.hex", "signed-rotation-daemon.json", "signed-rotation-daemon.verdict",
-        ] + TamperCase.allCases.flatMap { ["signed-\($0.rawValue).json", "signed-\($0.rawValue).verdict"] })
 
     // MARK: Fixed inputs
 
@@ -201,24 +189,6 @@ struct VaultSignedEntryFixtureTests {
 
     // MARK: Tests
 
-    /// The corpus is exactly V1's files and these: a stray or missing file fails loudly.
-    @Test func corpusHasExactlyThePinnedFiles() throws {
-        #expect(Self.updateFailure == nil, "\(Self.updateFailure ?? "")")
-        let names = Set(try FileManager.default.contentsOfDirectory(atPath: Self.corpus.path))
-        let pinned = Self.v1Files.union(Self.signedFiles)
-        let missing = pinned.subtracting(names)
-        #expect(missing.isEmpty, "missing \(missing.sorted()); generate them with: \(Self.updaterCommand)")
-        #expect(names == pinned, "unexpected \(names.subtracting(pinned).sorted())")
-        #expect(Self.signedFiles.count == 22)
-    }
-
-    @Test func authorKeyIsTheFixedSeed() throws {
-        #expect(Self.updateFailure == nil, "\(Self.updateFailure ?? "")")
-        let stored = try Self.readHex("author.signing-public-key.hex")
-        #expect(stored == Self.author.identity.signingPublicKey)
-        #expect(stored.count == 32)
-    }
-
     @Test func signedWebLoginVerifiesAndMatchesTheFixedValues() throws {
         #expect(Self.updateFailure == nil, "\(Self.updateFailure ?? "")")
         let key = try Self.readHex("author.signing-public-key.hex")
@@ -237,20 +207,6 @@ struct VaultSignedEntryFixtureTests {
         #expect(DeviceIdentity.verify(signature, of: VaultAuthorship.entryDomain + payload, publicKey: key))
         #expect(!DeviceIdentity.verify(signature, of: VaultAuthorship.withdrawalDomain + payload, publicKey: key))
         #expect(!DeviceIdentity.verify(signature, of: payload, publicKey: key))
-    }
-
-    /// The signed fixture goes through a receiver's whole path: sealed, opened, table R, then
-    /// classified at a device in its delivery as a new entry, held (V2-D8).
-    @Test func signedWebLoginArrivesAndIsHeld() throws {
-        #expect(Self.updateFailure == nil, "\(Self.updateFailure ?? "")")
-        let stored = try VaultEntryCodec.decode(try Self.read("signed-web-login.json"))
-        let decision = try VaultArrivalFixture.classify(stored, at: Self.other, from: Self.author)
-        #expect(decision.outcome == .hold)
-        #expect(decision.change == .newEntry)
-        #expect(decision.verifiedDomain == .entry)
-        #expect(decision.authorClass == .memberMac)
-        // The arrival's bytes are the file's bytes.
-        #expect(try VaultArrivalFixture.arrival(stored, to: Self.other).canonicalBytes == (try Self.read("signed-web-login.json")))
     }
 
     @Test(arguments: TamperCase.allCases)

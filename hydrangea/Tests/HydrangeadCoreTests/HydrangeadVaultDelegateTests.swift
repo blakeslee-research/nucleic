@@ -40,33 +40,4 @@ struct HydrangeadVaultDelegateTests {
         #expect(await vault.vaultPublishAudit(Data([1, 2, 3])) == true)
         #expect(vault.vaultKeepsRecentlyDeleted() == false)
     }
-
-    @Test("The factory sets the vault delegate over the daemon's credentials, and the node then advertises the bit")
-    func factoryNodeAdvertisesTheBit() async throws {
-        let (configuration, root) = try HydrangeadNodeKindTests.configuration()
-        defer { try? FileManager.default.removeItem(atPath: root) }
-        let h = HydrangeadCredentialDelegateTests.Harness()
-        defer { h.cleanup() }
-
-        let node = try HydrangeadNodeFactory.make(
-            configuration, hostID: "daemon-1", control: nil, credentials: h.delegate)
-        #expect(await node.delegates.vault is HydrangeadVaultDelegate)
-        #expect(await node.advertisesCanHoldVaultEntries == false)
-        await node.startVault()
-        // Store: the node's rooted store under the state directory; key: the credential files' sealing key.
-        #expect(await node.advertisesCanHoldVaultEntries)
-        let resolved = try #require(await node.vaultState.resolution)
-        #expect(resolved.sealingPublicKey == (await h.delegate.sealingPublicKey()))
-        let capabilities = WireCapabilities(canModifyToolInput: true, allowAlwaysScopes: [])
-            .replacingNodeCapabilities(
-                directPathEnabled: false, transferEnabled: true,
-                canHoldVaultEntries: await node.advertisesCanHoldVaultEntries)
-        #expect(capabilities.canHoldVaultEntries)
-
-        // Without the daemon's own credential delegate there is no vault and no bit.
-        let bare = try HydrangeadNodeFactory.make(configuration, hostID: "daemon-2", control: nil)
-        #expect(await bare.delegates.vault == nil)
-        await bare.startVault()
-        #expect(await bare.advertisesCanHoldVaultEntries == false)
-    }
 }

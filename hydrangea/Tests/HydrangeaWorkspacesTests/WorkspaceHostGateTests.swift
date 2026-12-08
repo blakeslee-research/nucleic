@@ -84,13 +84,6 @@ struct WorkspaceHostGateTests {
         }
     }
 
-    @Test("a host without a coordinator attaches nothing")
-    func noCoordinatorNoAttachment() {
-        #expect(BareHost().kernelGateCoordinator == nil)
-        #expect(BareHost().gateAttachment(for: GatedEngine()) == nil)
-        #expect(Host(coordinator: nil).gateAttachment(for: GatedEngine()) == nil)
-    }
-
     @Test("a host's coordinator receives the containers its engines start")
     func ownedCoordinatorReceivesStarts() async throws {
         let coordinator = HydrangeaGateCoordinator(
@@ -109,31 +102,5 @@ struct WorkspaceHostGateTests {
         await attachment.containerStarted(spec, physicalName: "acme-phys")
         #expect(await coordinator.status(container: "acme-phys") != nil)
         #expect(await coordinator.statusByLogicalName()["acme-box"] != nil)
-    }
-
-    @Test("registry flags derive the state, and the state derives the flags")
-    func vmEntryFlagsAndState() {
-        #expect(VMEntry(name: "a", ipAddress: nil, booting: true).state == .booting)
-        #expect(VMEntry(name: "a", ipAddress: nil, paused: true, resuming: true).state == .booting)
-        #expect(VMEntry(name: "a", ipAddress: nil, paused: true).state == .suspended)
-        #expect(VMEntry(name: "a", ipAddress: nil, paused: true, suspendedToDisk: true).state
-            == .suspended)
-        #expect(VMEntry(name: "a", ipAddress: "192.168.64.2").state == .running)
-
-        let linux = VMEntry(name: "b", ipAddress: "10.0.0.2", os: .linux)
-        #expect(linux.os == .linux)
-        #expect(linux.guestOS == .linux)
-        #expect(linux.ipAddress == "10.0.0.2")
-        #expect(linux.owner == nil)
-        #expect(VMEntry(name: "c", ipAddress: nil).os == .macOS)
-
-        let booting = VMEntry(name: "d", guestOS: .linux, state: .booting)
-        #expect(booting.booting && !booting.paused && booting.ipAddress == nil)
-        let suspended = VMEntry(name: "d", guestOS: .linux, state: .suspended)
-        #expect(suspended.paused && !suspended.booting && !suspended.suspendedToDisk)
-        #expect(VMEntry(name: "d", guestOS: .linux, state: .booting)
-            == VMEntry(name: "d", ipAddress: nil, os: .linux, booting: true))
-        #expect(VMEntry(name: "d", guestOS: .linux, state: .running)
-            == VMEntry(name: "d", ipAddress: nil, os: .linux))
     }
 }

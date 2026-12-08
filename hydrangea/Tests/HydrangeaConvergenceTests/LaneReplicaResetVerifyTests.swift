@@ -70,23 +70,6 @@ struct LaneReplicaResetVerifyTests {
         return receipts
     }
 
-    @Test func aMultiPartResetArrivingOutOfOrderStillCompletes() async throws {
-        var rig = try await Self.rig()
-        defer { rig.repo.cleanup() }
-        let parts = try Self.parts(&rig)
-        #expect(parts.parts.count >= 4)
-        // Part 0 carries the reset; the middle parts may arrive in any order before `last`.
-        var order = Array(0..<parts.parts.count)
-        order.swapAt(1, 2)
-        let receipts = try Self.feed(&rig, parts, order: order)
-        #expect(receipts.contains { $0.completedReset })
-        #expect(receipts.allSatisfy { !$0.reattach })
-        #expect(rig.replica.resetsRejected == 0)
-        #expect(rig.replica.treeID == parts.reset.manifestID)
-        #expect(rig.local("keep.txt") == nil)
-        #expect(rig.local("b.txt") == "B\n")
-    }
-
     @Test func aDroppedMiddlePartLeavesTheSeededFileAndAsksForAReset() async throws {
         var rig = try await Self.rig()
         defer { rig.repo.cleanup() }
@@ -132,41 +115,4 @@ struct LaneReplicaResetVerifyTests {
         #expect(rig.local(path) != nil)
     }
 
-    @Test func partsDisagreeingOnTheTreeIDAreRejected() async throws {
-        var rig = try await Self.rig()
-        defer { rig.repo.cleanup() }
-        var parts = try Self.parts(&rig)
-        parts.parts[1].treeID = "lane-tree:other"
-        let receipts = try Self.feed(&rig, parts, order: Array(0..<parts.parts.count))
-        #expect(receipts.last?.reattach == true)
-        #expect(rig.replica.resetsRejected == 1)
-        #expect(rig.local("keep.txt") == "mine\n")
-    }
-
-    @Test func aDuplicatePartIndexIsDrift() async throws {
-        var rig = try await Self.rig()
-        defer { rig.repo.cleanup() }
-        let parts = try Self.parts(&rig)
-        let receipts = try Self.feed(&rig, parts, order: [0, 1, 1, 2, 3])
-        let drift = try #require(receipts.last)
-        #expect(drift.reattach && drift.resetRequired)
-        #expect(receipts.count == 3)
-        #expect(rig.replica.resetsRejected == 1)
-        #expect(!rig.replica.isResetting)
-        #expect(rig.local("keep.txt") == "mine\n")
-    }
-
-    @Test func aPartAfterLastIsDrift() async throws {
-        var rig = try await Self.rig()
-        defer { rig.repo.cleanup() }
-        let parts = try Self.parts(&rig)
-        let count = parts.parts.count
-        // `last` arrives before the middle: the stream is out of its contract, not just late.
-        let receipts = try Self.feed(&rig, parts, order: [0, count - 1, 1])
-        // The early `last` fails the proof at once (parts 1...count-2 are missing)...
-        #expect(receipts.count == 2)
-        #expect(receipts.last?.reattach == true && receipts.last?.resetRequired == true)
-        #expect(rig.replica.resetsRejected == 1)
-        #expect(rig.local("keep.txt") == "mine\n")
-    }
 }

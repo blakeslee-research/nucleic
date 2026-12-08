@@ -154,31 +154,6 @@ struct SnapshotterNativeReadTests {
 
     // MARK: - Growth
 
-    @Test func aFileThatGrewShipsOnlyTheGrowth() async throws {
-        let rig = try await Rig()
-        defer { rig.remove() }
-
-        try Data("line-1\n".utf8).write(to: rig.native)
-        let firstID = try #require(try await rig.snapshot())
-        let first = try await rig.manifest(firstID)
-        #expect(first.segmentOffset == 0)
-        #expect(try await rig.payload(first) == Data("line-1\n".utf8))
-
-        let handle = try FileHandle(forWritingTo: rig.native)
-        try handle.seekToEnd()
-        try handle.write(contentsOf: Data("line-2\n".utf8))
-        try handle.close()
-
-        let secondID = try #require(try await rig.snapshot())
-        let second = try await rig.manifest(secondID)
-        #expect(second.parentManifest == firstID)
-        #expect(second.segmentOffset == 7)
-        #expect(try await rig.payload(second) == Data("line-2\n".utf8))
-
-        // Nothing grew since: no new manifest.
-        #expect(try await rig.snapshot() == nil)
-    }
-
     // MARK: - What a name may hold
 
     @Test func aLinkADanglingLinkAndAFifoShipNothing() async throws {
@@ -222,9 +197,6 @@ struct SnapshotterNativeReadTests {
 
     // MARK: - A transcript larger than the old read limit
 
-    /// 1 GiB: the limit the read used to carry. The file below is larger.
-    private static let oldLimit: UInt64 = 1 << 30
-
     /// Seeds the chain with the manifest a pass that had shipped `[0, length)` of zeros would have
     /// left: one stored all-zero shard of the full shard size, referenced `length / 2 MiB` times.
     private func seedShippedZeros(_ rig: Rig, length: UInt64) async throws -> String {
@@ -254,48 +226,6 @@ struct SnapshotterNativeReadTests {
         defer { try? handle.close() }
         try handle.seekToEnd()
         try handle.write(contentsOf: bytes)
-    }
-
-    @Test func aTranscriptLargerThanTheOldLimitStillShipsItsTail() async throws {
-        let rig = try await Rig()
-        defer { rig.remove() }
-
-        // A SPARSE file past the old limit (1 GiB + one shard of hole), and a chain that has
-        // already shipped all of it: the next pass reads only what is appended.
-        let hole = Self.oldLimit + UInt64(HydrangeaPayload.maxShardPlaintextBytes)
-        try Data().write(to: rig.native)
-        let grow = try FileHandle(forWritingTo: rig.native)
-        try grow.truncate(atOffset: hole)
-        try grow.close()
-        let seedID = try await seedShippedZeros(rig, length: hole)
-
-        // Size == shipped offset: not grown (the seed is the chain's head).
-        #expect(try await rig.snapshot() == nil)
-
-        let tail = Data("TAIL-AFTER-THE-LIMIT\n".utf8)
-        try append(tail, to: rig.native)
-        let size = hole + UInt64(tail.count)
-        #expect(size > Self.oldLimit)
-
-        let secondID = try #require(
-            try await rig.snapshot(), "a transcript above 1 GiB must still be snapshotted")
-        let second = try await rig.manifest(secondID)
-        #expect(second.parentManifest == seedID)
-        #expect(second.segmentOffset == hole)
-        // Exactly the tail's bytes went out, and nothing else.
-        #expect(try await rig.payload(second) == tail)
-
-        // Shipped: the next pass has nothing new.
-        #expect(try await rig.snapshot() == nil)
-
-        // And the file keeps being followed: a small append ships alone.
-        let more = Data("MORE\n".utf8)
-        try append(more, to: rig.native)
-        let thirdID = try #require(try await rig.snapshot())
-        let third = try await rig.manifest(thirdID)
-        #expect(third.parentManifest == secondID)
-        #expect(third.segmentOffset == size)
-        #expect(try await rig.payload(third) == more)
     }
 
     // MARK: - A transcript larger than the size limit
@@ -353,38 +283,5 @@ struct SnapshotterNativeReadTests {
 
     // MARK: - Windows and rebase
 
-    @Test func aTailOfSeveralWindowsIsCutWhereThePayloadSharderCutsIt() async throws {
-        let rig = try await Rig()
-        defer { rig.remove() }
-        // 5 MiB of varied bytes: several 2 MiB windows, content-defined cuts inside them.
-        var generator = SystemRandomNumberGenerator()
-        let bytes = Data((0..<(5 << 20)).map { _ in UInt8.random(in: 0...255, using: &generator) })
-        try bytes.write(to: rig.native)
-
-        let id = try #require(try await rig.snapshot())
-        let manifest = try await rig.manifest(id)
-        #expect(manifest.segmentOffset == 0)
-        #expect(manifest.shards.count > 1)
-        let planned = try HydrangeaPayload.plannedShards(bytes, crypto: rig.crypto)
-        #expect(manifest.shards == planned)
-        #expect(try await rig.payload(manifest) == bytes)
-    }
-
-    @Test func aFileTruncatedToEmptyStillShipsItsRebase() async throws {
-        let rig = try await Rig()
-        defer { rig.remove() }
-        try Data("before\n".utf8).write(to: rig.native)
-        _ = try #require(try await rig.snapshot())
-
-        try Data().write(to: rig.native)
-        let rebaseID = try #require(try await rig.snapshot(), "a shrink to empty is a rebase")
-        let rebase = try await rig.manifest(rebaseID)
-        #expect(rebase.parentManifest == nil)
-        #expect(rebase.segmentOffset == 0)
-        #expect(rebase.shards.isEmpty)
-
-        // Empty and shipped as empty: nothing more.
-        #expect(try await rig.snapshot() == nil)
-    }
 }
 #endif

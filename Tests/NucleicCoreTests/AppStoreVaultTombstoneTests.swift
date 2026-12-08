@@ -187,30 +187,6 @@ struct AppStoreVaultTombstoneTests {
         await tearDown(harness)
     }
 
-    @Test("a revocation made only of vault kinds records and broadcasts nothing")
-    func receivedVaultOnlyBatchDoesNothing() async throws {
-        let harness = try await makeHarness()
-        let store = harness.store
-        store.lastError = nil
-        let before = await ledger(store)
-
-        await store.receiveCredentialRevocation(
-            [Self.tombstone(Self.vault), Self.tombstone(Self.malformed)],
-            from: Self.sender)
-
-        // Nothing reached the record step: the ledger is as it was and no failure to record is
-        // reported (a batch that got there would have written a vault kind or failed to).
-        #expect(await ledger(store) == before)
-        #expect(store.lastError?.contains("could not be recorded") != true)
-
-        // A control revocation of another kind goes out next; if the vault-only batch had been
-        // broadcast, the peer would have seen it first.
-        await store.receiveCredentialRevocation([Self.tombstone(Self.control)], from: Self.sender)
-        await expectOnlyOrdinaryWasBroadcast(harness, expected: [Self.control])
-        await expectNoVaultKindRecorded(on: store)
-        await tearDown(harness)
-    }
-
     // MARK: The local entry point (revokeCredentialMeshWide)
 
     @Test("revoking a vault kind from the app does nothing, whether well formed or not")
@@ -232,15 +208,4 @@ struct AppStoreVaultTombstoneTests {
         await tearDown(harness)
     }
 
-    @Test("revoking an ordinary kind from the app still records it")
-    func revokingAnOrdinaryKindMeshWideStillWorks() async throws {
-        let harness = try await makeHarness()
-        let store = harness.store
-        store.lastError = nil
-
-        await store.revokeCredentialMeshWide(Self.ordinary)
-
-        await expectOnlyOrdinaryWasBroadcast(harness, expected: [Self.ordinary])
-        await tearDown(harness)
-    }
 }

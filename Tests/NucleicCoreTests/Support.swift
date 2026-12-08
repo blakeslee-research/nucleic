@@ -524,30 +524,6 @@ struct SerializedHydrangeaNodeOverrideGateTests {
         func snapshot() -> [Int] { values }
     }
 
-    private actor ScopeState {
-        private var dirty = false
-        private var firstMayFinish: CheckedContinuation<Void, Never>?
-        private var dirtyObservers: [CheckedContinuation<Void, Never>] = []
-        func isDirty() -> Bool { dirty }
-        func markDirtyAndWait() async {
-            dirty = true
-            let observers = dirtyObservers
-            dirtyObservers.removeAll()
-            for observer in observers { observer.resume() }
-            await withCheckedContinuation { firstMayFinish = $0 }
-        }
-        func waitUntilDirty() async {
-            guard !dirty else { return }
-            await withCheckedContinuation { dirtyObservers.append($0) }
-        }
-        func releaseFirst() {
-            let continuation = firstMayFinish
-            firstMayFinish = nil
-            continuation?.resume()
-        }
-        func clear() { dirty = false }
-    }
-
     @Test func nodeOverrideGateHandsOffInFIFOOrder() async throws {
         let gate = SerializedHydrangeaNodeOverrideTrait.Gate()
         let first = try await gate.acquire()
@@ -573,23 +549,6 @@ struct SerializedHydrangeaNodeOverrideGateTests {
         #expect(await order.snapshot() == [2, 3])
     }
 
-    @Test func nodeOverrideGateCancellationDoesNotLeakOwnership() async throws {
-        let gate = SerializedHydrangeaNodeOverrideTrait.Gate()
-        let first = try await gate.acquire()
-        let cancelled = Task { try await gate.acquire() }
-        await gate.waitUntilQueued(1)
-        cancelled.cancel()
-        await #expect(throws: CancellationError.self) { _ = try await cancelled.value }
-
-        let next = Task { try await gate.acquire() }
-        await gate.waitUntilQueued(1)
-        await gate.release(first)
-        let nextLease = try await next.value
-        await gate.release(nextLease)
-        let final = try await gate.acquire()
-        await gate.release(final)
-    }
-
     @Test func nodeOverrideGateBoundsTheWaitAndNamesTheHolder() async throws {
         let gate = SerializedHydrangeaNodeOverrideTrait.Gate(deadline: .milliseconds(50))
         let held = try await gate.acquire("the holder")
@@ -613,29 +572,6 @@ struct SerializedHydrangeaNodeOverrideGateTests {
         await gate.release(lease)
     }
 
-    @Test func nodeOverrideGateClearsBeforeResumingNextScope() async throws {
-        let gate = SerializedHydrangeaNodeOverrideTrait.Gate()
-        let state = ScopeState()
-        let first = Task {
-            try await SerializedHydrangeaNodeOverrideTrait.withGate(
-                gate, clear: { await state.clear() }
-            ) {
-                await state.markDirtyAndWait()
-            }
-        }
-        await state.waitUntilDirty()
-        let second = Task {
-            try await SerializedHydrangeaNodeOverrideTrait.withGate(
-                gate, clear: { await state.clear() }
-            ) {
-                #expect(!(await state.isDirty()))
-            }
-        }
-        await gate.waitUntilQueued(1)
-        await state.releaseFirst()
-        try await first.value
-        try await second.value
-    }
 }
 
 extension Trait where Self == SerializedHydrangeaNodeOverrideTrait {

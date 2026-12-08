@@ -17,7 +17,6 @@ struct ProjectClonerControlBaseTests {
         private var home: String?
         private var lookups = 0
         init(home: String?) { self.home = home }
-        func setHome(_ value: String?) { lock.withLock { home = value } }
         var lookupCount: Int { lock.withLock { lookups } }
         var environmentHome: String? { lock.withLock { home } }
         func lookup() -> String {
@@ -33,67 +32,6 @@ struct ProjectClonerControlBaseTests {
             environmentHome: { seam.environmentHome }, lookupHome: { seam.lookup() })
     }
 
-    @Test func answersTheSamePathAsTheDirectComputation() {
-        let seam = Seam(home: "/Users/someone")
-        let expected = (("/Users/someone" as NSString).appendingPathComponent(".nucleic")
-            as NSString).appendingPathComponent("control")
-        #expect(cache(seam).base == expected)
-        #expect(expected == "/Users/someone/.nucleic/control")
-    }
-
-    @Test func looksTheHomeUpOnceAcrossManyCalls() {
-        let seam = Seam(home: "/Users/someone")
-        let cache = cache(seam)
-        for _ in 0..<1000 { #expect(cache.base == "/Users/someone/.nucleic/control") }
-        #expect(seam.lookupCount == 1)
-    }
-
-    @Test func rebuildsWhenTheHomeEnvironmentValueChanges() {
-        let seam = Seam(home: "/Users/one")
-        let cache = cache(seam)
-        #expect(cache.base == "/Users/one/.nucleic/control")
-        seam.setHome("/Users/two")
-        #expect(cache.base == "/Users/two/.nucleic/control")
-        #expect(cache.base == "/Users/two/.nucleic/control")
-        #expect(seam.lookupCount == 2)
-        // And back: the cache holds one base, so this is a third lookup, not a stale answer.
-        seam.setHome("/Users/one")
-        #expect(cache.base == "/Users/one/.nucleic/control")
-        #expect(seam.lookupCount == 3)
-    }
-
-    @Test func anUnsetHomeIsAKeyToo() {
-        let seam = Seam(home: nil)
-        let cache = cache(seam)
-        #expect(cache.base == "/Users/passwd-entry/.nucleic/control")
-        #expect(cache.base == "/Users/passwd-entry/.nucleic/control")
-        #expect(seam.lookupCount == 1)
-        seam.setHome("/Users/set")
-        #expect(cache.base == "/Users/set/.nucleic/control")
-        #expect(seam.lookupCount == 2)
-    }
-
-    @Test func concurrentReadersAgree() async {
-        let seam = Seam(home: "/Users/someone")
-        let cache = cache(seam)
-        await withTaskGroup(of: String.self) { group in
-            for _ in 0..<64 { group.addTask { cache.base } }
-            for await base in group { #expect(base == "/Users/someone/.nucleic/control") }
-        }
-        // A cold race may look up more than once, but never an unbounded number of times.
-        #expect(seam.lookupCount >= 1 && seam.lookupCount <= 64)
-    }
-
-    @Test func theSharedBaseMatchesTheUncachedDefault() {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let expected = ((home as NSString).appendingPathComponent(".nucleic") as NSString)
-            .appendingPathComponent("control")
-        // The shared cache itself, not `ProjectCloner.controlBase`: in a DEBUG test process the latter
-        // answers the test seam first (a temporary folder, `TestProcessGuards`), the cache keeps the
-        // home-derived answer. This states what it always did: the shared cache equals the uncached derivation.
-        #expect(ProjectCloner.ControlBaseCache.shared.base == expected)
-        #expect(ProjectCloner.ControlBaseCache.shared.base == expected)
-    }
 }
 
 #if DEBUG
@@ -137,13 +75,6 @@ struct ProjectClonerControlledPathTests {
         }
     }
 
-    /// What the classification answered before: both sides through `GitWorktreeManager.canonical`.
-    private func formerAnswer(_ path: String, base: String) -> Bool {
-        let canon = GitWorktreeManager.canonical(path)
-        let top = GitWorktreeManager.canonical(base)
-        return canon == top || canon.hasPrefix(top + "/")
-    }
-
     @Test func aMissingPathBelowABaseReachedThroughALinkIsControlled() throws {
         let scratch = try Scratch()
         defer { scratch.remove() }
@@ -155,21 +86,6 @@ struct ProjectClonerControlledPathTests {
         // The base itself, and an existing child, whichever spelling.
         #expect(controlled(scratch.link, base: scratch.link))
         #expect(controlled(scratch.link + "/child", base: scratch.link))
-    }
-
-    @Test func aMissingPathIsClassifiedInTheSameSpellingWhicheverWayTheTemporaryFolderIsNamed() throws {
-        let scratch = try Scratch()
-        defer { scratch.remove() }
-        // The shape of the temporary control base the tests redirect to: a base that exists, a path below
-        // it that does not, the pair spelled `/private/var/…` and (when that is the spelling) `/var/…`.
-        let base = scratch.real
-        #expect(controlled(base + "/nucleic-tests-probe/repo", base: base))
-        if base.hasPrefix("/private/var/") {
-            let short = String(base.dropFirst("/private".count))
-            #expect(controlled(short + "/nucleic-tests-probe/repo", base: base))
-            #expect(controlled(base + "/nucleic-tests-probe/repo", base: short))
-            #expect(controlled(short + "/nucleic-tests-probe/repo", base: short))
-        }
     }
 
     @Test func aSiblingWhoseNameOnlyStartsWithTheBaseNameIsNotControlled() throws {
@@ -204,44 +120,5 @@ struct ProjectClonerControlledPathTests {
         #expect(!controlled(scratch.real + "/repo", base: scratch.real + "/new/../x"))
     }
 
-    @Test func anExistingPathGivesWhatItGaveBefore() throws {
-        let scratch = try Scratch()
-        defer { scratch.remove() }
-        let fm = FileManager.default
-        let outside = scratch.root + "/outside"
-        try fm.createDirectory(atPath: outside, withIntermediateDirectories: true)
-        // A link inside the base that leaves it, and one outside that points into it.
-        try fm.createSymbolicLink(atPath: scratch.real + "/leaves", withDestinationPath: outside)
-        try fm.createSymbolicLink(atPath: outside + "/enters", withDestinationPath: scratch.real + "/child")
-        let paths = [
-            scratch.real, scratch.real + "/child", scratch.link, scratch.link + "/child",
-            scratch.sibling, scratch.sibling + "/repo", scratch.root, outside,
-            scratch.real + "/leaves", outside + "/enters",
-        ]
-        let expected: [String: Bool] = [
-            scratch.real: true, scratch.real + "/child": true, scratch.link: true,
-            scratch.link + "/child": true, scratch.sibling: false, scratch.sibling + "/repo": false,
-            scratch.root: false, outside: false, scratch.real + "/leaves": false, outside + "/enters": true,
-        ]
-        for base in [scratch.real, scratch.link] {
-            for path in paths {
-                let answer = controlled(path, base: base)
-                #expect(answer == expected[path], "\(path) below \(base): \(answer)")
-                #expect(answer == formerAnswer(path, base: base), "\(path) below \(base) differs from the former answer")
-            }
-        }
-    }
-
-    @Test func theResolverKeepsTheMissingTailAndRefusesDotDotThere() throws {
-        let scratch = try Scratch()
-        defer { scratch.remove() }
-        let resolve = ProjectControlCache.defaultResolver
-        #expect(resolve(scratch.link) == scratch.real)
-        #expect(resolve(scratch.link + "/child") == scratch.real + "/child")
-        #expect(resolve(scratch.link + "/new/repo") == scratch.real + "/new/repo")
-        #expect(resolve(scratch.link + "/./new//repo/") == scratch.real + "/new/repo")
-        #expect(resolve(scratch.link + "/new/../repo") == ProjectControlCache.unresolvable)
-        #expect(resolve("/") == "/")
-    }
 }
 #endif

@@ -1172,7 +1172,7 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
             // A translated upstream may support a larger window than Claude Code assumes, but Claude
             // Code owns history compaction in this harness. Mirror the host's context-window policy
             // through its process-local flag so the opt-in survives first turns and resumes.
-            args += hostData.contextWindowArguments(run.model)
+            args += hostData.contextWindowArguments(run)
             // A permission-time denial is too late to keep a native Task/Agent lifecycle out of the
             // transcript. Remove both tool names from Claude's built-in set at launch. Append this
             // after caller-supplied args so an override cannot accidentally restore them.

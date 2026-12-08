@@ -62,7 +62,12 @@ public struct SealedCredentialBox: Sendable, Codable, Equatable {
         }
         let ephemeral = Curve25519.KeyAgreement.PrivateKey()
         let ephemeralPublic = ephemeral.publicKey.rawRepresentation
-        let shared = try ephemeral.sharedSecretFromKeyAgreement(with: recipient)
+        let shared: SharedSecret
+        do {
+            shared = try ephemeral.checkedSharedSecret(with: recipient)
+        } catch {
+            throw SealedCredentialError.malformedKey
+        }
         let key = deriveKey(
             shared: shared, ephemeralPublicKey: ephemeralPublic, recipientPublicKey: recipientPublicKey)
         let sealed = try ChaChaPoly.seal(plaintext, using: key, authenticating: additionalData)
@@ -82,7 +87,7 @@ public struct SealedCredentialBox: Sendable, Codable, Equatable {
         }
         let recipientPublic = recipientKey.publicKey.rawRepresentation
         do {
-            let shared = try recipientKey.sharedSecretFromKeyAgreement(with: ephemeral)
+            let shared = try recipientKey.checkedSharedSecret(with: ephemeral)
             let key = Self.deriveKey(
                 shared: shared, ephemeralPublicKey: ephemeralPublicKey,
                 recipientPublicKey: recipientPublic)

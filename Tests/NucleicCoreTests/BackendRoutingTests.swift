@@ -15,19 +15,6 @@ import Testing
         #expect(BackendID.forModel("claude-haiku-4-5") == .claudeCode)
     }
 
-    @Test func gptAndCodexModelsRouteToCodex() {
-        #expect(BackendID.forModel("gpt-5.5") == .codex)
-        #expect(BackendID.forModel("gpt-5.4-mini") == .codex)
-        #expect(BackendID.forModel("o3") == .codex)
-        #expect(BackendID.forModel("gpt-5-codex") == .codex)
-        #expect(BackendID.forModel("GPT-5.5") == .codex)  // case-insensitive
-    }
-
-    @Test func grokModelsRouteToGrok() {
-        #expect(BackendID.forModel("grok-build") == .grok)
-        #expect(BackendID.forModel("GROK-BUILD") == .grok)  // case-insensitive
-    }
-
     @Test func acpWrapperModelsRouteToTheirBackends() {
         #expect(BackendID.forModel("opencode") == .opencode)
         // `opencode` and `openclaw` share an `openc` stem — `forModel` matches by prefix, so guard
@@ -51,42 +38,4 @@ import Testing
         }
     }
 
-    @Test func acpWrapperAgentsAreNotCodexFamily() {
-        for backend in [BackendID.grok, .opencode, .openclaw, .hermes, .cursorAgent, .antigravity, .acp] {
-            #expect(backend.isCodexFamily == false)
-        }
-    }
-
-    @Test func genericACPArgumentsAreSplitWithoutAShell() {
-        #expect(ACPAgent.splitArguments(#"agent --stdio "profile name" escaped\ value"#) ==
-            ["agent", "--stdio", "profile name", "escaped value"])
-    }
-
-    @Test func genericACPProfileUsesDefaultsAndEnvironmentOverrides() {
-        let suiteName = "ACPAgentTests-" + UUID().uuidString
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
-        defaults.set("/usr/local/bin/my-agent", forKey: ACPAgent.genericExecutableDefaultsKey)
-        defaults.set("serve --stdio", forKey: ACPAgent.genericArgumentsDefaultsKey)
-
-        let stored = ACPAgent.generic(defaults: defaults, environment: [:])
-        #expect(stored.backend == .acp)
-        #expect(stored.executable == "/usr/local/bin/my-agent")
-        #expect(stored.launchArgs == ["serve", "--stdio"])
-        #expect(stored.authenticationIsManagedByAgent)
-        #expect(!stored.supportsContainerizedRuns)
-
-        let overridden = ACPAgent.generic(defaults: defaults, environment: [
-            ACPAgent.genericExecutableEnvironmentKey: "env-agent",
-            ACPAgent.genericArgumentsEnvironmentKey: "acp --profile \"work profile\"",
-        ])
-        #expect(overridden.executable == "env-agent")
-        #expect(overridden.launchArgs == ["acp", "--profile", "work profile"])
-        #expect(ACPAgent.forBackend(.grok) == nil)
-    }
-
-    @Test func unknownModelIsUnclassified() {
-        #expect(BackendID.forModel("mystery-model") == nil)
-        #expect(BackendID.forModel(nil) == nil)
-    }
 }

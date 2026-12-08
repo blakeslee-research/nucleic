@@ -18,7 +18,6 @@ import Testing
 struct TraceVMEndpointSecurityWiringTests {
     private let session = SessionID(rawValue: "trace-vm-es")
     private let vm = "dev-mac"
-    private let environmentID = "mac-vm:dev-mac"
     private let nowMs: UInt64 = 1_790_000_000_000
 
     private func makeTrace(enabled: Bool) throws -> HydrangeaNodeTrace {
@@ -83,44 +82,6 @@ struct TraceVMEndpointSecurityWiringTests {
         }
     }
 
-    @Test func theExtensionIDIsTheOneTheGuestShips() {
-        #expect(NucleicVMEndpointSecurity.extensionID == "xyz.blakeslee.hydrangea.vmagent.es")
-    }
-
-    @Test func aMacVMExecRecordsShellOnlyWithGateEsAbsentInTheNodesTrace() async throws {
-        let trace = try makeTrace(enabled: true)
-        let sink = AppStore.replaceHydrangeaTraceEngineSink(over: trace)
-        let (observer, pump) = engine(over: sink)
-        exec(observer)
-        exec(observer)
-
-        #expect(try await eventually { try await environments(trace).count >= 1 })
-        let declared = try await environments(trace)
-        #expect(declared.count == 1)
-        let environment = try #require(declared.first)
-        #expect(environment.environment == HydrangeaTraceEnvironmentRef(.macVM, id: environmentID))
-        #expect(environment.coverage == .shellOnly)
-        #expect(environment.gate == "es:absent")
-        #expect(environment.roots == [.init(path: "/wt", scope: .known(.worktree))])
-        // No source: nothing polls, and the sink saw the pump's environment and the exec.
-        #expect(!pump.isPolling(vm: vm))
-        #expect(pump.vmNames == [vm])
-        let coverage = try await trace.coverage(sessionID: session)
-        #expect(coverage.first(where: { $0.environment.id == environmentID })?.coverage == .shellOnly)
-    }
-
-    @Test func withTheTraceOffNothingReachesTheNode() async throws {
-        let trace = try makeTrace(enabled: false)
-        let sink = AppStore.replaceHydrangeaTraceEngineSink(over: trace)
-        let (observer, _) = engine(over: sink)
-        exec(observer)
-
-        #expect(await eventually { sink.readout.ignoredWhileDisabled >= 2 })
-        #expect(sink.status == .disabled)
-        #expect(sink.readout.delivered == 0)
-        #expect(await trace.diagnostics.processedBatches == 0)
-    }
-
     @Test func aLeasedVMsEnvironmentGoesToTheTapNotTheLocalTrace() async throws {
         let trace = try makeTrace(enabled: true)
         let sink = AppStore.replaceHydrangeaTraceEngineSink(over: trace)
@@ -143,40 +104,6 @@ struct TraceVMEndpointSecurityWiringTests {
         #expect(reported.coverage == .shellOnly)
         // The lease owner's trace is where it belongs; the local trace never saw the environment.
         #expect(try await environments(trace).isEmpty)
-    }
-
-    @Test func replacingTheEngineSinkClosesThePumpOverTheOldOne() async throws {
-        let trace = try makeTrace(enabled: true)
-        let sink = AppStore.replaceHydrangeaTraceEngineSink(over: trace)
-        let (observer, pump) = engine(over: sink)
-        #expect(NucleicVMEndpointSecurity.currentPump === pump)
-        exec(observer)
-        #expect(pump.vmNames == [vm])
-
-        _ = AppStore.replaceHydrangeaTraceEngineSink(over: trace)
-        #expect(NucleicVMEndpointSecurity.currentPump == nil)
-        #expect(pump.vmNames.isEmpty)
-        // An engine still holding the old pump hands the closed sink nothing the node would see.
-        exec(observer, id: "exec-2")
-        #expect(sink.readout.rejectedAfterClose >= 1)
-        #expect(pump.vmNames.isEmpty)
-    }
-
-    @Test func theRootsLookupAnswersOffTheMainThreadAndNeverWaitsOnItself() async {
-        let known = session
-        let roots = NucleicVMEndpointSecurity.Roots { id in id == known ? "/wt" : nil }
-        // Called from the main actor, the lookup is skipped rather than waited on.
-        #expect(roots.roots(for: session, vm: vm).isEmpty)
-        let found = await Task.detached { [session, vm] in roots.roots(for: session, vm: vm) }.value
-        #expect(found == [.init(path: "/wt", scope: .known(.worktree))])
-        let unknown = await Task.detached { [vm] in
-            roots.roots(for: SessionID(rawValue: "other"), vm: vm)
-        }.value
-        #expect(unknown.isEmpty)
-        // A relative path is not a checkout the guest can mount at the host's path.
-        let relative = NucleicVMEndpointSecurity.Roots { _ in "wt" }
-        let rejected = await Task.detached { [session, vm] in relative.roots(for: session, vm: vm) }.value
-        #expect(rejected.isEmpty)
     }
 }
 

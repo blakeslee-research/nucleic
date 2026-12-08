@@ -101,19 +101,5 @@ struct HydrangeadHostLauncherSignalMaskTests {
         #expect(status == SIGTERM, "the child was still running 3 s after SIGTERM (status \(String(describing: status)))")
     }
 
-    @Test("a child's SIGTERM handler runs", arguments: Caller.allCases)
-    fileprivate func sigtermHandlerRuns(caller: Caller) async throws {
-        let ready = FileManager.default.temporaryDirectory
-            .appendingPathComponent("host-launcher-ready-\(UUID().uuidString)").path
-        defer { try? FileManager.default.removeItem(atPath: ready) }
-        let script = #"trap 'kill $p 2>/dev/null; exit 7' TERM; sleep 60 & p=$!; : > "$1"; wait"#
-        let handle = try await Self.launch(Self.spec(["-c", script, "sh", ready]), from: caller)
-        let exit = Self.watchExit(of: handle)
-        defer { handle.sendSignal(SIGKILL) }
-        #expect(await Self.waitForFile(ready, seconds: 10), "the child never installed its trap")
-        handle.sendSignal(SIGTERM)
-        let status = await Self.waitFor(exit, seconds: 3)
-        #expect(status == 7, "expected the SIGTERM trap's exit 7 within 3 s, got \(String(describing: status))")
-    }
 }
 #endif

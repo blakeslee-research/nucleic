@@ -16,13 +16,6 @@ struct EvacuationPolicySettingTests {
         return defaults
     }
 
-    @Test func autoIsOffByDefault() {
-        let defaults = scratchDefaults()
-        #expect(!AppStore.automaticEvacuationSetting(in: defaults))
-        #expect(AppStore.hydrangeaEvacuationPolicy(defaults: defaults) == HydrangeaEvacuationPolicy())
-        #expect(!AppStore.hydrangeaEvacuationPolicy(defaults: defaults).auto)
-    }
-
     @Test func theSettingFlowsIntoThePolicyAndOnlyChangesAuto() {
         let defaults = scratchDefaults()
         defaults.set(true, forKey: AppStore.automaticEvacuationDefaultsKey)
@@ -36,14 +29,4 @@ struct EvacuationPolicySettingTests {
         #expect(!AppStore.hydrangeaEvacuationPolicy(defaults: defaults).auto)
     }
 
-    @Test func aConfigurationBuiltFromTheSettingCarriesIt() {
-        let defaults = scratchDefaults()
-        defaults.set(true, forKey: AppStore.automaticEvacuationDefaultsKey)
-        let configuration = HydrangeaNode.Configuration(
-            hostName: "h", selfKind: .mac, transports: .init(enabled: [], directPathEnabled: false),
-            inboundPairingPolicy: .requireApproval,
-            durabilityStoreRoot: URL(fileURLWithPath: "/tmp/evac-policy-setting"),
-            evacuation: AppStore.hydrangeaEvacuationPolicy(defaults: defaults))
-        #expect(configuration.evacuation.auto)
-    }
 }

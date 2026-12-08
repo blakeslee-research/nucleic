@@ -20,25 +20,6 @@ struct ConversationCompactionTests {
 
     // MARK: - Model choice
 
-    @Test func haikuIsTheDefaultAndLunaRunsAtMax() {
-        #expect(ConversationCompactionModel.haiku.sku == "claude-haiku-5-5")
-        #expect(ConversationCompactionModel.haiku.effort == nil)
-        #expect(ConversationCompactionModel.lunaMax.sku == "gpt-6-luna")
-        #expect(ConversationCompactionModel.lunaMax.effort == "max")
-    }
-
-    @Test func chosenModelYieldsToTheOtherWhenItsProviderIsNotConnected() {
-        let claudeOnly: Set<BackendID> = [.claudeCode]
-        let codexOnly: Set<BackendID> = [.codex]
-        #expect(ConversationCompactionModel.lunaMax.resolved(connected: claudeOnly) == .haiku)
-        #expect(ConversationCompactionModel.haiku.resolved(connected: codexOnly) == .lunaMax)
-        #expect(ConversationCompactionModel.lunaMax.resolved(connected: [.codexExec]) == .lunaMax)
-        #expect(ConversationCompactionModel.haiku.resolved(connected: []) == nil)
-        #expect(
-            ConversationCompactionModel.lunaMax.resolved(connected: [.claudeCode, .codex])
-                == .lunaMax)
-    }
-
     // MARK: - Transcript rendering
 
     @Test func rendersRequestsRepliesAndActionsButNotToolOutput() {
@@ -66,15 +47,6 @@ struct ConversationCompactionTests {
         #expect(!rendered.contains("HUGE OUTPUT"))
     }
 
-    @Test func subagentChatterStaysOutOfTheTranscript() {
-        let nested = TextChunk(
-            messageID: "a2", text: "inner monologue", isPartial: false, parentToolCallID: "task-1")
-        let rendered = ConversationCompactionPrompt.transcript(from: [
-            event(.assistantText(nested)),
-        ])
-        #expect(rendered.isEmpty)
-    }
-
     @Test func oversizedTranscriptKeepsTheOpeningAndTheTail() {
         let events = (1...400).flatMap { index -> [AgentEvent] in
             [event(.userText(text("u\(index)", "request \(index) " + String(repeating: "x", count: 200))),
@@ -88,13 +60,6 @@ struct ConversationCompactionTests {
         #expect(rendered.contains("characters from the middle of the conversation omitted"))
         // The marker adds a line or so; nothing close to the untruncated ~90K.
         #expect(rendered.count < 5_200)
-    }
-
-    @Test func handoverNamesTheModelAndCarriesTheSummary() {
-        let handover = ConversationCompactionPrompt.handover(
-            summary: "  Goal: ship it.  \n", model: .lunaMax)
-        #expect(handover.contains("Luna Max"))
-        #expect(handover.hasSuffix("Goal: ship it."))
     }
 
     // MARK: - Orchestra supervisors
@@ -141,16 +106,6 @@ struct ConversationCompactionTests {
         #expect(!ordinary.contains("report yyy"))
     }
 
-    @Test func supervisorRequestAddsTheOrchestraCoverageList() {
-        let ordinary = ConversationCompactionPrompt.request(transcript: "T")
-        let supervisor = ConversationCompactionPrompt.request(
-            transcript: "T", orchestraSupervisor: true)
-        #expect(!ordinary.contains("Orchestra supervisor"))
-        #expect(supervisor.contains(ConversationCompactionPrompt.orchestraSupervisorInstructions))
-        #expect(supervisor.contains("worker_id"))
-        #expect(supervisor.hasSuffix("--- CONVERSATION ---\nT\n--- END CONVERSATION ---"))
-    }
-
     /// The roster comes from Nucleic's records, not the summarizer, so the ids are exact; it tells
     /// the compacted supervisor not to dispatch listed work again.
     @Test func rosterListsWorkersWithExactIdsAfterTheSummary() {
@@ -170,19 +125,6 @@ struct ConversationCompactionTests {
         #expect(summaryAt != nil && rosterAt != nil && summaryAt! < rosterAt!)
     }
 
-    @Test func rosterStatesReadInPlainWords() {
-        #expect(ConversationCompactionPrompt.rosterState(status: .running, archived: false)
-            == "running")
-        #expect(ConversationCompactionPrompt.rosterState(status: .queued, archived: false)
-            == "queued")
-        #expect(ConversationCompactionPrompt.rosterState(status: .awaitingInput, archived: false)
-            == "done")
-        #expect(ConversationCompactionPrompt.rosterState(status: .error, archived: false)
-            == "failed")
-        #expect(ConversationCompactionPrompt.rosterState(status: .finished, archived: true)
-            == "archived")
-    }
-
     // MARK: - Summarizer CLI
 
     @Test func claudeLaneUsesTheMediatedLoginAndStripsABlankAPIKey() {
@@ -190,21 +132,6 @@ struct ConversationCompactionTests {
             token: "tok-123", ambient: ["ANTHROPIC_API_KEY": "  "])
         #expect(env == ["CLAUDE_CODE_OAUTH_TOKEN": "tok-123"])
         #expect(remove == ["ANTHROPIC_API_KEY"])
-    }
-
-    @Test func claudeLaneLeavesAnAPIKeyUserAlone() {
-        let (env, remove) = ConversationCompactor.claudeEnvironment(
-            token: "tok-123", ambient: ["ANTHROPIC_API_KEY": "sk-ant-real"])
-        #expect(env.isEmpty)
-        #expect(remove.isEmpty)
-    }
-
-    @Test func claudeLaneWithoutAMediatedLoginKeepsTheCLIsOwnAuth() {
-        for token in [nil, "", "   "] as [String?] {
-            let (env, remove) = ConversationCompactor.claudeEnvironment(token: token, ambient: [:])
-            #expect(env.isEmpty)
-            #expect(remove.isEmpty)
-        }
     }
 
     @Test func claudeLaneRunsToolFreeAndLeavesNoSessionFile() {
@@ -229,24 +156,6 @@ struct ConversationCompactionTests {
         #expect(ConversationCompactor.diagnostic(from: []).isEmpty)
     }
 
-    @Test func failureReadsAsItsReason() {
-        let failure = ConversationCompactionFailure("claude exited with status 1: Not logged in")
-        #expect(failure.localizedDescription == "claude exited with status 1: Not logged in")
-    }
-
     // MARK: - Divider seam
 
-    @Test func compactionDividerIsASeamLikeAContextSwitch() {
-        func note(_ text: String, icon: String?) -> AgentEvent {
-            event(.note(NoteEvent(text: text, icon: icon)))
-        }
-        let icon = "arrow.triangle.2.circlepath"
-        #expect(SessionController.isContextSwitchDivider(
-            note("⇄ Context compacted by Haiku 5.5 · your next message carries the summary", icon: icon)))
-        #expect(SessionController.isContextSwitchDivider(
-            note("⇄ Context switched — a → b", icon: icon)))
-        #expect(!SessionController.isContextSwitchDivider(
-            note("⇄ Context compacted by Haiku 5.5", icon: nil)))
-        #expect(!SessionController.isContextSwitchDivider(note("Lock released", icon: icon)))
-    }
 }

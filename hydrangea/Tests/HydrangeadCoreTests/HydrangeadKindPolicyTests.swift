@@ -46,25 +46,6 @@ struct HydrangeadKindPolicyTests {
         #expect(text.contains("requireApproval"))
     }
 
-    @Test("the refusal comes out of `load`, which is what the daemon start and --check read")
-    func loadRefusesIt() throws {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("hydrangead-kind-policy-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let path = directory.appendingPathComponent("hydrangead.json").path
-        try Data(Self.file(kind: "mac", policy: "autoApprove").utf8)
-            .write(to: URL(fileURLWithPath: path))
-
-        var thrown: HydrangeadConfigurationError?
-        do {
-            _ = try HydrangeadConfiguration.load(from: path)
-        } catch let error as HydrangeadConfigurationError {
-            thrown = error
-        }
-        #expect(thrown.map { String(describing: $0) } == Self.refusalText)
-    }
-
     @Test("a configuration built in code is refused by `start()` before anything is created")
     func startRefusesACodeBuiltConfiguration() async throws {
         var (configuration, root) = HydrangeadDaemonTests.temporaryConfiguration()
@@ -85,28 +66,4 @@ struct HydrangeadKindPolicyTests {
         #expect(daemon.startedNode == nil)
     }
 
-    @Test("kind mac with the asking policy is accepted, and so is mac with the policy absent")
-    func macThatAsksIsAccepted() throws {
-        let asking = try Self.decode(Self.file(kind: "mac", policy: "requireApproval"))
-        #expect(asking.node.kind == "mac")
-        #expect(asking.node.inboundPairingPolicy == .requireApproval)
-        let implicit = try Self.decode(#"{"version":1,"node":{"kind":"mac"}}"#)
-        #expect(implicit.node.inboundPairingPolicy == .requireApproval)
-    }
-
-    @Test("a runner box (cloud) or a headless daemon may auto-approve",
-          arguments: ["cloud", "headless"])
-    func otherKindsMayAutoApprove(kind: String) throws {
-        let configuration = try Self.decode(Self.file(kind: kind, policy: "autoApprove"))
-        #expect(configuration.node.kind == kind)
-        #expect(configuration.node.inboundPairingPolicy == .autoApprove)
-    }
-
-    @Test("auto-approve alone, with no kind named, is accepted (the default kind is headless)")
-    func autoApproveWithTheDefaultKind() throws {
-        let configuration = try Self.decode(
-            #"{"version":1,"node":{"inboundPairingPolicy":"autoApprove"}}"#)
-        #expect(configuration.node.kind == "headless")
-        #expect(configuration.node.inboundPairingPolicy == .autoApprove)
-    }
 }

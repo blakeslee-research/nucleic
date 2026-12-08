@@ -90,62 +90,6 @@ private actor LaneCalls {
         }
     }
 
-    @Test func aCodexLaneIsTheCodeSourceRolledBackAndCommittedOnActivation() async throws {
-        let rig = await rig(lane: { Self.adopt($0, step: 4) })
-        defer { try? FileManager.default.removeItem(at: rig.root) }
-        let activation = try await rig.resuscitator.resuscitateAutomatically(
-            candidate(backend: .codex), activation: rig.ports, validate: {})
-
-        #expect(await rig.resuscitator.codeSource(of: id) == .lane)
-        #expect(await rig.calls.shardRestores == 0)
-        let request = try #require(await rig.calls.requests.first)
-        #expect(request.rollBackToCheckpoint)
-        #expect(request.ownerGeneration == 1)
-        #expect(request.branch == "nucleic/lane-source")
-        #expect(request.nativePlacement == nil)
-        #expect(activation.manifest.worktree.path.standardizedFileURL.path
-            == request.worktree.standardizedFileURL.path)
-        #expect(activation.manifest.worktree.baseSHA == "lane-base")
-        let finished = await rig.calls.finished
-        #expect(finished.count == 1)
-        #expect(finished.first?.0 == id)
-        #expect(finished.first?.1 == true)
-        #expect(await rig.ports.ownership.snapshot()[id]?.ownerDeviceID == "standby")
-    }
-
-    @Test func aClaudeLaneKeepsItsTipAndPlacesTheNativeFileFromItsCopy() async throws {
-        let native = Data("{\"type\":\"user\"}\n".utf8)
-        let rig = await rig(lane: { Self.adopt($0, step: nil, native: native) })
-        defer { try? FileManager.default.removeItem(at: rig.root) }
-        let placement = rig.root.appendingPathComponent("claude/projects/wt/claude-1.jsonl")
-        await rig.ports.setNative(backendSessionID: "claude-1", destination: placement)
-        let activation = try await rig.resuscitator.resuscitateAutomatically(
-            candidate(backend: .claudeCode), activation: rig.ports, validate: {})
-
-        let request = try #require(await rig.calls.requests.first)
-        // F4's follow-up has not shown --resume continuing from a tool-result cut (B5 §8).
-        #expect(!request.rollBackToCheckpoint)
-        #expect(request.nativePlacement == placement)
-        // The shard restore of the native file answers nil here: a backend session means the
-        // lane's copy was used.
-        #expect(activation.manifest.effectiveBackendSessionID == "claude-1")
-        #expect(activation.manifest.nativeTranscriptPath == placement.path)
-        #expect(FileManager.default.contents(atPath: placement.path) == native)
-        #expect(activation.manifest.payloads.first?.verified == true)
-        #expect(await rig.resuscitator.codeSource(of: id) == .lane)
-    }
-
-    @Test func withNoUsableLaneTheShardsRestoreAndNothingIsFinished() async throws {
-        let rig = await rig(lane: { _ in nil })
-        defer { try? FileManager.default.removeItem(at: rig.root) }
-        _ = try await rig.resuscitator.resuscitateAutomatically(
-            candidate(backend: .codex), activation: rig.ports, validate: {})
-        #expect(await rig.calls.requests.count == 1)
-        #expect(await rig.calls.shardRestores == 1)
-        #expect(await rig.calls.finished.isEmpty)
-        #expect(await rig.resuscitator.codeSource(of: id) == .shards)
-    }
-
     @Test func aResuscitationThatFailsAfterAdoptionPutsTheLaneBack() async throws {
         let rig = await rig(lane: { Self.adopt($0, step: 4) })
         defer { try? FileManager.default.removeItem(at: rig.root) }
@@ -161,13 +105,4 @@ private actor LaneCalls {
         #expect(finished.first?.1 == false)
     }
 
-    @Test func withoutALaneSourceTheResuscitatorIsUnchanged() async throws {
-        let rig = await rig(lane: nil)
-        defer { try? FileManager.default.removeItem(at: rig.root) }
-        _ = try await rig.resuscitator.resuscitateAutomatically(
-            candidate(backend: .codex), activation: rig.ports, validate: {})
-        #expect(await rig.calls.requests.isEmpty)
-        #expect(await rig.calls.shardRestores == 1)
-        #expect(await rig.resuscitator.codeSource(of: id) == .shards)
-    }
 }

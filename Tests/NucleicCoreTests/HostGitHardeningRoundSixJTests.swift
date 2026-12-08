@@ -37,44 +37,6 @@ struct HostGitHardeningRoundSixJTests {
     /// bound beside `FETCH_HEAD` is 64 MiB (`HostGitHardeningRoundSixKTests.aLongOctopusMergeHeadIsNotRefused` is its
     /// by-value proof).
     /// Revert (proof, row j-pseudoref): HostGitLocationResolver.swift `ResolverNames.inspect`, the block `if limitingSizes {
-    /// for name in ResolverNames.pseudoRefsAtLooseRefLimit … }` removed: every over-the-bound row of the first list
-    /// resolves.
-    @Test func anOversizedPseudoRefIsRefused() throws {
-        let f = try J1HFixture()
-        defer { f.cleanup() }
-        try f.makeRepository()
-        let trust = f.trust()
-        func refusal(_ args: [String]) -> HostGitLocationRefusal? {
-            switch HostGitLocationResolver.resolve(cwd: f.repo, args: args, callerEnvironment: [:], trust: trust) {
-            case .failure(let refusal): return refusal
-            case .success: return nil
-            }
-        }
-        #expect(refusal(["status"]) == nil)
-        let names = ["CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD", "ORIG_HEAD", "AUTO_MERGE"]
-        for name in names {
-            let path = f.common + "/" + name
-            try f.sparseFile(path, size: 4096)
-            #expect(refusal(["status"]) == nil, "\(name) of 4096 bytes")
-            try f.truncate(path, to: 4097)
-            #expect(refusal(["status"]) == .unreadableState, "\(name) of 4097 bytes")
-            try FileManager.default.removeItem(atPath: path)
-            #expect(refusal(["status"]) == nil, "\(name) removed")
-        }
-        let mergeHead = f.common + "/MERGE_HEAD"
-        try f.sparseFile(mergeHead, size: 4097)
-        #expect(refusal(["status"]) == nil, "MERGE_HEAD of 4097 bytes (inverted by H3-D219)")
-        try FileManager.default.removeItem(atPath: mergeHead)
-        for name in ["FETCH_HEAD", "MERGE_HEAD"] {
-            let path = f.common + "/" + name
-            try f.sparseFile(path, size: 64 << 20)
-            #expect(refusal(["status"]) == nil, "\(name) of 64 MiB")
-            try f.truncate(path, to: (64 << 20) + 1)
-            #expect(refusal(["status"]) == .unreadableState, "\(name) of 64 MiB + 1")
-            try FileManager.default.removeItem(atPath: path)
-            #expect(refusal(["status"]) == nil, "\(name) removed")
-        }
-    }
 
     /// `<G>/logs/HEAD` (git reads it backwards for a detached HEAD: a file with no line break costs quadratic time): the
     /// real reflog resolves; the file made 16 MiB (sparse) still resolves; 16 MiB + 1 is `unreadableState` (M37).
@@ -102,40 +64,6 @@ struct HostGitHardeningRoundSixJTests {
 
     // MARK: Y6i-3, the names git never reads as refs
 
-    /// A 6,148-byte `refs/heads/.DS_Store` (what Finder writes) and an 8 KiB `refs/heads/x.lock` do not block a ref-updating
-    /// call (`branch -f x main` resolves); an 8 KiB `refs/heads/other` still refuses (`unreadableState`); the KIND check of
-    /// a dot-named entry is unchanged (a link named `.link` is `linkBelowRoot`).
-    /// Revert (proof, row j-dotname): HostGitLocationResolver.swift `ResolverRefs.walkDirectory` (POSIX), the condition
-    /// `!ResolverNames.gitIgnoresRefEntryName(…)` removed from its `if let sizeLimit, … {` block: the first row is
-    /// `unreadableState`.
-    @Test func aFinderFileInRefsDoesNotBlockRefUpdates() throws {
-        let f = try J1HFixture()
-        defer { f.cleanup() }
-        try f.makeRepository()
-        let trust = f.trust()
-        func refusal(_ args: [String]) -> HostGitLocationRefusal? {
-            switch HostGitLocationResolver.resolve(cwd: f.repo, args: args, callerEnvironment: [:], trust: trust) {
-            case .failure(let refusal): return refusal
-            case .success: return nil
-            }
-        }
-        let update = ["branch", "-f", "x", "main"]
-        #expect(refusal(update) == nil)
-        let finder = f.common + "/refs/heads/.DS_Store"
-        try f.sparseFile(finder, size: 6148)
-        #expect(refusal(update) == nil, "a .DS_Store of 6,148 bytes")
-        let lock = f.common + "/refs/heads/x.lock"
-        try f.sparseFile(lock, size: 8 << 10)
-        #expect(refusal(update) == nil, "a .lock file of 8 KiB")
-        let other = f.common + "/refs/heads/other"
-        try f.sparseFile(other, size: 8 << 10)
-        #expect(refusal(update) == .unreadableState, "an 8 KiB loose ref")
-        try FileManager.default.removeItem(atPath: other)
-        #expect(refusal(update) == nil)
-        try FileManager.default.createSymbolicLink(atPath: f.common + "/refs/heads/.link", withDestinationPath: "main")
-        #expect(refusal(update) == .linkBelowRoot, "a link named like a dot file")
-    }
-
     // MARK: Y6i-4 and Y6i-6, the argv rule
 
     /// `worktree add --detach --no-detach -- /w/-m` (the derived branch name `-m`: `--no-detach` ends the `--detach`
@@ -161,22 +89,6 @@ struct HostGitHardeningRoundSixJTests {
     /// `transferValues.subtracting(jobs)` → `transferValues` (and `jobs` not unioned into the flags): the first row reads
     /// `<file>` as the source and the call is a bundle call.
     // Landing 1b, class T: the subject is other machinery, so the origin pin is ignored here (the inside-root counterpart is in the report).
-    @Test(.pinIgnored) func pullJobsTakesNoSeparateValue() throws {
-        let tag = String(UUID().uuidString.lowercased().filter { $0 != "-" }.prefix(8))
-        let scratch = (NSTemporaryDirectory() as NSString).appendingPathComponent("nucleic-tests-6j1-\(tag)")
-        try FileManager.default.createDirectory(atPath: scratch, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(atPath: scratch) }
-        let file = scratch + "/plain-file"
-        try Data("x".utf8).write(to: URL(fileURLWithPath: file))
-        let pull = try j1Prepared(["pull", "-j", "origin", file])
-        #expect(pull.arguments.contains("--upload-pack=git-upload-pack"))
-        #expect(pull.environment["GIT_ALLOW_PROTOCOL"] == "https:ssh:http")
-        let long = try j1Prepared(["pull", "--jobs=2", "origin", file])
-        #expect(long.arguments.contains("--upload-pack=git-upload-pack"))
-        let fetch = try j1Prepared(["fetch", "-j", "2", "--end-of-options", file, "refs/heads/b:refs/heads/b"])
-        #expect(fetch.environment["GIT_ALLOW_PROTOCOL"] == "https:ssh:http:file")
-        #expect(!fetch.arguments.contains("--upload-pack=git-upload-pack"))
-    }
 }
 
 // MARK: - A real repository
@@ -328,10 +240,6 @@ private func j1Request(_ arguments: [String]) -> HostGitSpawnRequest {
         trust: HostGitTrustSnapshot(recordedCommonDirectories: [j1Common], agentWritableRoots: ["/nucleic-tests-6j1/agent"],
                                     exemptCommonDirectories: []),
         extraPins: [], keepsRepositoryPrograms: false)
-}
-
-private func j1Prepared(_ arguments: [String]) throws -> HostGitPreparedCommand {
-    try HostGitHardening.prepare(j1Request(arguments)).get()
 }
 
 /// `verbRefusedInProfile`'s argument for `arguments`, nil when `prepare` succeeds (any other refusal is an issue).

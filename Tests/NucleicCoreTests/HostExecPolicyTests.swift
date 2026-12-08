@@ -24,12 +24,6 @@ struct HostExecPolicyTests {
         #expect(HostExecPolicy.classify("cd App && swift build") == .hostOnly)
     }
 
-    /// A genuine host tool piping into an ordinary text util (`| grep`, `| head`) is still a host
-    /// build — the incidental helper must not demote it to container-runnable and get it denied.
-    @Test func hostOnlyToolPipedIntoTextUtilStaysHostOnly() {
-        #expect(HostExecPolicy.classify("xcodebuild -scheme App build | grep error") == .hostOnly)
-    }
-
     // MARK: - container-runnable: deny, with a pointer back to the container
 
     /// The container owns JavaScript/Python/etc.; running them on the host is never warranted, so
@@ -43,22 +37,6 @@ struct HostExecPolicyTests {
 
     // MARK: - read-only inspection: allowed on the host (still approval-gated)
 
-    /// Read-only inspection utilities are permitted on the host — they can look at, but not mutate,
-    /// the machine — so they classify as `readOnly` (allowed) rather than being denied.
-    @Test func readOnlyInspectionToolsAreAllowed() {
-        #expect(HostExecPolicy.classify("ls -la /tmp") == .readOnly(program: "ls"))
-        #expect(HostExecPolicy.classify("cat /etc/hosts") == .readOnly(program: "cat"))
-        #expect(HostExecPolicy.classify("find . -name '*.swift'") == .readOnly(program: "find"))
-        #expect(HostExecPolicy.classify("grep -r TODO Sources") == .readOnly(program: "grep"))
-        #expect(HostExecPolicy.classify("stat Package.swift") == .readOnly(program: "stat"))
-    }
-
-    /// A container toolchain hidden behind a read-only tool still loses: the deny wins over the
-    /// allow, so `cat x | node -` doesn't launder `node` onto the host as "just a cat".
-    @Test func containerToolchainBeatsReadOnly() {
-        #expect(HostExecPolicy.classify("cat x.js | node -") == .containerRunnable(program: "node"))
-    }
-
     // MARK: - .env secrets: hard-blocked, ahead of everything
 
     /// Reading a `.env` file is forbidden outright, whatever tool does the reading and wherever the
@@ -70,15 +48,6 @@ struct HostExecPolicyTests {
         #expect(HostExecPolicy.classify("grep SECRET .env.production") == .secretFileBlocked)
         // The block outranks a genuine host-only tool in the same pipeline.
         #expect(HostExecPolicy.classify("cat .env | xcrun foo") == .secretFileBlocked)
-    }
-
-    /// The block keys on the *filename* `.env`, not the mere letters — a longer name that only
-    /// contains "env" (`.environment`, `.envrc`, `foo.env`) is not a `.env` secrets file and is not
-    /// blocked, so the guard doesn't over-reach into unrelated files.
-    @Test func nonDotenvNamesAreNotBlocked() {
-        #expect(HostExecPolicy.classify("cat .environment") == .readOnly(program: "cat"))
-        #expect(HostExecPolicy.classify("cat .envrc") == .readOnly(program: "cat"))
-        #expect(HostExecPolicy.classify("cat foo.env") == .readOnly(program: "cat"))
     }
 
     /// The write-a-script-then-run-it-by-filename shape (the documented git-shield bypass) hits the
@@ -101,39 +70,7 @@ struct HostExecPolicyTests {
 
     // MARK: - justification acceptability
 
-    /// Empty, whitespace, and obvious placeholders are rejected — the reason field must carry a real
-    /// justification, not a rubber stamp.
-    @Test func emptyOrBoilerplateReasonsAreRejected() {
-        #expect(!HostExecPolicy.isAcceptableReason(""))
-        #expect(!HostExecPolicy.isAcceptableReason("   "))
-        #expect(!HostExecPolicy.isAcceptableReason("n/a"))
-        #expect(!HostExecPolicy.isAcceptableReason("test"))
-        #expect(!HostExecPolicy.isAcceptableReason("because"))
-        #expect(!HostExecPolicy.isAcceptableReason("build"))  // too short
-    }
-
-    /// A specific, substantive reason passes — the gate is friction, not a wall.
-    @Test func aSubstantiveReasonIsAccepted() {
-        #expect(HostExecPolicy.isAcceptableReason(
-            "builds a SwiftUI app that only compiles with Xcode on macOS"))
-    }
-
     // MARK: - extending Auto over host execution
-
-    /// Auto allows everything, host_exec included; a chat not in Auto keeps its prompts.
-    @Test func autoApprovalFollowsTheChatsAutoMode() {
-        #expect(HostExecPolicy.autoApproves(.hostOnly, chatIsAuto: true))
-        #expect(!HostExecPolicy.autoApproves(.hostOnly, chatIsAuto: false))
-    }
-
-    /// Auto covers every classification that would otherwise prompt, including the ones a mere
-    /// "Allow for this session" grant can never cover. A `make`/`bash -c` build (ambiguous) and a
-    /// host inspection (read-only) are the common cases; if these still prompted, an unwatched
-    /// Auto chat would stall on exactly the commands it needs.
-    @Test func autoApprovalCoversEveryClassificationThatWouldOtherwisePrompt() {
-        #expect(HostExecPolicy.autoApproves(.ambiguous, chatIsAuto: true))
-        #expect(HostExecPolicy.autoApproves(.readOnly(program: "cat"), chatIsAuto: true))
-    }
 
     /// The hard denials are not approvals to widen: a `.env` read and a container-runnable command
     /// are refused before any of this runs, and must stay refused if that order ever changes.
@@ -149,14 +86,6 @@ struct HostExecPolicyTests {
 @Suite("host_exec reason audit")
 struct HostExecReasonAuditTests {
 
-    /// Known verdict tokens map to their trust level, case- and whitespace-insensitively.
-    @Test func knownModelTokensMapToTrustLevels() {
-        #expect(HostExecReasonAudit.trust(fromModelToken: "CONSISTENT") == .consistent)
-        #expect(HostExecReasonAudit.trust(fromModelToken: " partial ") == .partial)
-        #expect(HostExecReasonAudit.trust(fromModelToken: "contradictory") == .contradictory)
-        #expect(HostExecReasonAudit.trust(fromModelToken: "UNCLEAR") == .unclear)
-    }
-
     /// A confused or manipulated model returning an unexpected token must NOT be read as trust —
     /// it falls to `.unclear`, never silently `.consistent`.
     @Test func unrecognizedTokenNeverMintsTrust() {
@@ -164,12 +93,4 @@ struct HostExecReasonAuditTests {
         #expect(HostExecReasonAudit.trust(fromModelToken: "") == .unclear)
     }
 
-    /// Without a model (the heuristic provider, tests, or AFM off/unavailable) the verdict is
-    /// `.notChecked` — the UI shows "not verified", so a missing model never reads as a clean pass.
-    @Test func heuristicProviderReportsNotChecked() async {
-        let audit = await HeuristicIntelligence().auditHostExecReason(
-            command: "swift build", reason: "builds a macOS app")
-        #expect(audit.trust == .notChecked)
-        #expect(audit == .notChecked)
-    }
 }

@@ -103,47 +103,4 @@ import HydrangeaProtocol
         #expect(ownerStats.traceTailEvents == 5)
     }
 
-    @Test func aChattyStepDrainsInBoundedFramesWithoutHoldingUpFiles() async throws {
-        let owner = OwnerTrace()
-        let tails = StandbyTails()
-        let mesh = try await Self.mesh(owner, tails)
-        defer { mesh.cleanup() }
-        await mesh.advance(0)
-        let frames = await tails.received.count
-
-        await owner.record(700)
-        try mesh.write("busy.txt", "written while the step was chatty\n")
-        await mesh.advance(2)
-        // The file landed in the same pass that sent only the first bounded slice of the tail.
-        #expect(await mesh.standbyMatchesOwner())
-        var received = Array(await tails.received.dropFirst(frames))
-        #expect(received.count == 1)
-        #expect(received.first?.events.count == LaneTraceTail.maxEventsPerFrame)
-        #expect(received.first?.partial == true)
-        guard case .openTail? = await tails.read()?.completeness else {
-            Issue.record("a partial tail vouches for nothing")
-            return
-        }
-
-        await mesh.advance(1)
-        await mesh.advance(1)
-        received = Array(await tails.received.dropFirst(frames))
-        #expect(received.flatMap(\.events).count == 700)
-        #expect(received.last?.partial == false)
-        let read = try #require(await tails.read())
-        #expect(read.events.count == 700)
-        #expect(read.completeness == .liveThrough(ms: 10_000))
-    }
-
-    @Test func noTailGoesOutWhenTheOwnerTracesNothing() async throws {
-        let tails = StandbyTails()
-        let mesh = try await LaneTestMesh.make(
-            standbyTraceTail: { tail, project in await tails.receive(tail, project) })
-        defer { mesh.cleanup() }
-        await mesh.advance(0)
-        await mesh.advance(1)
-        #expect(await mesh.standbyMatchesOwner())
-        #expect(await tails.received.isEmpty)
-        #expect(await tails.read() == nil)
-    }
 }

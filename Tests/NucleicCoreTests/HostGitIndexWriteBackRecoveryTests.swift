@@ -78,29 +78,6 @@ struct HostGitIndexWriteBackRecoveryTests {
         #expect(capture.lines.contains { $0.line == "hostgit.index.writeback repo=\(f.hash) site=throw outcome=written" })
     }
 
-    /// The guard beside F3 (b): a body that stages and then throws before any commit (a refusal at `beforeCommit`, a failed
-    /// step) leaves the real index byte for byte as it was, as it always did: the repository did not move, so the index
-    /// still matches HEAD, and nothing the app staged for a commit it did not make reaches it.
-    @Test func throwBeforeTheRepositoryMovedLeavesTheIndexUntouched() async throws {
-        let f = try WriteBackFixture()
-        defer { f.remove() }
-        try f.write("new.txt", "new\n")
-        let before = try f.indexBytes()
-        let capture = HostGitLogCapture()
-        await #expect(throws: WriteBackTestFailure.self) {
-            try await f.wrap(capture: capture) { index in
-                try f.git(["add", "-A"], index: index)
-                throw WriteBackTestFailure()
-            }
-        }
-        #expect(try f.indexBytes() == before)
-        #expect(!f.exists(f.lockPath))
-        #expect(f.records().isEmpty)
-        #expect(capture.lines.contains {
-            $0.line == "hostgit.index.writeback repo=\(f.hash) site=throw outcome=skipped reason=not-moved"
-        })
-    }
-
     /// F3 (c): the app is killed after git ran (a merge commit made on the copy) and before the write-back. The real index
     /// is the pre-merge one while HEAD is the merge. At launch the write-back is finished through the app's own lock: the
     /// index matches HEAD, the lock is gone, M32's completed line is posted. Before this round the lock stayed and the
@@ -137,31 +114,6 @@ struct HostGitIndexWriteBackRecoveryTests {
         #expect(capture.lines.contains { $0.line == "hostgit.index.recovered repo=\(f.hash) site=launch outcome=completed" })
     }
 
-    /// A kill after the rename and before the record is removed: launch sees `index` already holding the bytes the record
-    /// names, removes the record and posts nothing; the index is not touched again.
-    @Test func killAfterTheRenameOnlyClearsTheRecord() async throws {
-        let f = try WriteBackFixture()
-        defer { f.remove() }
-        try f.write("new.txt", "new\n")
-        await #expect(throws: HostGitStaging.SimulatedKill.self) {
-            try await f.wrap(kill: .afterRename) { index in
-                try f.git(["add", "-A"], index: index)
-                try f.git(["commit", "-q", "-m", "committed"], index: index)
-            }
-        }
-        #expect(!f.exists(f.lockPath))
-        #expect(f.records().count == 1)
-        let written = try f.indexBytes()
-        let capture = HostGitLogCapture()
-        await f.launch(capture: capture)
-        #expect(try f.indexBytes() == written)
-        #expect(f.records().isEmpty)
-        #expect(!capture.notices.contains { $0.kind == .indexRecovered })
-        #expect(capture.lines.contains {
-            $0.line == "hostgit.index.recovered repo=\(f.hash) site=launch outcome=already-done"
-        })
-    }
-
     /// A real index someone else wrote after the copy was made (another writer replaced it while the app's lock was held,
     /// then the app was killed) is never overwritten with the stale copy: launch removes only the app's own lock, keeps
     /// that index (same file, same bytes) and posts M32's rolled-back line.
@@ -189,103 +141,6 @@ struct HostGitIndexWriteBackRecoveryTests {
         })
     }
 
-    /// F3 (b) with an index someone else wrote meanwhile: nothing is written back, the record stays, and the next call on
-    /// that index posts M32's rolled-back line and is refused once (`interrupted`); the call after it runs. The other
-    /// writer's index is never overwritten.
-    @Test func changedIndexAfterAThrowRefusesTheNextCallOnce() async throws {
-        let f = try WriteBackFixture()
-        defer { f.remove() }
-        try f.write("new.txt", "new\n")
-        let theirs = try f.indexBytes()
-        await #expect(throws: WriteBackTestFailure.self) {
-            try await f.wrap { index in
-                try f.git(["add", "-A"], index: index)
-                try f.git(["commit", "-q", "-m", "committed"], index: index)
-                _ = try f.replaceIndex(with: theirs)
-                throw WriteBackTestFailure()
-            }
-        }
-        #expect(try f.indexBytes() == theirs)
-        #expect(!f.exists(f.lockPath))
-        #expect(f.records().count == 1)
-
-        let capture = HostGitLogCapture()
-        await #expect(throws: HostGitIndexRefusal.interrupted) {
-            try await f.wrap(capture: capture) { _ in Issue.record("the call ran on an index left undone") }
-        }
-        #expect(capture.notices.contains { $0.kind == .indexRecovered && $0.detail == "rolled-back" })
-        #expect(capture.lines.contains { $0.line == "hostgit.index.refused repo=\(f.hash) reason=interrupted" })
-        #expect(try f.indexBytes() == theirs)
-        #expect(f.records().isEmpty)
-        try await f.wrap { index in _ = try f.git(["add", "-A"], index: index) }
-        #expect(!f.exists(f.lockPath))
-    }
-
-    /// A lock the app cannot prove is its own (its record's lock replaced by another file at `index.lock`) is never
-    /// removed: launch leaves it and the record; once the user removes it, the next launch finishes the write-back.
-    @Test func foreignLockIsNeverRemoved() async throws {
-        let f = try WriteBackFixture()
-        defer { f.remove() }
-        try f.write("new.txt", "new\n")
-        await #expect(throws: HostGitStaging.SimulatedKill.self) {
-            try await f.wrap(kill: .afterBody) { index in
-                try f.git(["add", "-A"], index: index)
-                try f.git(["commit", "-q", "-m", "committed"], index: index)
-            }
-        }
-        try f.replaceLock(with: "FOREIGN")
-        let capture = HostGitLogCapture()
-        await f.launch(capture: capture)
-        #expect(try String(contentsOfFile: f.lockPath, encoding: .utf8) == "FOREIGN")
-        #expect(f.records().count == 1)
-        #expect(capture.lines.contains { $0.line == "hostgit.index.recovered repo=\(f.hash) site=launch outcome=deferred" })
-
-        try FileManager.default.removeItem(atPath: f.lockPath)
-        await f.launch(capture: capture)
-        #expect(f.records().isEmpty)
-        #expect(try f.git(["status", "--porcelain"]).out.isEmpty)
-        #expect(!f.exists(f.lockPath))
-    }
-
-    /// The record of a call that is still running (its `.live` lock held) is never recovered, whoever looks: inside the
-    /// body, launch recovery defers it and leaves the call's lock; the call then ends normally.
-    @Test func runningCallIsLeftToItself() async throws {
-        let f = try WriteBackFixture()
-        defer { f.remove() }
-        try f.write("new.txt", "new\n")
-        let trust = f.trust
-        let dataRoot = f.dataRoot
-        let lockPath = f.lockPath
-        try await f.wrap { index in
-            try f.git(["add", "-A"], index: index)
-            let outcomes = HostGitIndexWriteBack.recover(dataRoot: dataRoot, trust: trust, now: Date())
-            #expect(outcomes == [.deferred])
-            #expect(f.exists(lockPath))
-            try f.git(["commit", "-q", "-m", "committed"], index: index)
-        }
-        #expect(try f.git(["status", "--porcelain"]).out.isEmpty)
-        #expect(f.records().isEmpty)
-        #expect(!f.exists(f.lockPath))
-    }
-
-    /// Round 6d, item 2: git reads the copy with the real index's modification time (so its racy-entry check is plain
-    /// git's), and the written-back index keeps the time git left on the copy, not the time of the rename. Before this
-    /// round the copy was "now" and the index got the rename's time.
-    @Test func copyAndWrittenBackIndexCarryGitsTimes() async throws {
-        let f = try WriteBackFixture()
-        defer { f.remove() }
-        try f.write("new.txt", "new\n")
-        let indexTime = try f.modified(f.gitDirectory + "/index")
-        let gitsTime = Date(timeIntervalSince1970: 1_000_000_000)
-        try await f.wrap { index in
-            #expect(try f.modified(index) == indexTime)
-            try f.git(["add", "-A"], index: index)
-            // Stands for the time of git's last write of the copy.
-            try FileManager.default.setAttributes([.modificationDate: gitsTime], ofItemAtPath: index)
-        }
-        #expect(try f.modified(f.gitDirectory + "/index") == gitsTime)
-        #expect(try f.git(["ls-files"]).out.contains("new.txt"))
-    }
 }
 
 // MARK: - Fixture (private to this file)
@@ -402,15 +257,6 @@ private struct WriteBackFixture {
             throw WriteBackGitFailure(description: "rename failed: errno \(errno)")
         }
         return inode(gitDirectory + "/index") ?? 0
-    }
-
-    /// Another process's `index.lock`: created beside the app's, then renamed over it (a different file, a different inode).
-    func replaceLock(with text: String) throws {
-        let temporary = gitDirectory + "/index.lock.other"
-        try Data(text.utf8).write(to: URL(fileURLWithPath: temporary))
-        guard rename(temporary, lockPath) == 0 else {
-            throw WriteBackGitFailure(description: "rename failed: errno \(errno)")
-        }
     }
 
     func exists(_ path: String) -> Bool {

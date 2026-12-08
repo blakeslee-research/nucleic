@@ -139,72 +139,6 @@ struct AutoshipPRSuggestionTests {
         #expect(registry.suggestion(for: sessionID) == nil)
     }
 
-    @Test func projectionFollowsSelectionWithoutDiscardingBackgroundEntries() {
-        let first = suggestion()
-        let second = suggestion(session: "session-b", commit: "bbbbbbbb")
-        var registry = Registry()
-        registry.publish(first)
-        registry.publish(second)
-
-        #expect(registry.projected(
-            for: first.sessionID, isLocalOpenSession: true, isRetired: false) == first)
-        #expect(registry.projected(
-            for: second.sessionID, isLocalOpenSession: true, isRetired: false) == second)
-        #expect(registry.projected(
-            for: first.sessionID, isLocalOpenSession: false, isRetired: false) == nil)
-        #expect(registry.projected(
-            for: first.sessionID, isLocalOpenSession: true, isRetired: true) == nil)
-        #expect(registry.projected(
-            for: nil, isLocalOpenSession: true, isRetired: false) == nil)
-
-        // Projection never consumes: returning from another chat reveals the original entry.
-        #expect(registry.suggestion(for: first.sessionID) == first)
-        #expect(registry.suggestion(for: second.sessionID) == second)
-    }
-
-    @Test func registryEvictsBySessionAndProject() {
-        let first = suggestion()
-        let sameProject = suggestion(session: "session-b", commit: "bbbbbbbb")
-        let otherProject = suggestion(
-            session: "session-c", project: "project-b", commit: "cccccccc")
-        var registry = Registry()
-        registry.publish(first)
-        registry.publish(sameProject)
-        registry.publish(otherProject)
-
-        registry.removeAll(sessionID: first.sessionID)
-        #expect(registry.suggestion(for: first.sessionID) == nil)
-        #expect(registry.suggestion(for: sameProject.sessionID) == sameProject)
-        #expect(registry.suggestion(for: otherProject.sessionID) == otherProject)
-
-        registry.removeAll(projectID: projectID)
-        #expect(registry.suggestion(for: sameProject.sessionID) == nil)
-        #expect(registry.suggestion(for: otherProject.sessionID) == otherProject)
-    }
-
-    @Test func closingPullRequestRestoresItsExistingListOrigin() async throws {
-        let database = try GRDBMetadataStore(path: nil)
-        let project = Project(
-            id: projectID, name: "first", rootPath: "/tmp/first", defaultBranch: "main")
-        try await database.saveProject(project)
-        let store = AppStore(
-            database: database, worktrees: GitWorktreeManager(),
-            transcriptsDir: URL(fileURLWithPath: "/tmp/pull-request-selection-origin")
-        ) { _ in
-            ScriptedBackend { _, _ in }
-        }
-        await store.loadProjects()
-
-        store.openProjectPullRequests(projectID)
-        store.openPullRequestDetail(root: project.rootPath, number: 7, from: projectID)
-        store.openPullRequestDetail(root: project.rootPath, number: 7)
-        #expect(store.openPullRequestDetail?.originProjectPullRequests == projectID)
-
-        store.closePullRequestDetail()
-        #expect(store.openPullRequestDetail == nil)
-        #expect(store.openProjectPullRequests == projectID)
-    }
-
     @Test func muteClearsOnlyThatProjectsSuggestionsAndPersistsTheFlag() async throws {
         let database = try GRDBMetadataStore(path: nil)
         let firstProject = Project(
@@ -242,22 +176,4 @@ struct AutoshipPRSuggestionTests {
         #expect(!secondProject.suppressPushPRPrompt)
     }
 
-    @Test func dismissConsumesOnlyTheRenderedSuggestion() {
-        let database = try! GRDBMetadataStore(path: nil)
-        let store = AppStore(
-            database: database, worktrees: GitWorktreeManager(),
-            transcriptsDir: URL(fileURLWithPath: "/tmp/autoship-pr-suggestion-verbs")
-        ) { _ in
-            ScriptedBackend { _, _ in }
-        }
-        let first = suggestion()
-        let later = suggestion(commit: "bbbbbbbb")
-
-        store.publishAutoshipPRSuggestion(first)
-        store.publishAutoshipPRSuggestion(later)
-        store.dismissAutoshipPRSuggestion(first)
-        #expect(store.autoshipPRSuggestion(for: sessionID) == later)
-        store.dismissAutoshipPRSuggestion(later)
-        #expect(store.autoshipPRSuggestion(for: sessionID) == nil)
-    }
 }

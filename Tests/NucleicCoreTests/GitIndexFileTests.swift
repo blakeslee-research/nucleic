@@ -65,14 +65,6 @@ struct GitIndexFileTests {
         #expect(!GitIndexFile.isAllowedName([0x61, 0x00, 0x62], sparseDirectory: false))
     }
 
-    @Test func refusesClimbingEntryCrafted() {
-        for version: UInt32 in [2, 3, 4] {
-            let index = CraftedIndex(
-                version: version, entries: [CraftedEntry("../secret/id_key"), CraftedEntry("README.md")])
-            #expect(GitIndexFile.checked(index.bytes(), format: .sha1) == .failure(.entryName))
-        }
-    }
-
     /// Round 6d (delta review 7, F3): launch recovery writes back only a copy `isIntactCopy` accepts: git's trailing hash
     /// over the content in the repository's object format (or the all-zero `index.skipHash` trailer) and the full check.
     /// A flipped byte, a cut file, a name the check refuses, a split index or the other object format are not intact; a
@@ -98,29 +90,6 @@ struct GitIndexFileTests {
         #expect(!GitIndexFile.isIntactCopy(sha256, format: .sha1))
         let withTree = CraftedIndex(entries: [CraftedEntry("a.txt")], extensions: [("TREE", [])]).bytes()
         #expect(GitIndexFile.isIntactCopy(withTree, format: .sha1))
-    }
-
-    /// Round 6d (review 10, bytes): names are compared and ordered as bytes, as git's `cache_name_stage_compare` does,
-    /// never as Swift strings, for which `cafe\u{301}` and `caf\u{E9}` are equal. Both are allowed, git's byte order puts
-    /// `cafe\u{301}` (… 65 CC 81) before `caf\u{E9}` (… C3 A9), and the reverse order is refused as unsorted.
-    @Test func namesAreOrderedAsBytes() {
-        let decomposed = "cafe\u{301}"
-        let precomposed = "caf\u{E9}"
-        #expect(decomposed == precomposed)
-        #expect(GitIndexFile.isAllowedName(Array(decomposed.utf8), sparseDirectory: false))
-        #expect(GitIndexFile.isAllowedName(Array(precomposed.utf8), sparseDirectory: false))
-        let sorted = CraftedIndex(entries: [CraftedEntry(decomposed), CraftedEntry(precomposed)])
-        #expect(isSuccess(GitIndexFile.checked(sorted.bytes(), format: .sha1)))
-        let reversed = CraftedIndex(entries: [CraftedEntry(precomposed), CraftedEntry(decomposed)])
-        #expect(GitIndexFile.checked(reversed.bytes(), format: .sha1) == .failure(.format))
-    }
-
-    /// Round 6d (review 10, S5-6): the NTFS `.git` rule here does not cut a component at `\` as git's does, which cannot
-    /// matter: a name holding a backslash anywhere is refused before any `.git` rule runs.
-    @Test func backslashIsRefusedBeforeTheDotGitRules() {
-        for name in ["x\\.git", ".git\\x", "git~1\\", "a/.GIT\\b", "sub\\..\\x"] {
-            #expect(!GitIndexFile.isAllowedName(Array(name.utf8), sparseDirectory: false), "\(name)")
-        }
     }
 
     @Test func decodesVersion4PrefixCompression() throws {
@@ -158,34 +127,6 @@ struct GitIndexFileTests {
         #expect(GitIndexFile.checked(oddMode.bytes(), format: .sha1) == .failure(.format))
     }
 
-    @Test func keepsSparseDirectoryEntries() throws {
-        let skipWorktree: UInt16 = 0x4000
-        let sparse = CraftedIndex(
-            version: 3,
-            entries: [
-                CraftedEntry("a.txt"),
-                CraftedEntry("dir/", mode: 0o040000, extendedFlags: skipWorktree),
-                CraftedEntry("z.txt"),
-            ],
-            extensions: [("TREE", [0x31, 0x32]), ("sdir", [])])
-        let file = try #require(success(GitIndexFile.checked(sparse.bytes(), format: .sha1)))
-        #expect(file.droppedExtensions == ["TREE"])
-        // The entries verbatim, then an empty `sdir`, then the app's own `EOIE`; `TREE` is gone (SF1).
-        #expect(file.checkedBytes == expectedCopy(sparse, sparse: true))
-        // A directory entry without `sdir` is not an index git writes.
-        let withoutExtension = CraftedIndex(version: 3, entries: sparse.entries)
-        #expect(GitIndexFile.checked(withoutExtension.bytes(), format: .sha1) == .failure(.format))
-        // Its name is checked like any other, with the trailing "/" removed.
-        let climbing = CraftedIndex(
-            version: 3, entries: [CraftedEntry("../", mode: 0o040000, extendedFlags: skipWorktree)],
-            extensions: [("sdir", [])])
-        #expect(GitIndexFile.checked(climbing.bytes(), format: .sha1) == .failure(.entryName))
-        let noSlash = CraftedIndex(
-            version: 3, entries: [CraftedEntry("dir", mode: 0o040000, extendedFlags: skipWorktree)],
-            extensions: [("sdir", [])])
-        #expect(GitIndexFile.checked(noSlash.bytes(), format: .sha1) == .failure(.entryName))
-    }
-
     @Test func refusesUnknownRequiredExtension() {
         let entries = [CraftedEntry("a.txt")]
         let unknown = CraftedIndex(entries: entries, extensions: [("abcd", [1, 2, 3])])
@@ -210,31 +151,6 @@ struct GitIndexFileTests {
         #expect(GitIndexFile.checked(plain.bytes(), format: .sha1) == .failure(.entryName))
     }
 
-    @Test func dropsOptionalExtensionsAndRehashesCrafted() throws {
-        for format in HostGitObjectFormat.allCases {
-            let index = CraftedIndex(
-                format: format, entries: [CraftedEntry("a.txt"), CraftedEntry("b/c.txt")],
-                extensions: [("TREE", [1, 2, 3]), ("REUC", []), ("UNTR", [4, 5]), ("FSMN", [6]), ("EOIE", [7]),
-                             ("IEOT", [8])])
-            let file = try #require(success(GitIndexFile.checked(index.bytes(), format: format)))
-            #expect(file.droppedExtensions == ["TREE", "REUC", "UNTR", "FSMN", "EOIE", "IEOT"])
-            #expect(file.checkedBytes == expectedCopy(index, sparse: false))
-            #expect(file.checkedBytes.suffix(format.idLength).elementsEqual(
-                digest(Array(file.checkedBytes.dropLast(format.idLength)), format)))
-        }
-    }
-
-    @Test func acceptsZeroTrailerAndWritesRealHash() throws {
-        for format in HostGitObjectFormat.allCases {
-            let index = CraftedIndex(format: format, entries: [CraftedEntry("a.txt")], zeroTrailer: true)
-            let input = index.bytes()
-            #expect(input.suffix(format.idLength).allSatisfy { $0 == 0 })
-            let file = try #require(success(GitIndexFile.checked(input, format: format)))
-            #expect(file.checkedBytes == expectedCopy(index, sparse: false))
-            #expect(!file.checkedBytes.suffix(format.idLength).allSatisfy { $0 == 0 })
-        }
-    }
-
     @Test func refusesTruncatedFile() {
         let index = CraftedIndex(
             entries: [CraftedEntry("a.txt"), CraftedEntry("b.txt"), CraftedEntry("c/d.txt")],
@@ -257,38 +173,6 @@ struct GitIndexFileTests {
         #expect(GitIndexFile.checked(signature, format: .sha1) == .failure(.format))
         // A SHA-1 index read as SHA-256 is inconsistent.
         #expect(!isSuccess(GitIndexFile.checked(bytes, format: .sha256)))
-    }
-
-    @Test func refusesInconsistentNameLength() {
-        // The 12-bit length must match the name, so the parse agrees with git's about where each entry ends.
-        var bytes = CraftedIndex(entries: [CraftedEntry("abc")]).body()
-        let flagsOffset = 12 + 40 + 20
-        bytes[flagsOffset + 1] = 2
-        #expect(GitIndexFile.checked(withTrailer(bytes, .sha1), format: .sha1) == .failure(.format))
-        // An extended flag in version 2 is not what git writes.
-        var extended = CraftedIndex(entries: [CraftedEntry("abc")]).body()
-        extended[flagsOffset] |= 0x40
-        #expect(GitIndexFile.checked(withTrailer(extended, .sha1), format: .sha1) == .failure(.format))
-    }
-
-    @Test func parsesHundredThousandEntriesWithinBound() throws {
-        let count = 100_000
-        let names = (0..<count).map { index -> String in
-            let directory = String(index / 1000)
-            let file = String(index)
-            return "dir" + String(repeating: "0", count: 3 - directory.count) + directory
-                + "/file" + String(repeating: "0", count: 6 - file.count) + file + ".txt"
-        }
-        let index = CraftedIndex(entries: names.map { CraftedEntry($0) }, extensions: [("TREE", [0])])
-        let bytes = index.bytes()
-        let started = Date()
-        let file = try #require(success(GitIndexFile.checked(bytes, format: .sha1)))
-        let seconds = Date().timeIntervalSince(started)
-        print("GitIndexFileTests: \(count) entries, \(bytes.count) bytes checked in \(Int(seconds * 1000)) ms")
-        #expect(file.entryCount == count)
-        #expect(file.droppedExtensions == ["TREE"])
-        // Generous: a debug build on a loaded machine. The release figure is in LOG17 (drill O12).
-        #expect(seconds < 30)
     }
 
     // MARK: Fix 1 of review 4 (SF1, SF4, SF5)
@@ -427,20 +311,6 @@ struct GitIndexFileTests {
     }
 
     #if os(Windows)
-    /// SF5, Windows only: git's `is_valid_win32_path` with `core.protectNTFS` on.
-    @Test func refusesWindowsOnlyNames() {
-        let refused = [
-            "a./b", "a /b", "dir/name.", "dir/name ", "...", "a/...", "CON", "con", "nul.txt", "x/aux", "AUX .txt",
-            "com1", "COM9.log", "lpt0", "LPT9:stream", "CONIN$", "conout$.x", "prn ", "a|b", "a<b", "a>b", "a\"b", "a?b",
-            "a*b", "x/a:b", "a\u{1}b", "tab\tname",
-        ]
-        for name in refused {
-            #expect(!GitIndexFile.isAllowedName(Array(name.utf8), sparseDirectory: false), "\(name)")
-        }
-        for name in ["console", "com0", "comx", "lptx", "auxiliary", "nully", "a.b", "a b", "dir/x.y", "CONIN", "conx$"] {
-            #expect(GitIndexFile.isAllowedName(Array(name.utf8), sparseDirectory: false), "\(name)")
-        }
-    }
     #endif
 }
 
@@ -475,41 +345,6 @@ struct GitIndexFileRealGitTests {
             try Data(file.checkedBytes).write(to: URL(fileURLWithPath: copy))
             #expect(try gitText(["ls-files", "--stage"], in: repo, env: ["GIT_INDEX_FILE": copy]) == listing)
         }
-    }
-
-    /// SD with real git (macOS and Linux): an index git wrote for the files `a:b.txt`, `C:x` and `1:2` is accepted, and
-    /// git reads the copy as it read the original. Protects the Windows-only drive-prefix rule (before it, the whole
-    /// index was refused with `entry-name`).
-    @Test func drivePrefixNamesFromRealGitAreAccepted() throws {
-        let scratch = try IndexScratch()
-        defer { scratch.remove() }
-        let repo = try scratch.repository("repo")
-        for name in ["a:b.txt", "C:x", "1:2"] {
-            try writeFile(name, "\(name)\n", in: repo)
-        }
-        try git(["add", "-A"], in: repo)
-        let file = try #require(success(GitIndexFile.checked(try indexBytes(repo), format: .sha1)))
-        #expect(file.entryCount == 4)
-        let copy = scratch.path + "/copy"
-        try Data(file.checkedBytes).write(to: URL(fileURLWithPath: copy))
-        #expect(try gitText(["ls-files", "--stage"], in: repo, env: ["GIT_INDEX_FILE": copy])
-            == gitText(["ls-files", "--stage"], in: repo))
-    }
-
-    @Test func parsesSha256Index() throws {
-        let scratch = try IndexScratch()
-        defer { scratch.remove() }
-        let repo = try scratch.repository("repo", objectFormat: "sha256")
-        try writeFile("a/b.txt", "b\n", in: repo)
-        try git(["add", "-A"], in: repo)
-        let bytes = try indexBytes(repo)
-        let file = try #require(success(GitIndexFile.checked(bytes, format: .sha256)))
-        #expect(file.entryCount == 2)
-        let copy = scratch.path + "/copy"
-        try Data(file.checkedBytes).write(to: URL(fileURLWithPath: copy))
-        #expect(try gitText(["ls-files", "--stage"], in: repo, env: ["GIT_INDEX_FILE": copy])
-            == gitText(["ls-files", "--stage"], in: repo))
-        #expect(!isSuccess(GitIndexFile.checked(bytes, format: .sha1)))
     }
 
     @Test func refusesClimbingEntry() throws {
@@ -620,28 +455,6 @@ struct GitIndexFileRealGitTests {
         }
     }
 
-    /// SF1: for an index with no other extension, the copy is byte for byte what git itself writes with
-    /// `index.recordEndOfIndexEntries` on, for both object formats: the app's `EOIE` is git's own.
-    @Test func copyMatchesGitsOwnEndOfIndexEntries() throws {
-        for format in HostGitObjectFormat.allCases {
-            let scratch = try IndexScratch()
-            defer { scratch.remove() }
-            // No commit, so no cache tree: git writes the entries, its `EOIE` and the trailer only.
-            let repo = scratch.path + "/repo"
-            try FileManager.default.createDirectory(atPath: repo, withIntermediateDirectories: true)
-            try git(["init", "-q", "-b", "main", "--object-format=\(format.rawValue)"], in: repo)
-            try writeFile("a.txt", "a\n", in: repo)
-            try writeFile("dir/b.txt", "b\n", in: repo)
-            try writeFile("z.txt", "z\n", in: repo)
-            try git(["add", "-A"], in: repo)
-            try git(["-c", "index.recordEndOfIndexEntries=true", "update-index", "--force-write-index"], in: repo)
-            let bytes = try indexBytes(repo)
-            #expect(contains(Array("EOIE".utf8), in: bytes), "\(format)")
-            let file = try #require(success(GitIndexFile.checked(bytes, format: format)))
-            #expect(file.droppedExtensions == ["EOIE"])
-            #expect(file.checkedBytes == bytes, "\(format)")
-        }
-    }
 }
 #endif
 

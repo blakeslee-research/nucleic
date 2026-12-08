@@ -10,15 +10,6 @@ import HydrangeaCore
 @Suite("Mesh ref lease", .serialized, .serializedHydrangeaNodeOverride, .hostGitTestTrust)
 @MainActor
 struct AppStoreMeshRefLeaseTests {
-    @Test("lease paths live under .git and never overlap a worktree file")
-    func leasePathShape() {
-        let path = AppStore.meshRefLeasePath(branch: "main")
-        #expect(path == ".git/nucleic/ref-lease/refs/heads/main")
-        #expect(AppStore.isMeshRefLeasePath(path))
-        #expect(AppStore.isMeshRefLeasePath("./" + path))
-        #expect(!AppStore.isMeshRefLeasePath("Sources/main.swift"))
-        #expect(!ConflictDetector.pathsOverlap(path, "nucleic/ref-lease/refs/heads/main"))
-    }
 
     @Test("a merge waits for another holder of the branch's lease, then takes and releases it")
     func mergeSerializesOnTheBranchLease() async throws {

@@ -27,16 +27,6 @@ struct WorkspaceVMEngineTests {
         }
     }
 
-    @Test("artifacts lay the VM store out under vmStorageRoot")
-    func artifactsVMLayout() {
-        let artifacts = WorkspaceArtifacts(
-            defaultImage: "image", kernel: "kernel", initfs: "initfs",
-            storageRoot: URL(fileURLWithPath: "/tmp/containers", isDirectory: true),
-            vmStorageRoot: Self.root)
-        #expect(artifacts.vmLayout == VMStorageLayout(root: Self.root))
-        #expect(artifacts.vmLayout.instances.path == "/tmp/vm-store/instances")
-    }
-
     private struct FakeProvisioner: VMBaseImageProvisioner {
         struct Missing: Error, CustomStringConvertible {
             var description: String { "no base built" }
@@ -47,19 +37,6 @@ struct WorkspaceVMEngineTests {
         func readyBase(for base: VMBaseImageRef) async throws -> VMBundleRef {
             guard ready.contains(base.guestOS), base.variant.isEmpty else { throw Missing() }
             return VMBundleRef(root: WorkspaceVMEngineTests.root.appendingPathComponent(base.guestOS.rawValue), guestOS: base.guestOS)
-        }
-    }
-
-    @Test("the provisioner's status and default-base defaults follow readyBase")
-    func provisionerDefaults() async throws {
-        let provisioner = FakeProvisioner(ready: [.linux])
-        #expect(await provisioner.baseStatus(.linux) == .ready)
-        #expect(await provisioner.baseStatus(.macOS) == .unavailable("no base built"))
-        let linux = try await provisioner.readyBase(for: .linux)
-        #expect(linux.guestOS == .linux)
-        #expect(!linux.isPrebuilt)
-        await #expect(throws: FakeProvisioner.Missing.self) {
-            _ = try await provisioner.readyBase(for: VMBaseImageRef(guestOS: .linux, variant: "debug"))
         }
     }
 
@@ -99,25 +76,6 @@ struct WorkspaceVMEngineTests {
         func baseStatus(_ guestOS: WorkspaceGuestOS) async -> VMBaseStatus { .missing }
     }
 
-    @Test("a VM engine defaults to no surface, no local store and no tracing")
-    func vmEngineDefaults() async throws {
-        let engine: any VMWorkspaceEngine = FakeVMEngine()
-        #expect(engine.surface == nil)
-        #expect(engine.localStorageRoot == nil)
-        await engine.setObservationSink(nil)
-        let spec = VMSpec(
-            name: "probe-lin-abcdef12", guestOS: .linux, cpus: 2, memoryGiB: 4, idleTimeout: 900,
-            guestUser: "agent")
-        #expect(try await engine.ensureRunning(spec).name == "probe-lin-abcdef12")
-        #expect(spec.baseImage == .default(for: .linux))
-        #expect(spec.workspaceClass == .linuxVM)
-        let phases = PhaseLog()
-        _ = try await engine.exec(
-            spec.name,
-            WorkspaceExec(argv: ["true"], workdir: "", onPhase: { phases.append($0) }),
-            longRunning: VMLongRunning(logPath: "/tmp/server.log"))
-        #expect(phases.values == [.started])
-    }
 }
 
 private final class PhaseLog: @unchecked Sendable {

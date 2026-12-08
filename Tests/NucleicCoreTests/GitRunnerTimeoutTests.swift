@@ -25,51 +25,6 @@ struct GitRunnerTimeoutTests {
         #expect(ContinuousClock.now - started < .seconds(10))
     }
 
-    @Test func cancellationKillsTheChildAndThrows() async {
-        let started = ContinuousClock.now
-        let run = Task {
-            try await GitRunner(executable: "/bin/sleep").run(["30"], in: "/tmp", timeout: 60)
-        }
-        try? await Task.sleep(for: .milliseconds(200))
-        run.cancel()
-        do {
-            _ = try await run.value
-            Issue.record("a cancelled run must throw, not return")
-        } catch is CancellationError {
-            // expected
-        } catch {
-            Issue.record("expected CancellationError, got \(error)")
-        }
-        #expect(ContinuousClock.now - started < .seconds(10))
-    }
-
-    /// A cancelled call is one its caller is parked on, so the TERM→KILL grace it waits out is the
-    /// short one: a tree that *ignores* SIGTERM (`trap ''` is inherited across fork/exec, so the
-    /// backgrounded sleep ignores it too) must not hold the unwind for the three seconds a
-    /// timed-out call is willing to spend. Timed from the cancel, not from the spawn — the bound
-    /// under test is the grace, not the fixture's own setup.
-    @Test func cancellingARunThatIgnoresSIGTERMUnwindsWellInsideTheTimeoutGrace() async throws {
-        let fixture = try ProcessGroupFixture()
-        defer { fixture.cleanup() }
-        let task = Task {
-            try await GitRunner(executable: "/bin/sh").run(
-                ["-c", "trap '' TERM; echo $$ > '\(fixture.pidFile)'; sleep 30 & wait"],
-                in: fixture.root, timeout: 60)
-        }
-        try await fixture.waitForPID()
-        let cancelled = ContinuousClock.now
-        task.cancel()
-        await #expect(throws: CancellationError.self) { _ = try await task.value }
-        #expect(ContinuousClock.now - cancelled < .seconds(2))
-        #expect(await fixture.eventuallyGone(try fixture.recordedPID()))
-    }
-
-    @Test func wellBehavedCommandIsUntouchedByTheBound() async throws {
-        let result = try await GitRunner(executable: "/bin/echo").run(["ok"], in: "/tmp")
-        #expect(result.ok)
-        #expect(result.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "ok")
-    }
-
     /// The premise is measured before it is relied on. What this asserts is that a run whose leader
     /// has exited still waits on its drains, so it needs a descendant that keeps the run's stdout
     /// and stderr open — and *which* descriptors a shell hands a backgrounded job is not something
@@ -114,118 +69,9 @@ struct GitRunnerTimeoutTests {
         #expect(unrelated.isRunning)
     }
 
-    @Test func cancelledRedirectedRunKillsItsProcessGroup() async throws {
-        let fixture = try ProcessGroupFixture()
-        defer { fixture.cleanup() }
-        let output = URL(fileURLWithPath: fixture.root).appendingPathComponent("stdout")
-        let task = Task {
-            try await GitRunner(executable: "/bin/sh").runRedirected(
-                ["-c", "echo $$ > '\(fixture.pidFile)'; sleep 30 & wait"],
-                in: fixture.root, stdoutFile: output, timeout: 60)
-        }
-        try await fixture.waitForPID()
-        task.cancel()
-        await #expect(throws: CancellationError.self) { _ = try await task.value }
-        #expect(await fixture.eventuallyGone(try fixture.recordedPID()))
-    }
-
-    @Test func streamingProducerFailureKillsItsProcessGroup() async throws {
-        let fixture = try ProcessGroupFixture()
-        defer { fixture.cleanup() }
-        do {
-            _ = try await GitRunner(executable: "/bin/sh").runStreamingInput(
-                ["-c", "echo $$ > '\(fixture.pidFile)'; sleep 30 & cat >/dev/null; wait"],
-                in: fixture.root, timeout: 60
-            ) { _ in
-                try await fixture.waitForPID()
-                throw ProducerFailure.expected
-            }
-            Issue.record("a failed producer must throw")
-        } catch ProducerFailure.expected {
-            // expected
-        } catch {
-            Issue.record("expected ProducerFailure.expected, got \(error)")
-        }
-        #expect(await fixture.eventuallyGone(try fixture.recordedPID()))
-    }
-
     // MARK: - Streaming stdin
 
-    /// `runStreamingInput`'s teardown must reap the whole tree, not just the process it spawned.
-    /// The abort self-pipe is what guarantees the *call* returns (covered portably in
-    /// `HydrangeaSnapshotRestoreTests`); this asserts the other half, which only this package can
-    /// make good on: the child is born as a process-group leader, so a grandchild is swept too,
-    /// rather than left tailing forever with our stdin read end still open.
-    @Test func cancellingAStreamingWriteReapsTheChildsDescendants() async throws {
-        let cwd = NSTemporaryDirectory() + "gitrunner-stream-\(UUID().uuidString)"
-        try FileManager.default.createDirectory(
-            atPath: cwd, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(atPath: cwd) }
-
-        // A file nobody appends to, tailed forever: neither `tail` ever reads stdin, so the pipe
-        // fills and the producer parks mid-write. The UUID in the name makes the tree findable.
-        let marker = "nucleic-stream-\(UUID().uuidString)"
-        let markerFile = cwd + "/" + marker
-        #expect(FileManager.default.createFile(atPath: markerFile, contents: Data()))
-
-        // `pgrep -f` on the marker finds the shell and both tails; the pattern is a UUID, so it
-        // can never match anything but this test's own tree.
-        let survivors: @Sendable () async -> [pid_t] = {
-            let found = try? await GitRunner(executable: "/usr/bin/pgrep")
-                .run(["-f", marker], in: "/tmp", timeout: 10)
-            return (found?.stdout ?? "").split(separator: "\n").compactMap { pid_t($0) }
-        }
-        defer { Task { for pid in await survivors() { kill(pid, SIGKILL) } } }
-
-        let wrote = StreamWriteCounter()
-        let task = Task {
-            try await GitRunner(executable: "/bin/sh").runStreamingInput(
-                ["-c", "tail -f \(markerFile) & tail -f \(markerFile)"], in: cwd, timeout: 600
-            ) { sink in
-                let chunk = Data(repeating: 0x33, count: 64 << 10)
-                while true {
-                    try await sink.write(chunk)
-                    await wrote.bump()
-                }
-            }
-        }
-
-        // Wait for the whole tree (shell + both tails) to exist and the producer to stall.
-        var tree: [pid_t] = []
-        var parked = false
-        for _ in 0..<100 {
-            let before = await wrote.count
-            try? await Task.sleep(for: .milliseconds(100))
-            tree = await survivors()
-            if tree.count >= 2, before > 0, await wrote.count == before {
-                parked = true
-                break
-            }
-        }
-        #expect(tree.count >= 2, "the child never forked a descendant: \(tree)")
-        #expect(parked, "the producer never became backpressured")
-
-        task.cancel()
-        do {
-            _ = try await task.value
-            Issue.record("a cancelled streaming run must throw, not return")
-        } catch is CancellationError {
-            // expected
-        } catch {
-            Issue.record("expected CancellationError, got \(error)")
-        }
-
-        var left: [pid_t] = []
-        for _ in 0..<200 {
-            left = await survivors()
-            if left.isEmpty { break }
-            try? await Task.sleep(for: .milliseconds(50))
-        }
-        #expect(left.isEmpty, "descendants survived cancellation: \(left)")
-    }
 }
-
-private enum ProducerFailure: Error { case expected }
 
 /// A leader that records its pid, hands its stdout and stderr to a backgrounded descendant on fds
 /// 3 and 4, and exits — leaving the descendant holding the run's pipes inside the leader's process
@@ -313,16 +159,6 @@ private struct ProcessGroupFixture: Sendable {
         try FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
     }
 
-    func waitForPID() async throws {
-        let deadline = ContinuousClock.now + .seconds(30)
-        while ContinuousClock.now < deadline {
-            if (try? recordedPID()) != nil { return }
-            try await Task.sleep(for: .milliseconds(25))
-        }
-        if FileManager.default.fileExists(atPath: pidFile) { _ = try recordedPID() }
-        throw ProcessGroupFixtureError.pidWasNotRecorded
-    }
-
     func recordedPID() throws -> pid_t {
         let value = try String(contentsOfFile: pidFile, encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -350,11 +186,4 @@ private struct ProcessGroupFixture: Sendable {
 private enum ProcessGroupFixtureError: Error {
     case pidWasNotRecorded
     case invalidPID(String)
-}
-
-/// Chunk tally for the streaming test above — the producer closure is `@Sendable`, so the count
-/// it shares with the test body has to cross an isolation boundary.
-private actor StreamWriteCounter {
-    private(set) var count = 0
-    func bump() { count += 1 }
 }

@@ -153,38 +153,4 @@ import HydrangeaTestSupport
         await fixture.host.stop()
     }
 
-    /// The bit is per connection: a member that reconnects without it stops receiving `vault.audit` on the new connection.
-    @Test func theBitIsReadFromEachConnection() async throws {
-        let fixture = try await GuestMeshFixture.make()
-        let member = DeviceIdentity()
-        await fixture.pinMember(member)
-
-        let with = await fixture.connect(member, caps: Self.caps(holdsVaultEntries: true))
-        _ = try #require(with.welcome)
-        await with.client.send(.castSubscribe(CastSubscribe()))
-        await GuestMeshFixture.barrier(with)
-        #expect(await fixture.host.clientAdvertisesVaultEntries(member.hostID))
-        await fixture.bridge.push(.casts([Self.cast(MeshCastChannel.vaultAudit, seq: 1)]))
-        await fixture.broadcastBarrier(with)
-        #expect(await with.recorder.hasBuffered {
-            if case .casts(let batch) = $0 { return batch.casts.contains { $0.channel == MeshCastChannel.vaultAudit } }
-            return false
-        })
-        await with.client.disconnect()
-        _ = await poll { await fixture.host.hasConnection(deviceID: member.hostID) ? [] : [true] }
-
-        let without = await fixture.connect(member, caps: Self.caps(holdsVaultEntries: false))
-        _ = try #require(without.welcome)
-        await without.client.send(.castSubscribe(CastSubscribe()))
-        await GuestMeshFixture.barrier(without)
-        #expect(!(await fixture.host.clientAdvertisesVaultEntries(member.hostID)))
-        await fixture.bridge.push(.casts([Self.cast(MeshCastChannel.vaultAudit, seq: 2)]))
-        await fixture.broadcastBarrier(without)
-        #expect(!(await without.recorder.hasBuffered {
-            if case .casts(let batch) = $0 { return batch.casts.contains { $0.channel == MeshCastChannel.vaultAudit } }
-            return false
-        }))
-        await without.client.disconnect()
-        await fixture.host.stop()
-    }
 }

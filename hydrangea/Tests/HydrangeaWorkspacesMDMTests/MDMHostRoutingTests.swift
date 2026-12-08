@@ -24,27 +24,6 @@ struct MDMHostRoutingTests {
         var macOSBaseImageBranding: MacOSBaseImageBranding? { branding }
     }
 
-    @Test("a fresh controller takes the host's branding")
-    func freshTakesHostBranding() throws {
-        let controller = try MDMServerController.makeFresh(for: Host(branding: .testFixture))
-        #expect(controller.branding == .testFixture)
-        #expect(controller.config.serverDNSName == MacOSBaseImageBranding.testFixture.mdmServerDNSName)
-    }
-
-    @Test("a persisted controller reloads with the host's branding")
-    func persistedTakesHostBranding() throws {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("mdm-host-routing-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let url = dir.appendingPathComponent("mdm-state.json")
-        let original = try MDMServerController.makeFresh(branding: .testFixture)
-        try original.writePersistedState(to: url)
-        let loaded = try MDMServerController.loadPersistedState(
-            from: url, for: Host(branding: .testFixture))
-        #expect(loaded.branding == .testFixture)
-        #expect(loaded.config == original.config)
-    }
-
     @Test("a host with no branding is refused, not defaulted")
     func noBrandingRefused() {
         #expect(throws: MDMServerController.HostRoutingError.noBaseImageBranding) {

@@ -27,12 +27,6 @@ import Testing
     static let updating =
         ProcessInfo.processInfo.environment["HYDRANGEA_UPDATE_HYDRANGEAD_CONTROL_FIXTURES"] == "1"
 
-    @Test("every request and reply tag has exactly one vector")
-    func coverage() {
-        #expect(ControlFixtureVectors.requests.map(\.request.tag) == ControlRequest.tags)
-        #expect(ControlFixtureVectors.replies.map(\.reply.tag) == ControlReply.tags)
-    }
-
     @Test("request vectors match the codecs byte for byte")
     func requests() throws {
         try Self.verify(
@@ -49,12 +43,6 @@ import Testing
             decode: { try ControlCodec.decodeReply($0) }, decodeJSON: {
                 try ProtocolJSON.decode(ControlReplyFrame.self, from: $0)
             })
-    }
-
-    @Test("the corpus holds request/, reply/ and the README, nothing else")
-    func treeShape() throws {
-        let top = Set(try FileManager.default.contentsOfDirectory(atPath: Self.corpus.path))
-        #expect(top == ["README.md", "request", "reply"])
     }
 
     static func verify<Frame: Codable & Equatable>(

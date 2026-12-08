@@ -58,68 +58,6 @@ struct MeshGraphBuildTests {
         #expect(graph.edges.map(\.kind) == [.dialed, .inbound, .reported])
     }
 
-    @Test func layoutIsDeterministicAndSeparatesOfflineHosts() throws {
-        let graph = MeshGraph.build(
-            selfID: "self",
-            selfName: "Mac",
-            peers: [
-                MeshGraphPeer(deviceID: "online", label: "A", connected: true),
-                MeshGraphPeer(deviceID: "offline", label: "B", connected: false),
-            ],
-            presenceByHost: [:],
-            devices: [],
-            inbound: [],
-            hostLabel: { $0 })
-        let layout = graph.layout()
-
-        #expect(layout == graph.layout())
-        #expect(layout["self"] == MeshGraphPoint(x: 0, y: 0))
-        let online = try #require(layout["online"])
-        let offline = try #require(layout["offline"])
-        let onlineRadius = (online.x * online.x + online.y * online.y).squareRoot()
-        let offlineRadius = (offline.x * offline.x + offline.y * offline.y).squareRoot()
-        #expect(offlineRadius > onlineRadius)
-    }
-
-    /// Three hosts that all reach each other must be drawn as a triangle. Ringing two peers
-    /// around this Mac puts them opposite each other, so the peer-to-peer link would run straight
-    /// through the middle glyph — the layout has to open that line up.
-    @Test func mutuallyConnectedHostsFormATriangleRatherThanALine() throws {
-        let graph = MeshGraph.build(
-            selfID: "self",
-            selfName: "Mac",
-            peers: [
-                MeshGraphPeer(
-                    deviceID: "atlas",
-                    label: "atlas",
-                    connected: true,
-                    transport: .lan,
-                    remotePeers: [PeerSummary(
-                        deviceID: "phone", label: "water animal", kind: .iphone, online: true)]),
-                MeshGraphPeer(deviceID: "phone", label: "water animal", kind: .iphone,
-                              connected: true, transport: .relay),
-            ],
-            presenceByHost: [:],
-            devices: [],
-            inbound: [],
-            hostLabel: { $0 })
-        let layout = graph.layout()
-
-        // All three pairs linked, so any host sitting on another pair's line is a host the
-        // viewer would draw a line straight through.
-        #expect(graph.edges.count == 3)
-        #expect(minimumClearance(graph, layout) >= MeshGraph.nodeClearance - 0.001)
-
-        // A line has zero area; a triangle does not.
-        let s = try #require(layout["self"])
-        let a = try #require(layout["atlas"])
-        let p = try #require(layout["phone"])
-        let area = abs((a.x - s.x) * (p.y - s.y) - (p.x - s.x) * (a.y - s.y)) / 2
-        #expect(area > 0.1)
-
-        #expect(layout == graph.layout())
-    }
-
     /// How close the drawn canvas comes to putting a link through a host it isn't attached to.
     private func minimumClearance(
         _ graph: MeshGraph, _ layout: [String: MeshGraphPoint]

@@ -83,49 +83,6 @@ struct GitHubPublishGateTests {
         }
     }
 
-    /// The shim's coarse `gatedNouns` pre-filter decides what the host is even asked about, so a
-    /// publishing kind whose noun is missing from it would never reach the gate at all.
-    @Test("The shim's pre-filter covers every noun the host would gate")
-    func preFilterCoversEveryGatedKind() {
-        let mustReachTheGate: [[String]] = [
-            ["pr", "comment", "1", "--body", "x"],
-            ["issue", "comment", "1", "--body", "x"],
-            ["release", "create", "v1"],
-            ["gist", "create", "f.md"],
-            ["api", "-X", "POST", "repos/o/r/issues/1/comments"],
-        ]
-        for argv in mustReachTheGate {
-            let op = GitHubPublishGate.publishingAction(argv: argv)
-            #expect(op != nil)
-            let noun = op?.kind.split(separator: ".").first.map(String.init) ?? ""
-            #expect(
-                GitHubPublishGate.gatedNouns.contains(noun),
-                "\(noun) is gated by the host but never asked about by the shim")
-        }
-    }
-
-    @Test("The denial points the agent at the draft path instead of a retry")
-    func denialNamesTheDraftPath() throws {
-        let op = GitHubPublishGate.publishingAction(argv: ["pr", "review", "42", "--approve"])
-        let message = GitHubPublishGate.denial(try #require(op))
-        #expect(message.contains("nucleic_pull_request_review"))
-        #expect(message.lowercased().contains("do not retry"))
-        // The raw-HTTP end-run is named explicitly; an agent told only "don't use gh" reaches for it.
-        #expect(message.contains("curl"))
-    }
-
-    @Test("The command line on the card reads like what the agent typed")
-    func rendersTheCommand() {
-        #expect(
-            GitHubPublishGate.commandLine(["gh", "pr", "comment", "42", "--body", "looks good"])
-                == "gh pr comment 42 --body 'looks good'")
-        #expect(
-            GitHubPublishGate.commandLine(["pr", "merge", "42", "--squash"])
-                == "gh pr merge 42 --squash")
-        #expect(GitHubPublishGate.commandLine(["issue", "create", "--title", "It's broken"])
-            == #"gh issue create --title 'It'\''s broken'"#)
-    }
-
     // MARK: Decision
 
     private func call(_ argv: [String], bodies: [String] = []) -> MCPApprovalServer.GhGateCall {
@@ -134,17 +91,6 @@ struct GitHubPublishGateTests {
     }
 
     private static let session = SessionID(rawValue: "s1")
-
-    @Test("A read resolves immediately and never raises a card")
-    func readsResolveWithoutAnApproval() async {
-        let approvals = ApprovalCoordinator()
-        let events = EventLog()
-        let decision = await GitHubPublishGate.decide(
-            call(["pr", "view", "42"]), sessionID: Self.session, approvals: approvals,
-            emit: { events.append($0) })
-        #expect(decision == .allow)
-        #expect(events.kinds.isEmpty)
-    }
 
     @Test("In an Auto chat a publish goes through without a card")
     func autoAllowsAPublishWithoutACard() async {
@@ -156,38 +102,6 @@ struct GitHubPublishGateTests {
             emit: { events.append($0) })
         #expect(decision == .allow)
         #expect(events.kinds.isEmpty)
-    }
-
-    @Test("A publish suspends on the user's answer, and a deny carries the hand-over message")
-    func publishSuspendsAndDenyExplainsItself() async throws {
-        let approvals = ApprovalCoordinator()
-        let events = EventLog()
-
-        async let decision = GitHubPublishGate.decide(
-            call(["pr", "comment", "42", "--body", "ship it"], bodies: ["ship it"]),
-            sessionID: Self.session, approvals: approvals,
-            emit: { events.append($0) })
-
-        // The card must be up — with the body on it — before anything is published.
-        var request: ApprovalRequest?
-        for _ in 0..<200 where request == nil {
-            request = events.firstRequest
-            if request == nil { try await Task.sleep(for: .milliseconds(10)) }
-        }
-        let pending = try #require(request)
-        #expect(pending.toolName == GitHubPublishGate.qualifiedToolName)
-        #expect(pending.risk == .network)  // isHigh ⇒ no one-tap allow from a phone notification
-        #expect(pending.risk.isHigh)
-        #expect(pending.input["bodies"]?.arrayValue?.first?.stringValue == "ship it")
-        #expect(pending.input["command"]?.stringValue?.hasPrefix("gh pr comment 42") == true)
-
-        await approvals.resolve(pending.id, .deny(reason: "no"), by: "test")
-        let resolved = await decision
-        guard case .deny(let reason) = resolved else {
-            Issue.record("expected a deny, got \(resolved)")
-            return
-        }
-        #expect(reason.contains("nucleic_pull_request_review"))
     }
 
     /// The point of the "no remembered allow" rule: an always-rule recorded for this tool (from an

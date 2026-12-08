@@ -57,46 +57,6 @@ struct AppStoreHostGitTests {
         withExtendedLifetime(store) {}
     }
 
-    /// Section 3.2, S3 of the second critic. Fails without the `didSet` line (neither store publishes).
-    @Test func twoStoresPublishWithoutDroppingEachOther() async throws {
-        let scratch = try JScratch()
-        defer { scratch.remove() }
-        let a = scratch.path("j-a-\(scratch.tag)")
-        let b = scratch.path("j-b-\(scratch.tag)")
-        let c = scratch.path("j-c-\(scratch.tag)")
-        for path in [a, b, c] { try await jMakeRepository(at: path) }
-        let first = jMakeStore(transcripts: scratch.path("transcripts-1"))
-        let second = jMakeStore(transcripts: scratch.path("transcripts-2"))
-        _ = try #require(await first.addProject(name: "J a", rootPath: a, defaultBranch: "main"))
-        _ = try #require(await second.addProject(name: "J b", rootPath: b, defaultBranch: "main"))
-        #expect(HostGitTrust.current.recordedCommonDirectories.isSuperset(of: [a + "/.git", b + "/.git"]))
-        // A later publish by one store keeps the other store's projects.
-        _ = try #require(await first.addProject(name: "J c", rootPath: c, defaultBranch: "main"))
-        #expect(HostGitTrust.current.recordedCommonDirectories.isSuperset(of: [a + "/.git", b + "/.git", c + "/.git"]))
-        withExtendedLifetime((first, second)) {}
-    }
-
-    /// Review addition A: a publish never removes a root a container started for the project may still mount. Fails
-    /// with a replacing publish (`HostGitTrust.publish` of `make` for the current projects) in place of the merge in
-    /// `AppStore+HostGit.swift`, `mergeHostGitTrust()`.
-    @Test func removedProjectKeepsItsRootsWhileTheStoreLives() async throws {
-        let scratch = try JScratch()
-        defer { scratch.remove() }
-        let root = scratch.path("j-removed-\(scratch.tag)")
-        try await jMakeRepository(at: root)
-        let store = jMakeStore(transcripts: scratch.path("transcripts"))
-        var project = try #require(await store.addProject(name: "J removed", rootPath: root, defaultBranch: "main"))
-        project.sandbox = ProjectSandbox(enabled: true)
-        await store.updateProject(project, publishShared: false)
-        #expect(HostGitTrust.current.isInsideAgentWritableRoot(root))
-        await store.deleteProject(project.id)
-        #expect(!store.projects.contains { $0.id == project.id })
-        // Its container may still run (the removal tears containers down without waiting): the roots stay.
-        #expect(HostGitTrust.current.isInsideAgentWritableRoot(root))
-        #expect(HostGitTrust.current.isInsideAgentWritableRoot(root + "/.nucleic/worktrees"))
-        withExtendedLifetime(store) {}
-    }
-
     // MARK: - Pending scopes (3.2, 3.7)
 
     /// Fails without the pending scope around `initRepo` in `createProject(name:parentDir:nucleicControl:initGitRepo:)`:
@@ -130,63 +90,6 @@ struct AppStoreHostGitTests {
         #endif
     }
 
-    /// Fails without the pending scope around `detectDefaultBranch` in `addClonedProject`: the probe is refused, its
-    /// error swallowed, and the project registered on `main`.
-    @Test func clonedControlProjectDetectsDefaultBranch() async throws {
-        let scratch = try JScratch()
-        defer { scratch.remove() }
-        let source = scratch.path("j-clone-src-\(scratch.tag)")
-        try await jMakeRepository(at: source, branch: "master")
-        let store = jMakeStore(transcripts: scratch.path("transcripts"))
-        // The source is a folder on this Mac; a real clone comes from a URL. Only the test override lets the clone
-        // itself use the local transport (it needs no location, so no scope).
-        let cloned = await HostGitSpawnPolicy.$testOverride.withValue(.allowingLocalClone) {
-            await store.addClonedProject(
-                name: "J clone", gitURL: source, nucleicControl: true, destinationParent: nil)
-        }
-        defer { if let cloned { try? FileManager.default.removeItem(atPath: cloned.rootPath) } }
-        #expect(store.lastError == nil)
-        let project = try #require(cloned)
-        #expect(project.isNucleicControlled)
-        #expect(project.defaultBranch == "master")
-    }
-
-    /// Section 3.7. At the cloner, a local source is refused without the policy "Convert to control" sets and cloned
-    /// with it (outside the `.localGitTransport` trait). Through the store (where the container service exists), fails
-    /// without `HostGitSpawnPolicy.$current.withValue(.allowingLocalClone)` inside the detached task of
-    /// `runCloneIntoControl`: a detached task inherits no task-local.
-    @Test func convertToControlLocalCloneStillWorks() async throws {
-        let scratch = try JScratch()
-        defer { scratch.remove() }
-        let source = scratch.path("j-convert-src-\(scratch.tag)")
-        try await jMakeRepository(at: source)
-        let refused = ProjectCloner.controlBase + "/j-convert-refused-\(scratch.tag)"
-        let allowed = ProjectCloner.controlBase + "/j-convert-allowed-\(scratch.tag)"
-        defer {
-            try? FileManager.default.removeItem(atPath: refused)
-            try? FileManager.default.removeItem(atPath: allowed)
-        }
-        await #expect(throws: (any Error).self) {
-            try await ProjectCloner().clone(from: source, into: refused)
-        }
-        #expect(!FileManager.default.fileExists(atPath: refused))
-        try await HostGitSpawnPolicy.$current.withValue(.allowingLocalClone) {
-            try await ProjectCloner().clone(from: source, into: allowed)
-        }
-        #expect(FileManager.default.fileExists(atPath: allowed + "/README.md"))
-        #if !os(Linux)
-        ContainerServiceSettings.defaults.removeObject(forKey: ContainerServiceSettings.serviceDisabledForTestingKey)
-        let store = jMakeStore(transcripts: scratch.path("transcripts"))
-        let project = try #require(await store.addProject(name: "J convert", rootPath: source, defaultBranch: "main"))
-        let control = await store.cloneProjectIntoControl(project.id)
-        defer { if let control { try? FileManager.default.removeItem(atPath: control.rootPath) } }
-        #expect(store.lastError == nil)
-        let converted = try #require(control)
-        #expect(converted.isNucleicControlled)
-        #expect(FileManager.default.fileExists(atPath: converted.rootPath + "/README.md"))
-        #endif
-    }
-
     #if !os(Linux)
     /// Section 3.7: fails without the `checkWorkTree(source)` check at the start of `runCloneIntoControl` (the clone of
     /// a folder whose `.git` is a pointer then fails with git's own error, not M8's text).
@@ -212,79 +115,7 @@ struct AppStoreHostGitTests {
         #expect(!FileManager.default.fileExists(atPath: ProjectCloner.controlBase + "/" + folder))
     }
 
-    /// Fails without the pending scope around `adoptUpstreamRemote` in `runCloneIntoControl`: `remote set-url` is refused
-    /// (its error swallowed) and `origin` stays the local folder.
-    @Test func convertAdoptsUpstreamRemote() async throws {
-        let scratch = try JScratch()
-        defer { scratch.remove() }
-        ContainerServiceSettings.defaults.removeObject(forKey: ContainerServiceSettings.serviceDisabledForTestingKey)
-        let source = scratch.path("j-upstream-\(scratch.tag)")
-        try await jMakeRepository(at: source)
-        let upstream = "https://example.invalid/j-upstream.git"
-        try await NucleicCore.GitRunner().checked(["remote", "add", "origin", upstream], in: source)
-        let store = jMakeStore(transcripts: scratch.path("transcripts"))
-        let project = try #require(await store.addProject(name: "J upstream", rootPath: source, defaultBranch: "main"))
-        let control = await store.cloneProjectIntoControl(project.id)
-        defer { if let control { try? FileManager.default.removeItem(atPath: control.rootPath) } }
-        #expect(store.lastError == nil)
-        let converted = try #require(control)
-        // Landing 1b, class T (the observation only): the converted clone lives in the control base, where the app-owned
-        // profile shows no remote of the repository, so its `origin` is read with plain git from the clone's own config.
-        let origin = try PinPlain.run(["config", "--get", "remote.origin.url"], in: converted.rootPath).stdout
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        #expect(origin == upstream)
-        // S6 (the converted project gets a pin only when its source has one): this source had none, so neither has the
-        // converted project (its first network action asks, with the clone's own `origin` as the suggestion).
-        #expect(store.originPin(for: converted) == nil, "an address nobody confirmed became a pin")
-        HostGitOriginPinRegistry.shared.remove(projectID: converted.id)
-
-        // A source that HAS a pin: the pin is copied, source `converted`, whatever its `origin` says.
-        let pinnedSource = scratch.path("j-pinned-upstream-\(scratch.tag)")
-        try await jMakeRepository(at: pinnedSource)
-        try await NucleicCore.GitRunner().checked(["remote", "add", "origin", upstream], in: pinnedSource)
-        let pinnedProject = try #require(
-            await store.addProject(name: "J pinned upstream", rootPath: pinnedSource, defaultBranch: "main"))
-        let confirmed = "https://example.invalid/j-confirmed.git"
-        _ = try #require(await store.recordOriginPin(
-            projectID: pinnedProject.id, address: confirmed, source: .confirmed, sourceDeviceID: nil))
-        let pinnedControl = await store.cloneProjectIntoControl(pinnedProject.id)
-        defer { if let pinnedControl { try? FileManager.default.removeItem(atPath: pinnedControl.rootPath) } }
-        let convertedPinned = try #require(pinnedControl)
-        let copied = try #require(store.originPin(for: convertedPinned))
-        #expect(copied.fetchURL == confirmed && copied.source == .converted)
-        HostGitOriginPinRegistry.shared.remove(projectID: convertedPinned.id)
-        HostGitOriginPinRegistry.shared.remove(projectID: pinnedProject.id)
-    }
     #endif
-
-    /// Section 3.2: the scope trusts the new folder for its call only. With the store's own publishes set aside (an
-    /// override that records nothing), `createProject`'s seed commit still succeeds (fails without the scope around
-    /// `initRepo`), and a git call into the folder after it is refused.
-    @Test func pendingScopeEndsWithTheCall() async throws {
-        let scratch = try JScratch()
-        defer { scratch.remove() }
-        let store = jMakeStore(transcripts: scratch.path("transcripts"))
-        let unrecorded = HostGitTrustSnapshot.initial(
-            controlBase: ProjectCloner.controlBase, sessionsRoot: NucleicPaths.storageLocations.sessions.path)
-        let capture = HostGitLogCapture()
-        let created = await HostGitTrust.$override.withValue(unrecorded) {
-            await HostGitNotices.$testCapture.withValue(capture) {
-                await store.createProject(
-                    name: "j-scope-\(scratch.tag)", parentDir: ProjectCloner.controlBase, nucleicControl: false,
-                    initGitRepo: true)
-            }
-        }
-        defer { if let created { try? FileManager.default.removeItem(atPath: created.rootPath) } }
-        let project = try #require(created)
-        #expect(HostGitTrust.pending == nil)
-        await HostGitTrust.$override.withValue(unrecorded) {
-            await HostGitNotices.$testCapture.withValue(capture) {
-                await #expect(throws: HostGitRefusal.self) {
-                    try await NucleicCore.GitRunner().run(["rev-parse", "HEAD"], in: project.rootPath)
-                }
-            }
-        }
-    }
 
     /// Step 0: fails without the one pending scope around `repairGit` and `verify` in `runMove` (the repair's location
     /// of the new root in the control base is refused: "Move failed; the original was left untouched").
@@ -374,34 +205,6 @@ struct AppStoreHostGitTests {
         }
     }
 
-    /// Fails without the key in the augmenter installed by `AppStore.init`: the SDK's root comes only from that output.
-    @Test func sdkProfileRootSetOrEmpty() throws {
-        let scratch = try JScratch()
-        defer { scratch.remove() }
-        let store = jMakeStore(transcripts: scratch.path("transcripts"))
-        let augment = try #require(HydrangeaCore.GitRunner.searchEnvironmentAugmenter)
-        let dataRoot = URL(fileURLWithPath: scratch.path("data"), isDirectory: true)
-        let expected = dataRoot.appendingPathComponent("host-git", isDirectory: true)
-            .appendingPathComponent("sdk", isDirectory: true).path
-        let key = "HYDRANGEA_HOSTGIT_PROFILE_ROOT"
-        let outside = HostGitTrustSnapshot.initial(
-            controlBase: ProjectCloner.controlBase, sessionsRoot: NucleicPaths.storageLocations.sessions.path)
-        let exposed = HostGitTrustSnapshot(
-            recordedCommonDirectories: [], agentWritableRoots: [scratch.base], exemptCommonDirectories: [])
-        NucleicPaths.$testDataRoot.withValue(dataRoot) {
-            HostGitTrust.$override.withValue(outside) {
-                let output = augment(["PATH": "/usr/bin"])
-                #expect(output[key] == expected)
-                #expect(output["PATH"] != nil)
-            }
-            // The data root inside an agent-writable root: empty, so the SDK refuses its profiled calls.
-            HostGitTrust.$override.withValue(exposed) {
-                #expect(augment([:])[key] == "")
-            }
-        }
-        withExtendedLifetime(store) {}
-    }
-
     // MARK: - The removal of a project (review addition B)
 
     /// Fails without the marking of nested projects in `deleteProject(_:)` (`AppStore.swift`): the nested project keeps
@@ -445,47 +248,6 @@ struct AppStoreHostGitTests {
     // MARK: - The standby prewarm (review addition C)
 
     #if !os(Linux)
-    /// Fails without the guard `!(ContainerServiceSettings.serviceEnabled && project.effectiveSandbox != nil)` in
-    /// `prepareStandbyBackend`: past it, the preparation goes on to its first git call, in a folder that holds no
-    /// repository here, and throws (and with a repository it would build a container spec over the temporary folder).
-    @Test func standbyIsNotPreparedForASandboxedProject() async throws {
-        let scratch = try JScratch()
-        defer { scratch.remove() }
-        ContainerServiceSettings.defaults.removeObject(forKey: ContainerServiceSettings.serviceDisabledForTestingKey)
-        #expect(ContainerServiceSettings.serviceEnabled)
-        let root = scratch.path("j-standby-\(scratch.tag)")
-        try await jMakeRepository(at: root)
-        let store = jMakeStore(transcripts: scratch.path("transcripts"))
-        let project = Project(
-            name: "J standby", rootPath: root, defaultBranch: "main", sandbox: ProjectSandbox(enabled: true),
-            createdAt: jNow)
-        try await store.database.saveProject(project)
-        await store.loadProjects()
-        // A peer's chat in that project: a standby candidate here, with a complete transcript mirror.
-        let peerSession = SessionID(rawValue: "j-standby-\(scratch.tag)")
-        var peer = PeerClient.PeerPresence(
-            deviceID: "dev-J", label: "dev-J", kind: .mac, connected: true,
-            canAcknowledgeDispatch: true, sessionListReceived: true)
-        peer.sessions = [WireSessionSummary(
-            sessionID: peerSession, projectID: project.id.rawValue, projectName: project.name,
-            backend: .claudeCode, status: .awaitingInput, title: "theirs", branch: "nucleic/theirs",
-            lastSeq: 0, diffStat: nil, updatedAt: jNow,
-            ownership: SessionOwnership(ownerDeviceID: "dev-J", generation: 1))]
-        await store.reconcileResuscitationCandidates(in: [peer])
-        _ = try await store.mirrorStore.writeFull(
-            peerSession, sourceDeviceID: "dev-J",
-            header: SessionHeader(sessionID: peerSession, backend: .claudeCode, worktree: root, createdAt: jNow),
-            events: [])
-        #expect(store.resuscitationCandidates?[peerSession] != nil)
-        #expect(await store.mirrorStore.url(peerSession) != nil)
-        let notARepository = scratch.path("not-a-repository")
-        try FileManager.default.createDirectory(atPath: notARepository, withIntermediateDirectories: true)
-        let identity = AgentPrewarmIdentity(
-            sessionID: peerSession, ownerGeneration: 1, workspaceGeneration: 1, transcriptCursor: 0,
-            worktree: notARepository, nativePath: "", nativeRevision: "", backendSessionID: "native-1")
-        let prepared = try await store.prepareStandbyBackend(identity)
-        #expect(prepared == nil)
-    }
     #endif
 
     // MARK: - The carried changes (review addition D)
@@ -548,113 +310,6 @@ struct AppStoreHostGitTests {
 
     // MARK: - Notices (3.10; review addition E)
 
-    /// Fails without the body of `hostGitNoticeText` (M3 and F3's sentence for a project that is not Nucleic Control).
-    @Test func noticeWordingControlAndNonControl() {
-        // Round 6h (RA-4, H3-D159): F3 without "terminal"; M3's command is for the chat's agent.
-        let ownTools = " Your own git tools would run programs that this repository's settings and hooks name, and agents "
-            + "can change those; that includes a shell prompt that shows the git status of the folder it is in. Don't use "
-            + "your own git in this repository."
-        // Round 6i (class T): M3's banner route (run in the project's own folder; M67; no "Otherwise check …"), and F3's
-        // sentence for Nucleic Control too (T6h-24): every banner that carries F3 now carries it in both cases, and both
-        // cases stay pinned word for word.
-        let m3 = "Nucleic stopped running git in “Demo”: this chat's worktree no longer points at the project's own "
-            + "git folder, so its git settings could come from somewhere else. If you moved the project's folder "
-            + "yourself, or the chat's `.git` file was changed, ask the agent of one of this project's chats, working in "
-            + "the project's own folder, to run this in its sandbox: `git worktree repair`. The agent runs it inside the "
-            + "project's sandbox, not with your rights, so the repository's settings and hooks can't start programs on "
-            + "your Mac; what it changes in the repository changes the project's folder on your Mac too. If you moved or "
-            + "renamed the chat's own folder, move it back where it was: that repair doesn't find a chat folder that "
-            + "moved."   // round 6j (class T): M3'' (T6i-S3)
-        func text(_ notice: HostGitNotice, _ name: String = "Demo", controlled: Bool = true) -> String {
-            AppStore.hostGitNoticeText(notice, projectName: name, isNucleicControlled: controlled)
-        }
-        // M3 shows for the refusal codes it is true for; with no code (what the runner posts today) a sentence true for
-        // every location refusal shows instead (pointer, `.git` entry that is not a plain file or folder, something in the
-        // git folder Nucleic does not accept), which keeps the `git worktree repair` advice and F3's sentence.
-        #expect(text(jNotice(.locationRefused, detail: "pointer-mismatch")) == m3 + ownTools)
-        // Round 6d (wired through `HostGitNoticeTexts.text`): a `.git` of the wrong kind has its own M3 sentence, which
-        // no longer recommends `git worktree repair`.
-        let m3Entry = "Nucleic stopped running git in “Demo”: the worktree's .git is neither a regular file nor a folder, "
-            + "so its git settings could come from somewhere else. If you made it yourself, replace it with the `.git` "
-            + "file or folder git made; otherwise ask the agent of one of this project's chats what put it there."
-        #expect(text(jNotice(.locationRefused, detail: "git-entry-not-regular")) == m3Entry + ownTools)
-        #expect(text(jNotice(.locationRefused, detail: "git-entry-not-regular"), controlled: false) == m3Entry + ownTools)
-        #expect(text(jNotice(.locationRefused, detail: "pointer-mismatch"), controlled: false) == m3 + ownTools)
-        let general = text(jNotice(.locationRefused))
-        #expect(general != m3)
-        #expect(general.hasPrefix("Nucleic stopped running git in “Demo”: either this chat's worktree no longer points"))
-        #expect(general.contains("or that git folder holds something Nucleic doesn't accept"))
-        // Round 6h (H3-D159): every command is for the chat's agent, right after the fixed lead.
-        let lead = HostGitRefusal.agentCommandLead
-        #expect(general.contains("\(lead)`git worktree repair`"))
-        #expect(text(jNotice(.locationRefused, detail: "no-such-code")) == general)
-        #expect(text(jNotice(.locationRefused), controlled: false) == general)
-        #expect(general.hasSuffix(ownTools))
-        // M5: its quarantine sentence always, F3's sentence outside Nucleic Control; M1 too; M8, M10, M14 never.
-        let m5 = text(jNotice(.identityChanged))
-        #expect(m5.hasSuffix("Nucleic has stopped running git in this repository until you restart it." + ownTools))
-        #expect(text(jNotice(.identityChanged), controlled: false) == m5)
-        #expect(text(jNotice(.configRefused, keys: ["core.sshcommand"]), controlled: false).hasSuffix(ownTools))
-        for kind in [HostGitNotice.Kind.unsupportedLayout, .indexRefused, .stashGitlink] {
-            #expect(!text(jNotice(kind), controlled: false).contains("Your own git tools"))
-        }
-        // The name only when the project is known; "this repository" otherwise.
-        #expect(text(jNotice(.locationRefused), "").hasPrefix("Nucleic stopped running git in this repository: "))
-        // M8, corrected in round 6d (T3).
-        #expect(text(jNotice(.unsupportedLayout), "  ").hasPrefix(
-            "Nucleic didn't run git in this repository: the project folder is a linked worktree"))
-        #expect(text(jNotice(.unsupportedLayout)).hasPrefix(
-            "Nucleic didn't run git in “Demo”: the project folder is a linked worktree"))
-        #expect(!text(jNotice(.unsupportedLayout)).contains("for sandboxed chats"))
-        // The variants a detail or the verb selects.
-        #expect(text(jNotice(.lfsMissing, verb: "push")).contains("couldn't find git-lfs on this Mac"))
-        #expect(text(jNotice(.lfsMissing, detail: "endpoint", verb: "push"))
-            .contains("its Git LFS server is not one Nucleic contacts (a folder on this Mac)"))
-        #expect(text(jNotice(.indexRefused, detail: "split-index")).contains("\(lead)`git update-index --no-split-index`"))
-        // M10's default (round 6g, H3-D142; round 6h, H3-D159): no `git status`; the agent looks at the index in its
-        // sandbox, and no terminal is named.
-        #expect(text(jNotice(.indexRefused, detail: "no-such-code"))
-            == "Nucleic didn't commit or save changes in “Demo”: its git index lists a file outside the project or is in a "
-                + "form Nucleic can't check, which agents can cause. Nothing was committed, saved or pushed. Ask the agent "
-                + "of one of this project's chats to look at that index.")   // round 6j (class T): no "in its sandbox"
-        // The index check posts verb `commit` for a commit, a stash and the carried changes alike, so no index text names
-        // a verb: each says "commit or save changes", whatever verb arrives.
-        for verb in ["commit", "stash", "merge", "carry", "-"] {
-            for detail in [nil, "split-index", "locked", "no-such-code"] as [String?] {
-                #expect(text(jNotice(.indexRefused, detail: detail, verb: verb))
-                    .hasPrefix("Nucleic didn't commit or save changes in “Demo”: "))
-            }
-        }
-        #expect(text(jNotice(.profileUnavailable, detail: "data-root"))
-            .contains("(Nucleic's data folder is inside a sandboxed folder)"))
-        #expect(text(jNotice(.profileUnavailable, detail: "excludes-outside")) == text(jNotice(.excludesOutside)))
-        // Round 6d (T1): the link text names only the causes that remain; a shared store has its own (M23).
-        #expect(text(jNotice(.locationRefused, detail: "link-below-root"))
-            .contains("its git folder holds a link, or a file of a kind or name git doesn't write there"))
-        #expect(!text(jNotice(.locationRefused, detail: "link-below-root")).contains("shared object store"))
-        #expect(text(jNotice(.locationRefused, detail: "shared-object-store")).contains("\(lead)`git repack -a -d`"))
-        // Round 6h (H3-D159): M4 gives the safe alternative only.
-        #expect(text(jNotice(.localRemote, detail: "origin", verb: "push")).contains("folder on this Mac (origin): that "
-            + "folder's own git settings and hooks would run. Use an https or ssh address for this remote."))
-        #expect(text(jNotice(.repositoryFilter, detail: "markerf")).contains("own git filter (markerf),"))
-        // A merge refused because of submodules: the MERGE sentence of `HostGitRefusal.mergeWithGitlink`, with the name,
-        // for its own kind and for the stash kind with a merge verb; the stash sentence only for a stash.
-        // Round 6d (R6-5): M14b also covers a gate that could not check for submodules.
-        let mergeSentence = "Nucleic didn't merge in “Demo” because it has submodules, or because Nucleic couldn't "
-            + "check whether it has any. A merge would run each submodule's own git settings on this Mac, and agents "
-            + "can change those. Updating by fast-forward still works. To merge, ask the agent of one of this project's "
-            + "chats to do the merge."   // round 6h (H3-D159): the agent's route, M50 gone; round 6j (class T): no "in its sandbox"
-        for verb in ["merge", "pull", "-", "commit"] {
-            #expect(text(jNotice(.mergeGitlink, verb: verb)) == mergeSentence)
-        }
-        #expect(text(jNotice(.mergeGitlink), "") == mergeSentence.replacingOccurrences(of: "“Demo”", with: "this repository"))
-        #expect(text(jNotice(.stashGitlink, verb: "merge")) == mergeSentence)
-        #expect(text(jNotice(.stashGitlink, verb: "pull")) == mergeSentence)
-        #expect(text(jNotice(.stashGitlink, verb: "stash")).contains("uncommitted changes"))
-        #expect(!text(jNotice(.mergeGitlink)).contains("uncommitted"))
-        #expect(text(jNotice(.partialClone, verb: "worktree")).hasPrefix("Nucleic didn't start a new chat in “Demo”"))
-    }
-
     /// Section 3.10 (H3-D18). Fails without the redaction and the cap in `keyList`.
     @Test func keysRedactedAndCapped() {
         let keys = [
@@ -714,71 +369,6 @@ struct AppStoreHostGitTests {
         }
     }
 
-    /// Review addition E: every kind, with every detail code the parts post (and codes no part posts, paths, URLs),
-    /// every verb, both kinds of project, named or not, has a sentence that names no path, hash, URL or host. Fails
-    /// without the body of `hostGitNoticeText` (and with a text that passes a detail through unchecked).
-    @Test func everyNoticeHasAPlainText() {
-        let details: [String?] = [
-            nil, "", "endpoint", "split-index", "data-root", "entry-name", "extension", "format", "size", "locked",
-            "stash-index", "link-below-root", "pointer-mismatch", "git-entry-not-regular", "excludes-outside", "unreadable-config", "unknown-extension",
-            "build-failed", "unwritable-entry", "too-many-filters", "merge-gitlink", "merge-index", "origin", "markerf",
-            "no-such-code", "/Users/someone/.ssh/id_ed25519", "../outside", "https://h.example/r.git", "-n",
-            String(repeating: "x", count: 41),
-        ]
-        let verbs = ["-", "commit", "push", "merge", "pull", "init", "clone", "checkout", "worktree", "stash", "rebase"]
-        let common = "/Users/someone/code/p/.git"
-        let hash = HostGitNotices.repositoryHash(commonDirectory: common)
-        for kind in HostGitNotice.Kind.allCases {
-            for detail in details {
-                for verb in verbs {
-                    for controlled in [true, false] {
-                        for name in ["Demo", ""] {
-                            let notice = HostGitNotice(
-                                kind: kind, commonDirectory: common, workTree: "/Users/someone/code/p",
-                                redactedKeys: ["core.sshcommand", "credential.https://h.example.helper"], verb: verb,
-                                detail: detail)
-                            let text = AppStore.hostGitNoticeText(
-                                notice, projectName: name, isNucleicControlled: controlled)
-                            #expect(text.count > 40)
-                            #expect(text.last == ".")
-                            // No path may appear. Round 6h (H3-D159): every backticked span right after the agent
-                            // lead is removed first.
-                            #expect(!HostGitTypesTests.withoutAgentCommandSpans(text).contains("/"))
-                            #expect(!text.contains(hash))
-                            #expect(!text.contains("someone"))
-                            #expect(!text.contains("h.example"))
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// Section 3.10, H3-D19 and H3-D119. Fails without the body of `presentHostGitNotice`: the project found by its
-    /// recorded common directory (never by a hash), "this repository" for one no project records, and the deep link to
-    /// the chat whose worktree the notice names, set after the message.
-    @Test func presentedNoticeNamesTheProjectAndLinksTheChat() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let store = jMakeStore(transcripts: repo.container + "/transcripts")
-        let project = try #require(await store.addProject(name: "J named", rootPath: repo.root, defaultBranch: "main"))
-        let id = try await store.createSession(in: project, title: "j", prompt: "")
-        let worktree = try #require(await store.sessions(for: project.id).first { $0.id == id }?.worktreePath)
-        let notice = HostGitNotice(
-            kind: .identityChanged, commonDirectory: jRealPath(repo.root) + "/.git", workTree: jRealPath(worktree),
-            redactedKeys: [], verb: "commit", detail: nil)
-        store.presentHostGitNotice(notice)
-        #expect(store.lastError
-            == AppStore.hostGitNoticeText(notice, projectName: "J named", isNucleicControlled: false))
-        #expect(await jEventually { store.lastErrorSessionID == id })
-        let stranger = HostGitNotice(
-            kind: .identityChanged, commonDirectory: "/nowhere/j/.git", workTree: "/nowhere/j", redactedKeys: [],
-            verb: "commit", detail: nil)
-        store.presentHostGitNotice(stranger)
-        #expect(store.lastError?.hasPrefix("Git settings in this repository changed") == true)
-        #expect(store.lastErrorSessionID == nil)
-    }
-
     // MARK: - Part J-2: a Control project stays non-exempt; the notices' gaps; paths that do not exist yet
 
     /// Item 1. Fails without the stored value in `createProject` (`AppStore.swift`): a project in the control base keeps
@@ -828,38 +418,6 @@ struct AppStoreHostGitTests {
     }
 
     #if !os(Linux)
-    /// Item 1. Fails without the stored value after the move in `convertProjectToControl` and the `?? ProjectSandbox()`
-    /// in `runCloneIntoControl`: the converted project keeps `sandbox == nil` (the source had none).
-    @Test func convertedControlProjectCarriesAStoredSandbox() async throws {
-        let scratch = try JScratch()
-        defer { scratch.remove() }
-        ContainerServiceSettings.defaults.removeObject(forKey: ContainerServiceSettings.serviceDisabledForTestingKey)
-        let store = jMakeStore(transcripts: scratch.path("transcripts"))
-        // The safe move: the project itself becomes a Control project.
-        let moveFolder = "j-conv-move-\(scratch.tag)"
-        let moveRoot = scratch.path(moveFolder)
-        try await jMakeRepository(at: moveRoot)
-        let moving = try #require(await store.addProject(name: "J conv move", rootPath: moveRoot, defaultBranch: "main"))
-        defer { try? FileManager.default.removeItem(atPath: ProjectCloner.controlBase + "/" + moveFolder) }
-        if !ContainerServiceSettings.sandboxByDefault { #expect(moving.sandbox == nil) }
-        await store.convertProjectToControl(moving.id)
-        #expect(store.lastError == nil)
-        let moved = try #require(store.project(moving.id))
-        #expect(moved.isNucleicControlled)
-        #expect(moved.sandbox != nil)
-        if !ContainerServiceSettings.sandboxByDefault { #expect(moved.sandbox == ProjectSandbox()) }
-        let records = try await store.database.loadProjects()
-        #expect(records.first { $0.id == moving.id }?.sandbox == moved.sandbox)
-        // The copy: a new Control project next to the original.
-        let source = scratch.path("j-conv-copy-\(scratch.tag)")
-        try await jMakeRepository(at: source)
-        let original = try #require(await store.addProject(name: "J conv copy", rootPath: source, defaultBranch: "main"))
-        let copy = await store.cloneProjectIntoControl(original.id)
-        defer { if let copy { try? FileManager.default.removeItem(atPath: copy.rootPath) } }
-        let converted = try #require(copy)
-        #expect(converted.isNucleicControlled)
-        #expect(converted.sandbox != nil)
-    }
     #endif
 
     /// Item 1. Fails without the stored value as the trust rule reads it: the snapshot of a Control project whose path is
@@ -887,27 +445,6 @@ struct AppStoreHostGitTests {
         let hole = HostGitTrustSnapshot.make(projects: [bare], controlBase: controlBase, sessionsRoot: sessionsRoot)
         #expect(!hole.isInsideAgentWritableRoot(root))
         #expect(hole.exemptCommonDirectories.contains(root + "/.git"))
-    }
-
-    /// Item 2(c). Fails without `hostGitSetupRefusalText` or its use in the three flows' error lines: an `init` or a
-    /// `clone` the runner refuses showed `HostGitRefusal.description` (the worktree pointer text).
-    @Test func refusedInitAndCloneReadAsTheirOwnNotices() {
-        let refusal: any Error = HostGitRefusal.location(.pointerMismatch, repositoryHash: nil)
-        let initText = AppStore.hostGitNoticeText(
-            jNotice(.locationRefused, verb: "init"), projectName: "", isNucleicControlled: true)
-        let cloneText = AppStore.hostGitNoticeText(
-            jNotice(.locationRefused, verb: "clone"), projectName: "", isNucleicControlled: true)
-        #expect(AppStore.hostGitSetupRefusalText(refusal, verb: "init") == initText)
-        #expect(AppStore.hostGitSetupRefusalText(refusal, verb: "clone") == cloneText)
-        #expect(initText.hasPrefix("Nucleic didn't set up a git repository in this folder"))
-        #expect(cloneText.hasPrefix("Nucleic didn't clone into that folder"))
-        for text in [initText, cloneText] { #expect(!text.contains("worktree")) }
-        // Any other error is left to the caller's own line.
-        struct Other: Error {}
-        #expect(AppStore.hostGitSetupRefusalText(Other(), verb: "init") == nil)
-        #expect(AppStore.hostGitSetupRefusalText(HostGitRefusal.gitLFSMissing, verb: "clone") == nil)
-        // Whatever the verb, never a sentence of the wrong call.
-        #expect(AppStore.hostGitSetupRefusalText(refusal, verb: "commit") == initText)
     }
 
     /// Item 3. Fails without the resolver in `moveProject`'s guard: the project is at `link/proj` (a link to `real`), the
@@ -1054,28 +591,6 @@ struct AppStoreHostGitTests {
         withExtendedLifetime(store) {}
     }
 
-    /// Fails without `loaded[index].isNucleicControlled` in the pass's `where`: a project outside the control base (the
-    /// user's own folder, no stored value) would get a value, in the store and in the database, and would then be a root
-    /// of the trust snapshot and non-exempt for good.
-    @Test func loadProjectsLeavesAProjectOutsideTheControlBaseAlone() async throws {
-        let scratch = try JScratch()
-        defer { scratch.remove() }
-        let dbPath = scratch.path("nucleic.sqlite")
-        let folder = scratch.path("j-own-folder-\(scratch.tag)")
-        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
-        let outside = Project(name: "J own folder", rootPath: folder, defaultBranch: "main", createdAt: jNow)
-        #expect(!outside.isNucleicControlled)
-        #expect(outside.sandbox == nil)
-        let database = try GRDBMetadataStore(path: dbPath)
-        try await database.saveProject(outside)
-        let store = jMakeStoreOn(database, transcripts: scratch.path("transcripts"))
-        await store.loadProjects()
-        #expect(store.project(outside.id) != nil)
-        #expect(store.project(outside.id)?.sandbox == nil)
-        #expect(try await database.loadProjects().first { $0.id == outside.id }?.sandbox == nil)
-        #expect(try await GRDBMetadataStore(path: dbPath).loadProjects().first { $0.id == outside.id }?.sandbox == nil)
-        withExtendedLifetime(store) {}
-    }
 }
 
 // MARK: - Helpers

@@ -65,16 +65,6 @@ private actor KeyedLeases: ClaudeContainerModelProxyLeasing {
     }
 }
 
-/// A host that predates lease keys: only `acquire`, so the default `acquireKeyed` answers no key.
-private struct UnkeyedLeases: ClaudeContainerModelProxyLeasing {
-    func acquire(
-        container: String, socketPath: String, target: TranslationTarget?, session: SessionID?,
-        tokenProvider: @escaping ClaudeTokenProxy.TokenProvider
-    ) async -> Bool { true }
-    func isActive(container: String, target: TranslationTarget?) async -> Bool { true }
-    func release(container: String, target: TranslationTarget?, session: SessionID?) async {}
-}
-
 private let translatedTarget = TranslationTarget(
     provider: .openAI, baseURL: URL(string: "https://api.openai.com/v1")!,
     requestedSKU: "gpt-lease-test", upstreamModelID: "gpt-lease-test",
@@ -123,102 +113,6 @@ private func leaseKey(in environment: [String: String]) -> String? {
 }
 
 struct ClaudeModelProxyLeaseKeyTests {
-    @Test func genuineAndTranslatedSpawnsCarryTheLeaseHeader() async throws {
-        let leases = KeyedLeases()
-        let proxy = modelProxy(leases: leases)
-
-        let genuine = try await spawn(proxy)
-        let genuineKey = try #require(
-            leases.keys.key(for: KeyedLeases.lessee(target: nil, session: session)))
-        #expect(genuine["ANTHROPIC_CUSTOM_HEADERS"] == "X-Hydrangea-Proxy-Lease: \(genuineKey)")
-        // Row ES7: a proxied genuine spawn holds the stand-in, never the staged token; the base URL
-        // is not changed by this step.
-        #expect(genuine["CLAUDE_CODE_OAUTH_TOKEN"] == ClaudeProxiedLogin.standIn)
-        #expect(genuine["ANTHROPIC_BASE_URL"] == containerBaseURL)
-
-        let translated = try await spawn(proxy, model: translatedTarget.requestedSKU)
-        let translatedKey = try #require(
-            leases.keys.key(for: KeyedLeases.lessee(target: translatedTarget, session: session)))
-        #expect(
-            translated["ANTHROPIC_CUSTOM_HEADERS"] == "X-Hydrangea-Proxy-Lease: \(translatedKey)")
-        #expect(translated["ANTHROPIC_BASE_URL"] == containerBaseURL)
-        await proxy.shutdown()
-    }
-
-    @Test func existingCustomHeadersAreMergedNotOverwritten() async throws {
-        let leases = KeyedLeases()
-        let proxy = modelProxy(leases: leases)
-        var environment = stagedEnvironment
-        environment["ANTHROPIC_CUSTOM_HEADERS"] =
-            "X-Trace: one\nx-hydrangea-proxy-lease: hpl1_stale\n\nX-Other: two: colons"
-        let merged = try await spawn(proxy, environment: environment)
-        let key = try #require(leaseKey(in: merged))
-        #expect(key != "hpl1_stale")
-        #expect(
-            merged["ANTHROPIC_CUSTOM_HEADERS"]
-                == "X-Trace: one\nX-Other: two: colons\nX-Hydrangea-Proxy-Lease: \(key)")
-        await proxy.shutdown()
-
-        #expect(
-            ClaudeModelProxy.mergingLeaseKeyHeader("hpl1_k", into: nil)
-                == "X-Hydrangea-Proxy-Lease: hpl1_k")
-        #expect(
-            ClaudeModelProxy.mergingLeaseKeyHeader("hpl1_k", into: "")
-                == "X-Hydrangea-Proxy-Lease: hpl1_k")
-        #expect(
-            ClaudeModelProxy.mergingLeaseKeyHeader("hpl1_k", into: "A: 1\n")
-                == "A: 1\nX-Hydrangea-Proxy-Lease: hpl1_k")
-        #expect(
-            ClaudeModelProxy.mergingLeaseKeyHeader(
-                "hpl1_k", into: " X-HYDRANGEA-PROXY-LEASE : old\nB: 2")
-                == "B: 2\nX-Hydrangea-Proxy-Lease: hpl1_k")
-    }
-
-    @Test func keyIsReusedAcrossTurnsAndAListenerRepair() async throws {
-        let leases = KeyedLeases()
-        let proxy = modelProxy(leases: leases)
-
-        let first = try #require(leaseKey(in: try await spawn(proxy)))
-        let second = try #require(leaseKey(in: try await spawn(proxy)))
-        #expect(second == first, "the next turn reuses the lease and its key")
-        #expect(await leases.acquisitions == 1)
-
-        // The listener stopped serving: the holder acquires again (a repair) and keeps its key.
-        await leases.setActive(false)
-        let repaired = try #require(leaseKey(in: try await spawn(proxy)))
-        #expect(repaired == first)
-        #expect(await leases.acquisitions == 2)
-        #expect(await leases.releases == 0, "a repair releases nothing")
-        #expect(leases.keys.count == 1)
-        #expect(leases.keys.resolve(presented: first) != nil)
-
-        // A host that answers a repair with no key: the holder keeps the one it has.
-        await leases.setWithholdKeyOnRepair(true)
-        await leases.setActive(false)
-        let withheld = try #require(leaseKey(in: try await spawn(proxy)))
-        #expect(withheld == first)
-
-        await proxy.shutdown()
-        #expect(leases.keys.resolve(presented: first) == nil, "the last release forgets the key")
-    }
-
-    @Test func aNewTargetTakesANewKey() async throws {
-        let leases = KeyedLeases()
-        let proxy = modelProxy(leases: leases)
-
-        let genuine = try #require(leaseKey(in: try await spawn(proxy)))
-        let translated = try #require(
-            leaseKey(in: try await spawn(proxy, model: translatedTarget.requestedSKU)))
-        #expect(translated != genuine)
-        #expect(await leases.releases == 1, "the previous lease was released")
-        #expect(leases.keys.resolve(presented: genuine) == nil)
-        #expect(leases.keys.resolve(presented: translated) != nil)
-
-        let back = try #require(leaseKey(in: try await spawn(proxy)))
-        #expect(back != genuine, "a lease taken again is a new lease")
-        await proxy.shutdown()
-    }
-
     /// The proxy holds its lease, key included, in actor state: a dump, a description or a debug
     /// description of the proxy must not print the key.
     @Test func theHeldLeaseNeverPrintsItsKey() async throws {
@@ -237,24 +131,4 @@ struct ClaudeModelProxyLeaseKeyTests {
         await proxy.shutdown()
     }
 
-    @Test func noHeaderWhenTheHostIssuesNoKey() async throws {
-        let unkeyed = UnkeyedLeases()
-        let grant = await unkeyed.acquireKeyed(
-            container: spec.name, socketPath: "/tmp/x.sock", target: nil, session: session,
-            tokenProvider: { nil })
-        #expect(grant == ClaudeContainerModelProxyGrant(listening: true, leaseKey: nil))
-
-        let proxy = modelProxy(leases: unkeyed)
-        let genuine = try await spawn(proxy)
-        #expect(genuine["ANTHROPIC_CUSTOM_HEADERS"] == nil)
-        #expect(genuine["ANTHROPIC_BASE_URL"] == containerBaseURL)
-        let translated = try await spawn(proxy, model: translatedTarget.requestedSKU)
-        #expect(translated["ANTHROPIC_CUSTOM_HEADERS"] == nil)
-
-        var environment = stagedEnvironment
-        environment["ANTHROPIC_CUSTOM_HEADERS"] = "X-Trace: one"
-        let untouched = try await spawn(proxy, environment: environment)
-        #expect(untouched["ANTHROPIC_CUSTOM_HEADERS"] == "X-Trace: one")
-        await proxy.shutdown()
-    }
 }

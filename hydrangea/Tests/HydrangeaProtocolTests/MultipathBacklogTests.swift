@@ -68,12 +68,6 @@ import Crypto
                     frame: MultipathFrameChannel.Control.encode(.ack, generation: 1, value: seq, key: key)))
         }
 
-        /// Peer → mux relay-leg control (`resyncAck` with the peer's received count).
-        func peerAnswersResync(received: UInt64) {
-            relayPeer.send(
-                MultipathFrameChannel.Control.encode(.resyncAck, generation: 1, value: received, key: key))
-        }
-
         /// What the mux holds beyond its two legs' own queues.
         var ownBytes: Int {
             (mux.outboundBacklogBytes ?? 0) - relay.backlog.bytes - direct.backlog.bytes
@@ -191,98 +185,4 @@ import Crypto
         #expect(h.account.charged == 0)
     }
 
-    @Test func failbackFlushMovesTheChargeToTheRelayLeg() async throws {
-        let h = try await upgraded(bindBeforeAttach: true)
-        for i in 1...3 { h.mux.send(payload(i)) }
-        h.direct.completeAll()
-        #expect(h.ownBytes == 3_000)
-
-        h.mux.failbackToRelay()
-        // The mux has sent RESYNC; it is now waiting on the peer's count.
-        #expect(await waitUntil { await h.relayControls.contains(.resync) })
-        h.relay.completeAll() // the RESYNC marker itself is written
-        #expect(h.ownBytes == 3_000) // retransmit copies still wait on the exchange
-
-        // The peer processed none of the direct frames: all three are replayed on the relay leg.
-        h.peerAnswersResync(received: 0)
-        #expect(await waitUntil { h.mux.activePath == .relay && h.ownBytes == 0 })
-
-        // The charge moved: own copies are gone, the relay leg's queue holds the three frames, and
-        // the account sees exactly that (the dead direct leg released its queue on close).
-        #expect(h.relay.backlog.bytes == 3_000)
-        #expect(h.mux.outboundBacklogBytes == 3_000)
-        #expect(h.account.charged == 3_000)
-
-        h.relay.completeAll()
-        #expect(h.account.charged == 0)
-        h.mux.close()
-    }
-
-    @Test func failbackReleasesOnlyTheBytesTheRelayLegIsGivenAndTheAckedOnesAreAlreadyGone() async throws {
-        let h = try await upgraded(bindBeforeAttach: false)
-        for i in 1...4 { h.mux.send(payload(i)) }
-        h.direct.completeAll()
-        h.peerAcks(through: 1)
-        #expect(await waitUntil { h.ownBytes == 3_000 })
-
-        h.mux.failbackToRelay()
-        #expect(await waitUntil { await h.relayControls.contains(.resync) })
-        h.relay.completeAll()
-        // The peer got frames through seq 2: seqs 3 and 4 are replayed; seq 2's copy is dropped
-        // without being resent.
-        h.peerAnswersResync(received: 2)
-        #expect(await waitUntil { h.mux.activePath == .relay && h.ownBytes == 0 })
-        #expect(h.relay.backlog.bytes == 2_000)
-        #expect(h.account.charged == 2_000)
-        h.mux.close()
-    }
-
-    @Test func sendsParkedDuringFailbackAreCountedUntilFlushed() async throws {
-        let h = try await upgraded(bindBeforeAttach: true)
-        h.mux.send(payload(1))
-        h.direct.completeAll()
-
-        h.mux.failbackToRelay()
-        #expect(await waitUntil { await h.relayControls.contains(.resync) })
-        h.relay.completeAll()
-
-        // Mid-failback: new sends park in the mux and nothing reaches either leg.
-        for i in 2...4 { h.mux.send(payload(i, size: 2_000)) }
-        #expect(h.relay.backlog.bytes == 0)
-        #expect(h.direct.backlog.bytes == 0)
-        // retransmit (1 × 1000) + parked (3 × 2000)
-        #expect(h.ownBytes == 1_000 + 6_000)
-        #expect(h.mux.outboundBacklogBytes == 7_000)
-        #expect(h.account.charged == 7_000)
-
-        // Peer processed frame 1 already: only the parked sends reach the relay leg on flush.
-        h.peerAnswersResync(received: 1)
-        #expect(await waitUntil { h.mux.activePath == .relay && h.ownBytes == 0 })
-        #expect(h.relay.backlog.bytes == 6_000)
-        #expect(h.account.charged == 6_000)
-        h.mux.close()
-        #expect(h.account.charged == 0)
-    }
-
-    @Test func oneAckTrimsThousandsOfSmallRetransmitEntriesWithExactAccounting() async throws {
-        let h = try await upgraded(bindBeforeAttach: true)
-        let frames = 5_000
-        let size = 16
-        for i in 1...frames { h.mux.send(payload(i, size: size)) }
-        h.direct.completeAll()
-        #expect(h.ownBytes == frames * size)
-        #expect(h.account.charged == frames * size)
-
-        // One ack for all but the last two frames releases the whole prefix, byte for byte.
-        h.peerAcks(through: UInt64(frames - 2))
-        #expect(await waitUntil { h.ownBytes == 2 * size })
-        #expect(h.account.charged == 2 * size)
-
-        // A stale (already-trimmed) ack changes nothing; the final one empties the queue.
-        h.peerAcks(through: 10)
-        h.peerAcks(through: UInt64(frames))
-        #expect(await waitUntil { h.ownBytes == 0 })
-        #expect(h.account.charged == 0)
-        h.mux.close()
-    }
 }

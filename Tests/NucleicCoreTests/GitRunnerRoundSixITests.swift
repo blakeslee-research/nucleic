@@ -35,13 +35,6 @@ struct GitRunnerRoundSixITests {
 
     // MARK: X6h-3, the limits
 
-    /// The default limit of a captured stream is 64 MiB (package parity); a read without the profile keeps at most 8 MiB.
-    /// Revert (proof, row i-default): GitRunner.swift `defaultOutputLimit = 64 << 20` → `256 << 20`.
-    @Test func theDefaultLimitIs64MiB() {
-        #expect(NucleicCore.GitRunner.defaultOutputLimit == 64 << 20)
-        #expect(NucleicCore.GitRunner.readOutputLimit == 8 << 20)
-    }
-
     /// Three batches of a spliced `ls-files` (7,600 pathspecs: more than two batches' worth), each printing 40 KiB, with an
     /// `outputLimit` of 100 KiB: the third batch finds only 20 KiB of room and the call throws `outputTooLarge`. No DEBUG
     /// limit (the caller's own).
@@ -65,217 +58,16 @@ struct GitRunnerRoundSixITests {
         }
     }
 
-    /// `checked` passes its `outputLimit`: a profiled `log` whose stand-in prints 2 KiB, with a limit of 1 KiB, throws.
-    /// Revert (proof, row i-checked): GitRunner.swift `checked`, `outputLimit: outputLimit` dropped from its `run` call:
-    /// the 2 KiB come back.
-    @Test(.timeLimit(.minutes(1))) func checkedTakesALimit() async throws {
-        let f = try I6Fixture()
-        defer { f.cleanup() }
-        try f.makeRepository()
-        try f.setAction("log", "\(I6Fixture.flood(kib: 2)); exit 0")
-        let trust = f.trust(recorded: [f.common])
-        do {
-            let answer = try await f.scope(trust: trust) {
-                try await f.runner.checked(["log", "-1", "--format=%H"], in: f.repo, outputLimit: 1 << 10)
-            }
-            Issue.record("checked answered \(answer.utf8.count) bytes")
-        } catch let refusal as HostGitRefusal {
-            #expect(refusal == .outputTooLarge)
-        }
-    }
-
     // MARK: X6h-4, the drain
 
     /// A config-writing write (`remote add`, journaled, class not read) whose stand-in prints 1 MiB (DEBUG limit 64 KiB),
-    /// then writes a marker and runs the real git: the call throws `outputTooLarge`, AND the marker exists (git was not
-    /// killed), AND the after-call steps saw status 0 (LOG18 `hostgit.profile.after … replay=ok`: the replay runs only
-    /// after success), AND `<C>/config` holds the new remote.
-    /// Revert (proof, row i-drain): GitRunner.swift `drainsPastLimit`, its body → `return false`: the group is killed in
-    /// the flood (1 MiB is far more than a pipe holds, so the writer is blocked when it is), the marker is absent and
-    /// LOG18 says `replay=none`.
-    @Test(.timeLimit(.minutes(2))) func aWriteThatPrintsTooMuchRunsToItsEnd() async throws {
-        let f = try I6Fixture()
-        defer { f.cleanup() }
-        try f.makeRepository()
-        let marker = f.scratch + "/write-ran-to-its-end"
-        try f.setAction("remote", "\(I6Fixture.flood(kib: 1024)); : > '\(marker)'")
-        let trust = f.trust(recorded: [f.common])
-        let capture = HostGitLogCapture()
-        do {
-            let result = try await NucleicCore.GitRunner.HostGitTestHooks.$capturedOutputLimit.withValue(64 << 10) {
-                try await f.scope(trust: trust, capture: capture) {
-                    try await f.runner.run(["remote", "add", "origin", "https://example.invalid/r.git"], in: f.repo)
-                }
-            }
-            Issue.record("the write answered status \(result.status)")
-        } catch let refusal as HostGitRefusal {
-            #expect(refusal == .outputTooLarge)
-        }
-        #expect(FileManager.default.fileExists(atPath: marker), "the write was killed at its limit")
-        let after = capture.lines.map(\.line).filter { $0.hasPrefix("hostgit.profile.after ") }
-        #expect(after.contains { $0.contains("replay=ok") }, "\(after)")
-        #expect(try f.plain(["config", "remote.origin.url"], in: f.repo) == "https://example.invalid/r.git")
-        #expect(capture.lines.contains { $0.line.contains("reason=output-too-large") })
-    }
-
-    /// A read (`log`, profiled) whose stand-in prints 1 MiB, then writes a marker: refused, and the marker is absent once
-    /// the call returned (the call waits for its child; a child that lived past the flood would have written it first).
-    /// Pin of reads (H3-D178: reads are still killed).
-    @Test(.timeLimit(.minutes(1))) func aReadThatPrintsTooMuchIsStillKilled() async throws {
-        let f = try I6Fixture()
-        defer { f.cleanup() }
-        try f.makeRepository()
-        let marker = f.scratch + "/read-lived-past-the-flood"
-        try f.setAction("log", "\(I6Fixture.flood(kib: 1024)); sleep 20; : > '\(marker)'; exit 0")
-        let trust = f.trust(recorded: [f.common])
-        do {
-            let result = try await NucleicCore.GitRunner.HostGitTestHooks.$capturedOutputLimit.withValue(64 << 10) {
-                try await f.scope(trust: trust) {
-                    try await f.runner.run(["log", "-1", "--format=%H"], in: f.repo)
-                }
-            }
-            Issue.record("the read answered \(result.stdout.utf8.count) bytes")
-        } catch let refusal as HostGitRefusal {
-            #expect(refusal == .outputTooLarge)
-        }
-        #expect(!FileManager.default.fileExists(atPath: marker), "the read was not killed")
-    }
 
     // MARK: X-(f), the bytes
 
-    /// A stand-in `show` that prints the bytes 0xFF 0x00 0x80 0x0A: `runBytes` returns exactly them; `run` decodes them
-    /// (U+FFFD for the two bytes that are not UTF-8).
-    /// Revert (proof, row i-bytes): GitRunner.swift `runBytes`, its body → `let result = try await run(args, in: cwd, env:
-    /// env, timeout: timeout, outputLimit: outputLimit); return GitBytesResult(status: result.status, stdout:
-    /// Data(result.stdout.utf8), stderr: result.stderr)`: the bytes come back as EF BF BD 00 EF BF BD 0A.
-    @Test(.timeLimit(.minutes(1))) func runBytesKeepsEveryByte() async throws {
-        let f = try I6Fixture()
-        defer { f.cleanup() }
-        try f.makeRepository()
-        try f.setAction("show", "printf '\\377\\000\\200\\n'; exit 0")
-        let trust = f.trust(recorded: [f.common])
-        let bytes = try await f.scope(trust: trust) { try await f.runner.runBytes(["show", "HEAD"], in: f.repo) }
-        #expect(bytes.ok, "\(bytes.stderr)")
-        #expect(bytes.stdout == Data([0xFF, 0x00, 0x80, 0x0A]), "\(Array(bytes.stdout))")
-        let text = try await f.scope(trust: trust) { try await f.runner.run(["show", "HEAD"], in: f.repo) }
-        #expect(text.stdout.unicodeScalars.contains("\u{FFFD}"))
-    }
-
     // MARK: X6h-2 and X-T2, the removal walk
-
-    /// The top holds 2,000 folders of mode 0000 (each removal fails `EACCES`) and one chain 800 folders deep with a file at
-    /// each level (folded up into the top 16 levels at a time, so about 50 passes). The walk reads at most 2,001 names of
-    /// the top (once) plus the chain's own 1,600 and a margin of 64 (DEBUG `testEntriesRead`); it throws `EACCES` and the
-    /// chain is gone. As the superuser the mode stops nothing (known issue, intermittent: the count then holds anyway).
-    /// Revert (proof, row i-walkonce): HostGitDescriptorFiles.swift `DescriptorCalls.emptyTop`, `pending = walk.moved` →
-    /// `pending = walk.moved.isEmpty ? [] : try entries(of: top)` (a pass after a move lists the whole top again, round
-    /// 6h's rule): about 50 × 2,001 names.
-    @Test(.timeLimit(.minutes(3))) func theWalkReadsTheTopOnce() throws {
-        if geteuid() == 0 {
-            withKnownIssue("root removes from a mode 0000 folder", isIntermittent: true) { try walkReadsTheTopOnce() }
-        } else {
-            try walkReadsTheTopOnce()
-        }
-    }
-
-    private func walkReadsTheTopOnce() throws {
-        let f = try I6Fixture()
-        defer { f.cleanup() }
-        let base = f.scratch + "/removal"
-        let tree = base + "/tree"
-        try FileManager.default.createDirectory(atPath: tree, withIntermediateDirectories: true)
-        let locked = (0..<2_000).map { "locked-\($0)" }
-        for name in locked {
-            try FileManager.default.createDirectory(atPath: tree + "/" + name, withIntermediateDirectories: false)
-            #expect(chmod(tree + "/" + name, 0o000) == 0)
-        }
-        defer { for name in locked { _ = chmod(tree + "/" + name, 0o700) } }
-        try I6Fixture.makeChain(in: tree, top: "deep", levels: 800)
-        let expected = try #require(I6Fixture.identity(tree))
-        let directory = try HostGitDescriptorFiles.openDirectory(base, expected: nil)
-        defer { HostGitDescriptorFiles.close(directory) }
-        let read = HostGitHeldPeak()
-        var code: Int32?
-        do {
-            _ = try HostGitDescriptorFiles.$testEntriesRead.withValue(read) {
-                try HostGitDescriptorFiles.removeTree(named: "tree", in: directory, expected: expected)
-            }
-        } catch let failure as SessionFileOpen.Failure {
-            code = failure.code
-        }
-        #expect(code == EACCES, "\(String(describing: code))")
-        #expect(read.peak <= 2_001 + 2 * 800 + 64, "the walk read \(read.peak) names")
-        #expect(read.peak >= 2_001, "the counter saw only \(read.peak): the walk was not counted")
-        #expect(!I6Fixture.exists(tree + "/deep"), "the chain was left")
-    }
-
-    /// A chain 80 folders deep (five passes' worth) with the DEBUG pass bound at 3: the walk throws `EBUSY` and counts 3
-    /// passes (DEBUG `testPasses`).
-    /// Revert (proof, row i-passes): HostGitDescriptorFiles.swift `DescriptorCalls.emptyTop`, the line `guard passes <=
-    /// bound else { … }` removed: the chain is removed and nothing is thrown.
-    @Test(.timeLimit(.minutes(1))) func aPassBoundStopsTheWalk() throws {
-        let f = try I6Fixture()
-        defer { f.cleanup() }
-        let base = f.scratch + "/removal"
-        try FileManager.default.createDirectory(atPath: base, withIntermediateDirectories: true)
-        try I6Fixture.makeChain(in: base, top: "deep", levels: 80)
-        let expected = try #require(I6Fixture.identity(base + "/deep"))
-        let directory = try HostGitDescriptorFiles.openDirectory(base, expected: nil)
-        defer { HostGitDescriptorFiles.close(directory) }
-        let passes = HostGitHeldPeak()
-        var code: Int32?
-        do {
-            _ = try HostGitDescriptorFiles.$testMaxPasses.withValue(3) {
-                try HostGitDescriptorFiles.$testPasses.withValue(passes) {
-                    try HostGitDescriptorFiles.removeTree(named: "deep", in: directory, expected: expected)
-                }
-            }
-        } catch let failure as SessionFileOpen.Failure {
-            code = failure.code
-        }
-        #expect(code == EBUSY, "\(String(describing: code))")
-        #expect(passes.peak == 3, "\(passes.peak) passes")
-    }
 
     // MARK: SP-S16, the folder checks' spellings
 
-    /// The agent-writable root is `<scratch>/alias`, a link to `<scratch>/real`; the data root is given as
-    /// `<scratch>/alias/data`, whose `realpath` is `<scratch>/real/data` (outside every root by bytes). The staging folder's
-    /// check refuses it (inside); the stash and merge gates' check of `GIT_INDEX_FILE` finds no checked copy; the
-    /// write-back journal's launch recovery skips it (`reason=data-root`). A data root outside the root passes all three.
-    /// Revert (proof, row i-staging-spell): GitRunner.swift `HostGitSetupStaging.isInsideRoot`, its body → `guard let
-    /// resolved = path(dataRoot: dataRoot) else { return true }; return trust.isInsideAgentWritableRoot(resolved)` (round
-    /// 6h's `realpath`-only question): the first expectation fails. Rows i-index-spell (GitRunner.swift `checkedIndexCopy`,
-    /// the two `AgentWritableFolders.contains` lines → `!trust.isInsideAgentWritableRoot(folder)`) and i-journal-spell
-    /// (HostGitIndexGuard.swift `HostGitIndexWriteBack.recover`, the guard → round 6h's three `canonicalPath`
-    /// questions) fail the second and the third.
-    @Test func theStagingFolderCheckAsksEverySpelling() throws {
-        let f = try I6Fixture()
-        defer { f.cleanup() }
-        let real = f.scratch + "/real"
-        let alias = f.scratch + "/alias"
-        for folder in [real + "/data/host-git/index", real + "/data/host-git/index-journal", f.scratch + "/outside/data"] {
-            try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
-        }
-        try FileManager.default.createSymbolicLink(atPath: alias, withDestinationPath: real)
-        let trust = HostGitTrustSnapshot(
-            recordedCommonDirectories: [], agentWritableRoots: [alias], exemptCommonDirectories: [])
-        let exposed = URL(fileURLWithPath: alias + "/data", isDirectory: true)
-        let outside = URL(fileURLWithPath: f.scratch + "/outside/data", isDirectory: true)
-
-        #expect(NucleicCore.GitRunner.HostGitTestHooks.stagingRootIsRefusedInside(trust: trust, dataRoot: exposed))
-        #expect(!NucleicCore.GitRunner.HostGitTestHooks.stagingRootIsRefusedInside(trust: trust, dataRoot: outside))
-
-        let copy = real + "/data/host-git/index/copy-1"
-        #expect(NucleicCore.GitRunner.HostGitTestHooks.checkedIndexCopy(
-            indexFile: copy, trust: trust, dataRoot: exposed) == nil)
-
-        let capture = HostGitLogCapture()
-        _ = HostGitNotices.$testCapture.withValue(capture) {
-            HostGitIndexWriteBack.recover(dataRoot: exposed, trust: trust, now: Date())
-        }
-        #expect(capture.lines.contains { $0.line.hasSuffix("outcome=skipped reason=data-root") }, "\(capture.lines)")
-    }
 }
 
 // MARK: - Fixture

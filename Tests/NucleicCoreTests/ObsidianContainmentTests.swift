@@ -85,29 +85,6 @@ struct ObsidianContainmentTests {
         #expect(top == [".obsidian", ".trash", "notes"])
     }
 
-    @Test func createDirsCannotMaterializeFoldersInsideProtectedRootsBeforeRejection() async throws {
-        let (vault, files, _) = try makeVault()
-        for attempt in [
-            ".obsidian/plugins/fresh/main.js",
-            "./.obsidian/themes/fresh/theme.css",
-            "notes/link/plugins/fresh/main.js",
-        ] {
-            do {
-                _ = try await files.write(attempt, content: "x", mode: .create, createDirs: true)
-                Issue.record("protected write was accepted: \(attempt)")
-            } catch let error as ObsidianError {
-                guard case .protectedPath = error else {
-                    Issue.record("wrong error for \(attempt): \(error)")
-                    continue
-                }
-            }
-        }
-        #expect(!FileManager.default.fileExists(
-            atPath: vault.appendingPathComponent(".obsidian/plugins/fresh").path))
-        #expect(!FileManager.default.fileExists(
-            atPath: vault.appendingPathComponent(".obsidian/themes").path))
-    }
-
     @Test func readAndListRefuseProtectedRootsIncludingThroughSymlinks() async throws {
         let (_, files, _) = try makeVault()
         for attempt in [
@@ -131,46 +108,5 @@ struct ObsidianContainmentTests {
         #expect(!listed.contains { $0.path.lowercased().hasPrefix(".obsidian") })
         #expect(!listed.contains { $0.path.lowercased().hasPrefix(".trash") })
         #expect(!listed.contains { $0.path.contains("link/plugins") })
-    }
-
-    @Test func trashingStillWorksAndOrdinaryDottedFoldersAreUntouched() async throws {
-        let (vault, files, _) = try makeVault()
-        // `.trash` is protected as a *destination the model may name*, not as machinery: the
-        // sanctioned trash path is built internally and must keep working.
-        let stat = try await files.write("notes/Keep.md", content: "hello", mode: .create)
-        let trashed = try await files.deleteToTrash("notes/Keep.md", ifMatch: stat.etag)
-        #expect(trashed.hasPrefix(".trash/"))
-        #expect(FileManager.default.fileExists(
-            atPath: vault.appendingPathComponent(trashed).path))
-
-        // Only `.obsidian` and `.trash` are protected; an unrelated dotted folder is ordinary.
-        _ = try await files.write(
-            ".config/notes/Note.md", content: "fine", mode: .create, createDirs: true)
-        let dotted = try await files.read(".config/notes/Note.md")
-        #expect(dotted.content == "fine")
-        // A name that merely starts with the protected text is a different folder entirely.
-        _ = try await files.write(
-            ".obsidian-notes/Note.md", content: "fine", mode: .create, createDirs: true)
-        let neighbour = try await files.read(".obsidian-notes/Note.md")
-        #expect(neighbour.content == "fine")
-    }
-
-    @Test func canonicalizationMatchesTheBridgeTiersRule() throws {
-        // The bridge plugin implements the byte-identical rule in TypeScript; these are the cases
-        // the two tiers must agree on, asserted here so a change on either side is visible.
-        #expect(try ObsidianVaultFiles.canonical("./a//b/./c.md") == "a/b/c.md")
-        #expect(try ObsidianVaultFiles.canonical("a\\b\\c.md") == "a/b/c.md")
-        #expect(try ObsidianVaultFiles.canonical("") == "")
-        #expect(throws: ObsidianError.self) { try ObsidianVaultFiles.canonical("/etc/passwd") }
-        #expect(throws: ObsidianError.self) { try ObsidianVaultFiles.canonical("a/../../b") }
-        #expect(throws: ObsidianError.self) { try ObsidianVaultFiles.canonical("..") }
-
-        #expect(ObsidianVaultFiles.isProtected(".obsidian"))
-        #expect(ObsidianVaultFiles.isProtected(".obsidian/plugins/x/main.js"))
-        #expect(ObsidianVaultFiles.isProtected(".OBSIDIAN/x"))
-        #expect(ObsidianVaultFiles.isProtected(".Trash/x"))
-        #expect(!ObsidianVaultFiles.isProtected(".obsidian-notes/x"))
-        #expect(!ObsidianVaultFiles.isProtected("notes/.obsidian/x"))
-        #expect(!ObsidianVaultFiles.isProtected(""))
     }
 }

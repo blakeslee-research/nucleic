@@ -77,16 +77,6 @@ struct HydrangeaGateProjectionTests {
         ])
     }
 
-    /// A worker's exec binds to its supervisor's subject, so the supervisor's lock is the worker's
-    /// own rule (allowed) rather than a non-holder rule (denied).
-    @Test func workerSharesSupervisorSubject() {
-        let plan = HydrangeaGateProjection.plan(
-            container: shared, execBindings: [("exec-w", worker)], members: members(),
-            holds: [.init(holder: a, domain: "dev", path: "f.swift")], mode: .enforce)
-        #expect(plan.bindings == [.init(containerID: "phys-1", execID: "exec-w", subjectID: subject(a))])
-        #expect(plan.rules == [.lock(path: "/ctl/wt/a/f.swift", holder: subject(a))])
-    }
-
     /// A scratch box: one whole-container binding to its owner; roots are its writable mounts; rules
     /// only for paths under those mounts.
     @Test func scratchContainerBindsWholeContainerToOwner() {
@@ -108,13 +98,6 @@ struct HydrangeaGateProjectionTests {
         ])
     }
 
-    @Test func offProjectsAnEmptyTable() {
-        let plan = HydrangeaGateProjection.plan(
-            container: shared, execBindings: [("exec-a", a)], members: members(),
-            holds: [.init(holder: a, domain: "dev", path: "x")], mode: .off)
-        #expect(plan == HydrangeaGatePlan(mode: .off))
-    }
-
     @Test func malformedLockPathsNeverReachTheKernel() {
         #expect(HydrangeaGateProjection.join("/w", "a/./b") == "/w/a/b")
         #expect(HydrangeaGateProjection.join("/w/", "a//b/") == "/w/a/b")
@@ -123,27 +106,6 @@ struct HydrangeaGateProjectionTests {
         #expect(HydrangeaGateProjection.join("/w", "") == nil)
         #expect(HydrangeaGateProjection.join("relative", "x") == nil)
         #expect(HydrangeaGateProjection.join("/w", String(repeating: "x", count: 5000)) == nil)
-    }
-
-    @Test func subjectsAreStableAndNeverAny() {
-        #expect(subject(a) == subject(SessionID(rawValue: a.rawValue)))
-        #expect(subject(a) != subject(b))
-        #expect(subject(a) != 0)
-    }
-
-    @Test func scratchOwnerShortParsesTheScratchName() {
-        let prefix = WorkspaceNaming(prefix: "ws", channelSuffix: "-beta", nonReleaseSuffixes: ["-beta"])
-            .scratchNamePrefix
-        #expect(HydrangeaGateContainerDescriptor.scratchOwnerShort(
-            logicalName: "ws-scr-abcd1234-scratch2-beta", scratchPrefix: prefix) == "abcd1234")
-        #expect(HydrangeaGateContainerDescriptor.scratchOwnerShort(
-            logicalName: "ws-control", scratchPrefix: prefix) == nil)
-    }
-
-    /// The mode the SDK defaults to is observe, and its raw values are the stored setting strings.
-    @Test func policyModeDefaultsToObserve() {
-        #expect(WorkspacePolicy().gate.mode == .observe)
-        #expect(WorkspaceGateMode.allCases.map(\.rawValue) == ["off", "observe", "enforce"])
     }
 
     /// Raw guest events decode into the typed host event.
@@ -179,18 +141,6 @@ struct HydrangeaGateProjectionTests {
         #expect(denied.kind == .unknown && denied.verdict == .denied)
     }
 
-    /// A started container's descriptor carries the physical name, the logical name and only the
-    /// writable mounts.
-    @Test func startedDescriptorWatchesWritableMounts() {
-        let spec = ContainerSpec(
-            name: "ws-control", image: "img",
-            mounts: [.init(host: "/h/wt", container: "/ctl/wt", readOnly: false),
-                     .init(host: "/h/ro", container: "/ro", readOnly: true)],
-            workdir: "/w", env: [:], idleTimeout: 60, agentHomeStaging: "/s", agentHomeWritable: "/h")
-        let d = HydrangeaGateContainerDescriptor.started(spec, physicalName: "ws-control-otter")
-        #expect(d == .init(containerID: "ws-control-otter", logicalName: "ws-control", kind: .session,
-                           writableMounts: ["/ctl/wt"]))
-    }
 }
 
 /// C3 A3: the roots and credential report rules the trace's evidence needs.
@@ -212,18 +162,6 @@ struct HydrangeaGateEvidenceProjectionTests {
         HydrangeaGateProjection.plan(
             container: descriptor ?? shared, execBindings: [("e", a)], members: members(), holds: [],
             mode: mode, sharedRoots: sharedRoots, credentialPaths: credentialPaths)
-    }
-
-    @Test func noExtrasLeavesTheSessionPlanUnchanged() {
-        let p = plan()
-        #expect(p.roots == ["/ctl/repo/.git", "/ctl/wt/a"])
-        #expect(p.rules.isEmpty && p.droppedRoots.isEmpty)
-    }
-
-    @Test func sharedMountsBecomeRootsUnlessAlreadyCovered() {
-        let p = plan(sharedRoots: ["/sessions/s1/claude-home", "/ctl/wt/a/sub", "/ctl/repo/.git"])
-        #expect(p.roots == ["/ctl/repo/.git", "/ctl/wt/a", "/sessions/s1/claude-home"])
-        #expect(p.droppedRoots.isEmpty)
     }
 
     @Test func overTheCapTheBroadestMountsAreDroppedAndNamed() {

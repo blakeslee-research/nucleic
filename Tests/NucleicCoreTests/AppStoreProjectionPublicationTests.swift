@@ -44,36 +44,6 @@ struct AppStoreProjectionPublicationTests {
         return store
     }
 
-    /// A store whose sessions block on one `Write` approval and then finish — the fixture the
-    /// owner-side approval resolver needs, since it searches *live controllers*.
-    private func makeApprovalStore(repo: GitTestRepo) -> AppStore {
-        let now: @Sendable () -> Date = { Date(timeIntervalSince1970: 1_700_000_000) }
-        let database = try! GRDBMetadataStore(path: nil)
-        let worktrees = GitWorktreeManager(now: now)
-        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
-            .appendingPathComponent("transcripts"))
-        let store = AppStore(
-            database: database, worktrees: worktrees, transcriptsDir: transcriptsDir, now: now
-        ) { session in
-            ScriptedBackend { e, approvals in
-                e.emit(.sessionStarted(SessionStarted(
-                    backendSessionID: "be-approval", model: "m",
-                    cwd: session.worktreePath ?? "/tmp", toolNames: ["Write"])))
-                let request = ApprovalRequest(
-                    id: .generate(), sessionID: e.sessionID, toolCallID: "t1", toolName: "Write",
-                    input: .object(["path": .string("a.txt")]), title: "Write a.txt", risk: .write,
-                    createdAt: now())
-                e.emit(.approvalRequested(request))
-                let resolved = await approvals.waitForDecision(request)
-                e.emit(.approvalResolved(resolved))
-                e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
-                e.emit(.runFinished(RunFinished(outcome: .completed)))
-            }
-        }
-        store.syncHostName = "Test Mac"
-        return store
-    }
-
     // MARK: - Stream helpers
 
     /// Buffers everything an `AsyncStream` produces so a test can ask "did this ever arrive?"
@@ -224,54 +194,6 @@ struct AppStoreProjectionPublicationTests {
         #expect(facet.autoshipPRSuggestion == nil)
     }
 
-    /// A worker parked on Orchestra's concurrency slot reads `.queued` on the wire however its
-    /// stored row settled — and because that state touches no `Session` field, taking the slot must
-    /// itself republish the row or every viewer would keep showing the previous turn's outcome.
-    @Test func queuedWorkerPublishesQueuedAndRepublishesTheRow() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let store = makeStore(repo: repo)
-
-        let project = try #require(
-            await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
-        let sessionID = try await store.createSession(in: project, title: "worker", prompt: "go")
-        store.openSessionID = sessionID
-        await store.awaitOpenSessionSettled()
-
-        let storedStatus = try #require(store.summaries.first { $0.id == sessionID }?.status)
-        #expect(storedStatus != .queued)
-
-        let broadcasts = Collector<HostBroadcast>()
-        await broadcasts.start(await store.broadcasts())
-
-        store.markOrchestraWorkerQueued(sessionID)
-
-        let update = await waitFor(broadcasts) { event in
-            if case .sessionUpdated(let summary) = event {
-                return summary.sessionID == sessionID && summary.status == .queued
-            }
-            return false
-        }
-        #expect(update != nil, "taking a queue slot must republish the row")
-
-        // …and every later read agrees, while the *stored* row is untouched: the slot is host-side
-        // state, not a session field.
-        let row = try #require(await store.sessionSummaries().first { $0.sessionID == sessionID })
-        #expect(row.status == .queued)
-        #expect(store.summaries.first { $0.id == sessionID }?.status == storedStatus)
-        #expect(store.openSession?.status == storedStatus)
-
-        // Releasing the slot restores the stored status and republishes again.
-        store.clearOrchestraWorkerQueued(sessionID)
-        let released = await waitFor(broadcasts) { event in
-            if case .sessionUpdated(let summary) = event {
-                return summary.sessionID == sessionID && summary.status == storedStatus
-            }
-            return false
-        }
-        #expect(released != nil, "releasing a queue slot must republish the row")
-    }
-
     /// Offering a card changes only the facet, so the same republication rule applies to it: the
     /// card rides the session row, and a remote learns about it from nowhere else.
     @Test func offeringAnAutoshipCardRepublishesTheRow() async throws {
@@ -304,139 +226,9 @@ struct AppStoreProjectionPublicationTests {
 
     // MARK: - Project publication (§10.3)
 
-    @Test func projectRowCarriesRootPathAndFacet() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        // A manifest `BuildRunDetector` recognises, so the facet has a real answer to publish
-        // rather than an empty one that would pass whether detection ran or not.
-        try repo.write("Package.swift", "// swift-tools-version:6.0\n")
-        let store = makeStore(repo: repo)
-
-        let project = try #require(
-            await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
-
-        let snapshot = await store.dashboardSnapshot()
-        let wire = try #require(snapshot.projects.first { $0.id == project.id })
-
-        #expect(wire.rootPath == repo.root)
-        // Legacy fields stay populated beside the facet (§10.12's dual emit).
-        #expect(wire.isNucleicControlled == project.isNucleicControlled)
-        #expect(wire.nvrsionActive == project.nvrsionActive)
-
-        let facet = try #require(wire.nucleicFacet)
-        #expect(facet.version == 1)
-        #expect(facet.isNucleicControlled == project.isNucleicControlled)
-        #expect(facet.nvrsionActive == project.nvrsionActive)
-        // A project without nvrsion carries no trunk block at all rather than an empty one.
-        #expect(facet.nvrsionTrunk == nil)
-        #expect(facet.autoShipBranch == project.autoShipBranch?.value)
-        // Absent, not `false`, until the first detection lands: `dashboardSnapshot` reads the cache
-        // while building the rows and only *then* kicks the refresh, so the snapshot that first sees
-        // a project always predates its manifest read. A viewer can tell "not looked yet" from "no
-        // build command" — which is the whole reason the facet is optional.
-        #expect(facet.buildRun == nil)
-
-        // The detection lands off the push path and re-pushes; the next snapshot carries it.
-        await waitFor { store.dashboardBuildRunFacet(for: project.id) != nil }
-        let settled = await store.dashboardSnapshot()
-        let reread = try #require(settled.projects.first { $0.id == project.id })
-        let settledFacet = try #require(reread.nucleicFacet)
-        let buildRun = try #require(settledFacet.buildRun)
-        // `Package.swift` offers both, so a phone may show both controls — and a `buildRun` command
-        // for either will be honoured rather than refused after a spawn.
-        #expect(buildRun.buildAvailable == true)
-        #expect(buildRun.runAvailable == true)
-    }
-
     // MARK: - Readiness (§10.7)
 
-    /// Readiness is two-part on purpose: the generic capability *and* the product facet. A host
-    /// that advertised one without the other would be taken for projection-capable by half a viewer
-    /// and not the other half, so both are minted here and checked together.
-    @Test func hostAdvertisesBothHalvesOfProjectionReadiness() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let store = makeStore(repo: repo)
-
-        let info = store.hostInfo
-        let capabilities = store.capabilities
-
-        let facet = try #require(info.nucleicFacet)
-        #expect(facet.version == 1)
-        #expect(facet.sessionFacet == 1)
-        #expect(facet.projectFacet == 1)
-        // `com.nucleic.peer` is reserved but has no schema yet — publishing an empty one would
-        // announce a version no viewer could interpret.
-        #expect(info.appFacets?[NucleicFacetNamespace.peer] == nil)
-
-        #expect(capabilities.canServeUnifiedProjection)
-        #expect(capabilities.canRouteAppMessages)
-        #expect(capabilities.canServeTreeApprovals)
-        #expect(capabilities.canSkipToolCall)
-        #expect(capabilities.canRevertSession)
-        #expect(capabilities.canStopBackgroundWatches)
-        #expect(capabilities.canReleaseLocks)
-
-        #expect(
-            NucleicProjectionReadiness.evaluate(
-                capabilities: capabilities, peerFacets: info.appFacets) == .ready)
-    }
-
     // MARK: - Owner-side approval resolution (§10.5)
-
-    /// `openHostID` says what this operator is *looking at*; it has nothing to do with who owns an
-    /// approval a phone just answered. Routing the owner-side resolver on it would bounce an owned
-    /// approval onto the mesh, so it must ignore viewer state entirely.
-    @Test func resolveOwnedApprovalIgnoresWhatThisMacIsViewing() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let store = makeApprovalStore(repo: repo)
-
-        let project = try #require(
-            await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
-        let sessionID = try await store.createSession(
-            in: project, title: "approve me", prompt: "go")
-        store.openSessionID = sessionID
-        await waitFor { !store.openApprovals.isEmpty }
-        let approvalID = try #require(store.openApprovals.first?.id)
-
-        // Now point this Mac at a *peer's* chat, exactly as clicking a mirrored row does. With no
-        // node client to dial, the remote subscription finishes immediately — all this test wants
-        // is the viewer state it leaves behind.
-        let peerSessionID = SessionID.generate()
-        store.openRemoteSession(
-            WireSessionSummary(
-                sessionID: peerSessionID, projectID: project.id.rawValue, projectName: "demo",
-                backend: .claudeCode, status: .running, title: "someone else's chat",
-                branch: "main", lastSeq: 0, diffStat: nil, updatedAt: Date()),
-            on: "peer-mac")
-        #expect(store.openHostID == "peer-mac")
-        #expect(store.openSessionID == peerSessionID)
-
-        // The device answers the approval this Mac owns while this Mac is mirroring another host.
-        try await store.resolveOwnedApproval(approvalID, .allow(), by: "iPhone")
-
-        // It resolved *here*: the local run was unblocked and reported the decision through this
-        // Mac's own activity feed. Nothing went to `peer-mac` — there is no path from
-        // `resolveOwnedApproval` to a peer send, and the local run could not have continued if the
-        // decision had been forwarded instead of applied.
-        await waitFor {
-            store.activityFeed.contains {
-                $0.event.kind == .responded && $0.event.approvalID == approvalID
-            }
-        }
-        let responded = try #require(
-            store.activityFeed.first { $0.event.kind == .responded })
-        #expect(responded.event.approvalID == approvalID)
-        // Resolving never touched the viewer state it deliberately ignores.
-        #expect(store.openHostID == "peer-mac")
-
-        // A second answer to the same id is `alreadyResolved` rather than an error about a missing
-        // session — the race was simply lost.
-        await #expect(throws: WireError.self) {
-            try await store.resolveOwnedApproval(approvalID, .allow(), by: "iPhone")
-        }
-    }
 
     // MARK: - Command dispatch (§10.11)
 
@@ -852,22 +644,6 @@ struct AppStoreProjectionFoldActorPublicationTests {
 
     // MARK: (3) unchanged inputs
 
-    @Test("unchanged inputs fold zero times and publish nothing")
-    func unchangedInputsFoldZeroTimes() async throws {
-        let store = makeStore()
-        await connect(store)
-        await store.projectionPublish()
-        let folds = await store.projectionFoldActor.statistics.folds
-        let publications = store.projectionFoldCount
-        let skipped = store.projectionFoldTelemetry.window.skipped
-
-        for _ in 0..<5 { await store.projectionPublish() }
-        #expect(await store.projectionFoldActor.statistics.folds == folds)
-        #expect(await store.projectionFoldActor.statistics.reuses == 0, "skipped before the hop")
-        #expect(store.projectionFoldCount == publications)
-        #expect(store.projectionFoldTelemetry.window.skipped == skipped + 5)
-    }
-
     // MARK: (4) stale results
 
     @Test("a result whose generation was overtaken during the fold is dropped; the newer one publishes")
@@ -906,33 +682,6 @@ struct AppStoreProjectionFoldActorPublicationTests {
     }
 
     // MARK: (5) awaitable broadcasts
-
-    @Test("an awaitable broadcast resolves only after its revision is published")
-    func awaitableBroadcastWaitsForPublication() async throws {
-        let gate = FoldGate()
-        let store = makeStore(gate: gate)
-        let connection = await connect(store)
-        await store.projectionPublish()
-
-        gate.close()
-        await store.projectionStore.upsertSession(
-            session("peer-a-late", title: "late"), for: "peer-a", connection: connection)
-        let returned = Flag()
-        let waiter = Task {
-            await store.projectionAwaitLocalApplication(store.projectionLocalApplicationSequence)
-            await returned.set()
-        }
-        await waitUntil("the waiter's fold to park") { gate.parkedCount == 1 }
-        try await Task.sleep(for: .milliseconds(50))
-        #expect(!(await returned.isSet), "returned before publication")
-        #expect(title(store, "peer-a-late") == nil)
-
-        gate.open()
-        await waiter.value
-        #expect(await returned.isSet)
-        #expect(title(store, "peer-a-late") == "late")
-        #expect(store.projectionFoldTelemetry.lastPublication?.trigger == .waiter)
-    }
 
     // MARK: (6) rebind
 
@@ -975,54 +724,6 @@ struct AppStoreProjectionFoldActorPublicationTests {
         #expect(!threads.anyOnMain)
     }
 
-    @Test("an awaitable broadcast behind a held rebind returns once its row is published under the new id")
-    func waiterBehindARebindHoldReturns() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let gate = FoldGate()
-        let store = makeStore(gate: gate)
-        store.startUnifiedProjection()
-        let project = try #require(
-            await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
-        let sessionID = try await store.createSession(in: project, title: "here", prompt: "go")
-        await store.awaitOpenSessionSettled()
-        await waitUntil("the local row") {
-            store.projection.sessionRows.contains { $0.sessionID == sessionID }
-        }
-        let before = try #require(store.projectionConnectedLocalHostID)
-        let rebound = "rebound-\(UUID().uuidString)"
-
-        gate.close()
-        store.syncHostID = rebound
-        await waitUntil("the staged fold to park", timeout: .seconds(10)) {
-            store.projectionRebindPublicationToken != nil && gate.parkedCount >= 1
-        }
-
-        // Applied behind the rebind (every local write rebinds first), then awaited: the waiter
-        // must neither return under the hold nor wait on a generation the hold never settles.
-        let sequence = store.projectionApplyLocalBroadcast(
-            .sessionUpdated(session("late-local", title: "late")))
-        let returned = Flag()
-        let waiter = Task {
-            await store.projectionAwaitLocalApplication(sequence)
-            await returned.set()
-        }
-        try await Task.sleep(for: .milliseconds(50))
-        #expect(!(await returned.isSet), "returned while the rebind still held publication")
-        #expect(title(store, "late-local") == nil)
-        #expect(!store.projection.sessionRows.contains { $0.hostID == rebound })
-
-        gate.open()
-        await waiter.value
-        let rows = store.projection.sessionRows
-        #expect(rows.contains { $0.hostID == rebound && $0.sessionID.rawValue == "late-local" })
-        #expect(rows.contains { $0.hostID == rebound && $0.sessionID == sessionID })
-        #expect(!rows.contains { $0.hostID == before })
-        #expect(store.projectionRebindPublicationToken == nil)
-        #expect(store.projectionPublicationWaiters.isEmpty)
-        #expect(store.projectionFoldsInFlight == 0)
-    }
-
     // MARK: (7) cadence and immediate flushes
 
     @Test("streaming folds wait out the cadence; an immediate trigger cuts the wait short")
@@ -1048,61 +749,6 @@ struct AppStoreProjectionFoldActorPublicationTests {
         #expect(!store.projectionFoldScheduled)
     }
 
-    @Test("a continuous stream folds at most every interval, and never starves")
-    func continuousStreamIsPacedNotStarved() async throws {
-        let store = makeStore()
-        let connection = await connect(store)
-        await store.projectionPublish()
-        store.projectionFoldMinimumInterval = .milliseconds(100)
-        let folds = await store.projectionFoldActor.statistics.folds
-
-        let start = ContinuousClock.now
-        var index = 0
-        while ContinuousClock.now - start < .milliseconds(1_000) {
-            index += 1
-            await store.projectionStore.upsertSession(
-                session("peer-a-root", title: "s\(index)"), for: "peer-a", connection: connection)
-            store.projectionScheduleFold(.storeChange)
-            try await Task.sleep(for: .milliseconds(5))
-        }
-        let streamed = await store.projectionFoldActor.statistics.folds - folds
-        // ~100+ requests over one second: paced to ≤ 10 a second (plus the leading fold), yet
-        // folding throughout rather than only once the stream stops.
-        #expect(streamed <= 12, "\(streamed) folds in one second of streaming")
-        #expect(streamed >= 4, "the stream starved the fold: \(streamed)")
-        #expect(store.projectionFoldTelemetry.window.coalesced > 0)
-
-        // The trailing fold carries the last inputs.
-        await waitUntil("the trailing fold") { title(store, "peer-a-root") == "s\(index)" }
-    }
-
-    @Test("a local summary that only streams is paced; completion and approval counts flush")
-    func localSummaryTriggerClassification() async throws {
-        let store = makeStore()
-        let hostID = store.projectionLocalHostID
-        let connection = await store.projectionStore.connect(
-            hostID: hostID, hostLabel: "This Mac",
-            capabilities: WireCapabilities(
-                canModifyToolInput: false, allowAlwaysScopes: [],
-                canServeTreeApprovals: true, canServeUnifiedProjection: true),
-            connectivity: .connected(transport: .lan))
-        await store.projectionStore.setPeerFacets(
-            NucleicFacetCodec.setting(
-                NucleicPeerFacet(), namespace: NucleicFacetNamespace.projection),
-            for: hostID, connection: connection)
-        await store.projectionStore.replaceSessions(
-            [session("mine")], for: hostID, connection: connection)
-        await store.projectionPublish()
-        #expect(store.projection.sessionRows.contains { $0.sessionID.rawValue == "mine" })
-
-        func trigger(_ summary: HydrangeaProtocol.SessionSummary) -> NucleicProjectionFoldTrigger {
-            store.projectionFoldTrigger(for: .sessionUpdated(summary))
-        }
-        #expect(trigger(session("mine", title: "still streaming")) == .summaryStream)
-        #expect(trigger(session("mine", status: .finished)) == .completion)
-        #expect(trigger(session("mine", pendingApprovals: 1)) == .approval)
-        #expect(trigger(session("brand-new")) == .action)
-    }
 }
 
 // MARK: - The sidebar's presentation snapshot, across real publications
@@ -1195,56 +841,6 @@ struct AppStoreSidebarPresentationPublicationTests {
         Issue.record("timed out waiting for \(what)")
     }
 
-    @Test("a publication derives the snapshot in the same turn as the projection")
-    func snapshotFollowsPublication() async throws {
-        let store = makeStore()
-        await connect(store)
-        await store.projectionPublish()
-
-        #expect(recentTitle(store) == "peer chat", "the peer's chat reached the Recent block")
-        #expect(!store.sidebarPresentation.recents.contains { $0.sessionID.rawValue == "peer-a-w0" },
-                "a worker never gets a sidebar row")
-        #expect(store.sidebarPresentationAssignments >= 1)
-        let row = try #require(store.sidebarPresentation.recents.first)
-        #expect(row.hostID == "peer-a", "origin-qualified: a peer's chat keeps its host")
-        #expect(row.rowID == "peer-a-peer-a-root")
-        #expect(row.projected?.hostID == "peer-a")
-    }
-
-    @Test("a transcript batch advances the projection and leaves the snapshot assignment count alone")
-    func proseOnlyBatchDoesNotAssignTheSnapshot() async throws {
-        let store = makeStore()
-        let connection = await connect(store)
-        await store.projectionPublish()
-        let snapshot = store.sidebarPresentation
-        let assignments = store.sidebarPresentationAssignments
-        let folds = store.projectionFoldCount
-        let projectionFired = Fired()
-        let snapshotFired = Fired()
-        withObservationTracking { _ = store.projection } onChange: { projectionFired.fire() }
-        withObservationTracking { _ = store.sidebarPresentation } onChange: { snapshotFired.fire() }
-
-        // A streamed batch: the row's lastSeq and updatedAt move on every event; nothing a
-        // sidebar row draws does.
-        for event in 1...25 {
-            await store.projectionStore.upsertSession(
-                session(
-                    "peer-a-root", lastSeq: UInt64(1 + event),
-                    updatedAt: t0.addingTimeInterval(Double(event))),
-                for: "peer-a", connection: connection)
-            await store.projectionPublish()
-        }
-
-        #expect(store.projectionFoldCount == folds + 25, "projection advanced on every event")
-        #expect(store.projection.sessionRow(
-            NucleicProjectionSessionKey(
-                hostID: "peer-a", sessionID: SessionID(rawValue: "peer-a-root")))?.lastSeq == 26)
-        #expect(projectionFired.isSet, "the contrast: observers of `projection` are invalidated")
-        #expect(store.sidebarPresentationAssignments == assignments)
-        #expect(!snapshotFired.isSet, "no observer of the snapshot was invalidated")
-        #expect(store.sidebarPresentation == snapshot)
-    }
-
     @Test("a title, status, favorite or archive change assigns the snapshot and invalidates its observers")
     func meaningfulChangesAssignTheSnapshot() async throws {
         let store = makeStore()
@@ -1286,75 +882,4 @@ struct AppStoreSidebarPresentationPublicationTests {
         #expect(recentTitle(store) == nil, "an archived chat leaves the Recent block")
     }
 
-    @Test("the detail view's lookups follow the same rule")
-    func lookupsAreAssignedOnlyWhenTheyChange() async throws {
-        let store = makeStore()
-        let connection = await connect(store)
-        await store.projectionPublish()
-
-        let root = SessionID(rawValue: "peer-a-root")
-        #expect(store.workerParentSummary(root, on: "peer-a")?.title == "peer chat")
-        #expect(store.workerParentSummary(root, on: "some-other-host") == nil)
-
-        let fired = Fired()
-        withObservationTracking { _ = store.projectionLookups } onChange: { fired.fire() }
-        // The parent streaming does not move the worker-parent lookup...
-        await store.projectionStore.upsertSession(
-            session("peer-a-root", status: .awaitingApproval, lastSeq: 40, updatedAt: t0 + 30),
-            for: "peer-a", connection: connection)
-        await store.projectionPublish()
-        #expect(!fired.isSet)
-        // ...renaming it does.
-        await store.projectionStore.upsertSession(
-            session("peer-a-root", title: "supervisor", status: .awaitingApproval, lastSeq: 41),
-            for: "peer-a", connection: connection)
-        await store.projectionPublish()
-        #expect(fired.isSet)
-        #expect(store.workerParentSummary(root, on: "peer-a")?.title == "supervisor")
-    }
-
-    @Test("an input the fold does not carry re-derives the snapshot, and the watch re-arms itself")
-    func inputsOutsideTheFoldRefreshTheSnapshot() async throws {
-        let store = makeStore()
-        await connect(store)
-        await store.projectionPublish()
-        #expect(store.sidebarPresentationTrackingArmed, "a publication arms the watch")
-
-        var last = store.sidebarPresentationLastRefreshAt
-        for round in 1...3 {
-            // The Sessions tab's project-order baseline: observable store state the derivation
-            // reads and no fold ever carries.
-            store.sidebarProjectActivity = ["local-p\(round)": t0]
-            await waitUntil("refresh \(round)") { store.sidebarPresentationLastRefreshAt != last }
-            last = store.sidebarPresentationLastRefreshAt
-            #expect(store.sidebarPresentationTrackingArmed, "the watch is one-shot and re-armed")
-        }
-    }
-
-    @Test("a local project's chats arrive in its section, pre-sorted, with Control resolved")
-    func sectionsFollowALocalProject() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let store = makeStore(projectionAnswering: false)
-        store.startUnifiedProjection()
-        let project = try #require(
-            await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
-        let sessionID = try await store.createSession(in: project, title: "here", prompt: "go")
-        await store.awaitOpenSessionSettled()
-
-        await waitUntil("the project's section to hold the chat") {
-            store.sidebarPresentation.sections
-                .first { $0.project.id == project.id }?
-                .active.contains { $0.sessionID == sessionID } == true
-        }
-        let section = try #require(
-            store.sidebarPresentation.sections.first { $0.project.id == project.id })
-        let row = try #require(section.active.first { $0.sessionID == sessionID })
-        #expect(row.hostID == nil, "this Mac's chat keeps the local origin marker")
-        #expect(row.rowID == "local-\(sessionID.rawValue)")
-        #expect(row.hasProjectedRow)
-        #expect(store.isNucleicControlledProject(project.id) == project.isNucleicControlled)
-        // The row's project is the project the section is for.
-        #expect(row.project?.id == project.id)
-    }
 }

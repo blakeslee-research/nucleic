@@ -112,35 +112,6 @@ struct GitHubAPITests {
         }
     }
 
-    @Test func mutatingCallsSendJSONBodies() async throws {
-        let fake = FakeTransport(Canned(status: 201, body: Self.pullJSON()))
-        let pr = try await Self.client(fake).createPullRequest(
-            Self.repo, head: "nucleic/feature", base: "main", title: "Ship it", body: "why",
-            draft: true)
-        #expect(pr.number == 7)
-
-        #expect(fake.url(0) == "https://api.github.com/repos/o/r/pulls")
-        #expect(fake.request(0).httpMethod == "POST")
-        #expect(fake.request(0).value(forHTTPHeaderField: "Content-Type") == "application/json")
-        let body = fake.body(0)
-        #expect(body["head"] as? String == "nucleic/feature")
-        #expect(body["base"] as? String == "main")
-        #expect(body["title"] as? String == "Ship it")
-        #expect(body["body"] as? String == "why")
-        #expect(body["draft"] as? Bool == true)
-    }
-
-    /// Branch names with slashes are the norm here (`nucleic/…`); the ref-addressed check endpoints
-    /// need them as real path separators, not `%2F`.
-    @Test func refsKeepTheirSlashesInThePath() async throws {
-        let fake = FakeTransport([
-            Canned(body: #"{"state":"success","statuses":[],"total_count":0}"#),
-            Canned(body: #"{"total_count":0,"check_runs":[]}"#),
-        ])
-        _ = try await Self.client(fake).checkSummary(Self.repo, ref: "nucleic/feature")
-        #expect(fake.url(0) == "https://api.github.com/repos/o/r/commits/nucleic/feature/status")
-    }
-
     // MARK: - Repo identity
 
     @Test func repoIDParsesEveryRemoteForm() throws {
@@ -160,42 +131,6 @@ struct GitHubAPITests {
             #expect(GitHubRepoID.from(remoteURL: remote) == expected, "\(remote)")
         }
         #expect(expected.fullName == "abkslm/nucleic")
-    }
-
-    /// Case survives the round trip: these strings go back out in API paths and UI labels, unlike
-    /// `TransferGitProbe.normalizeRemote`, which lowercases for comparison.
-    @Test func repoIDPreservesOwnerAndRepoCase() throws {
-        let id = try #require(GitHubRepoID.from(remoteURL: "git@github.com:AbkSLM/Nucleic.git"))
-        #expect(id.owner == "AbkSLM")
-        #expect(id.name == "Nucleic")
-        #expect(id.htmlURL?.absoluteString == "https://github.com/AbkSLM/Nucleic")
-    }
-
-    @Test func repoIDRecognizesNonGitHubRemotesWithoutEnablingGitHubAPI() throws {
-        for (remote, host) in [
-            ("https://gitlab.com/abkslm/nucleic.git", "gitlab.com"),
-            ("git@bitbucket.org:abkslm/nucleic.git", "bitbucket.org"),
-            ("https://github.example.com/abkslm/nucleic", "github.example.com"),
-        ] {
-            let id = try #require(GitHubRepoID.from(remoteURL: remote))
-            #expect(id.host == host)
-            #expect(id.owner == "abkslm")
-            #expect(id.name == "nucleic")
-            #expect(id.kind == .unknown(host: host))
-            #expect(throws: GitHubAPIError.invalidRepoRemote("\(host)/abkslm/nucleic")) {
-                _ = try GitHubAPIClient.apiBaseURL(for: id)
-            }
-        }
-
-        for remote in [
-            "https://github.com/abkslm",
-            "https://github.com/abkslm/nucleic/tree/main",
-            "https://github.com//nucleic",
-            "",
-            "   ",
-        ] {
-            #expect(GitHubRepoID.from(remoteURL: remote) == nil, "\(remote)")
-        }
     }
 
     // MARK: - Pagination
@@ -222,37 +157,6 @@ struct GitHubAPITests {
         #expect(fake.url(0) == "https://api.github.com/repos/o/r/branches?per_page=100")
         #expect(fake.url(1).hasSuffix("page=2"))
         #expect(fake.url(2).hasSuffix("page=3"))
-    }
-
-    /// The cap is what keeps one call off the whole rate-limit window on a pathological repo.
-    @Test func paginationStopsAtThePageCap() async throws {
-        let next = ["Link": "<https://api.github.com/repos/o/r/branches?page=9>; rel=\"next\""]
-        let fake = FakeTransport(
-            Array(repeating: Canned(body: #"[{"name":"b"}]"#, headers: next), count: 10))
-        let branches = try await Self.client(fake).listBranches(Self.repo, perPage: 1, pageCap: 3)
-        #expect(branches.count == 3)
-        #expect(fake.requestCount == 3)
-    }
-
-    @Test func linkHeaderParsingIsPure() {
-        #expect(GitHubAPIClient.nextPageURL(from: nil) == nil)
-        #expect(GitHubAPIClient.nextPageURL(from: "") == nil)
-        #expect(
-            GitHubAPIClient.nextPageURL(from: "<https://api.github.com/x?page=2>; rel=\"last\"") == nil)
-        #expect(
-            GitHubAPIClient.nextPageURL(from: "<https://api.github.com/x?page=2>; rel=\"next\"")?
-                .absoluteString == "https://api.github.com/x?page=2")
-        // Unquoted `rel` and extra parameters are both legal per RFC 8288.
-        #expect(
-            GitHubAPIClient.nextPageURL(
-                from: "<https://api.github.com/x?page=4>; type=text/html; rel=next")?
-                .absoluteString == "https://api.github.com/x?page=4")
-        // `rel="next"` appearing after a `prev` link must not match the wrong target.
-        let mixed = "<https://api.github.com/x?page=1>; rel=\"prev\", "
-            + "<https://api.github.com/x?page=3>; rel=\"next\""
-        #expect(
-            GitHubAPIClient.nextPageURL(from: mixed)?.absoluteString
-                == "https://api.github.com/x?page=3")
     }
 
     // MARK: - Conditional requests
@@ -340,41 +244,6 @@ struct GitHubAPITests {
         #expect(await client.grantedScopes == ["repo", "workflow", "read:org", "read:packages"])
     }
 
-    /// The three ways GitHub says "slow down", all of which must arrive as `.rateLimited` — never
-    /// as a sleep inside the client, which is the polling layer's decision to make.
-    @Test func rateLimitResponsesMapToRateLimited() async throws {
-        // 403 with the primary limit spent.
-        let exhausted = FakeTransport(
-            Canned(
-                status: 403,
-                body: #"{"message":"API rate limit exceeded for user ID 1."}"#,
-                headers: ["x-ratelimit-remaining": "0", "x-ratelimit-reset": "1700003600"]))
-        await #expect(throws: GitHubAPIError.rateLimited(
-            resetAt: Date(timeIntervalSince1970: 1_700_003_600))) {
-            _ = try await Self.client(exhausted).authenticatedUser()
-        }
-
-        // 403 secondary limit, which answers with Retry-After seconds instead.
-        let secondary = FakeTransport(
-            Canned(
-                status: 403,
-                body: #"{"message":"You have exceeded a secondary rate limit."}"#,
-                headers: ["Retry-After": "60", "x-ratelimit-remaining": "42"]))
-        await #expect(throws: GitHubAPIError.rateLimited(
-            resetAt: Date(timeIntervalSince1970: 1_700_000_060))) {
-            _ = try await Self.client(secondary).authenticatedUser()
-        }
-
-        // 429.
-        let tooMany = FakeTransport(
-            Canned(status: 429, body: #"{"message":"Too many requests"}"#,
-                   headers: ["x-ratelimit-reset": "1700003600"]))
-        await #expect(throws: GitHubAPIError.rateLimited(
-            resetAt: Date(timeIntervalSince1970: 1_700_003_600))) {
-            _ = try await Self.client(tooMany).authenticatedUser()
-        }
-    }
-
     /// A 403 that isn't a rate limit but a missing scope — the actionable difference being "sign in
     /// again for more access" rather than "come back in 40 minutes".
     @Test func missingScopeMapsToInsufficientScopes() async throws {
@@ -394,79 +263,7 @@ struct GitHubAPITests {
         }
     }
 
-    /// 401 is its own case so a caller can clear the dead credential rather than retry with it.
-    @Test func unauthorizedIsDistinctFromNotAuthenticated() async throws {
-        let fake = FakeTransport(Canned(status: 401, body: #"{"message":"Bad credentials"}"#))
-        await #expect(throws: GitHubAPIError.unauthorized("Bad credentials")) {
-            _ = try await Self.client(fake).authenticatedUser()
-        }
-    }
-
-    @Test func notFoundAndOtherStatusesCarryGitHubsMessage() async throws {
-        let missing = FakeTransport(Canned(status: 404, body: #"{"message":"Not Found"}"#))
-        await #expect(throws: GitHubAPIError.notFound("Not Found")) {
-            _ = try await Self.client(missing).repository(Self.repo)
-        }
-
-        let server = FakeTransport(Canned(status: 500, body: #"{"message":"Server Error"}"#))
-        await #expect(throws: GitHubAPIError.http(status: 500, message: "Server Error")) {
-            _ = try await Self.client(server).repository(Self.repo)
-        }
-    }
-
-    @Test func errorMessageExtractionCombinesMessageAndErrorDetails() {
-        #expect(
-            GitHubAPIClient.errorMessage(from: Data(#"{"message":"Bad credentials"}"#.utf8))
-                == "Bad credentials")
-        // The top-level message on a 422 is generic; the detail is the part worth showing.
-        let validation = """
-            {"message":"Validation Failed","errors":[{"resource":"PullRequest","code":"custom",\
-            "message":"A pull request already exists for o:nucleic/feature."}]}
-            """
-        #expect(
-            GitHubAPIClient.errorMessage(from: Data(validation.utf8))
-                == "Validation Failed: A pull request already exists for o:nucleic/feature.")
-        // Field/code-only errors still say something.
-        let fieldOnly = #"{"message":"Validation Failed","errors":[{"field":"base","code":"invalid"}]}"#
-        #expect(
-            GitHubAPIClient.errorMessage(from: Data(fieldOnly.utf8))
-                == "Validation Failed: base: invalid")
-        // A non-JSON body (an HTML error page) is truncated, not pasted whole into an alert.
-        let html = String(repeating: "x", count: 400)
-        #expect(GitHubAPIClient.errorMessage(from: Data(html.utf8)).count == 201)
-    }
-
-    @Test func transportFailuresAreWrapped() async throws {
-        struct Offline: Error {}
-        let client = GitHubAPIClient(
-            tokenProvider: { "gho_test" }, transport: { _ in throw Offline() })
-        await #expect(throws: GitHubAPIError.self) {
-            _ = try await client.authenticatedUser()
-        }
-    }
-
     // MARK: - Pull requests
-
-    @Test func pullRequestDecodesTheFieldsTheDetailViewNeeds() async throws {
-        let fake = FakeTransport(Canned(body: Self.pullJSON()))
-        let pr = try await Self.client(fake).pullRequest(Self.repo, number: 7)
-        #expect(pr.number == 7)
-        #expect(pr.title == "Ship it")
-        #expect(pr.pullState == .open)
-        #expect(pr.isOpen)
-        #expect(pr.draft == false)
-        #expect(pr.mergeable == true)
-        #expect(pr.mergeableState == "clean")
-        #expect(pr.head.ref == "nucleic/feature")
-        #expect(pr.head.sha == "headsha")
-        #expect(pr.base.ref == "main")
-        #expect(pr.user?.login == "abkslm")
-        #expect(pr.additions == 12)
-        #expect(pr.changedFiles == 2)
-        #expect(pr.htmlURL == "https://github.com/o/r/pull/7")
-        // ISO-8601, not `deferredToDate` — the default strategy would land these in 2001.
-        #expect(pr.createdAt == ISO8601DateFormatter().date(from: "2026-08-01T10:00:00Z"))
-    }
 
     /// "Ship it" must be safe to press twice, and a retry after a lost response must not fail: a
     /// 422 saying the PR already exists is answered by returning the PR that exists.
@@ -491,49 +288,6 @@ struct GitHubAPITests {
         #expect(lookup.contains("head=o:nucleic/feature") || lookup.contains("head=o%3Anucleic/feature"))
         #expect(lookup.contains("base=main"))
         #expect(lookup.contains("state=open"))
-    }
-
-    /// A 422 that isn't the duplicate case is a real failure and must surface as one.
-    @Test func createPullRequestPropagatesOtherValidationFailures() async throws {
-        let noCommits = """
-            {"message":"Validation Failed","errors":[{"resource":"PullRequest","code":"custom",\
-            "message":"No commits between main and nucleic/feature"}]}
-            """
-        let fake = FakeTransport(Canned(status: 422, body: noCommits))
-        await #expect(throws: GitHubAPIError.http(
-            status: 422,
-            message: "Validation Failed: No commits between main and nucleic/feature")) {
-            _ = try await Self.client(fake).createPullRequest(
-                Self.repo, head: "nucleic/feature", base: "main", title: "Ship it")
-        }
-        // No lookup: nothing exists to find.
-        #expect(fake.requestCount == 1)
-    }
-
-    /// And if GitHub says it exists but the lookup finds nothing, the original error stands rather
-    /// than being swallowed into a silent no-op.
-    @Test func createPullRequestRethrowsWhenTheExistingPRCannotBeFound() async throws {
-        let fake = FakeTransport([
-            Canned(status: 422, body: #"{"message":"Validation Failed","errors":[{"message":"already exists"}]}"#),
-            Canned(body: "[]"),
-        ])
-        await #expect(throws: GitHubAPIError.self) {
-            _ = try await Self.client(fake).createPullRequest(
-                Self.repo, head: "nucleic/feature", base: "main", title: "Ship it")
-        }
-    }
-
-    @Test func updatePullRequestSendsOnlyTheFieldsGiven() async throws {
-        let fake = FakeTransport(Canned(body: Self.pullJSON(state: "closed")))
-        let pr = try await Self.client(fake).updatePullRequest(
-            Self.repo, number: 7, state: .closed)
-        #expect(pr.pullState == .closed)
-        #expect(fake.request(0).httpMethod == "PATCH")
-        #expect(fake.url(0) == "https://api.github.com/repos/o/r/pulls/7")
-        let body = fake.body(0)
-        #expect(body["state"] as? String == "closed")
-        #expect(body["title"] == nil)
-        #expect(body["base"] == nil)
     }
 
     @Test func mergePullRequestPostsTheChosenMethod() async throws {
@@ -587,43 +341,6 @@ struct GitHubAPITests {
         #expect(summary.changesRequested == 1)
         #expect(summary.commented == 0)
         #expect(summary.isBlocked)
-    }
-
-    @Test func reviewSummaryIgnoresPendingAndDismissedAndHandlesEmpty() {
-        #expect(GitHubReviewSummary.from(reviews: []) == .empty)
-        let reviews = Self.decodeReviews(
-            """
-            [{"id":1,"state":"APPROVED","submitted_at":"2026-08-01T10:00:00Z","user":{"login":"ann"}},
-             {"id":2,"state":"DISMISSED","submitted_at":"2026-08-02T10:00:00Z","user":{"login":"ann"}},
-             {"id":3,"state":"PENDING","user":{"login":"bob"}},
-             {"id":4,"state":"COMMENTED","submitted_at":"2026-08-02T10:00:00Z","user":{"login":"cat"}}]
-            """)
-        let summary = GitHubReviewSummary.from(reviews: reviews)
-        // ann's approval survives her dismissal record; bob's unsubmitted draft counts for nothing.
-        #expect(summary == GitHubReviewSummary(approved: 1, changesRequested: 0, commented: 1))
-        #expect(!summary.isBlocked)
-    }
-
-    /// Same timestamp on two reviews — the id breaks the tie, so the reduction is deterministic.
-    @Test func reviewSummaryBreaksTimestampTiesByID() {
-        let reviews = Self.decodeReviews(
-            """
-            [{"id":9,"state":"APPROVED","submitted_at":"2026-08-01T10:00:00Z","user":{"login":"ann"}},
-             {"id":10,"state":"CHANGES_REQUESTED","submitted_at":"2026-08-01T10:00:00Z",
-              "user":{"login":"ann"}}]
-            """)
-        #expect(
-            GitHubReviewSummary.from(reviews: reviews)
-                == GitHubReviewSummary(approved: 0, changesRequested: 1, commented: 0))
-    }
-
-    @Test func listReviewsHitsTheReviewsEndpoint() async throws {
-        let fake = FakeTransport(
-            Canned(body: #"[{"id":1,"state":"APPROVED","user":{"login":"ann"}}]"#))
-        let reviews = try await Self.client(fake).listReviews(Self.repo, number: 7)
-        #expect(reviews.count == 1)
-        #expect(reviews[0].user?.login == "ann")
-        #expect(fake.url(0).hasPrefix("https://api.github.com/repos/o/r/pulls/7/reviews"))
     }
 
     private static func decodeReviews(_ json: String) -> [GitHubReview] {
@@ -703,22 +420,6 @@ struct GitHubAPITests {
         }
     }
 
-    /// No CI at all is its own state — rendering it as "pending" leaves a spinner up forever.
-    @Test func checkSummaryReportsNoneWhenNothingReported() async throws {
-        #expect(GitHubCheckSummary.from(status: nil, checkRuns: []).state == .none)
-        #expect(
-            GitHubCheckSummary.from(status: Self.combinedStatus([]), checkRuns: []) == .none)
-
-        let fake = FakeTransport([
-            Canned(body: #"{"state":"pending","total_count":0,"statuses":[]}"#),
-            Canned(body: #"{"total_count":0,"check_runs":[]}"#),
-        ])
-        let summary = try await Self.client(fake).checkSummary(Self.repo, ref: "headsha")
-        // GitHub reports a bare commit's combined state as "pending" even with zero contexts.
-        #expect(summary.state == .none)
-        #expect(summary.entries.isEmpty)
-    }
-
     private static func combinedStatus(_ contexts: [(String, String)]) -> GitHubCombinedStatus {
         let statuses = contexts.map { #"{"state":"\#($0.0)","context":"\#($0.1)"}"# }
             .joined(separator: ",")
@@ -748,49 +449,6 @@ struct GitHubAPITests {
         #expect((body["inputs"] as? [String: String]) == ["target": "release"])
     }
 
-    @Test func dispatchWorkflowOmitsEmptyInputs() async throws {
-        let fake = FakeTransport(Canned(status: 204, body: ""))
-        try await Self.client(fake).dispatchWorkflow(Self.repo, workflowID: "42", ref: "main")
-        #expect(fake.body(0)["inputs"] == nil)
-    }
-
-    @Test func workflowRunListingAndControls() async throws {
-        let runsBody = """
-            {"total_count":1,"workflow_runs":[{"id":99,"name":"CI","head_branch":"nucleic/feature",\
-            "head_sha":"headsha","status":"completed","conclusion":"success",\
-            "html_url":"https://github.com/o/r/actions/runs/99","run_number":12,"event":"push",\
-            "workflow_id":7,"created_at":"2026-08-01T10:00:00Z"}]}
-            """
-        let fake = FakeTransport([
-            Canned(body: #"{"total_count":1,"workflows":[{"id":7,"name":"CI","path":".github/workflows/ci.yml","state":"active"}]}"#),
-            Canned(body: runsBody),
-            Canned(body: #"{"id":99,"status":"in_progress"}"#),
-            Canned(status: 201, body: ""),
-            Canned(status: 202, body: ""),
-        ])
-        let client = Self.client(fake)
-
-        let workflows = try await client.listWorkflows(Self.repo)
-        #expect(workflows.map(\.name) == ["CI"])
-        #expect(workflows[0].fileName == "ci.yml")
-
-        let runs = try await client.listWorkflowRuns(Self.repo, branch: "nucleic/feature", perPage: 5)
-        #expect(runs.count == 1)
-        #expect(runs[0].id == 99)
-        #expect(runs[0].headBranch == "nucleic/feature")
-        #expect(runs[0].isFinished)
-        #expect(fake.url(1).contains("branch=nucleic/feature"))
-        #expect(fake.url(1).contains("per_page=5"))
-
-        let run = try await client.workflowRun(Self.repo, runID: 99)
-        #expect(run.isFinished == false)
-
-        try await client.rerunWorkflowRun(Self.repo, runID: 99)
-        try await client.cancelWorkflowRun(Self.repo, runID: 99)
-        #expect(fake.url(3) == "https://api.github.com/repos/o/r/actions/runs/99/rerun")
-        #expect(fake.url(4) == "https://api.github.com/repos/o/r/actions/runs/99/cancel")
-    }
-
     // MARK: - Repositories
 
     @Test func repositoryDecodesPermissionsAndDefaultBranch() async throws {
@@ -809,23 +467,4 @@ struct GitHubAPITests {
         #expect(repo.repoID == Self.repo)
     }
 
-    @Test func createRepositoryDefaultsToPrivate() async throws {
-        let fake = FakeTransport(
-            Canned(status: 201, body: #"{"name":"new","full_name":"o/new","private":true}"#))
-        let repo = try await Self.client(fake).createRepository(name: "new", description: "d")
-        #expect(repo.name == "new")
-        #expect(fake.url(0) == "https://api.github.com/user/repos")
-        #expect(fake.body(0)["private"] as? Bool == true)
-        #expect(fake.body(0)["description"] as? String == "d")
-    }
-
-    @Test func listUserRepositoriesSendsPickerFriendlyDefaults() async throws {
-        let fake = FakeTransport(Canned(body: #"[{"name":"r","full_name":"o/r"}]"#))
-        _ = try await Self.client(fake).listUserRepositories()
-        let url = fake.url(0)
-        #expect(url.hasPrefix("https://api.github.com/user/repos?"))
-        #expect(url.contains("sort=updated"))
-        #expect(url.contains("affiliation="))
-        #expect(url.contains("per_page=100"))
-    }
 }

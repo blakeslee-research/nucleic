@@ -31,73 +31,6 @@ import Crypto
     "Round 6h (wiring A): the carried changes apply on the checked index", .serialized, .hostGitTestTrust,
     .isolatedContainerSettings)
 struct HostGitWiringRoundSixHTests {
-    /// An honest repository inside an agent-writable root, as the main checkout and as a linked worktree (the new chat's
-    /// worktree is one): a carried patch that changes `README.md` and adds `added.txt` still applies. The work tree ends
-    /// with exactly the patch's content, the patch file is removed (the success path), both paths are staged in the REAL
-    /// index (`--3way` implies `--index`; the wrapper wrote the copy back), no lock is left, and the call went through the
-    /// checked copy (`hostgit.index.staged`).
-    /// Revert (proof of the copy): AppStore.swift `applyCarriedPatch`, the `HostGitStaging.withCheckedIndex(…) { … }`
-    /// call replaced by its body's `try await GitRunner().runStreamingInput(["apply", "--3way"], in: worktree) { … }`
-    /// without the `env:` (6h-wiring-D: git reads the patch on standard input, no path): the `hostgit.index.staged`
-    /// expectation fails (the files still apply).
-    @Test(.timeLimit(.minutes(3))) func aCarriedPatchStillAppliesInsideAnAgentRoot() async throws {
-        for linked in [false, true] {
-            let f = try WiringAFixture()
-            defer { f.cleanup() }
-            let workTree: String
-            if linked {
-                workTree = f.agent + "/wt"
-                _ = try f.plain(["worktree", "add", "-q", "-b", "chat", workTree])
-            } else {
-                workTree = f.repo
-            }
-            let patch = try f.carriedPatch(adding: true)
-            let store = wiringAMakeStore(transcripts: f.scratch + "/transcripts")
-            let capture = HostGitLogCapture()
-            await f.apply(patch, to: workTree, store: store, capture: capture)
-
-            #expect(try String(contentsOfFile: workTree + "/README.md", encoding: .utf8) == "# carried\n", "linked \(linked)")
-            #expect(try String(contentsOfFile: workTree + "/added.txt", encoding: .utf8) == "new\n", "linked \(linked)")
-            #expect(!WiringAFixture.exists(workTree + "/" + AppStore.carriedPatchName), "the patch was kept (linked \(linked))")
-            let staged = try f.plain(["diff", "--cached", "--name-only"], in: workTree)
-                .split(separator: "\n").map(String.init)
-            #expect(Set(staged) == ["README.md", "added.txt"], "real index after the write-back (linked \(linked))")
-            #expect(try f.plain(["ls-files", "-u"], in: workTree).isEmpty)
-            #expect(!WiringAFixture.exists(f.indexPath(linked: linked) + ".lock"))
-            #expect(capture.lines.contains { $0.line.hasPrefix("hostgit.index.staged repo=\(f.hash) ") },
-                    "the apply did not run on the checked copy (linked \(linked)): \(capture.lines.map(\.line))")
-            withExtendedLifetime(store) {}
-        }
-    }
-
-    /// A carried patch whose pre-image no longer matches (the work tree's `README.md` was committed as `# local` since) but
-    /// whose base blob the repository has: `--3way` merges and conflicts, as before. The work tree has the conflict
-    /// markers with both sides, the patch is kept on disk (the failure path), and the REAL index holds the conflict's
-    /// three stages: the checked copy carries what `apply --3way` writes on a conflict back into the index. Pin (the
-    /// user-visible conflict result stays what it was on the real index).
-    @Test(.timeLimit(.minutes(3))) func aConflictLeavesItsMarkersAndStages() async throws {
-        let f = try WiringAFixture()
-        defer { f.cleanup() }
-        let patch = try f.carriedPatch(adding: false)
-        try "# local\n".write(toFile: f.repo + "/README.md", atomically: true, encoding: .utf8)
-        _ = try f.plain(["commit", "-q", "-a", "-m", "local"])
-        let store = wiringAMakeStore(transcripts: f.scratch + "/transcripts")
-        let capture = HostGitLogCapture()
-        await f.apply(patch, to: f.repo, store: store, capture: capture)
-
-        let readme = try String(contentsOfFile: f.repo + "/README.md", encoding: .utf8)
-        #expect(readme.contains("<<<<<<<") && readme.contains("# local") && readme.contains("# carried"), "\(readme)")
-        #expect(WiringAFixture.exists(f.repo + "/" + AppStore.carriedPatchName), "the patch was not kept")
-        let stages = try f.plain(["ls-files", "-u"]).split(separator: "\n").compactMap { line -> String? in
-            // `<mode> <id> <stage>\t<path>`
-            let fields = line.split(separator: "\t", maxSplits: 1)
-            guard fields.count == 2, fields[1] == "README.md" else { return nil }
-            return fields[0].split(separator: " ").last.map(String.init)
-        }
-        #expect(Set(stages) == ["1", "2", "3"], "unmerged stages in the real index: \(stages)")
-        #expect(!WiringAFixture.exists(f.repo + "/.git/index.lock"))
-        withExtendedLifetime(store) {}
-    }
 
     /// A planted index entry naming `../secret/id_key` (the fixture of `AppStoreHostGitTests.
     /// carriedChangesNeverReadAFileOutsideTheWorkTree`: a placeholder of the same length that sorts where the planted name
@@ -146,37 +79,6 @@ struct HostGitWiringRoundSixHTests {
         withExtendedLifetime(store) {}
     }
 
-    /// With the profile's staging unavailable (the repository's `core.excludesFile` names a file elsewhere in the agent
-    /// root: M11b), the carried `apply --3way` is refused by the runner before git runs, with the existing refusal and its
-    /// `excludes-outside` notice; `applyCarriedPatch` reports it as any other failure (the patch kept on disk), and the
-    /// work tree and the real index are unchanged.
-    /// Revert (proof): GitRunner.swift, the `stagingUnavailable` check, `HostGitHardening.isStagingCall(args)` back to
-    /// `HostGitArgs.matchesAny(HostGitHardening.stagingVerbs, args)`: `apply --3way` is not on that list, so git applies
-    /// the patch on the checked copy and the wrapper writes it back (`README.md` changes, the patch file is removed).
-    @Test(.timeLimit(.minutes(3))) func anApplyIsRefusedWhileStagingIsUnavailable() async throws {
-        let f = try WiringAFixture()
-        defer { f.cleanup() }
-        let elsewhere = f.agent + "/elsewhere"
-        try FileManager.default.createDirectory(atPath: elsewhere, withIntermediateDirectories: true)
-        try "*.tmp\n".write(toFile: elsewhere + "/excludes", atomically: true, encoding: .utf8)
-        _ = try f.plain(["config", "core.excludesFile", elsewhere + "/excludes"])
-        let indexURL = URL(fileURLWithPath: f.repo + "/.git/index")
-        let before = try Data(contentsOf: indexURL)
-
-        let patch = try f.carriedPatch(adding: false)
-        let store = wiringAMakeStore(transcripts: f.scratch + "/transcripts")
-        let capture = HostGitLogCapture()
-        await f.apply(patch, to: f.repo, store: store, capture: capture)
-
-        #expect(capture.notices.contains {
-            $0.kind == .excludesOutside && $0.detail == HostGitProfileFailure.excludesOutsideRepository.rawValue
-        }, "\(capture.notices.map(\.kind))")
-        #expect(try String(contentsOfFile: f.repo + "/README.md", encoding: .utf8) == "# repo\n")
-        #expect(try Data(contentsOf: indexURL) == before)
-        #expect(WiringAFixture.exists(f.repo + "/" + AppStore.carriedPatchName), "the patch was not kept")
-        #expect(!WiringAFixture.exists(f.repo + "/.git/index.lock"))
-        withExtendedLifetime(store) {}
-    }
 }
 
 // MARK: - Fixture

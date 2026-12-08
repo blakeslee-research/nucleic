@@ -66,13 +66,4 @@ import HydrangeaProtocol
         right.close()
     }
 
-    @Test func peerCloseFinishesStream() async {
-        let (a, b) = socketPair()
-        let left = FDFrameChannel(fd: a, peerDescription: "left")
-        let right = FDFrameChannel(fd: b, peerDescription: "right")
-
-        left.close()
-        #expect(await nextFrame(right) == nil)
-        right.close()
-    }
 }

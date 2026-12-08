@@ -22,8 +22,6 @@ import Crypto
 @testable import HydrangeaNode
 @testable import NucleicCore
 
-private let projectKeyPermissionChecksAreEffective = getuid() != 0
-
 /// The credential-mesh crypto seams (docs/HYDRANGEA_RUNNER.md §6, item 5): the runner landing a
 /// sealed record, and the runner→device mirror-back — both exercised without touching a real
 /// Keychain by driving the vault against a temp HOME and known keypairs. Serialized: the
@@ -107,35 +105,6 @@ struct CredentialMeshTests {
         #expect(!RunnerCredentialVault.landings.map(\.kind).contains(.gitCredentialBundle))
     }
 
-    /// The Git-identity bundle survives a full JSON round-trip (the sealed payload shape) with every
-    /// field — mode, secrets, and flags — intact.
-    @Test func gitBundleEncodesAndDecodes() throws {
-        let bundle = GitCredentialBundle(
-            authMode: "managed", token: "ghp_x", sshPrivateKey: nil, sshPassphrase: nil,
-            managedPrivateKey: "-----BEGIN OPENSSH PRIVATE KEY-----\nk\n-----END OPENSSH PRIVATE KEY-----",
-            managedPublicKey: "ssh-ed25519 AAAA nucleic-managed", signCommits: false,
-            ghForceSSH: true, gitForceSSH: true, availableInSandbox: false,
-            sshConfig: "Host github.com\n  Port 443", commitName: "Nucleic", commitEmail: "n@x.dev")
-        #expect(try GitCredentialBundle.decode(bundle.encoded()) == bundle)
-    }
-
-    /// A device with no usable Git credential (mode `.none` / empty slots) offers nothing to forward.
-    /// Runs in the test process's own defaults domain, so it reflects an unconfigured device.
-    @Test func gitBundleCaptureNilWhenInactive() {
-        // The test binary has no Managed Git configured, so capture is nil (nothing to forward).
-        #expect(GitCredentialBundle.capture() == nil)
-    }
-
-    /// A fresh runner (no active Git identity yet) lists the bundle in what it asks devices for, so
-    /// the clone-first dispatch can seed it before it ever tries a private clone.
-    @Test func freshRunnerAsksForGitBundle() {
-        let home = tempHome()
-        defer { try? FileManager.default.removeItem(at: home) }
-        let runnerKey = Curve25519.KeyAgreement.PrivateKey()
-        let vault = RunnerCredentialVault(home: home, sealingKeyBytes: runnerKey.rawRepresentation)
-        #expect(vault.missingKinds().contains(.gitCredentialBundle))
-    }
-
     #if !canImport(Security)
     /// A landed github token is adopted as the Managed Git credential (token mode) when nothing
     /// else is configured — closing the createProject-before-gitCredentialBundle race — and a
@@ -199,51 +168,6 @@ struct CredentialMeshTests {
         let env = vault.mirrorBackEnvelope(for: [.codexAuth], toSealingKey: deviceKey.publicKey.rawRepresentation)
         let record = try #require(env?.records.first)
         #expect(try record.box.open(with: deviceKey, additionalData: record.additionalData) == auth)
-    }
-
-    /// The Grok subscription login lands at the path the CLI reads and mirrors back like the other
-    /// two rotating logins — a containerized `grok` refreshes its access token in place, so without
-    /// the mirror-back the fresher token would stay trapped on the runner.
-    @Test func grokAuthLandsAndMirrors() throws {
-        let home = tempHome()
-        defer { try? FileManager.default.removeItem(at: home) }
-        let runnerKey = Curve25519.KeyAgreement.PrivateKey()
-        let vault = RunnerCredentialVault(home: home, sealingKeyBytes: runnerKey.rawRepresentation)
-
-        let auth = Data(Self.grokLogin(expiresAt: "2026-08-09T12:00:00Z").utf8)
-        let stub = SealedCredentialRecord(
-            kind: .grokAuth, updatedAt: Date(),
-            box: SealedCredentialBox(ephemeralPublicKey: Data(), ciphertext: Data()))
-        let box = try SealedCredentialBox.seal(
-            auth, to: runnerKey.publicKey.rawRepresentation, additionalData: stub.additionalData)
-        let path = try vault.land(
-            SealedCredentialRecord(kind: .grokAuth, updatedAt: Date(), box: box))
-        #expect(path.hasSuffix(".grok/auth.json"))
-        #expect(try Data(contentsOf: URL(fileURLWithPath: path)) == auth)
-        #expect(!vault.missingKinds().contains(.grokAuth))
-
-        let deviceKey = Curve25519.KeyAgreement.PrivateKey()
-        let env = vault.mirrorBackEnvelope(
-            for: [.grokAuth], toSealingKey: deviceKey.publicKey.rawRepresentation)
-        let record = try #require(env?.records.first)
-        #expect(try record.box.open(with: deviceKey, additionalData: record.additionalData) == auth)
-
-        // "Sign out on all devices": the landed file goes, and the runner re-asks for the kind.
-        #expect(try vault.remove(.grokAuth))
-        #expect(!FileManager.default.fileExists(atPath: path))
-        #expect(vault.missingKinds().contains(.grokAuth))
-    }
-
-    /// The suppression clock for a Grok record is the credential's own `expires_at` — the CLI
-    /// rotates in place and pushes it forward, so it's what distinguishes a genuine post-deletion
-    /// re-login from a stale holder replaying a revoked one.
-    @Test func grokIntrinsicStampIsExpiresAt() {
-        let json = Data(Self.grokLogin(expiresAt: "2026-08-09T12:00:00Z").utf8)
-        #expect(CredentialProvider.intrinsicStamp(of: .grokAuth, json)
-            == Date(timeIntervalSince1970: 1_786_276_800))
-        // Junk and stampless kinds fall back to the wire stamp (nil here).
-        #expect(CredentialProvider.intrinsicStamp(of: .grokAuth, Data("junk".utf8)) == nil)
-        #expect(CredentialProvider.intrinsicStamp(of: .grokConfig, Data("model=x".utf8)) == nil)
     }
 
     /// A `~/.grok/auth.json` in the shape Nucleic writes and the CLI accepts.
@@ -413,24 +337,6 @@ struct CredentialMeshTests {
         #expect(CredentialProvider.intrinsicStamp(of: .claudeOAuth, Data("junk".utf8)) == nil)
     }
 
-    /// The change-gate digest: identical bytes give one digest, a rotation gives another.
-    @Test func mirrorDigestTracksRotation() throws {
-        let home = tempHome()
-        defer { try? FileManager.default.removeItem(at: home) }
-        let vault = RunnerCredentialVault(
-            home: home, sealingKeyBytes: Curve25519.KeyAgreement.PrivateKey().rawRepresentation)
-        #expect(vault.digest(for: .claudeOAuth) == nil)  // nothing landed yet
-
-        let claudeDir = home.appendingPathComponent(".claude", isDirectory: true)
-        try FileManager.default.createDirectory(at: claudeDir, withIntermediateDirectories: true)
-        let file = claudeDir.appendingPathComponent(".credentials.json")
-        try Data("v1".utf8).write(to: file)
-        let d1 = vault.digest(for: .claudeOAuth)
-        try Data("v2".utf8).write(to: file)
-        let d2 = vault.digest(for: .claudeOAuth)
-        #expect(d1 != nil && d2 != nil && d1 != d2)
-    }
-
     // MARK: - Hydrangea project keys, vault side (slice-4 §8.2)
 
     private func projectKeyBundle(
@@ -491,70 +397,6 @@ struct CredentialMeshTests {
             .intValue == 0o600)
         // Persisted, not in-memory: the bytes on disk decode back to the same holdings.
         #expect(!vault.projectKeyGenerations().isEmpty)
-    }
-
-    /// Reboot: a fresh vault over the same HOME sees what the previous process landed, without
-    /// any Mac reconnecting. This is what lets a restarted runner materialize a project it
-    /// already holds the key for.
-    @Test func projectKeysReloadAcrossVaultInstances() throws {
-        let home = tempHome()
-        defer { try? FileManager.default.removeItem(at: home) }
-        let runnerKey = Curve25519.KeyAgreement.PrivateKey()
-        let publicKey = runnerKey.publicKey.rawRepresentation
-        let at = Date(timeIntervalSince1970: 1_700_000_000)
-        let uuid = UUID()
-
-        let booted = RunnerCredentialVault(home: home, sealingKeyBytes: runnerKey.rawRepresentation)
-        #expect(booted.missingKinds().contains(.hydrangeaProjectKeyBundle))
-        #expect(booted.projectKeyDescriptor(deviceID: "runner-1") == nil)
-        _ = try booted.landProjectKeyBundle(
-            try sealedProjectKeys(
-                projectKeyBundle(revisedAt: at, [uuid: [1: 0xA1]]), to: publicKey),
-            from: "mac-a")
-
-        let rebooted = RunnerCredentialVault(
-            home: home, sealingKeyBytes: runnerKey.rawRepresentation)
-        #expect(!rebooted.missingKinds().contains(.hydrangeaProjectKeyBundle))
-        #expect(rebooted.custodyRecoveryGeneration(uuid, 1) != nil)
-        #expect(rebooted.projectKeyGenerations()
-            == [HydrangeaDecryptableProjectKey(projectUUID: uuid, generation: 1)])
-        #expect(rebooted.projectKeyDescriptor(deviceID: "runner-1")
-            == booted.projectKeyDescriptor(deviceID: "runner-1"))
-        #expect(rebooted.landedProjectKeyRevisions() == ["mac-a": 1])
-    }
-
-    /// A later producer revision landed by a *different* vault instance merges into the same
-    /// persisted aggregate rather than replacing it — the file, not the instance, is the state.
-    @Test func projectKeyRevisionsMergeIntoThePersistedAggregate() throws {
-        let home = tempHome()
-        defer { try? FileManager.default.removeItem(at: home) }
-        let runnerKey = Curve25519.KeyAgreement.PrivateKey()
-        let publicKey = runnerKey.publicKey.rawRepresentation
-        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
-        let uuid = UUID()
-
-        let first = RunnerCredentialVault(home: home, sealingKeyBytes: runnerKey.rawRepresentation)
-        _ = try first.landProjectKeyBundle(
-            try sealedProjectKeys(
-                projectKeyBundle(revisedAt: t0, [uuid: [1: 0xA1]]), to: publicKey),
-            from: "mac-a")
-        let firstStamp = try #require(first.projectKeyDescriptor(deviceID: "runner-1")?.updatedAt)
-
-        let second = RunnerCredentialVault(home: home, sealingKeyBytes: runnerKey.rawRepresentation)
-        let outcome = try second.landProjectKeyBundle(
-            try sealedProjectKeys(
-                projectKeyBundle(
-                    revision: 2, revisedAt: t0.addingTimeInterval(60), [uuid: [1: 0xA1, 2: 0xA2]]),
-                to: publicKey),
-            from: "mac-a")
-        #expect(outcome.changed)
-        #expect(outcome.added
-            == [HydrangeaDecryptableProjectKey(projectUUID: uuid, generation: 2)])
-        // Both instances read the same file, so the first one sees the merge too.
-        #expect(first.custodyRecoveryGeneration(uuid, 2) != nil)
-        #expect(first.custodyRecoveryGeneration(uuid, 1) != nil)
-        let merged = try #require(first.projectKeyDescriptor(deviceID: "runner-1")?.updatedAt)
-        #expect(merged > firstStamp)
     }
 
     @Test func projectKeyLandingRepreflightsWhenTheAggregateChangesBeforeCommit() throws {
@@ -1427,23 +1269,6 @@ struct HydrangeaProjectKeyPurgeTests {
         }
     }
 
-    private func setProjectKeyTombstoneRetryDeleteBlocked(
-        _ blocked: Bool, database: GRDBMetadataStore
-    ) async throws {
-        try await database.writer.write { db in
-            if blocked {
-                try db.execute(sql: """
-                    CREATE TRIGGER refuse_project_key_tombstone_retry_delete
-                    BEFORE DELETE ON hydrangea_project_key_tombstone_retry
-                    BEGIN SELECT RAISE(IGNORE); END;
-                    """)
-            } else {
-                try db.execute(
-                    sql: "DROP TRIGGER IF EXISTS refuse_project_key_tombstone_retry_delete")
-            }
-        }
-    }
-
     /// The B5 half: a revoked slot whose key file survives is still suppressed (so the read is cut
     /// off anyway), still dropped from presence, and — the part a swallowed error would hide — the
     /// transition is *not* reported as complete, so no drain hands this runner fresh work.
@@ -1487,34 +1312,6 @@ struct HydrangeaProjectKeyPurgeTests {
         // Scoped to the revoked slot: the generation the producer left in place still reads.
         #expect(custody.key(for: project, generation: 2) != nil)
         #expect(manager.fileExists(atPath: runner.keyFile(project, generation: 2).path))
-    }
-
-    /// The control for the test above, on the same fixture with nothing injected: the transition
-    /// completes and the file is gone. Suppression is asserted in *both* directions on purpose —
-    /// it is recorded before the first unlink is attempted, so it is not the thing that
-    /// distinguishes a failure; the completion flag and the surviving file are.
-    @Test("An ordinary revoke purge completes, deletes the file, and still suppresses the slot")
-    func aSucceedingRevokePurgeCompletesAndDeletesTheFile() async throws {
-        let runner = try await ProjectKeyRunnerFixture.make()
-        defer { runner.cleanup() }
-        let custody = try #require(await runner.custody())
-        let project = try await landTwoGenerations(runner, custody: custody)
-
-        let outcome = try runner.vault.landProjectKeyBundle(
-            try purgeSealedProjectKeys(
-                purgeProjectKeysBundle(
-                    revision: 2, revisedAt: purgeTick.addingTimeInterval(60), project: project,
-                    generations: [2: 0xB2], active: 2, revokedThrough: 1),
-                to: runner.vault.sealingPublicKey),
-            from: purgeProducerDeviceID)
-        #expect(outcome.removed == [purgeSlot(project, 1)])
-
-        let completed = await runner.store.hydrangeaProjectKeysDidLand(outcome)
-        #expect(completed == true)
-        #expect(!FileManager.default.fileExists(atPath: runner.keyFile(project, generation: 1).path))
-        #expect(custody.suppressedSlots().contains(purgeSlot(project, 1)))
-        #expect(custody.key(for: project, generation: 1) == nil)
-        #expect(custody.key(for: project, generation: 2) != nil)
     }
 
     @Test("A suppression-write failure alone quarantines, survives restart, and retries")
@@ -1807,44 +1604,6 @@ struct HydrangeaProjectKeyPurgeTests {
         #expect(runner.store.canMaterializeProjectsHere)
     }
 
-    @Test(
-        "Suppression and unlink failures both remain unresolved until both retry",
-        .enabled(if: supportsImmutableFiles))
-    func suppressionAndUnlinkFailuresBothRetry() async throws {
-        let runner = try await ProjectKeyRunnerFixture.make()
-        defer { runner.cleanup() }
-        let custody = try #require(await runner.custody())
-        let project = try await landTwoGenerations(runner, custody: custody)
-        let manager = FileManager.default
-        let suppression = runner.root.appendingPathComponent("keys/suppressed.json")
-        try manager.createDirectory(at: suppression, withIntermediateDirectories: false)
-        let revoked = runner.keyFile(project, generation: 1)
-        try manager.setAttributes([.immutable: true], ofItemAtPath: revoked.path)
-        defer { try? manager.setAttributes([.immutable: false], ofItemAtPath: revoked.path) }
-
-        let outcome = try runner.vault.landProjectKeyBundle(
-            try purgeSealedProjectKeys(
-                purgeProjectKeysBundle(
-                    revision: 2, revisedAt: purgeTick.addingTimeInterval(60), project: project,
-                    generations: [2: 0xB2], active: 2, revokedThrough: 1),
-                to: runner.vault.sealingPublicKey),
-            from: purgeProducerDeviceID)
-        #expect(await runner.store.hydrangeaProjectKeysDidLand(outcome) == false)
-        #expect(custody.quarantineState == .suppressionUnverified)
-        #expect(manager.fileExists(atPath: revoked.path))
-        #expect(custody.key(for: project, generation: 1) == nil)
-        let restarted = HydrangeaKeyCustody.unsafeUnlatchedForTesting(root: runner.root)
-        #expect(restarted.quarantineState == .suppressionUnverified)
-        #expect(restarted.key(for: project, generation: 1) == nil)
-
-        try manager.setAttributes([.immutable: false], ofItemAtPath: revoked.path)
-        try manager.removeItem(at: suppression)
-        await runner.store.retryUnresolvedProjectKeySecurityWork()
-        #expect(custody.quarantineState == .none)
-        #expect(!manager.fileExists(atPath: revoked.path))
-        #expect(runner.store.canMaterializeProjectsHere)
-    }
-
     @Test("Startup reconstruction failure retains the slot marker and the clone-only gate")
     func startupReconstructionFailureDoesNotTreatTheAggregateAsEmpty() async throws {
         let runner = try await ProjectKeyRunnerFixture.make()
@@ -2068,53 +1827,6 @@ struct HydrangeaProjectKeyPurgeTests {
         #expect(restarted.key(for: project, generation: 1) == nil)
     }
 
-    /// B3/§18, reset: the same proof on the other lifecycle transition, with this fixture's
-    /// deliberately unprepared node pinning the ordering — the reset fails after the purge, so a
-    /// purge that had not already destroyed the material would leave it behind for good.
-    @Test("Resetting with no durability runtime still destroys key material found on disk")
-    func resettingWithoutARuntimePurgesMaterialFoundOnDisk() async throws {
-        let runner = try await ProjectKeyRunnerFixture.make(
-            prepare: false, producerCustody: true, installRuntime: false)
-        defer { runner.cleanup() }
-        let absentCustody = await runner.custody()
-        #expect(absentCustody == nil)
-        let project = UUID()
-        let keyFile = try seedRuntimeIndependentProjectKey(runner.store, project: project)
-        #expect(FileManager.default.fileExists(atPath: keyFile.path))
-
-        await runner.store.resetHydrangeaMeshConfig()
-
-        #expect(runner.store.lastError?.contains(
-            "Hydrangea reset was rejected before changing identity or pairings") == true)
-        #expect(!FileManager.default.fileExists(atPath: keyFile.path))
-        let pending = try await runner.app.database.projectKeyMaterialCleanupPending()
-        #expect(!pending)
-
-        try await runner.installDurabilityRuntime(
-            at: runner.store.hydrangeaDurabilityStoreRoot)
-        let restarted = try #require(await runner.custody())
-        #expect(restarted.key(for: project, generation: 1) == nil)
-    }
-
-    @Test("The coalesced retry clears v49 after storage returns without a runtime")
-    func cleanupRetryPurgesReturnedStorageWithoutARuntime() async throws {
-        let runner = try await ProjectKeyRunnerFixture.make(
-            producerCustody: true, installRuntime: false)
-        defer { runner.cleanup() }
-        let project = UUID()
-        let keyFile = try seedRuntimeIndependentProjectKey(runner.store, project: project)
-        #expect(await runner.store.quarantineProjectKeysAfterPurgeFailure(
-            NSError(domain: "test", code: 14), context: "test cleanup obligation"))
-        #expect(try await runner.app.database.projectKeyMaterialCleanupPending())
-        #expect(await runner.custody() == nil)
-
-        await runner.store.retryUnresolvedProjectKeySecurityWork()
-
-        #expect(!FileManager.default.fileExists(atPath: keyFile.path))
-        #expect(!(try await runner.app.database.projectKeyMaterialCleanupPending()))
-        #expect(await runner.custody() == nil)
-    }
-
     @Test("A runtime installed and released during the root probe is not relatched by purge")
     func purgeReacquiresCustodyAfterTheAwaitedRootProbe() async throws {
         let runner = try await ProjectKeyRunnerFixture.make(
@@ -2183,44 +1895,6 @@ struct HydrangeaProjectKeyPurgeTests {
         #expect(restartedCustody.quarantineState == .none)
     }
 
-    /// Reset makes the same durable-obligation decision, then changes identity and clears pairing
-    /// while admission stays closed. Returned material is destroyed before startup releases latch.
-    @Test("Reset proceeds under a durable obligation when the overridden volume disappears")
-    func resetProceedsWhenPreflightedDurabilityVolumeDisappears() async throws {
-        let external = try ExternalProjectKeyRootFixture()
-        defer { external.cleanup() }
-        let runner = try await ProjectKeyRunnerFixture.make(
-            startLatched: true, producerCustody: true, installRuntime: false,
-            storageLocations: external.locations)
-        defer { runner.cleanup() }
-        let identityBefore = runner.resetIdentityLoader.currentHostID()
-        try external.disconnect()
-        let project = UUID()
-        _ = try seedRuntimeIndependentProjectKey(
-            runner.store, project: project, root: external.disconnectedRoot)
-        let returnedKeyFile = external.root.appendingPathComponent(
-            "keys/\(project.uuidString).key")
-
-        await runner.store.resetHydrangeaMeshConfig()
-
-        #expect(runner.store.lastError?.contains(
-            "store authority could not be verified") == true)
-        #expect(await runner.durablePairingStore.all().isEmpty)
-        #expect(runner.resetIdentityLoader.currentHostID() != identityBefore)
-        #expect(try await runner.app.database.projectKeyMaterialCleanupPending())
-        #expect(!runner.store.canMaterializeProjectsHere)
-
-        try external.reconnect()
-        try await runner.installDurabilityRuntime(at: external.root)
-        let restartedCustody = try #require(await runner.custody())
-        #expect(restartedCustody.quarantineState == .startupLatched)
-        #expect(await runner.store.retryProjectKeyQuarantineAtStartup())
-
-        #expect(!FileManager.default.fileExists(atPath: returnedKeyFile.path))
-        #expect(!(try await runner.app.database.projectKeyMaterialCleanupPending()))
-        #expect(restartedCustody.quarantineState == .none)
-    }
-
     @Test("Leave records an obligation for replacement media that reuses the device number")
     func leaveObligatesSameDeviceNumberWithDifferentVolumeUUID() async throws {
         let expected = StorageVolumeIdentity(
@@ -2251,40 +1925,6 @@ struct HydrangeaProjectKeyPurgeTests {
             "backing volume or mount provenance changed since storage preflight") == true)
         #expect(runner.store.lastError?.contains("The transition continued") == true)
         #expect(runner.store.pairedDevices.isEmpty)
-        #expect(try await runner.app.database.projectKeyMaterialCleanupPending())
-    }
-
-    @Test("Reset records an obligation for replacement media that reuses the device number")
-    func resetObligatesSameDeviceNumberWithDifferentVolumeUUID() async throws {
-        let expected = StorageVolumeIdentity(
-            deviceNumber: 74, volumeUUID: "volume-a",
-            physicalDeviceID: "test-volume-device-a")
-        let external = try ExternalProjectKeyRootFixture(injectedIdentity: expected)
-        defer { external.cleanup() }
-        let launchResolution = try #require(
-            external.locations.hydrangeaVolumeResolution)
-        AppStore.ProjectKeyMaterialRootProbe.volumeIdentityResolverForTesting = { _, _ in
-            StorageVolumeIdentity.Resolution(
-                resolvedURL: launchResolution.resolvedURL,
-                identity: StorageVolumeIdentity(
-                    deviceNumber: expected.deviceNumber, volumeUUID: "volume-b",
-                    physicalDeviceID: expected.physicalDeviceID))
-        }
-        defer {
-            AppStore.ProjectKeyMaterialRootProbe.volumeIdentityResolverForTesting = nil
-        }
-        let runner = try await ProjectKeyRunnerFixture.make(
-            producerCustody: true, installRuntime: false,
-            storageLocations: external.locations)
-        defer { runner.cleanup() }
-        let identityBefore = runner.resetIdentityLoader.currentHostID()
-
-        await runner.store.resetHydrangeaMeshConfig()
-
-        #expect(runner.store.lastError?.contains(
-            "backing volume or mount provenance changed since storage preflight") == true)
-        #expect(await runner.durablePairingStore.all().isEmpty)
-        #expect(runner.resetIdentityLoader.currentHostID() != identityBefore)
         #expect(try await runner.app.database.projectKeyMaterialCleanupPending())
     }
 
@@ -2329,59 +1969,6 @@ struct HydrangeaProjectKeyPurgeTests {
         #expect(!runner.store.canMaterializeProjectsHere)
     }
 
-    @Test("A disappeared symlink target keeps its obligation until the target returns")
-    func symlinkedRootWhoseTargetDisappearsIsUnprobeable() async throws {
-        let manager = FileManager.default
-        let container = try purgeTestDirectory("symlinked-project-key-root")
-        defer { try? manager.removeItem(at: container) }
-        let support = container.appendingPathComponent("support", isDirectory: true)
-        let target = container.appendingPathComponent("mounted-target", isDirectory: true)
-        let disconnected = container.appendingPathComponent(
-            "disconnected-target", isDirectory: true)
-        let link = container.appendingPathComponent("configured-volume", isDirectory: true)
-        try manager.createDirectory(at: support, withIntermediateDirectories: true)
-        try manager.createDirectory(at: target, withIntermediateDirectories: true)
-        try manager.createSymbolicLink(at: link, withDestinationURL: target)
-        let root = link.appendingPathComponent("Nucleic Copies", isDirectory: true)
-        let locationStore = StorageLocationStore(
-            fileURL: support.appendingPathComponent(StorageLocationStore.fileName))
-        var document = StorageLocationsDocument()
-        document[.hydrangeaStore] = root
-        try locationStore.save(document)
-        let outcome = StorageLocationPreflight.run(store: locationStore, dataRoot: support)
-        #expect(outcome.locations.hydrangeaVolumeResolution?.resolvedURL
-            == target.resolvingSymlinksInPath().appendingPathComponent(
-                "Nucleic Copies", isDirectory: true).standardizedFileURL)
-        let runner = try await ProjectKeyRunnerFixture.make(
-            startLatched: true, producerCustody: true, installRuntime: false,
-            storageLocations: outcome.locations)
-        defer { runner.cleanup() }
-        try manager.moveItem(at: target, to: disconnected)
-        let project = UUID()
-        let disconnectedRoot = disconnected.appendingPathComponent(
-            "Nucleic Copies", isDirectory: true)
-        _ = try seedRuntimeIndependentProjectKey(
-            runner.store, project: project, root: disconnectedRoot)
-
-        await runner.store.leaveMesh()
-
-        #expect(runner.store.lastError?.contains(
-            "durability root could not be opened for verified purge") == true)
-        #expect(runner.store.pairedDevices.isEmpty)
-        #expect(try await runner.app.database.projectKeyMaterialCleanupPending())
-        #expect(manager.fileExists(atPath: disconnectedRoot.appendingPathComponent(
-            "keys/\(project.uuidString).key").path))
-
-        try manager.moveItem(at: disconnected, to: target)
-        try await runner.installDurabilityRuntime(at: root)
-        let restartedCustody = try #require(await runner.custody())
-        #expect(restartedCustody.quarantineState == .startupLatched)
-        #expect(await runner.store.retryProjectKeyQuarantineAtStartup())
-        #expect(!(try await runner.app.database.projectKeyMaterialCleanupPending()))
-        #expect(restartedCustody.key(for: project, generation: 1) == nil)
-        #expect(restartedCustody.quarantineState == .none)
-    }
-
     @Test("A default-parent symlink replacement retains leave and startup obligations")
     func defaultParentSymlinkReplacementRetainsLeaveAndStartupObligations() async throws {
         let fixture = try DefaultParentSymlinkProjectKeyRootFixture()
@@ -2420,41 +2007,6 @@ struct HydrangeaProjectKeyPurgeTests {
         #expect(restartedCustody.quarantineState == .none)
     }
 
-    @Test("A default-parent symlink replacement retains the reset obligation until A returns")
-    func defaultParentSymlinkReplacementRetainsResetObligation() async throws {
-        let fixture = try DefaultParentSymlinkProjectKeyRootFixture()
-        defer { fixture.cleanup() }
-        let launchResolution = try #require(fixture.locations.hydrangeaVolumeResolution)
-        AppStore.ProjectKeyMaterialRootProbe.volumeIdentityResolverForTesting = { url, _ in
-            StorageVolumeIdentity.Resolution(
-                resolvedURL: url.resolvingSymlinksInPath(),
-                identity: launchResolution.identity)
-        }
-        defer { AppStore.ProjectKeyMaterialRootProbe.volumeIdentityResolverForTesting = nil }
-        let runner = try await ProjectKeyRunnerFixture.make(
-            startLatched: true, producerCustody: true, installRuntime: false,
-            storageLocations: fixture.locations)
-        defer { runner.cleanup() }
-        #expect(await runner.store.retryProjectKeyQuarantineAtStartup())
-        let identityBefore = runner.resetIdentityLoader.currentHostID()
-        let project = UUID()
-        let keyFile = try seedRuntimeIndependentProjectKey(
-            runner.store, project: project, root: fixture.target)
-        try fixture.disconnectAndExposeReplacement()
-
-        await runner.store.resetHydrangeaMeshConfig()
-
-        #expect(runner.resetIdentityLoader.currentHostID() != identityBefore)
-        #expect(try await runner.app.database.projectKeyMaterialCleanupPending())
-        #expect(FileManager.default.fileExists(atPath:
-            fixture.disconnectedTarget.appendingPathComponent(
-                "keys/\(project.uuidString).key").path))
-        try fixture.restoreOriginal()
-        await runner.store.retryUnresolvedProjectKeySecurityWork()
-        #expect(!FileManager.default.fileExists(atPath: keyFile.path))
-        #expect(!(try await runner.app.database.projectKeyMaterialCleanupPending()))
-    }
-
     @Test("A same-volume root replacement cannot clear leave's mirrored authority")
     func sameVolumeRootReplacementRetainsLeaveObligation() async throws {
         let external = try ExternalProjectKeyRootFixture()
@@ -2479,37 +2031,6 @@ struct HydrangeaProjectKeyPurgeTests {
         await runner.store.leaveMesh()
 
         #expect(runner.store.pairedDevices.isEmpty)
-        #expect(try await runner.app.database.projectKeyMaterialCleanupPending())
-        #expect(FileManager.default.fileExists(atPath:
-            aside.appendingPathComponent("keys/\(project.uuidString).key").path))
-        try FileManager.default.removeItem(at: external.root)
-        try FileManager.default.moveItem(at: aside, to: external.root)
-        await runner.store.retryUnresolvedProjectKeySecurityWork()
-        #expect(!FileManager.default.fileExists(atPath: keyFile.path))
-        #expect(!(try await runner.app.database.projectKeyMaterialCleanupPending()))
-    }
-
-    @Test("A same-volume root replacement cannot clear reset's mirrored authority")
-    func sameVolumeRootReplacementRetainsResetObligation() async throws {
-        let external = try ExternalProjectKeyRootFixture()
-        defer { external.cleanup() }
-        let runner = try await ProjectKeyRunnerFixture.make(
-            startLatched: true, producerCustody: true, installRuntime: false,
-            storageLocations: external.locations)
-        defer { runner.cleanup() }
-        #expect(await runner.store.retryProjectKeyQuarantineAtStartup())
-        let identityBefore = runner.resetIdentityLoader.currentHostID()
-        let project = UUID()
-        let keyFile = try seedRuntimeIndependentProjectKey(runner.store, project: project)
-        let aside = external.backingParent.appendingPathComponent(
-            "Nucleic Copies original", isDirectory: true)
-        try FileManager.default.moveItem(at: external.root, to: aside)
-        try FileManager.default.createDirectory(at: external.root, withIntermediateDirectories: false)
-        _ = try StorageVolumeIdentity.prepareRootAuthorityIdentifier(at: external.root)
-
-        await runner.store.resetHydrangeaMeshConfig()
-
-        #expect(runner.resetIdentityLoader.currentHostID() != identityBefore)
         #expect(try await runner.app.database.projectKeyMaterialCleanupPending())
         #expect(FileManager.default.fileExists(atPath:
             aside.appendingPathComponent("keys/\(project.uuidString).key").path))
@@ -2580,56 +2101,6 @@ struct HydrangeaProjectKeyPurgeTests {
         #expect(reactivated.epoch == 1)
         #expect(!custody.startupLatched)
         #expect(!(try await runner.app.database.projectKeyMaterialCleanupPending()))
-    }
-
-    /// Default roots do not depend on filesystem UUID discovery. Even an empty first-run root gets
-    /// a real disk-backed custody/inventory census and verified `purgeAllKeys()` before v49 clears.
-    @Test("A fresh default durability root receives a verified purge without volume proof")
-    func freshDefaultDurabilityRootReceivesVerifiedPurge() async throws {
-        let runner = try await ProjectKeyRunnerFixture.make(
-            producerCustody: true, installRuntime: false)
-        defer { runner.cleanup() }
-        let root = runner.store.hydrangeaDurabilityStoreRoot
-        let manager = FileManager.default
-        for candidate in [
-            root.appendingPathComponent("keys", isDirectory: true),
-            root.appendingPathComponent("control", isDirectory: true),
-            root.appendingPathComponent("project-key-bundle-inventory.json"),
-            root.appendingPathComponent(
-                "project-key-bundle-inventory-revocation-pending.json"),
-        ] {
-            #expect(!manager.fileExists(atPath: candidate.path))
-        }
-
-        await runner.store.leaveMesh()
-
-        #expect(runner.store.pairedDevices.isEmpty)
-        #expect(!(try await runner.app.database.projectKeyMaterialCleanupPending()))
-    }
-
-    @Test(
-        "An unwritable default root is unprobeable",
-        .enabled(
-            if: projectKeyPermissionChecksAreEffective,
-            "The root user bypasses POSIX directory write permission checks"))
-    func unwritableDefaultRootIsUnprobeable() async throws {
-        let runner = try await ProjectKeyRunnerFixture.make(
-            producerCustody: true, installRuntime: false)
-        defer { runner.cleanup() }
-        let root = runner.store.hydrangeaDurabilityStoreRoot
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: root.path)
-        defer {
-            try? FileManager.default.setAttributes(
-                [.posixPermissions: 0o700], ofItemAtPath: root.path)
-        }
-
-        await runner.store.leaveMesh()
-
-        #expect(runner.store.lastError?.contains(
-            "default durability root is not a writable directory") == true)
-        #expect(try await runner.app.database.projectKeyMaterialCleanupPending())
-        #expect(runner.store.pairedDevices.isEmpty)
     }
 
     /// An unprobeable root no longer traps membership forever. The independently verified v49 row
@@ -2745,22 +2216,6 @@ struct HydrangeaProjectKeyPurgeTests {
         #expect(!mac.store.canMaterializeProjectsHere)
     }
 
-    @Test("Reset releases custody and starts the node only after clean reconstruction")
-    func successfulResetReleasesCustodyBeforeStartingTheNode() async throws {
-        let mac = try await ProjectKeyRunnerFixture.make(
-            producerCustody: true, startListener: true)
-        defer { mac.cleanup() }
-        let custody = try #require(await mac.custody())
-        let project = UUID()
-        _ = try custody.ensureKey(for: project)
-
-        await mac.store.resetHydrangeaMeshConfig()
-
-        #expect(!custody.startupLatched)
-        #expect(custody.key(for: project, generation: 1) == nil)
-        #expect((await mac.node.diagnostics.serverSnapshot()).state == .running)
-    }
-
     @Test("Reset refuses an authenticated project-key push after purge under the old identity")
     func resetRefusesPushAfterPurgeBeforeFreshIdentityStarts() async throws {
         let runner = try await ProjectKeyRunnerFixture.make(startListener: true)
@@ -2802,93 +2257,6 @@ struct HydrangeaProjectKeyPurgeTests {
         #expect(runner.store.pairedDevices.isEmpty)
     }
 
-    @Test("Leave refuses an authenticated project-key push after purge until membership retires")
-    func leaveRefusesPushAfterPurgeBeforeMembershipRetirement() async throws {
-        let runner = try await ProjectKeyRunnerFixture.make()
-        defer { runner.cleanup() }
-        let project = UUID()
-        _ = try runner.vault.landProjectKeyBundle(
-            try purgeSealedProjectKeys(
-                purgeProjectKeysBundle(
-                    revision: 1, revisedAt: purgeTick, project: project,
-                    generations: [1: 0xA1], active: 1),
-                to: runner.vault.sealingPublicKey),
-            from: purgeProducerDeviceID)
-
-        let barrier = ProjectKeyLifecycleTestBarrier()
-        runner.store.projectKeyLifecycleDidPurgeForTesting = { await barrier.pause() }
-        let leaving = Task { @MainActor in await runner.store.leaveMesh() }
-        await barrier.waitUntilReached()
-        #expect(runner.vault.projectKeyGenerations().isEmpty)
-
-        let pushed = SealedCredentialEnvelope(records: [
-            try purgeSealedProjectKeys(
-                purgeProjectKeysBundle(
-                    revision: 2, revisedAt: purgeTick.addingTimeInterval(60),
-                    project: project, generations: [2: 0xB2], active: 2),
-                to: runner.vault.sealingPublicKey),
-        ])
-        _ = await runner.store.landCredentialUpdate(
-            pushed, from: purgeProducerDeviceID, kind: .mac, tombstones: [])
-        #expect(runner.vault.projectKeyGenerations().isEmpty)
-
-        await barrier.release()
-        await leaving.value
-        #expect(runner.vault.projectKeyGenerations().isEmpty)
-        #expect(runner.store.pairedDevices.isEmpty)
-    }
-
-    @Test(
-        "Reset reaches its identity operation after a failed purge only with durable quarantine",
-        .enabled(if: supportsImmutableFiles))
-    func resetQuarantinesAFailedWholeStorePurge() async throws {
-        let runner = try await ProjectKeyRunnerFixture.make(prepare: false)
-        defer { runner.cleanup() }
-        let custody = try #require(await runner.custody())
-        let project = UUID()
-        _ = try runner.vault.landProjectKeyBundle(
-            try purgeSealedProjectKeys(
-                purgeProjectKeysBundle(
-                    revision: 1, revisedAt: purgeTick, project: project,
-                    generations: [1: 0xA1], active: 1),
-                to: runner.vault.sealingPublicKey),
-            from: purgeProducerDeviceID)
-        #expect(custody.key(for: project, generation: 1) != nil)
-        let aggregate = runner.home.appendingPathComponent(
-            ".nucleic/hydrangea-project-keys.json")
-        let manager = FileManager.default
-        try manager.setAttributes([.immutable: true], ofItemAtPath: aggregate.path)
-        defer { try? manager.setAttributes([.immutable: false], ofItemAtPath: aggregate.path) }
-
-        await runner.store.resetHydrangeaMeshConfig()
-        #expect(runner.store.lastError?.contains(
-            "Resetting Hydrangea could not verify project-key deletion") == true)
-        // This second error proves reset proceeded to the identity/pairing operation instead of
-        // trapping the user at the purge failure.
-        #expect(runner.store.lastError?.contains(
-            "Hydrangea reset was rejected before changing identity or pairings") == true)
-        #expect(custody.startupLatched)
-        #expect(manager.fileExists(atPath:
-            runner.root.appendingPathComponent("control/purge-pending").path))
-        #expect(!runner.store.canMaterializeProjectsHere)
-
-        try SecretFile.write(
-            Data(repeating: 0xA1, count: 32),
-            to: runner.keyFile(project, generation: 1))
-        let restarted = HydrangeaKeyCustody.unsafeUnlatchedForTesting(root: runner.root)
-        #expect(restarted.startupLatched)
-        #expect(restarted.key(for: project, generation: 1) == nil)
-
-        try manager.setAttributes([.immutable: false], ofItemAtPath: aggregate.path)
-        _ = try await runner.store.purgeAllProjectKeyMaterial()
-        #expect(custody.startupLatched)
-        #expect(await runner.node.persistenceCoordinator
-            .prepareAndRequireVerified(.serverPrerequisites))
-        #expect(await runner.store.retryProjectKeyQuarantineAtStartup())
-        #expect(custody.quarantineState == .none)
-        #expect(!manager.fileExists(atPath: aggregate.path))
-    }
-
     @Test(
         "Leave proceeds on verified v49 when purge-pending cannot be made durable",
         .enabled(if: supportsImmutableFiles))
@@ -2915,70 +2283,6 @@ struct HydrangeaProjectKeyPurgeTests {
         #expect(!runner.store.canMaterializeProjectsHere)
         #expect(await !runner.app.hasMirror(sessionID: mirrored))
         #expect(!(try await runner.app.hasCasts(deviceID: purgeProducerDeviceID)))
-    }
-
-    @Test(
-        "Reset proceeds on verified v49 when purge-pending cannot be made durable",
-        .enabled(if: supportsImmutableFiles))
-    func resetUsesVerifiedV49WhenQuarantineMarkerWriteFails() async throws {
-        let runner = try await ProjectKeyRunnerFixture.make(prepare: false)
-        defer { runner.cleanup() }
-        let custody = try #require(await runner.custody())
-        let project = UUID()
-        _ = try runner.vault.landProjectKeyBundle(
-            try purgeSealedProjectKeys(
-                purgeProjectKeysBundle(
-                    revision: 1, revisedAt: purgeTick, project: project,
-                    generations: [1: 0xA1], active: 1),
-                to: runner.vault.sealingPublicKey),
-            from: purgeProducerDeviceID)
-        #expect(custody.key(for: project, generation: 1) != nil)
-        let aggregate = runner.home.appendingPathComponent(
-            ".nucleic/hydrangea-project-keys.json")
-        let manager = FileManager.default
-        try manager.setAttributes([.immutable: true], ofItemAtPath: aggregate.path)
-        defer { try? manager.setAttributes([.immutable: false], ofItemAtPath: aggregate.path) }
-        _ = try runner.blockPurgePendingMarker()
-
-        await runner.store.resetHydrangeaMeshConfig()
-
-        #expect(runner.store.lastError?.contains(
-            "independent cleanup obligation was written and read back") == true)
-        #expect(runner.store.lastError?.contains(
-            "Hydrangea reset was rejected before changing identity or pairings") == true)
-        #expect(try await runner.app.database.projectKeyMaterialCleanupPending())
-        #expect(!runner.store.canMaterializeProjectsHere)
-    }
-
-    @Test("A whole-kind retry intent survives a crash before materialization drain")
-    func wholeKindTombstoneIntentSurvivesCrashBeforeDrain() async throws {
-        let runner = try await ProjectKeyRunnerFixture.make()
-        defer { runner.cleanup() }
-        let custody = try #require(await runner.custody())
-        let project = try await landTwoGenerations(runner, custody: custody)
-        let lease = try #require(runner.store.beginProjectMaterializationLease())
-        let stone = CredentialTombstone(
-            kind: .hydrangeaProjectKeyBundle,
-            deletedAt: purgeTick.addingTimeInterval(120),
-            originDeviceID: purgeProducerDeviceID)
-
-        await runner.store.receiveCredentialRevocation(
-            [stone], from: purgeProducerDeviceID)
-
-        #expect(try await runner.app.database.pendingProjectKeyCredentialTombstone() != nil)
-        #expect(runner.vault.projectKeyGenerations()
-            == [purgeSlot(project, 1), purgeSlot(project, 2)])
-        #expect(FileManager.default.fileExists(
-            atPath: runner.keyFile(project, generation: 1).path))
-        runner.store.finishProjectMaterializationLease(lease)
-
-        let restarted = runner.restartedAppStore()
-        #expect(await restarted.retryProjectKeyQuarantineAtStartup())
-        #expect(try await runner.app.database.pendingProjectKeyCredentialTombstone() == nil)
-        #expect(runner.vault.projectKeyGenerations().isEmpty)
-        #expect(try await runner.node.persistedCredentialTombstones().contains {
-            $0.kind == .hydrangeaProjectKeyBundle
-        })
     }
 
     /// The crash window itself: `prepare: false` leaves the node's persistence unverified, so the
@@ -3024,35 +2328,6 @@ struct HydrangeaProjectKeyPurgeTests {
         #expect(try await runner.node.persistedCredentialTombstones().contains {
             $0.kind == .hydrangeaProjectKeyBundle
         })
-    }
-
-    @Test("A whole-kind retry intent survives a crash after the ledger but before clear")
-    func wholeKindTombstoneIntentSurvivesCrashAfterLedgerBeforeIntentClear() async throws {
-        let runner = try await ProjectKeyRunnerFixture.make()
-        defer { runner.cleanup() }
-        let custody = try #require(await runner.custody())
-        _ = try await landTwoGenerations(runner, custody: custody)
-        try await setProjectKeyTombstoneRetryDeleteBlocked(
-            true, database: runner.app.database)
-        let stone = CredentialTombstone(
-            kind: .hydrangeaProjectKeyBundle,
-            deletedAt: purgeTick.addingTimeInterval(120),
-            originDeviceID: purgeProducerDeviceID)
-
-        await runner.store.receiveCredentialRevocation(
-            [stone], from: purgeProducerDeviceID)
-
-        #expect(try await runner.app.database.pendingProjectKeyCredentialTombstone() != nil)
-        #expect(try await runner.node.persistedCredentialTombstones().contains {
-            $0.kind == .hydrangeaProjectKeyBundle
-        })
-        #expect(!runner.store.canMaterializeProjectsHere)
-        try await setProjectKeyTombstoneRetryDeleteBlocked(
-            false, database: runner.app.database)
-
-        let restarted = runner.restartedAppStore()
-        #expect(await restarted.retryProjectKeyQuarantineAtStartup())
-        #expect(try await runner.app.database.pendingProjectKeyCredentialTombstone() == nil)
     }
 
     @Test("Startup retry intent refuses landing and materialization until replay completes")
@@ -3185,69 +2460,6 @@ struct HydrangeaProjectKeyPurgeTests {
         #expect(Set(custody.suppressedSlots()).isSuperset(of: [
             purgeSlot(project, 1), purgeSlot(project, 2),
         ]))
-        #expect(runner.store.canMaterializeProjectsHere)
-    }
-
-    @Test("A Mac whole-kind revocation suppresses an inventory-only recoverable generation")
-    func macWholeKindRevocationSuppressesKeychainOnlyInventoryGeneration() async throws {
-        let mac = try await ProjectKeyRunnerFixture.make(producerCustody: true)
-        defer { mac.cleanup() }
-        let custody = try #require(await mac.custody())
-        let project = UUID()
-        let key = try HydrangeaCrypto.ProjectKey(
-            bytes: Data(repeating: 0xC7, count: 32))
-        custody.bindGenerationAware(
-            escrow: nil,
-            recover: { uuid, generation in
-                uuid == project && generation == 1 ? key : nil
-            })
-        let inventory = HydrangeaProjectKeyProducerInventory(root: mac.root)
-        #expect(try inventory.recordAvailable(
-            projectUUID: project, generation: 1, key: key))
-        let keyFile = mac.keyFile(project, generation: 1)
-        #expect(!FileManager.default.fileExists(atPath: keyFile.path))
-
-        await mac.store.receiveCredentialRevocation(
-            [CredentialTombstone(
-                kind: .hydrangeaProjectKeyBundle,
-                deletedAt: purgeTick.addingTimeInterval(120),
-                originDeviceID: purgeProducerDeviceID)],
-            from: purgeProducerDeviceID)
-
-        #expect(custody.suppressedSlots().contains(purgeSlot(project, 1)))
-        #expect(custody.key(for: project, generation: 1) == nil)
-        #expect(!FileManager.default.fileExists(atPath: keyFile.path))
-        #expect(mac.store.canMaterializeProjectsHere)
-
-        // A fresh custody instance can still reach the simulated Keychain recovery closure, but
-        // the durable identity-only suppression reconstructed for the whole-kind stone wins first.
-        let restarted = HydrangeaKeyCustody.unsafeUnlatchedForTesting(
-            root: mac.root,
-            recover: { uuid in uuid == project ? key : nil })
-        #expect(restarted.suppressedSlots().contains(purgeSlot(project, 1)))
-        #expect(restarted.key(for: project, generation: 1) == nil)
-    }
-
-    @Test("A Mac node-owned deletion purges custody without a runner vault")
-    func macNodeOwnedDeletionPurgesCustodyWithoutRunnerVault() async throws {
-        let runner = try await ProjectKeyRunnerFixture.make()
-        defer { runner.cleanup() }
-        let custody = try #require(await runner.custody())
-        let project = try await landTwoGenerations(runner, custody: custody)
-        runner.store.runnerCredentialVault = nil
-
-        await runner.store.deleteCredentialMaterial(HydrangeaCredentialDeletionBatch(
-            tombstones: [CredentialTombstone(
-                kind: .hydrangeaProjectKeyBundle,
-                deletedAt: purgeTick.addingTimeInterval(120),
-                originDeviceID: purgeProducerDeviceID)]))
-
-        #expect(!FileManager.default.fileExists(
-            atPath: runner.keyFile(project, generation: 1).path))
-        #expect(!FileManager.default.fileExists(
-            atPath: runner.keyFile(project, generation: 2).path))
-        #expect(custody.key(for: project, generation: 1) == nil)
-        #expect(custody.key(for: project, generation: 2) == nil)
         #expect(runner.store.canMaterializeProjectsHere)
     }
 

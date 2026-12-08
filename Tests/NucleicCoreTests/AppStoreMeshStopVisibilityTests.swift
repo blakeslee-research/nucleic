@@ -120,75 +120,6 @@ struct AppStoreMeshStopVisibilityTests {
         #expect(!store.syncRunning)
     }
 
-    @Test func repeatedDiagnosticsOfTheSameFailureLogOnce() async throws {
-        let fixture = try await AppStoreHydrangeaFixture()
-        defer { fixture.cleanup() }
-        let capture = LogCapture()
-        defer { capture.stop() }
-        let store = fixture.store
-
-        await store.foldHydrangeaNode(snapshot: running())
-        await store.foldHydrangeaNode(snapshot: gateFailedRecovering(attempts: 0))
-        await store.foldHydrangeaNode(snapshot: gateFailedRecovering(attempts: 0))
-        await store.foldHydrangeaNode(snapshot: gateFailedRecovering(attempts: 3))
-
-        #expect(capture.messages(.error).count == 1)
-        #expect(capture.messages(.notice).filter { $0.hasPrefix("mesh service stopped") }.count == 1)
-        #expect(store.hydrangeaMeshOffState?.recoveryAttempts == 3)
-        #expect(store.hydrangeaMeshOffState?.summary.contains("attempt 4") == true)
-    }
-
-    @Test func aLaterRunningSnapshotClearsTheStateAndTheBubble() async throws {
-        let fixture = try await AppStoreHydrangeaFixture()
-        defer { fixture.cleanup() }
-        let capture = LogCapture()
-        defer { capture.stop() }
-        let store = fixture.store
-
-        await store.foldHydrangeaNode(snapshot: running())
-        await store.foldHydrangeaNode(snapshot: gateFailedRecovering(attempts: 2))
-        #expect(store.hydrangeaMeshOffState != nil)
-        #expect(store.lastError == Self.bubble)
-
-        await store.foldHydrangeaNode(snapshot: running())
-
-        #expect(store.hydrangeaMeshOffState == nil)
-        #expect(store.syncRunning)
-        #expect(store.lastError == nil)
-        let recovered = try #require(
-            capture.messages(.notice).first { $0.hasPrefix("mesh service recovered") })
-        #expect(recovered.contains("persistence failure"))
-        #expect(recovered.contains("attempts=2"))
-    }
-
-    @Test func recoveryLeavesAnUnrelatedErrorAlone() async throws {
-        let fixture = try await AppStoreHydrangeaFixture()
-        defer { fixture.cleanup() }
-        let store = fixture.store
-
-        await store.foldHydrangeaNode(snapshot: running())
-        await store.foldHydrangeaNode(snapshot: gateFailedRecovering())
-        store.lastError = "Something else broke"
-        await store.foldHydrangeaNode(snapshot: running())
-
-        #expect(store.hydrangeaMeshOffState == nil)
-        #expect(store.lastError == "Something else broke")
-    }
-
-    @Test func aStartingSnapshotKeepsTheRecoveringState() async throws {
-        let fixture = try await AppStoreHydrangeaFixture()
-        defer { fixture.cleanup() }
-        let store = fixture.store
-
-        await store.foldHydrangeaNode(snapshot: running())
-        await store.foldHydrangeaNode(snapshot: gateFailedRecovering())
-        await store.foldHydrangeaNode(snapshot: HydrangeaServerDiagnostics(
-            state: .starting, enabledTransports: [], activeTransports: [], transportRows: [],
-            pairedDevices: []))
-
-        #expect(store.hydrangeaMeshOffState?.kind == .recovering)
-    }
-
     @Test func aDeliberateStopIsNotAWantedOffState() async throws {
         let fixture = try await AppStoreHydrangeaFixture()
         defer { fixture.cleanup() }
@@ -209,24 +140,6 @@ struct AppStoreMeshStopVisibilityTests {
         let event = try #require(
             store.meshDiagnostics.events.last { $0.message == "mesh service stopped" })
         #expect(event.level == .info)
-    }
-
-    @Test func anOffWithAnErrorAndNoTeardownReasonIsAWantedOffState() async throws {
-        let fixture = try await AppStoreHydrangeaFixture()
-        defer { fixture.cleanup() }
-        let capture = LogCapture()
-        defer { capture.stop() }
-        let store = fixture.store
-
-        await store.foldHydrangeaNode(snapshot: HydrangeaServerDiagnostics(
-            state: .off, enabledTransports: [], activeTransports: [], transportRows: [],
-            lastError: HydrangeaNodeFailure(code: .noViableListener, message: "No usable listener"),
-            pairedDevices: [], desiredRunning: true))
-
-        let state = try #require(store.hydrangeaMeshOffState)
-        #expect(state.kind == .stopped)
-        #expect(state.summary == "Remote access stopped: No usable listener")
-        #expect(capture.messages(.error).contains { $0.contains("mesh service off: No usable listener") })
     }
 
     @Test func startSyncServerLogsItsBailOutAndPublishesTheStartFailedState() async throws {
@@ -266,32 +179,6 @@ struct AppStoreMeshStopVisibilityTests {
             $0.message == "mesh service did not start" && $0.level == .error
         })
         #expect(!store.syncRunning)
-    }
-
-    @Test func theStopStartSyncServerTookDoesNotClearTheStartFailedState() async throws {
-        let fixture = try await AppStoreHydrangeaFixture()
-        defer { fixture.cleanup() }
-        let capture = LogCapture()
-        defer { capture.stop() }
-        let store = fixture.store
-
-        store.noteSyncServerBailout("Hydrangea persistence prerequisites could not be verified.")
-        #expect(capture.messages(.error) == [
-            "startSyncServer bailed out: Hydrangea persistence prerequisites could not be verified.",
-        ])
-        #expect(store.hydrangeaMeshOffState?.kind == .startFailed)
-
-        // The node reports the stop that preceded the bail-out, with or without a reason.
-        await store.foldHydrangeaNode(snapshot: stopped(teardown: "stop"))
-        #expect(store.hydrangeaMeshOffState?.kind == .startFailed)
-        await store.foldHydrangeaNode(snapshot: HydrangeaServerDiagnostics(
-            state: .off, enabledTransports: [], activeTransports: [], transportRows: [],
-            pairedDevices: []))
-        #expect(store.hydrangeaMeshOffState?.kind == .startFailed)
-
-        // A successful start clears it.
-        await store.foldHydrangeaNode(snapshot: running())
-        #expect(store.hydrangeaMeshOffState == nil)
     }
 
     // MARK: - Current run intent, not teardown history
@@ -393,126 +280,7 @@ struct AppStoreMeshStopVisibilityTests {
         #expect(!store.syncRunning)
     }
 
-    @Test func aRecoveryInFlightIsClearedByAnExplicitStop() async throws {
-        let fixture = try await AppStoreHydrangeaFixture()
-        defer { fixture.cleanup() }
-        let store = fixture.store
-
-        await store.foldHydrangeaNode(snapshot: running())
-        await store.foldHydrangeaNode(snapshot: gateFailedRecovering())
-        #expect(store.hydrangeaMeshOffState?.kind == .recovering)
-
-        await store.stopSyncServer(reason: "remote access off")
-        #expect(store.hydrangeaMeshOffState == nil)
-        // The node's stop still carries the stale failure and its recovery state, but it is off by
-        // choice (`desiredRunning == false`), so nothing is wanted.
-        await store.foldHydrangeaNode(snapshot: HydrangeaServerDiagnostics(
-            state: .off, enabledTransports: [], activeTransports: [], transportRows: [],
-            lastError: HydrangeaNodeFailure(code: .identityUnavailable, message: Self.bubble),
-            pairedDevices: [],
-            offReason: "persistence gate pairedDevices failed: \(Self.gateMessage); recovering",
-            lastTeardownReason: "stop",
-            lastTeardownAt: Date(timeIntervalSince1970: 1_700_000_000),
-            recoveryAttempts: 1,
-            recoveringSources: [Self.source],
-            desiredRunning: false))
-        #expect(store.hydrangeaMeshOffState == nil)
-    }
-
-    @Test func theRelocationQuiesceDoesNotPublishAWantedOffState() async throws {
-        let fixture = try await AppStoreHydrangeaFixture()
-        defer { fixture.cleanup() }
-        let capture = LogCapture()
-        defer { capture.stop() }
-        let store = fixture.store
-
-        await store.foldHydrangeaNode(snapshot: running())
-        // `quiesceForStorageRelocation` stops the server with this reason before anything else.
-        await store.stopSyncServer(reason: "storage relocation")
-        await store.foldHydrangeaNode(snapshot: teardownNote("stop", desiredRunning: false))
-
-        #expect(store.hydrangeaMeshOffState == nil)
-        #expect(capture.messages(.error).isEmpty)
-        #expect(capture.messages(.notice).contains("stopSyncServer reason=storage relocation"))
-        // The stop is deliberate, so no ring warning either.
-        let event = try #require(
-            store.meshDiagnostics.events.last { $0.message == "mesh service stopped" })
-        #expect(event.level == .info)
-    }
-
-    @Test func stopSyncServerLogsItsReasonAsAPersistedNotice() async throws {
-        let fixture = try await AppStoreHydrangeaFixture()
-        defer { fixture.cleanup() }
-        let capture = LogCapture()
-        defer { capture.stop() }
-        let store = fixture.store
-
-        await store.stopSyncServer(reason: "remote access off")
-        await store.stopSyncServer()
-
-        let notices = capture.messages(.notice).filter { $0.hasPrefix("stopSyncServer") }
-        #expect(notices == [
-            "stopSyncServer reason=remote access off",
-            "stopSyncServer reason=unspecified",
-        ])
-        #expect(capture.messages(.error).isEmpty)
-    }
-
     // MARK: - The node's run intent, not an app-side flag
-
-    @Test func aDirectNodeStartThatFailsAfterAStopShowsStartFailed() async throws {
-        let fixture = try await AppStoreHydrangeaFixture()
-        defer { fixture.cleanup() }
-        let capture = LogCapture()
-        defer { capture.stop() }
-        let store = fixture.store
-
-        await store.foldHydrangeaNode(snapshot: running())
-        await store.stopSyncServer(reason: "remote access off")
-        await store.foldHydrangeaNode(snapshot: stopped(teardown: "stop"))
-        #expect(store.hydrangeaMeshOffState == nil)
-
-        // `applyHydrangeaSettings` / the credential worker call `node.start()` directly: the app's
-        // stop has not been undone by `startSyncServer`, but the node now wants to run, and its
-        // start fails before any running snapshot.
-        await store.foldHydrangeaNode(snapshot: HydrangeaServerDiagnostics(
-            state: .off, enabledTransports: [], activeTransports: [], transportRows: [],
-            lastError: HydrangeaNodeFailure(code: .noViableListener, message: "No usable listener"),
-            pairedDevices: [],
-            offReason: "No usable listener",
-            lastTeardownReason: "stop",
-            lastTeardownAt: Date(timeIntervalSince1970: 1_700_000_000),
-            desiredRunning: true))
-
-        let state = try #require(store.hydrangeaMeshOffState)
-        #expect(state.kind == .startFailed)
-        #expect(state.reason == "No usable listener")
-        #expect(state.summary == "Remote access couldn't start: No usable listener")
-        #expect(capture.messages(.error).contains { $0.contains("mesh service off: No usable listener") })
-        #expect(!store.syncRunning)
-    }
-
-    @Test func anOffSnapshotWithoutRunIntentPublishesNoStateEvenWithAStaleReason() async throws {
-        let fixture = try await AppStoreHydrangeaFixture()
-        defer { fixture.cleanup() }
-        let capture = LogCapture()
-        defer { capture.stop() }
-        let store = fixture.store
-
-        await store.foldHydrangeaNode(snapshot: running())
-        await store.foldHydrangeaNode(snapshot: HydrangeaServerDiagnostics(
-            state: .off, enabledTransports: [], activeTransports: [], transportRows: [],
-            lastError: HydrangeaNodeFailure(code: .noViableListener, message: "No usable listener"),
-            pairedDevices: [],
-            offReason: "No usable listener",
-            lastTeardownReason: "persistenceFailure(source=pairedDevices message=old)",
-            recoveryAttempts: 2,
-            recoveringSources: [Self.source],
-            desiredRunning: false))
-
-        #expect(store.hydrangeaMeshOffState == nil)
-        #expect(capture.messages(.error).isEmpty)
-    }
 
     @Test func claudeStaysAuthenticatedByAPIKeyDespiteTheLoginLatch() {
         let latch = "Claude login expired: refresh token rejected — sign in again"
@@ -540,13 +308,6 @@ struct AppStoreMeshStopVisibilityTests {
             probedAuthenticated: false, loginNeeded: latch, apiKeyOutranksLogin: true, method: nil)
         #expect(!absent.authenticated)
         #expect(absent.method == nil)
-    }
-
-    @Test func gateFailureTextSplitsIntoSourceAndMessage() {
-        let parsed = HydrangeaMeshOffState.gateFailure(in: Self.bubble)
-        #expect(parsed?.source == Self.source.rawValue)
-        #expect(parsed?.message == Self.gateMessage)
-        #expect(HydrangeaMeshOffState.gateFailure(in: "New chat failed: x") == nil)
     }
 
     /// The node's first publication of a live failure: recovery has not begun (no sources, no

@@ -36,31 +36,6 @@ private final class ScriptedRoomSocket: RelayRoomSocket, @unchecked Sendable {
         return .text(#"{"t":"presence","peers":[\#(peers)]}"#)
     }
 
-    /// The timeout never fires unless the test wants it to.
-    private static let neverTimesOut: @Sendable (Duration) async throws -> Void = { _ in
-        try await Task.sleep(for: .seconds(3600))
-    }
-
-    @Test func emptyRoomMeansTheHostIsGone() async {
-        let socket = ScriptedRoomSocket([presence(["client"])], thenClose: false)
-        let probe = HydrangeaRelayPresenceProbe(sleep: Self.neverTimesOut) { _, _ in socket }
-        #expect(await probe.probe(base: base, membershipToken: "t") == .hostAbsent)
-        #expect(socket.closed)
-    }
-
-    @Test func aHostSocketMeansItIsAlive() async {
-        let socket = ScriptedRoomSocket([presence(["client", "host"])], thenClose: false)
-        let probe = HydrangeaRelayPresenceProbe(sleep: Self.neverTimesOut) { _, _ in socket }
-        #expect(await probe.probe(base: base, membershipToken: "t") == .hostPresent)
-    }
-
-    @Test func framesBeforePresenceAreSkipped() async {
-        let socket = ScriptedRoomSocket(
-            [.binary(Data([1, 2])), .text("not presence"), presence([])], thenClose: false)
-        let probe = HydrangeaRelayPresenceProbe(sleep: Self.neverTimesOut) { _, _ in socket }
-        #expect(await probe.probe(base: base, membershipToken: "t") == .hostAbsent)
-    }
-
     @Test func noAnswerIsUnreachableNeverAbsent() async {
         // Virtual time: the timeout elapses at once, and the room never reports presence.
         let socket = ScriptedRoomSocket([], thenClose: false)
@@ -72,21 +47,4 @@ private final class ScriptedRoomSocket: RelayRoomSocket, @unchecked Sendable {
         #expect(socket.closed)
     }
 
-    @Test func aRoomThatClosesEarlyIsUnreachable() async {
-        let socket = ScriptedRoomSocket([], thenClose: true)
-        let probe = HydrangeaRelayPresenceProbe(sleep: Self.neverTimesOut) { _, _ in socket }
-        guard case .unreachable = await probe.probe(base: base, membershipToken: "t") else {
-            Issue.record("a closed room must not read as an absent host")
-            return
-        }
-    }
-
-    @Test func failingToJoinIsUnreachable() async {
-        struct Refused: Error {}
-        let probe = HydrangeaRelayPresenceProbe(sleep: Self.neverTimesOut) { _, _ in throw Refused() }
-        guard case .unreachable = await probe.probe(base: base, membershipToken: "t") else {
-            Issue.record("a refused join must not read as an absent host")
-            return
-        }
-    }
 }

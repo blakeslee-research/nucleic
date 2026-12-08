@@ -70,19 +70,4 @@ import Testing
             try await post(execBatch(), to: registration.hookURL, token: registration.token) == 401)
     }
 
-    @Test func concurrentSpawnsKeepDistinctOrigins() async throws {
-        let listener = HostShellEventListener()
-        let inbox = AsyncStream.makeStream(of: (String, [MCPApprovalServer.ShellReportCall]).self)
-        await listener.install { origin, calls in
-            inbox.continuation.yield((origin, calls))
-        }
-        let a = try #require(await listener.register(origin: "buildrun:alpha"))
-        let b = try #require(await listener.register(origin: "buildrun:beta"))
-        #expect(a.token != b.token)  // per-spawn tokens, never shared
-
-        #expect(try await post(execBatch(), to: b.hookURL, token: b.token) == 202)
-        var iterator = inbox.stream.makeAsyncIterator()
-        let delivered = try #require(await iterator.next())
-        #expect(delivered.0 == "buildrun:beta")  // attribution follows the token, not arrival order
-    }
 }

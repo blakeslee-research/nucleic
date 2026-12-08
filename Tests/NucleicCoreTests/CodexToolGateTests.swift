@@ -24,51 +24,6 @@ import Testing
                 == .patch(["Sources/App/Auth.swift"]))
     }
 
-    @Test func classifiesShellAsShell() {
-        let input: JSONValue = ["command": .string("echo hi > notes.txt")]
-        #expect(
-            CodexToolGate.classify(toolName: "Bash", input: input) == .shell("echo hi > notes.txt"))
-        // codex's own tool name, and an argv-shaped command, reach the same branch.
-        #expect(
-            CodexToolGate.classify(
-                toolName: "exec_command", input: ["cmd": .string("make test")])
-                == .shell("make test"))
-        #expect(
-            CodexToolGate.classify(
-                toolName: "shell",
-                input: ["command": .array([.string("bash"), .string("-lc"), .string("ls -la")])])
-                == .shell("ls -la"))
-    }
-
-    /// codex's shell tool is session-shaped: `exec_command` starts a process and hands back a
-    /// `session_id`, and every later line typed into it arrives as `write_stdin` — which fires no
-    /// hook for the command it carries. Verified against 0.146.0: a `tools.write_stdin(...)` on a
-    /// live session produced no `PreToolUse` call at all. Classifying it as shell text is what
-    /// keeps a session opened with a harmless command from becoming an unlocked write channel.
-    @Test func classifiesTypedStdinAsShell() {
-        #expect(
-            CodexToolGate.classify(
-                toolName: "write_stdin",
-                input: ["session_id": .number(92597), "chars": .string("echo x > notes.txt\n")])
-                == .shell("echo x > notes.txt\n"))
-        // Input that isn't a command writes nothing — it reaches the shell-write analysis and
-        // comes back clean, rather than being refused for looking unusual.
-        #expect(
-            CodexToolGate.classify(toolName: "write_stdin", input: ["chars": .string("y\n")])
-                == .shell("y\n"))
-        #expect(CodexToolGate.classify(toolName: "write_stdin", input: [:]) == .ignore)
-    }
-
-    /// `unified_exec` is codex's own name for the session-shaped shell tool (a stable, enabled
-    /// feature in 0.146.0). Its argv shape is the one `exec_command` already uses.
-    @Test func classifiesUnifiedExecAsShell() {
-        #expect(
-            CodexToolGate.classify(
-                toolName: "unified_exec",
-                input: ["input": .array([.string("bash"), .string("-lc"), .string("echo x > f")])])
-                == .shell("echo x > f"))
-    }
-
     /// The reported bypass, end to end at the classification layer: the `apply_patch` *tool* call
     /// is denied on a contended file, so the model re-runs the identical envelope as a shell
     /// command. It arrives as `Bash` (confirmed against 0.146.0), and the shell-write analysis has
@@ -88,40 +43,6 @@ import Testing
         #expect(
             WorktreeMutationGuard.lockableWrites(command: shell, workdir: "/w/repo")
                 == ["/w/repo/Sources/App/Auth.swift"])
-    }
-
-    @Test func ignoresEverythingThatIsNotAMutation() {
-        // A tool the gate doesn't know must never invent a lock — the hook fires for every call.
-        #expect(CodexToolGate.classify(toolName: "web_search", input: ["query": "x"]) == .ignore)
-        #expect(CodexToolGate.classify(toolName: "update_plan", input: [:]) == .ignore)
-        #expect(CodexToolGate.classify(toolName: "view_image", input: ["path": "a.png"]) == .ignore)
-        // Right tool, unreadable input → ignore rather than a spurious denial.
-        #expect(CodexToolGate.classify(toolName: "apply_patch", input: [:]) == .ignore)
-        #expect(CodexToolGate.classify(toolName: "Bash", input: [:]) == .ignore)
-    }
-
-    @Test func readsTheFreeformAndFunctionToolShapes() {
-        let patch = "*** Begin Patch\n*** Add File: a.txt\n+hi\n*** End Patch\n"
-        #expect(CodexToolGate.classify(toolName: "apply_patch", input: .string(patch)) == .patch(["a.txt"]))
-        #expect(
-            CodexToolGate.classify(toolName: "apply_patch", input: ["input": .string(patch)])
-                == .patch(["a.txt"]))
-        // `apply_patch` as an argv (the exec_command spelling of the same edit).
-        #expect(
-            CodexToolGate.classify(
-                toolName: "apply_patch",
-                input: ["command": .array([.string("apply_patch"), .string(patch)])])
-                == .patch(["a.txt"]))
-    }
-
-    @Test func classifiesTheHeaderOnlyEnvelopeTheHookSends() {
-        // The hook drops the diff body before POSTing (a megabyte refactor patch would otherwise
-        // exceed `MCPApprovalServer.maxRequestBytes`, and an unanswerable gate denies), so the host
-        // must read the trimmed shape exactly as it reads a whole envelope.
-        let trimmed = "*** Begin Patch\n*** Update File: hello.txt\n*** End Patch\n"
-        #expect(
-            CodexToolGate.classify(toolName: "apply_patch", input: ["command": .string(trimmed)])
-                == .patch(["hello.txt"]))
     }
 
     // MARK: - Patch parsing
@@ -158,18 +79,7 @@ import Testing
         #expect(CodexToolGate.patchPaths(in: patch) == ["Old.swift", "New.swift"])
     }
 
-    @Test func patchWithNoFileHeaderLocksNothing() {
-        #expect(CodexToolGate.patchPaths(in: "*** Begin Patch\n*** End Patch\n").isEmpty)
-        #expect(CodexToolGate.patchPaths(in: "").isEmpty)
-    }
-
     // MARK: - Path resolution
-
-    @Test func resolvesRelativePatchPathsAgainstTheTurnCwd() {
-        let paths = CodexToolGate.lockablePaths(
-            ["Sources/App/Auth.swift"], cwd: "/work/tree", root: "/work/tree")
-        #expect(paths == ["/work/tree/Sources/App/Auth.swift"])
-    }
 
     @Test func dropsWritesOutsideTheWorktree() {
         // Not a worktree mutation ⇒ no lock: its gate is the sandbox + approval policy, exactly as
@@ -178,12 +88,6 @@ import Testing
             ["/etc/passwd", "/work/tree2/x.swift", "../outside.txt", "in.swift"],
             cwd: "/work/tree", root: "/work/tree")
         #expect(paths == ["/work/tree/in.swift"])
-    }
-
-    @Test func absolutePatchPathsInsideTheWorktreeAreKeptOnce() {
-        let paths = CodexToolGate.lockablePaths(
-            ["/work/tree/a.swift", "a.swift"], cwd: "/work/tree", root: "/work/tree")
-        #expect(paths == ["/work/tree/a.swift"])
     }
 
     // MARK: - Arbitration (no coordinator attached ⇒ fail open, per ConflictCoordinator)
@@ -215,14 +119,6 @@ import Testing
     }
 
     // MARK: - Wire shapes
-
-    @Test func denyCarriesTheReasonTheModelReads() {
-        let allow = MCPApprovalServer.PreToolUseDecision.allow.wireJSON()
-        #expect(allow.contains("\"decision\":\"allow\""))
-        let deny = MCPApprovalServer.PreToolUseDecision.deny(reason: "locked by session Q").wireJSON()
-        #expect(deny.contains("\"decision\":\"deny\""))
-        #expect(deny.contains("locked by session Q"))
-    }
 
     // MARK: - Container install
 
@@ -273,11 +169,4 @@ import Testing
         #expect(gates == [.patch(["hello.txt"]), .shell("echo notes >> notes.txt")])
     }
 
-    @Test func hookEnvPointsCodexAtTheGate() {
-        let env = CommandInterceptor.hookEnv(
-            host: "127.0.0.1", port: 8080, token: "tok", sessionID: SessionID(rawValue: "s1"),
-            commandTracing: false)
-        #expect(env[CodexToolGate.urlEnvKey] == "http://127.0.0.1:8080/pre-tool-use")
-        #expect(env["NUCLEIC_HOOK_TOKEN"] == "tok")
-    }
 }

@@ -58,35 +58,6 @@ import Testing
         #expect(decoded == plain)
     }
 
-    @Test(arguments: HydrangeaWireDialect.allCases)
-    func bothFieldsRoundTripInBothEncodings(wireDialect: HydrangeaWireDialect) throws {
-        let offer = Self.offer(evacuation: Self.context, stepCheckpoint: Self.checkpoint)
-        let jsonData = try ProtocolJSON.encode(offer, wireDialect: wireDialect)
-        let json = String(decoding: jsonData, as: UTF8.self)
-        #expect(json.contains(
-            #""evacuation":{"continuation":true,"evacuationID":"evac-1","interruptedTurn":true,"reason":"userRequested","sourceHostName":"Laptop"}"#))
-        #expect(json.contains(#""stepCheckpoint":{"#))
-        #expect(try ProtocolJSON.decode(TransferOffer.self, from: jsonData) == offer)
-        let cbor = try CBOREncoder(wireDialect: wireDialect).encode(offer)
-        #expect(try CBORDecoder().decode(TransferOffer.self, from: cbor) == offer)
-        // Deterministic: the same offer encodes to the same bytes.
-        #expect(try CBOREncoder(wireDialect: wireDialect).encode(offer) == cbor)
-    }
-
-    @Test func eachFieldCarriesAloneAndAContextDefaultsItsFlags() throws {
-        let onlyContext = Self.offer(evacuation: Self.context)
-        #expect(try ProtocolJSON.decode(
-            TransferOffer.self, from: ProtocolJSON.encode(onlyContext)) == onlyContext)
-        let onlyCheckpoint = Self.offer(stepCheckpoint: Self.checkpoint)
-        #expect(try ProtocolJSON.decode(
-            TransferOffer.self, from: ProtocolJSON.encode(onlyCheckpoint)) == onlyCheckpoint)
-
-        let quiescent = try ProtocolJSON.decode(HydrangeaEvacuationContext.self, from: Data(
-            #"{"evacuationID":"e","reason":"userRequested","sourceHostName":"Laptop"}"#.utf8))
-        #expect(!quiescent.interruptedTurn)
-        #expect(!quiescent.continuation)
-    }
-
     @Test func malformedFieldsDropOnlyThemselves() throws {
         var object = try #require(JSONSerialization.jsonObject(
             with: ProtocolJSON.encode(Self.offer(

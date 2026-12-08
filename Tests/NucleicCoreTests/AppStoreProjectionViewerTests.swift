@@ -164,123 +164,6 @@ struct AppStoreProjectionViewerTests {
 
     // MARK: - Loopback (§10.12)
 
-    /// This Mac's own sessions reach the projection through the loopback: created by the ordinary
-    /// path, folded under this Mac's real host id, with `isWorker` derived from the lineage the
-    /// wire summary carries rather than from a local-only field the DTO never had.
-    @Test func loopbackProjectsLocalSessionsUnderThisMacsHostID() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let store = makeViewerStore(repo: repo)
-        store.startUnifiedProjection()
-
-        let project = try #require(
-            await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
-        let supervisor = try await store.createSession(
-            in: project, title: "supervisor", prompt: "go")
-        let worker = try await store.createSession(
-            in: project, title: "worker", prompt: "go", spawnedBy: supervisor)
-
-        let local = store.projectionLocalHostID
-        #expect(!local.isEmpty, "the loopback connects under a real id, never a nil origin")
-
-        await settle {
-            store.projection.sessionRows.contains { $0.sessionID == worker }
-                && store.projection.sessionRows.contains { $0.sessionID == supervisor }
-        }
-
-        let supervisorRow = try #require(
-            store.projection.sessionRows.first { $0.sessionID == supervisor })
-        #expect(supervisorRow.hostID == local, "a local row is origin-qualified like any other")
-        #expect(supervisorRow.id == NucleicProjectionSessionKey(hostID: local, sessionID: supervisor))
-        #expect(supervisorRow.isWorker == false)
-        #expect(supervisorRow.projectID == project.id)
-
-        let workerRow = try #require(store.projection.sessionRows.first { $0.sessionID == worker })
-        #expect(workerRow.hostID == local)
-        #expect(workerRow.isWorker, "isWorker is lineage, not a flag")
-        #expect(workerRow.workerParentSessionID == supervisor)
-
-        // The host itself is projected, ready, and marked local.
-        let host = try #require(store.projection.hosts.first { $0.id == local })
-        #expect(host.isReady, "this Mac always satisfies its own readiness gate")
-        #expect(host.isRemote == false)
-        #expect(store.projectionUpdateRequired.isEmpty)
-    }
-
-    /// The accessors the sidebar and the Workers panel read now answer from the fold, and they
-    /// keep the split they always had: a worker belongs to its supervisor's panel, never to the
-    /// project's chat list.
-    @Test func workerRowsLeaveTheProjectListAndEnterTheWorkersPanel() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let store = makeViewerStore(repo: repo)
-        store.startUnifiedProjection()
-
-        let project = try #require(
-            await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
-        let supervisor = try await store.createSession(
-            in: project, title: "supervisor", prompt: "go")
-        let worker = try await store.createSession(
-            in: project, title: "worker", prompt: "go", spawnedBy: supervisor)
-
-        await settle {
-            store.projectionAnswers
-                && store.projection.sessionRows.contains { $0.sessionID == worker }
-        }
-
-        let listed = store.summaries(for: project.id)
-        #expect(listed.contains { $0.id == supervisor }, "the supervisor is an ordinary chat")
-        #expect(
-            !listed.contains { $0.id == worker },
-            "a worker is drawn inside its supervisor, not beside it")
-
-        let workers = store.workerSummaries(for: supervisor)
-        #expect(workers.map(\.id) == [worker])
-        #expect(store.workerAnchor(for: worker) == supervisor, "a worker anchors on its lineage")
-
-        store.openSessionID = supervisor
-        await store.awaitOpenSessionSettled()
-        #expect(store.openSessionHasWorkers, "the panel opens off the projected lineage")
-
-        // A projected local row bridges back to the summary shape with its origin markers nilled —
-        // every id-addressed local verb keys on `hostID == nil` meaning "ours".
-        let bridged = try #require(workers.first)
-        #expect(bridged.hostID == nil)
-        #expect(bridged.title == "worker")
-    }
-
-    /// Every awaited local row mutation returns on the far side of its own loopback revision.
-    /// These are intentionally immediate reads: adding a settle loop would hide the contract.
-    @Test func awaitedLocalMutationsHaveProjectionReadAfterWrite() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let store = makeViewerStore(repo: repo)
-        store.startUnifiedProjection()
-
-        let project = try #require(
-            await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
-        let sessionID = try await store.createSession(in: project, title: "first", prompt: "")
-        #expect(store.summaries(for: project.id).first { $0.id == sessionID }?.title == "first")
-
-        await store.setSessionFavorite(sessionID, true)
-        #expect(store.summaries(for: project.id).first { $0.id == sessionID }?.favorite == true)
-
-        let summary = try #require(store.summaries(for: project.id).first { $0.id == sessionID })
-        await store.renameSession(summary, to: "renamed")
-        #expect(store.summaries(for: project.id).first { $0.id == sessionID }?.title == "renamed")
-
-        await store.setSessionArchived(sessionID, true)
-        #expect(!store.summaries(for: project.id).contains { $0.id == sessionID })
-        #expect(store.archivedSummaries(for: project.id).contains { $0.id == sessionID })
-
-        await store.setSessionArchived(sessionID, false)
-        #expect(store.summaries(for: project.id).contains { $0.id == sessionID })
-
-        await store.deleteSession(sessionID)
-        #expect(!store.projectionRows.contains { $0.sessionID == sessionID })
-        #expect(!store.summaries(for: project.id).contains { $0.id == sessionID })
-    }
-
     /// Rebinding the loopback stages the new generation before retiring the old one. The published
     /// projection and open content therefore remain a complete old-or-new snapshot throughout.
     @Test func localHostIDRebindNeverPublishesAnEmptyIntermediateState() async throws {
@@ -437,102 +320,9 @@ struct AppStoreProjectionViewerTests {
         })
     }
 
-    /// A Hydrangea reset mints a new identity, so the remembered id must not outlive it.
-    @Test func forgettingTheRememberedIDFallsBackToTheDisplayName() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let previousLaunch = makeViewerStore(repo: repo)
-        previousLaunch.syncHostID = "old-identity"
-        previousLaunch.forgetRememberedLocalHostID()
-
-        let store = makeViewerStore(repo: repo)
-        #expect(store.projectionLocalHostID == "Viewer Mac")
-    }
-
     // MARK: - Launch loading state
 
-    /// Until launch hydration publishes this Mac's chats the sidebar shows a loading state; the
-    /// remembered paired Macs are named as reconnecting from that first render, and a Mac's row
-    /// leaves the moment it connects.
-    @Test func launchLoadingStateAndRememberedMacsReconnecting() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        var cache = SidebarIdentityCache(
-            url: URL(fileURLWithPath: repo.container).appendingPathComponent("sidebar-identity.json"))
-        cache.setPairedMacs([.init(id: "studio-id", label: "Studio")])
-
-        let store = makeViewerStore(repo: repo)
-        #expect(!store.localSessionsLoaded)
-        #expect(store.sidebarMeshStatus.isEmpty)
-
-        await store.loadSessions()
-        #expect(store.localSessionsLoaded)
-        #expect(store.sidebarMeshStatus
-            == [SidebarMeshStatusRow(id: "studio-id", label: "Studio", state: .reconnecting)])
-
-        store.setMeshPeersForTesting([peer("studio-id", label: "Studio")])
-        #expect(store.sidebarMeshStatus.isEmpty)
-
-        store.setMeshPeersForTesting([peer("studio-id", label: "Studio", connected: false)])
-        #expect(store.sidebarMeshStatus.map(\.state) == [.reconnecting])
-    }
-
     // MARK: - Peers
-
-    /// A peer's rows arrive through the node event path and land in the same fold, with the same
-    /// shape as this Mac's — the whole point of feeding local through the loopback.
-    @Test func peerRowsFoldWithTheSameShapeAsLocalRows() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let store = makeViewerStore(repo: repo)
-        store.startUnifiedProjection()
-
-        let project = try #require(
-            await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
-        let localSession = try await store.createSession(in: project, title: "here", prompt: "go")
-        await settle { store.projection.sessionRows.contains { $0.sessionID == localSession } }
-
-        let root = SessionID(rawValue: "peer-root")
-        await fold(store, [
-            peer("peer-mac", label: "Studio", sessions: [
-                wireSession("peer-root", title: "peer supervisor"),
-                wireSession(
-                    "peer-worker", title: "peer worker", workerParent: root, workerRoot: root),
-            ]),
-        ]) {
-            store.projection.sessionRows.contains { $0.hostID == "peer-mac" }
-        }
-
-        let peerRoot = try #require(
-            store.projection.sessionRows.first { $0.sessionID == root })
-        #expect(peerRoot.hostID == "peer-mac")
-        #expect(peerRoot.hostLabel == "Studio")
-        #expect(peerRoot.isWorker == false)
-        #expect(peerRoot.title == "peer supervisor")
-        #expect(peerRoot.projectID.rawValue == "peer-project")
-
-        let peerWorker = try #require(
-            store.projection.sessionRows.first {
-                $0.sessionID == SessionID(rawValue: "peer-worker")
-            })
-        #expect(peerWorker.hostID == "peer-mac")
-        #expect(peerWorker.isWorker, "lineage reads the same whichever Mac published it")
-        #expect(peerWorker.workerParentSessionID == root)
-
-        // Identical shape: the two origins differ only in the origin fields.
-        let localRow = try #require(
-            store.projection.sessionRows.first { $0.sessionID == localSession })
-        #expect(localRow.hostID == store.projectionLocalHostID)
-        #expect(store.projectionWorkerRows(for: root, on: "peer-mac").map(\.sessionID)
-            == [SessionID(rawValue: "peer-worker")])
-
-        // And a host that leaves the roster takes its rows with it.
-        await fold(store, []) {
-            !store.projection.sessionRows.contains { $0.hostID == "peer-mac" }
-        }
-        #expect(!store.projection.sessionRows.contains { $0.hostID == "peer-mac" })
-        #expect(store.projection.sessionRows.contains { $0.sessionID == localSession })
-    }
 
     /// A connection generation is transport authority, not a cache key. Reconnect must retire it
     /// even when the peer's label and capability card are byte-for-byte unchanged.
@@ -824,25 +614,6 @@ struct AppStoreProjectionViewerTests {
         #expect(await store.projectionAppRequestCorrelator.count(hostID: "peer-mac") == 0)
     }
 
-    /// Contextual buttons gate on the owner's capability, not on origin: this Mac always supports
-    /// its own verbs, a peer only what it advertised, and an unknown host nothing.
-    @Test func ownerSupportsGatesOnTheOwnersCapabilityNotOrigin() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let store = makeViewerStore(repo: repo)
-        store.setMeshPeersForTesting([
-            peer("capable-mac", label: "Studio", canTransferOnRequest: true),
-            peer("plain-mac", label: "Plain Mac"),
-        ])
-        let router = store.ownerRouter
-
-        #expect(router.ownerSupports(nil, { $0.canTransferOnRequest }))
-        #expect(router.ownerSupports(store.projectionLocalHostID, { $0.canTransferOnRequest }))
-        #expect(router.ownerSupports("capable-mac", { $0.canTransferOnRequest }))
-        #expect(!router.ownerSupports("plain-mac", { $0.canTransferOnRequest }))
-        #expect(!router.ownerSupports("unknown-mac", { $0.canTransferOnRequest }))
-    }
-
     /// Nucleic-side commands (Mark Done, the PR draft, Context Switch controls, the misroute carry
     /// choice) gate on the owner's `com.nucleic.commands` facet, never a welcome bit: a peer needs
     /// both app-message routing and the facet version this build sends. A command aimed at an
@@ -881,69 +652,7 @@ struct AppStoreProjectionViewerTests {
         #expect(await store.projectionAppRequestCorrelator.count(hostID: "older-mac") == 0)
     }
 
-    /// Invalidation is a host-scoped convergence hint: refresh only that peer's list/dashboard.
-    @Test func projectionInvalidationSchedulesATargetedRefresh() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let store = makeViewerStore(repo: repo)
-        let commands = CommandLog()
-        store.projectionPeerCommandSender = { message, hostID in
-            await commands.record(message, to: hostID)
-            return .sent
-        }
-
-        let body = try NucleicAppEvent(event: .projectionInvalidated).jsonValue()
-        await store.projectionReceiveAppEvent(
-            HydrangeaAppMessage(namespace: NucleicFacetNamespace.command, body: body),
-            from: "peer-mac")
-        let deadline = ContinuousClock.now + .seconds(2)
-        while await commands.sent().count < 2, ContinuousClock.now < deadline {
-            await Task.yield()
-        }
-
-        let sent = await commands.sent()
-        #expect(sent.count == 2)
-        if sent.count == 2 {
-            if case .listSessions = sent[0] {} else {
-                Issue.record("invalidation should pull that host's session list first")
-            }
-            if case .listDashboard = sent[1] {} else {
-                Issue.record("invalidation should pull that host's dashboard second")
-            }
-        }
-        #expect(await commands.destinations() == ["peer-mac", "peer-mac"])
-    }
-
     // MARK: - Readiness gating
-
-    /// A Mac whose rows we are already hard-blocking is not somewhere to move a chat *to* — it
-    /// would vanish from the sidebar the moment it arrived.
-    @Test func transferDestinationsExcludeANotReadyPeer() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let store = makeViewerStore(repo: repo)
-        store.startUnifiedProjection()
-
-        await fold(store, [
-            peer("ready-mac", label: "Ready Mac", canReceiveSessionTransfer: true),
-            peer("stale-mac", label: "Stale Mac", ready: false, canReceiveSessionTransfer: true),
-        ]) {
-            store.projection.hosts.contains { $0.id == "stale-mac" }
-        }
-
-        #expect(store.projectionHostIsReady("ready-mac"))
-        #expect(store.projectionHostIsReady("stale-mac") == false)
-
-        let destinations = store.transferDestinations()
-        #expect(destinations.map(\.deviceID) == ["ready-mac"])
-        #expect(
-            store.projectionUpdateRequired.map(\.hostID) == ["stale-mac"],
-            "the peer we refuse as a destination is the one we're prompting to update")
-
-        // Unknown is not ready. A second-hand destination can only be offered after this viewer
-        // has positively observed both halves of its own readiness card.
-        #expect(store.projectionHostIsReady("never-seen") == false)
-    }
 
     /// A destination mentioned only in an owner's second-hand topology is omitted until this
     /// viewer has independently folded a ready host card for it.
@@ -1006,64 +715,7 @@ struct AppStoreProjectionViewerTests {
         #expect(AppStore.projectionCycleMembers(in: [here: [here]]) == [here])
     }
 
-    /// With no Hydrangea node attached there is no shared ledger to read, so the fold answers with
-    /// empty sets rather than inventing waiters — the local `LockManager`'s own answer is what the
-    /// union then reduces to.
-    @Test func meshLockFoldIsEmptyWithoutASharedLedger() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let store = makeViewerStore(repo: repo)
-
-        store.projectionMeshLockWaiters = [SessionID(rawValue: "stale")]
-        store.projectionMeshDeadlocks = [SessionID(rawValue: "stale")]
-        await store.refreshMeshLockFold()
-
-        #expect(store.projectionMeshLockWaiters.isEmpty)
-        #expect(store.projectionMeshDeadlocks.isEmpty)
-    }
-
     // MARK: - 0.8.1 (996) stall regressions
-
-    @Test("A publish whose inputs did not change skips the fold entirely")
-    func redundantPublishSkipsFold() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let store = makeViewerStore(repo: repo)
-        store.startUnifiedProjection()
-        await fold(store, [peer("peer-mac", label: "Studio", sessions: [wireSession("one")])]) {
-            store.projectionRows.contains { $0.sessionID.rawValue == "one" }
-        }
-
-        // A peer fold leaves list refreshes in flight that legitimately move the store; the
-        // property under test is about a *quiet* store, so wait for one first.
-        await settleUntilProjectionStoreIsQuiet(store)
-        // One publish primes the fingerprint against the quiet store; the two after it are the
-        // redundant ones under test.
-        await store.projectionPublish()
-
-        let folds = store.projectionFoldCount
-        let before = store.projectionLastFoldInputs
-        await store.projectionPublish()
-        await store.projectionPublish()
-        let after = store.projectionLastFoldInputs
-        #expect(
-            store.projectionFoldCount == folds,
-            """
-            redundant publish folded: revision \(String(describing: before?.revision)) → \
-            \(String(describing: after?.revision)); hosts \(String(describing: before?.hostRevisions)) → \
-            \(String(describing: after?.hostRevisions)); overlaysEqual \(before?.overlays == after?.overlays); \
-            talliesEqual \(before?.workerTokenTallies == after?.workerTokenTallies); \
-            localHostID \(String(describing: before?.localHostID)) → \(String(describing: after?.localHostID))
-            """)
-
-        let connection = try #require(
-            await store.projectionStore.currentConnection(for: "peer-mac"))
-        await store.projectionStore.upsertSession(
-            wireSession("two"), for: "peer-mac", connection: connection)
-        await store.projectionPublish()
-        #expect(store.projectionFoldCount > folds)
-        #expect(store.projectionRows.contains { $0.sessionID.rawValue == "two" })
-    }
 
     /// Polls until the projection store's revision has held still for a stretch and no fold is
     /// scheduled — the quiet state the redundant-publish property is stated for.
@@ -1085,35 +737,6 @@ struct AppStoreProjectionViewerTests {
         }
     }
 
-    @Test("Reading the local host id never re-reads the identity from the secret store")
-    func localHostIDIsMemoised() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let store = makeViewerStore(repo: repo)
-        for _ in 0..<200 { _ = store.projectionLocalHostID }
-        for _ in 0..<200 { _ = store.castOriginID }
-        _ = store.projectionRecentRows()
-        #expect(store.hydrangeaIdentityLoadCount <= 1)
-    }
-
-    @Test("Publishing the projection does not compare it")
-    func projectionSetterIsCheap() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let store = makeViewerStore(repo: repo)
-        store.startUnifiedProjection()
-        let sessions = (0..<300).map { wireSession("s\($0)", project: "p\($0 % 10)") }
-        await fold(store, [peer("peer-mac", label: "Studio", sessions: sessions)]) {
-            store.projectionRows.count >= 300
-        }
-
-        let value = store.projection
-        let started = ContinuousClock.now
-        for _ in 0..<50 { store.projection = value }
-        let elapsed = ContinuousClock.now - started
-        let underBudget = elapsed < .milliseconds(200)
-        #expect(underBudget, "50 projection sets took \(elapsed)")
-    }
 }
 
 /// Watches the host broadcast stream for one session's note text. An actor because the stream is

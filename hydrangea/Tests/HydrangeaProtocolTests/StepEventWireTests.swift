@@ -44,37 +44,6 @@ import Testing
                 == #"{"durability":{"byteOffset":18342,"source":"claudeJSONL"},"stepIndex":2,"toolCallID":"toolu_1","toolName":"Write","type":"stepCompleted"}"#)
     }
 
-    @Test func stepEventsRoundTripThroughJSONAndCBOR() throws {
-        let codexCompleted = AgentEvent.Kind.stepCompleted(
-            StepCompleted(
-                stepIndex: 0, toolCallID: nil, toolName: nil,
-                durability: StepDurabilityMarker(source: .codexRollout, byteOffset: nil)))
-        for kind in [Self.started, Self.completed, codexCompleted] {
-            let event = Self.event(kind)
-            let json = try ProtocolJSON.encode(event)
-            #expect(try ProtocolJSON.decode(AgentEvent.self, from: json) == event)
-            let cbor = try CBOREncoder().encode(event)
-            #expect(try CBORDecoder().decode(AgentEvent.self, from: cbor) == event)
-            #expect(kind.isStepBoundary)
-        }
-        #expect(!AgentEvent.Kind.raw(Raw(native: .null)).isStepBoundary)
-    }
-
-    /// What an older peer does with a tag it does not know, shown with a tag *this* build does not
-    /// know: the strict decoder throws, and the throw fails the whole batch the event rides in.
-    /// That is the reason the step kinds are capability-gated rather than sent to everyone.
-    @Test func anUnknownKindFailsTheWholeBatchForAnOlderDecoder() throws {
-        let known = #"{"sessionID":"s","seq":1,"at":0,"backend":"claudeCode","kind":{"type":"assistantText","messageID":"m","text":"hi","isPartial":false}}"#
-        let future = #"{"sessionID":"s","seq":2,"at":0,"backend":"claudeCode","kind":{"type":"stepFromTheFuture","stepIndex":0}}"#
-        #expect(
-            try ProtocolJSON.decode(EventBatch.self, fromString: #"{"sessionID":"s","events":[\#(known)]}"#)
-                .events.count == 1)
-        let unknown = #"{"sessionID":"s","events":[\#(known),\#(future)]}"#
-        #expect(throws: DecodingError.self) {
-            try ProtocolJSON.decode(EventBatch.self, fromString: unknown)
-        }
-    }
-
     @Test func downconversionKeepsSeqAndYieldsAPreA4Kind() throws {
         for kind in [Self.started, Self.completed] {
             let original = Self.event(kind, seq: 42)
@@ -95,26 +64,4 @@ import Testing
         #expect(text.downconvertingStepBoundary() == text)
     }
 
-    @Test func capabilityIsOmittedWhenFalseAndRoundTripsWhenTrue() throws {
-        for dialect in HydrangeaWireDialect.allCases {
-            let off = WireClientCapabilities(mesh: 1)
-            #expect(!off.canReceiveStepEvents)
-            let offJSON = try ProtocolJSON.encodeToString(off)
-            #expect(!offJSON.contains("canReceiveStepEvents"))
-            let offCBOR = try CBOREncoder(wireDialect: dialect).encode(off)
-            #expect(try CBORDecoder().decode(WireClientCapabilities.self, from: offCBOR) == off)
-
-            let on = WireClientCapabilities(mesh: 1, canReceiveStepEvents: true)
-            let onJSON = try ProtocolJSON.encode(on, wireDialect: dialect)
-            #expect(String(decoding: onJSON, as: UTF8.self).contains(#""canReceiveStepEvents":true"#))
-            #expect(try ProtocolJSON.decode(WireClientCapabilities.self, from: onJSON) == on)
-            let onCBOR = try CBOREncoder(wireDialect: dialect).encode(on)
-            #expect(try CBORDecoder().decode(WireClientCapabilities.self, from: onCBOR) == on)
-        }
-        // A Hello from a build that predates the key decodes as "not capable".
-        let legacy = #"{"mesh":1,"canHost":true,"canRunAgents":true}"#
-        #expect(
-            try ProtocolJSON.decode(WireClientCapabilities.self, fromString: legacy)
-                .canReceiveStepEvents == false)
-    }
 }

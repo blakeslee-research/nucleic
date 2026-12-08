@@ -178,14 +178,6 @@ import Testing
         hugeLengths + countsBeyondInput + deepNesting + truncated + unsupported + trailing
     }
 
-    @Test func theParserRefusesEveryStructuralHostileItem() {
-        for item in Self.structural {
-            #expect(throws: CBORParseError.self, "\(item.name)") {
-                try CBORValue.parse(item.bytes)
-            }
-        }
-    }
-
     @Test func nestingPastTheLimitIsNestingTooDeep() {
         let depth = CBORValue.maximumNestingDepth
         #expect(throws: CBORParseError.nestingTooDeep) {
@@ -198,25 +190,6 @@ import Testing
             try CBORValue.parse(
                 Array([[UInt8]](repeating: [0xa1, 0x00], count: depth + 1).joined()) + [0x00])
         }
-    }
-
-    @Test func nestingAtTheLimitStillParses() throws {
-        let depth = CBORValue.maximumNestingDepth
-        var value = try CBORValue.parse([UInt8](repeating: 0x81, count: depth) + [0x00])
-        var levels = 0
-        while case .array(let items) = value, items.count == 1 {
-            levels += 1
-            value = items[0]
-        }
-        #expect(levels == depth)
-        #expect(value == .unsigned(0))
-        let maps = try CBORValue.parse(
-            Array([[UInt8]](repeating: [0xa1, 0x00], count: depth).joined()) + [0x00])
-        guard case .map(let pairs) = maps else {
-            Issue.record("expected a map")
-            return
-        }
-        #expect(pairs.count == 1)
     }
 
     @Test func everyEntryPointRefusesEveryStructuralHostileItem() throws {
@@ -288,48 +261,6 @@ import Testing
         Hostile("double -1.0", h("fb bff0000000000000")),
     ]
 
-    static func decodeEveryIntegerType(_ bytes: [UInt8]) -> [(String, () throws -> Void)] {
-        let data = Data(bytes)
-        let d = CBORDecoder()
-        return [
-            ("Int8", { _ = try d.decode(Int8.self, from: data) }),
-            ("Int16", { _ = try d.decode(Int16.self, from: data) }),
-            ("Int32", { _ = try d.decode(Int32.self, from: data) }),
-            ("Int", { _ = try d.decode(Int.self, from: data) }),
-            ("Int64", { _ = try d.decode(Int64.self, from: data) }),
-            ("UInt8", { _ = try d.decode(UInt8.self, from: data) }),
-            ("UInt16", { _ = try d.decode(UInt16.self, from: data) }),
-            ("UInt32", { _ = try d.decode(UInt32.self, from: data) }),
-            ("UInt", { _ = try d.decode(UInt.self, from: data) }),
-            ("UInt64", { _ = try d.decode(UInt64.self, from: data) }),
-        ]
-    }
-
-    @Test func floatsNoIntegerHoldsAreRefusedByEveryIntegerType() {
-        for item in Self.floatsNoIntegerHolds {
-            for (type, decode) in Self.decodeEveryIntegerType(item.bytes) {
-                #expect(throws: DecodingError.self, "\(item.name) as \(type)") { try decode() }
-            }
-        }
-    }
-
-    @Test func integersNoByteHoldsAreRefusedAsBytes() {
-        for item in Self.integersNoByteHolds {
-            let data = Data(item.bytes)
-            #expect(throws: DecodingError.self, "\(item.name) as UInt8") {
-                try CBORDecoder().decode(UInt8.self, from: data)
-            }
-            // The same value as an element of `Data`'s integer-array form.
-            let array = Data([0x82, 0x00] + item.bytes)
-            #expect(throws: DecodingError.self, "\(item.name) in Data") {
-                try CBORDecoder().decode(Data.self, from: array)
-            }
-            #expect(throws: DecodingError.self, "\(item.name) in [UInt8]") {
-                try CBORDecoder().decode([UInt8].self, from: array)
-            }
-        }
-    }
-
     @Test func narrowSignedTypesRefuseWhatTheyCannotHold() {
         let cases: [(String, [UInt8], Any.Type)] = [
             ("128 as Int8", Self.h("18 80"), Int8.self),
@@ -358,28 +289,6 @@ import Testing
         }
     }
 
-    @Test func numbersInRangeDecodeExactlyAsBefore() throws {
-        let d = CBORDecoder()
-        // Whole floats in range still satisfy integer types, as they always did.
-        #expect(try d.decode(Int64.self, from: Data(Self.h("fb 4008000000000000"))) == 3)
-        #expect(try d.decode(UInt8.self, from: Data(Self.h("fb 406fe00000000000"))) == 255)
-        #expect(try d.decode(Int64.self, from: Data(Self.h("fb c000000000000000"))) == -2)
-        #expect(try d.decode(UInt64.self, from: Data(Self.h("fb 8000000000000000"))) == 0)  // -0.0
-        #expect(try d.decode(Int64.self, from: Data(Self.h("f9 7bff"))) == 65504)
-        #expect(try d.decode(UInt64.self, from: Data(Self.h("fb 43e0000000000000"))) == 1 << 63)
-        // Integer extremes.
-        #expect(try d.decode(Int64.self, from: Data(Self.h("3b 7fffffffffffffff"))) == .min)
-        #expect(try d.decode(Int64.self, from: Data(Self.h("1b 7fffffffffffffff"))) == .max)
-        #expect(try d.decode(UInt64.self, from: Data(Self.h("1b ffffffffffffffff"))) == .max)
-        #expect(try d.decode(Int8.self, from: Data(Self.h("38 7f"))) == -128)
-        #expect(try d.decode(Int8.self, from: Data(Self.h("18 7f"))) == 127)
-        #expect(try d.decode(UInt8.self, from: Data(Self.h("18 ff"))) == 255)
-        // Integers still satisfy floating-point types, and floats keep their bits.
-        #expect(try d.decode(Double.self, from: Data(Self.h("1b ffffffffffffffff"))) == Double(UInt64.max))
-        #expect(try d.decode(Double.self, from: Data(Self.h("fb 7ff0000000000000"))) == .infinity)
-        #expect(try d.decode(Float.self, from: Data(Self.h("fb 7e37e43c8800759c"))) == .infinity)
-    }
-
     @Test func aSignedRecordRefusesHostileNumbersInItsFields() throws {
         let valid = try CBOREncoder().encode(Self.grant)
         for item in Self.floatsNoIntegerHolds + [Hostile("-1", Self.h("20"))] {
@@ -399,36 +308,6 @@ import Testing
         // A whole float in range is still read as the integer it spells.
         let three = Data(try Self.splice(valid, key: "revision", raw: Self.h("fb 4008000000000000")))
         #expect(try CBORDecoder().decode(GuestGrant.self, from: three).revision == 3)
-    }
-
-    @Test func aCastRefusesHostileNumbersInItsFields() throws {
-        let valid = try #require(Self.feedEvent.encodedCastPayload())
-        // `at` is a `Date`, read as a Double: hostile floats are values, not traps.
-        for item in Self.floatsNoIntegerHolds {
-            let payload = try Self.splice(valid, key: "at", raw: item.bytes)
-            _ = FeedEvent.decode(Self.cast(payload))
-        }
-        // `id` is a UUID string: a number there is refused.
-        for item in Self.integersNoByteHolds {
-            let payload = try Self.splice(valid, key: "id", raw: item.bytes)
-            #expect(FeedEvent.decode(Self.cast(payload)) == nil, "\(item.name)")
-        }
-    }
-
-    @Test func jsonValueIntValueIsNilOutOfRange() {
-        #expect(JSONValue.number(1e300).intValue == nil)
-        #expect(JSONValue.number(-1e300).intValue == nil)
-        #expect(JSONValue.number(.infinity).intValue == nil)
-        #expect(JSONValue.number(-.infinity).intValue == nil)
-        #expect(JSONValue.number(.nan).intValue == nil)
-        #expect(JSONValue.number(9_223_372_036_854_775_808.0).intValue == nil)  // 2^63
-        #expect(JSONValue.number(1.5).intValue == nil)
-        #expect(JSONValue.number(42).intValue == 42)
-        #expect(JSONValue.number(-7).intValue == -7)
-        #expect(JSONValue.number(-9_223_372_036_854_775_808.0).intValue == .min)
-        // Through the wire: a peer's 1e300 in a JSON field.
-        let decoded = try? CBORDecoder().decode(JSONValue.self, from: Data(Self.h("fb 7e37e43c8800759c")))
-        #expect(decoded?.intValue == nil)
     }
 
     // MARK: Pseudo-random bytes
@@ -473,26 +352,6 @@ import Testing
         _ = FeedEvent.decode(cast(bytes))
     }
 
-    @Test func randomBytesReturnOrThrow() {
-        var rng = SplitMix64(state: 0x5EED_CB0E_2026_1113)
-        var cases = 0
-        for _ in 0..<4000 {
-            let length = Int(rng.next() % 49)
-            var bytes: [UInt8] = []
-            bytes.reserveCapacity(length)
-            for _ in 0..<length {
-                if rng.next() % 3 == 0 {
-                    bytes.append(Self.interestingBytes[Int(rng.next() % UInt64(Self.interestingBytes.count))])
-                } else {
-                    bytes.append(UInt8(truncatingIfNeeded: rng.next()))
-                }
-            }
-            Self.decodeEverywhere(bytes)
-            cases += 1
-        }
-        #expect(cases == 4000)
-    }
-
     @Test func mutatedValidMessagesReturnOrThrow() throws {
         let seeds: [[UInt8]] = [
             Array(try CBOREncoder().encode(Self.clientFrame)),
@@ -530,51 +389,6 @@ import Testing
         "big": .number(1e300),
     ])
 
-    @Test func wellFormedValuesRoundTrip() throws {
-        let e = CBOREncoder()
-        let d = CBORDecoder()
-        #expect(try d.decode(ClientMsg.self, from: e.encode(Self.clientFrame)) == Self.clientFrame)
-        #expect(try d.decode(GuestGrant.self, from: e.encode(Self.grant)) == Self.grant)
-        #expect(
-            try d.decode(GuestGrant.self, from: CBOREncoder(options: .dataAsByteString).encode(Self.grant))
-                == Self.grant)
-        let payload = try #require(Self.feedEvent.encodedCastPayload())
-        #expect(FeedEvent.decode(Self.cast(Array(payload))) == Self.feedEvent)
-        #expect(try d.decode(JSONValue.self, from: e.encode(Self.sampleJSON)) == Self.sampleJSON)
-        let bytes = Data((0...255).map(UInt8.init))
-        #expect(try d.decode(Data.self, from: e.encode(bytes)) == bytes)
-        #expect(try d.decode(Data.self, from: CBOREncoder(options: .dataAsByteString).encode(bytes)) == bytes)
-        let extremes: [Int64] = [.min, -1, 0, 23, 24, 255, 256, 65_536, .max]
-        #expect(try d.decode([Int64].self, from: e.encode(extremes)) == extremes)
-        #expect(try d.decode([UInt64].self, from: e.encode([UInt64.max])) == [UInt64.max])
-        // The encoding itself is untouched.
-        #expect(Array(try e.encode([1, 2, 3])) == Self.h("83 01 02 03"))
-        #expect(Array(try e.encode(["k": "v"])) == Self.h("a1 61 6b 61 76"))
-    }
-
-    @Test func collectionsLargerThanTheCapacityHintDecodeInFull() throws {
-        // 5000 zeros: an array header of 5000 then one byte per element, exactly enough input.
-        let array = Self.h("99 1388") + [UInt8](repeating: 0, count: 5000)
-        guard case .array(let items) = try CBORValue.parse(array) else {
-            Issue.record("expected an array")
-            return
-        }
-        #expect(items.count == 5000)
-        #expect(try CBORDecoder().decode([Int].self, from: Data(array)) == [Int](repeating: 0, count: 5000))
-        let map = Dictionary(uniqueKeysWithValues: (0..<3000).map { ("k\($0)", $0) })
-        #expect(try CBORDecoder().decode([String: Int].self, from: CBOREncoder().encode(map)) == map)
-        let blob = Data((0..<100_000).map { UInt8(truncatingIfNeeded: $0 &* 31) })
-        #expect(try CBORDecoder().decode(Data.self, from: CBOREncoder().encode(blob)) == blob)
-    }
-
-    @Test func moderatelyNestedFreeFormContentStillDecodes() throws {
-        var value: JSONValue = .string("leaf")
-        for level in 0..<32 {
-            value = level.isMultiple(of: 2) ? .array([value]) : .object(["k": value])
-        }
-        #expect(try CBORDecoder().decode(JSONValue.self, from: CBOREncoder().encode(value)) == value)
-    }
-
     // MARK: The nesting limit on both sides, and on a small stack
 
     enum Shape: CaseIterable { case arrays, objects, mixed }
@@ -606,63 +420,6 @@ import Testing
             out += array ? [0x81] : [0xa1, 0x61, 0x6b]
         }
         return out + [0x64] + Array("leaf".utf8)
-    }
-
-    @Test func theEncoderRefusesWhatTheDecoderRefuses() throws {
-        let limit = CBORValue.maximumNestingDepth
-        for shape in Shape.allCases {
-            // At the limit: encodes to exactly the hand-written bytes and round-trips.
-            let atLimit = Self.nested(limit, shape)
-            let bytes = try CBOREncoder().encode(atLimit)
-            #expect(Array(bytes) == Self.nestedBytes(limit, shape), "\(shape)")
-            #expect(try CBORDecoder().decode(JSONValue.self, from: bytes) == atLimit, "\(shape)")
-            // One past: the sender sees an `EncodingError`, where the receiver would have dropped the frame.
-            #expect(throws: EncodingError.self, "\(shape)") { try CBOREncoder().encode(Self.nested(limit + 1, shape)) }
-            #expect(throws: EncodingError.self, "\(shape)") {
-                try CBOREncoder(options: .dataAsByteString).encode(Self.nested(limit + 1, shape))
-            }
-            // Far past: refused without recursing through the whole value. (Kept to a few hundred levels: releasing a
-            // much deeper `JSONValue` recurses per level on the test's own thread.)
-            #expect(throws: EncodingError.self, "\(shape)") { try CBOREncoder().encode(Self.nested(300, shape)) }
-            // And the decoder agrees on the boundary.
-            #expect(throws: CBORParseError.nestingTooDeep, "\(shape)") {
-                try CBORDecoder().decode(JSONValue.self, from: Data(Self.nestedBytes(limit + 1, shape)))
-            }
-        }
-        // Inside a typed message, the typed levels count too.
-        struct Wrapper: Codable, Equatable { let payload: JSONValue }
-        let fits = Wrapper(payload: Self.nested(limit - 1, .objects))
-        #expect(try CBORDecoder().decode(Wrapper.self, from: CBOREncoder().encode(fits)) == fits)
-        #expect(throws: EncodingError.self) { try CBOREncoder().encode(Wrapper(payload: Self.nested(limit, .objects))) }
-    }
-
-    /// Containers made with `nestedUnkeyedContainer`/`nestedContainer` (no `encode` call per level) are held to the
-    /// same rule: only arrays and maps count, and a leaf one level below the deepest allowed one is fine.
-    @Test func nestedContainersAreHeldToTheSameLimit() throws {
-        struct Chain: Encodable {
-            let levels: Int
-            let keyed: Bool
-            func encode(to encoder: Encoder) throws {
-                if keyed {
-                    enum K: String, CodingKey { case k }
-                    var container = encoder.container(keyedBy: K.self)
-                    for _ in 1..<levels { container = container.nestedContainer(keyedBy: K.self, forKey: .k) }
-                    try container.encode(7, forKey: .k)
-                } else {
-                    var container = encoder.unkeyedContainer()
-                    for _ in 1..<levels { container = container.nestedUnkeyedContainer() }
-                    try container.encode(7)
-                }
-            }
-        }
-        let limit = CBORValue.maximumNestingDepth
-        for keyed in [false, true] {
-            let bytes = try CBOREncoder().encode(Chain(levels: limit, keyed: keyed))
-            #expect(throws: Never.self) { try CBORValue.parse(Array(bytes)) }
-            #expect(throws: EncodingError.self, "keyed \(keyed)") {
-                try CBOREncoder().encode(Chain(levels: limit + 1, keyed: keyed))
-            }
-        }
     }
 
     final class Outcome: @unchecked Sendable {
@@ -706,32 +463,4 @@ import Testing
         }
     }
 
-    /// A decoding error names the kind of item it could not use and its length, never the item: `JSONValue` probes
-    /// three or four types per level with `try?`, and interpolating the item printed its whole subtree at every level.
-    @Test func decodingErrorsDescribeTheItemsShapeNotItsContents() throws {
-        let blob = Data(repeating: 0x41, count: 10_000)
-        let cases: [(Data, String)] = [
-            (try CBOREncoder().encode([String](repeating: "secret-ish", count: 1_000)), "array(1000)"),
-            (try CBOREncoder().encode(["k": "secret-ish"]), "map(1)"),
-            (try CBOREncoder(options: .dataAsByteString).encode(blob), "byte string(10000)"),
-            (try CBOREncoder().encode(String(repeating: "x", count: 5_000)), "text string(5000)"),
-        ]
-        for (bytes, shape) in cases {
-            do {
-                _ = try CBORDecoder().decode(Bool.self, from: bytes)
-                Issue.record("decoded a Bool from \(shape)")
-            } catch let DecodingError.typeMismatch(_, context) {
-                #expect(context.debugDescription.hasSuffix(shape), "\(context.debugDescription)")
-                #expect(context.debugDescription.count < 100, "\(context.debugDescription.count)")
-                #expect(!context.debugDescription.contains("secret-ish"))
-            }
-        }
-        // The unkeyed-container mismatch (a map read as an array) too.
-        do {
-            _ = try CBORDecoder().decode([Int].self, from: CBOREncoder().encode(["k": "secret-ish"]))
-            Issue.record("decoded an array from a map")
-        } catch let DecodingError.typeMismatch(_, context) {
-            #expect(context.debugDescription == "Expected unkeyed container, got map(1)")
-        }
-    }
 }

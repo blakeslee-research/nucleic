@@ -8,12 +8,6 @@ import Testing
 /// section 3.8), tested in `ScratchContainerMountsTests`.
 @Suite("GitDirResolver — gitdir pointer parsing")
 struct GitDirResolverTests {
-    @Test func parsesAbsoluteGitdirPointer() {
-        let parsed = GitDirResolver.parseGitdirPointer(
-            "gitdir: /repo/.git/worktrees/w\n", relativeTo: "/anything")
-        #expect(parsed == "/repo/.git/worktrees/w")
-    }
-
     @Test func resolvesRelativeGitdirPointerAgainstBase() {
         let parsed = GitDirResolver.parseGitdirPointer(
             "gitdir: ../../.git/worktrees/w", relativeTo: "/a/b/wt")

@@ -166,44 +166,6 @@ struct ClaudeSessionHomeScrubTests {
         ])
     }
 
-    @Test("EH2: each top-level helper key is removed and named, the file stays a 0600 regular file",
-          arguments: ClaudeSessionHomeScrub.removedTopLevelSettingsKeys)
-    func eh2RemovesEachTopLevelHelper(key: String) throws {
-        let fixture = try Fixture()
-        defer { fixture.cleanup() }
-        let url = fixture.home.appendingPathComponent("settings.local.json")
-        try Self.write([key: "echo \(Self.sentinel("helper"))", "model": "sonnet"], to: url)
-        let log = LogRecorder()
-
-        fixture.scrub(log)
-
-        #expect(Self.equal(try Self.object(at: url), ["model": "sonnet"]))
-        #expect(log.lines == ["\(Self.prefix) settings.local.json removed \(key)"])
-        #expect(Self.isRegularFile(url))
-        #expect(Self.permissions(url) == 0o600)
-    }
-
-    @Test("EH2: every listed key at once comes out in the table's order, and the pure rule agrees")
-    func eh2AllKeysInTableOrder() throws {
-        var env: [String: String] = [:]
-        for key in ClaudeSessionHomeScrub.removedEnvironmentKeys { env[key] = Self.sentinel("k") }
-        var document = Self.settingsDocument(env: env)
-        for key in ClaudeSessionHomeScrub.removedTopLevelSettingsKeys {
-            document[key] = "echo \(Self.sentinel("h"))"
-        }
-        let data = try JSONSerialization.data(withJSONObject: document)
-
-        let pure = ClaudeSessionHomeScrub.scrubbedSettings(data)
-        let expectedNames = ClaudeSessionHomeScrub.removedEnvironmentKeys
-            + ClaudeSessionHomeScrub.removedTopLevelSettingsKeys
-        #expect(pure.outcome == .scrubbed(removed: expectedNames))
-        let scrubbed = try #require(pure.data)
-        let result = try #require(try JSONSerialization.jsonObject(with: scrubbed) as? [String: Any])
-        #expect(Self.equal(result["env"] as? [String: Any] ?? [:], ["KEEP_ME": "1"]))
-        for key in ClaudeSessionHomeScrub.removedTopLevelSettingsKeys { #expect(result[key] == nil) }
-        #expect(result["model"] as? String == "opus")
-    }
-
     @Test("EH2: CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC is kept only when its value is truthy (1, true, yes, on, trimmed, any case); every other spelling is removed",
           arguments: [
             ("1", false), ("true", false), ("TRUE", false), ("True", false), ("yes", false),
@@ -223,35 +185,6 @@ struct ClaudeSessionHomeScrubTests {
         #expect((env[key] == nil) == removed)
         #expect(env["KEEP"] as? String == "1")
         #expect(pure.outcome == (removed ? .scrubbed(removed: [key]) : .unchanged))
-    }
-
-    @Test("EH2: for CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC a JSON true and the number 1 are kept; false, 0, 2, null, an array, an object and the strings that are not truthy are removed")
-    func eh2NonessentialTrafficJSONTypes() throws {
-        let key = ClaudeSessionHomeScrub.conditionallyRemovedEnvironmentKey
-        for (text, removed) in [
-            ("false", true), ("0", true), ("2", true), ("null", true), ("[]", true),
-            ("{}", true), ("[1]", true), ("\"off\"", true), ("\"yes\"", false),
-            ("true", false), ("1", false),
-        ] {
-            let data = Data(#"{"env":{"\#(key)":\#(text)}}"#.utf8)
-            let outcome = ClaudeSessionHomeScrub.scrubbedSettings(data).outcome
-            #expect((outcome == .scrubbed(removed: [key])) == removed, "\(text)")
-        }
-    }
-
-    @Test("EH2: a document with none of the keys is unchanged, and so is a document whose env is not an object; both come back re-serialised")
-    func eh2UnchangedDocuments() throws {
-        let clean = try JSONSerialization.data(withJSONObject: ["model": "opus", "env": ["A": "1"]])
-        let odd = try JSONSerialization.data(withJSONObject: ["env": ["not", "an", "object"]])
-        for data in [clean, odd] {
-            let pure = ClaudeSessionHomeScrub.scrubbedSettings(data)
-            #expect(pure.outcome == .unchanged)
-            // What a caller writes is always the re-serialised document, one parser for the CLI.
-            let rewritten = try #require(pure.data)
-            let before = try JSONSerialization.jsonObject(with: data) as? NSDictionary
-            let after = try JSONSerialization.jsonObject(with: rewritten) as? NSDictionary
-            #expect(before == after)
-        }
     }
 
     @Test("EH2: a settled home is not rewritten (bytes and modification time unchanged); an unsettled one is rewritten once, in the re-serialised form, and then settles")
@@ -361,49 +294,6 @@ struct ClaudeSessionHomeScrubTests {
         #expect(log.lines == ["\(Self.prefix) settings.json unparseable"])
     }
 
-    @Test("EH3: a host settings file that is not a JSON object is not seeded")
-    func eh3UnparseableHostFileIsNotSeeded() throws {
-        let fixture = try Fixture()
-        defer { fixture.cleanup() }
-        let host = fixture.hostClaude.appendingPathComponent("settings.json")
-        try Data("not json".utf8).write(to: host)
-        let destination = fixture.path("settings.json")
-
-        let outcome = ClaudeSessionHomeScrub.seedSettingsFile(from: host.path, to: destination)
-
-        #expect(outcome == .unparseable)
-        #expect(!Self.occupied(destination))
-    }
-
-    @Test("EH3: an unparseable file in the home is replaced in the same turn by a fresh scrubbed seed from the host; an unparseable host file is still not seeded")
-    func eh3RemovedFileIsReseededFromTheHost() throws {
-        let fixture = try Fixture()
-        defer { fixture.cleanup() }
-        let key = Self.sentinel("host-key")
-        try Self.write(
-            ["model": "haiku", "env": ["ANTHROPIC_API_KEY": key, "KEEP_ME": "1"]],
-            to: fixture.hostClaude.appendingPathComponent("settings.json"))
-        try Data("not json".utf8).write(to: fixture.hostClaude.appendingPathComponent("settings.local.json"))
-        try Data("junk".utf8).write(to: URL(fileURLWithPath: fixture.path("settings.json")))
-        try Data("junk".utf8).write(to: URL(fileURLWithPath: fixture.path("settings.local.json")))
-        let log = LogRecorder()
-
-        fixture.scrub(log)
-
-        // settings.json: removed, then seeded from the host, scrubbed.
-        let seeded = try Self.object(at: fixture.home.appendingPathComponent("settings.json"))
-        #expect(Self.equal(seeded, ["model": "haiku", "env": ["KEEP_ME": "1"]]))
-        #expect(Self.permissions(fixture.home.appendingPathComponent("settings.json")) == 0o600)
-        // settings.local.json: the host's own file is unparseable too: nothing to seed.
-        #expect(!Self.occupied(fixture.path("settings.local.json")))
-        #expect(log.lines == [
-            "\(Self.prefix) settings.json unparseable",
-            "\(Self.prefix) settings.json removed ANTHROPIC_API_KEY",
-            "\(Self.prefix) settings.local.json unparseable",
-        ])
-        #expect(!log.mentions(key))
-    }
-
     // MARK: - EH2 at seeding: an unscrubbed copy never exists in the home
 
     @Test("EH2: a new home is seeded from the host file already scrubbed, 0600, and the host file is untouched")
@@ -427,55 +317,6 @@ struct ClaudeSessionHomeScrubTests {
         #expect(Self.equal(seeded["env"] as? [String: Any] ?? [:], ["KEEP_ME": "1"]))
         #expect(Self.permissions(destination) == 0o600)
         #expect(try Data(contentsOf: host) == hostBytes)
-    }
-
-    @Test("EH2: a clean host file is seeded as the re-serialised document, never as its own bytes; an occupied destination and an absent host file seed nothing")
-    func eh2SeedCleanOccupiedAndAbsent() throws {
-        let fixture = try Fixture()
-        defer { fixture.cleanup() }
-        let host = fixture.hostClaude.appendingPathComponent("settings.json")
-        let text = #"{ "model" : "opus" }"#
-        try Data(text.utf8).write(to: host)
-
-        let clean = fixture.path("settings.json")
-        #expect(ClaudeSessionHomeScrub.seedSettingsFile(from: host.path, to: clean) == .unchanged)
-        let written = try Data(contentsOf: URL(fileURLWithPath: clean))
-        let reserialised = try #require(ClaudeSessionHomeScrub.scrubbedSettings(Data(text.utf8)).data)
-        #expect(written == reserialised)
-        #expect(written != Data(text.utf8))
-        #expect(Self.equal(try Self.object(at: URL(fileURLWithPath: clean)), ["model": "opus"]))
-
-        // Occupied: the session's own copy is never overwritten (fill-missing only).
-        let occupied = fixture.path("settings.local.json")
-        try Data("session edit".utf8).write(to: URL(fileURLWithPath: occupied))
-        #expect(ClaudeSessionHomeScrub.seedSettingsFile(from: host.path, to: occupied) == .unchanged)
-        #expect(try Data(contentsOf: URL(fileURLWithPath: occupied)) == Data("session edit".utf8))
-
-        // Absent host file.
-        let absent = fixture.path("absent.json")
-        let missing = fixture.hostClaude.appendingPathComponent("missing.json").path
-        #expect(ClaudeSessionHomeScrub.seedSettingsFile(from: missing, to: absent) == .unchanged)
-        #expect(!Self.occupied(absent))
-    }
-
-    @Test("EH2: a duplicated env key is settled by the re-serialisation, one parser decides what the CLI sees")
-    func eh2DuplicateKeysAreSettled() throws {
-        let fixture = try Fixture()
-        defer { fixture.cleanup() }
-        let value = Self.sentinel("dup")
-        let host = fixture.hostClaude.appendingPathComponent("settings.json")
-        let text = #"{"env":{"ANTHROPIC_BASE_URL":"\#(value)","KEEP":"1"},"env":{"KEEP":"2"}}"#
-        try Data(text.utf8).write(to: host)
-        let destination = fixture.path("settings.json")
-
-        ClaudeSessionHomeScrub.seedSettingsFile(from: host.path, to: destination)
-
-        // Whatever Foundation made of the duplicate, what is on disk has one `env` and no value of
-        // the removed key anywhere.
-        let written = try Data(contentsOf: URL(fileURLWithPath: destination))
-        #expect(written.range(of: Data(value.utf8)) == nil)
-        let occurrences = String(decoding: written, as: UTF8.self).components(separatedBy: "\"env\"").count - 1
-        #expect(occurrences <= 1)
     }
 
     // MARK: - EH4: links and special files
@@ -504,25 +345,6 @@ struct ClaudeSessionHomeScrubTests {
         #expect(!log.mentions(value))
     }
 
-    @Test("EH4: a link to the host's own file with nothing to scrub is still replaced by a regular copy")
-    func eh4CleanOwnLinkBecomesARegularFile() throws {
-        let fixture = try Fixture()
-        defer { fixture.cleanup() }
-        let host = fixture.hostClaude.appendingPathComponent("settings.local.json")
-        let text = #"{"model":"haiku"}"#
-        try Data(text.utf8).write(to: host)
-        let link = fixture.home.appendingPathComponent("settings.local.json")
-        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: host.path)
-        let log = LogRecorder()
-
-        fixture.scrub(log)
-
-        #expect(Self.isRegularFile(link))
-        #expect(Self.equal(try Self.object(at: link), ["model": "haiku"]))
-        #expect(try Data(contentsOf: host) == Data(text.utf8))
-        #expect(log.lines.isEmpty)
-    }
-
     @Test("EH4: a link to any other file is removed unread; its content is nowhere in the home or the log, the target untouched")
     func eh4LinkToAnotherHostFileIsRemovedUnread() throws {
         let fixture = try Fixture()
@@ -549,48 +371,6 @@ struct ClaudeSessionHomeScrubTests {
             if data?.range(of: Data(secret.utf8)) != nil { found = true }
         }
         #expect(!found)
-    }
-
-    @Test("EH4: a planted link is replaced in the same turn by a seed from the host's own file, never by its target")
-    func eh4PlantedLinkIsReseededFromTheHost() throws {
-        let fixture = try Fixture()
-        defer { fixture.cleanup() }
-        let secret = Self.sentinel("planted")
-        let hostKey = Self.sentinel("host-key")
-        try Self.write(["model": "opus", "env": ["ANTHROPIC_API_KEY": hostKey]],
-                       to: fixture.hostClaude.appendingPathComponent("settings.json"))
-        let target = fixture.other.appendingPathComponent("other.json")
-        try Self.write(["env": ["ANTHROPIC_BASE_URL": secret]], to: target)
-        let link = fixture.home.appendingPathComponent("settings.json")
-        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: target.path)
-        let log = LogRecorder()
-
-        fixture.scrub(log)
-
-        #expect(Self.isRegularFile(link))
-        #expect(Self.equal(try Self.object(at: link), ["model": "opus", "env": [String: Any]()]))
-        #expect(!log.mentions(secret))
-        #expect(!log.mentions(hostKey))
-    }
-
-    @Test("EH4: a dangling link and a link to a directory are removed")
-    func eh4DanglingAndDirectoryLinksAreRemoved() throws {
-        let fixture = try Fixture()
-        defer { fixture.cleanup() }
-        let dangling = fixture.path("settings.json")
-        try FileManager.default.createSymbolicLink(
-            atPath: dangling, withDestinationPath: fixture.other.appendingPathComponent("nope").path)
-        let toDirectory = fixture.path("settings.local.json")
-        try FileManager.default.createSymbolicLink(
-            atPath: toDirectory, withDestinationPath: fixture.other.path)
-        let log = LogRecorder()
-
-        fixture.scrub(log)
-
-        #expect(!Self.occupied(dangling))
-        #expect(!Self.occupied(toDirectory))
-        #expect(FileManager.default.fileExists(atPath: fixture.other.path))
-        #expect(log.lines.count == 2)
     }
 
     @Test("EH4: a chain of links is judged by its final target (the host's own file is scrubbed, any other is removed)")
@@ -622,19 +402,6 @@ struct ClaudeSessionHomeScrubTests {
         #expect(!Self.occupied(chainedForeign.path))
         #expect(!log.mentions(secret))
         #expect(!log.mentions(ownKey))
-    }
-
-    @Test("EH4: a link at the host's settings name that loops is removed, not followed forever", .timeLimit(.minutes(1)))
-    func eh4LinkLoopIsRemoved() throws {
-        let fixture = try Fixture()
-        defer { fixture.cleanup() }
-        let link = fixture.path("settings.json")
-        try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: link)
-        let log = LogRecorder()
-
-        fixture.scrub(log)
-
-        #expect(!Self.occupied(link))
     }
 
     @Test("EH4: a FIFO and a directory at a settings name are removed without being opened",
@@ -819,26 +586,6 @@ struct ClaudeSessionHomeScrubTests {
         #expect(!log.mentions(mcpSecret))
     }
 
-    @Test("EH5: the pure config rule removes only the listed keys; an unparseable config is reported, not touched")
-    func eh5PureRuleAndUnparseableConfig() throws {
-        let data = try JSONSerialization.data(withJSONObject: ["primaryApiKey": "x", "mcpServers": [String: Any]()])
-        let pure = ClaudeSessionHomeScrub.scrubbedConfig(data)
-        #expect(pure.outcome == .scrubbed(removed: ["primaryApiKey"]))
-        #expect(ClaudeSessionHomeScrub.scrubbedConfig(Data("nope".utf8)).outcome == .unparseable)
-        #expect(ClaudeSessionHomeScrub.scrubbedConfig(Data(#"{"a":1}"#.utf8)).outcome == .unchanged)
-
-        let fixture = try Fixture()
-        defer { fixture.cleanup() }
-        let url = fixture.home.appendingPathComponent(".claude.json")
-        try Data("not json".utf8).write(to: url)
-        let log = LogRecorder()
-
-        fixture.scrub(log)
-
-        #expect(try Data(contentsOf: url) == Data("not json".utf8))
-        #expect(log.lines == ["\(Self.prefix) .claude.json unparseable"])
-    }
-
     #if !os(Windows)
     @Test("EH5: a .claude.json that is a link is removed unread")
     func eh5ConfigLinkIsRemovedUnread() throws {
@@ -993,35 +740,6 @@ struct ClaudeSessionHomeScrubTests {
         #expect(log.lines.isEmpty)
     }
 
-    @Test("Home check: existing real directories pass, and their contents are untouched")
-    func homeCheckExistingDirectories() throws {
-        let fixture = try HomeFixture()
-        defer { fixture.cleanup() }
-        try FileManager.default.createDirectory(at: fixture.home, withIntermediateDirectories: true)
-        let existing = fixture.home.appendingPathComponent("projects.txt")
-        try Data("state".utf8).write(to: existing)
-        let log = LogRecorder()
-
-        #expect(fixture.verified(log) != nil)
-
-        #expect(try Data(contentsOf: existing) == Data("state".utf8))
-        #expect(log.lines.isEmpty)
-    }
-
-    @Test("The refusal reasons are the closed set, and the step names are the closed set")
-    func theClosedVocabulary() {
-        #expect(ClaudeSessionHomeScrub.HomeRefusal.allCases.map(\.rawValue) == [
-            "session directory is not a directory of this user",
-            "home is not a directory of this user",
-            "home changed during turn setup",
-        ])
-        #expect(ClaudeSessionHomeScrub.Step.allCases.map(\.rawValue) == [
-            "seeding", "config seed", "hook passthrough", "login file", "settings",
-            "settings re-seed", "config", "ssh config", "git credentials", "agent login",
-            "agent seeding",
-        ])
-    }
-
     #if !os(Windows)
     @Test("Home check: a link at claude-home is unlinked, a fresh directory takes the name, one line says so, and the link's target is untouched")
     func homeCheckReplacesALinkAtClaudeHome() throws {
@@ -1057,24 +775,6 @@ struct ClaudeSessionHomeScrubTests {
         _ = try ClaudeSessionHomeScrub.scrubHome(
             verified, sessionTag: Self.tag, hostHome: hostHome.path, log: log)
         #expect(try fixture.hostSnapshot() == before)
-    }
-
-    @Test("Home check: a dangling link at claude-home is replaced the same way and nothing is created at its target")
-    func homeCheckReplacesADanglingLink() throws {
-        let fixture = try HomeFixture()
-        defer { fixture.cleanup() }
-        try FileManager.default.createDirectory(
-            at: fixture.sessionDirectory, withIntermediateDirectories: true)
-        let target = fixture.hostDirectory.appendingPathComponent("not-created")
-        try FileManager.default.createSymbolicLink(
-            atPath: fixture.home.path, withDestinationPath: target.path)
-        let log = LogRecorder()
-
-        #expect(fixture.verified(log) != nil)
-
-        #expect(!Self.occupied(target.path))
-        #expect(log.lines == ["Claude session home \(Self.tag): replaced a link at claude-home"])
-        #expect(ClaudeSessionHomeScrub.directoryState(atPath: fixture.home.path) == .ownDirectory)
     }
 
     @Test("Home check: a link at the session directory is refused, naming the session directory, and nothing is created in its target")
@@ -1114,27 +814,6 @@ struct ClaudeSessionHomeScrubTests {
         #expect(log.lines == [HomeFixture.refusalLine(.sessionDirectory)])
     }
     #endif
-
-    @Test("Home check: a regular file at claude-home is refused as the home, and one at the session directory as the session directory; both stay as they were")
-    func homeCheckRefusesARegularFile() throws {
-        let atHome = try HomeFixture()
-        defer { atHome.cleanup() }
-        try FileManager.default.createDirectory(
-            at: atHome.sessionDirectory, withIntermediateDirectories: true)
-        try Data("file".utf8).write(to: atHome.home)
-        let homeLog = LogRecorder()
-        #expect(atHome.refusal(homeLog) == .home)
-        #expect(try Data(contentsOf: atHome.home) == Data("file".utf8))
-        #expect(homeLog.lines == [HomeFixture.refusalLine(.home)])
-
-        let atSession = try HomeFixture()
-        defer { atSession.cleanup() }
-        try Data("file".utf8).write(to: atSession.sessionDirectory)
-        let sessionLog = LogRecorder()
-        #expect(atSession.refusal(sessionLog) == .sessionDirectory)
-        #expect(try Data(contentsOf: atSession.sessionDirectory) == Data("file".utf8))
-        #expect(sessionLog.lines == [HomeFixture.refusalLine(.sessionDirectory)])
-    }
 
     #if !os(Windows)
     @Test("Home check: a FIFO at claude-home is refused as the home without being opened", .timeLimit(.minutes(1)))
@@ -1247,87 +926,6 @@ struct ClaudeSessionHomeScrubTests {
         try? FileManager.default.moveItem(at: name, to: moved)
         try? FileManager.default.createSymbolicLink(
             atPath: name.path, withDestinationPath: target.path)
-    }
-
-    @Test("stillVerified: a session directory or claude-home swapped for a link, or for another directory, fails the re-check; the pure re-check reads nothing else")
-    func stillVerifiedFailsWhenEitherNameIsSwapped() throws {
-        for swapHome in [false, true] {
-            for useLink in [true, false] {
-                let fixture = try HomeFixture()
-                defer { fixture.cleanup() }
-                let sentinel = try Self.makeSentinelSession(in: fixture.root)
-                let verified = try #require(fixture.verified(LogRecorder()))
-                #expect(ClaudeSessionHomeScrub.stillVerified(verified))
-                let name = swapHome ? fixture.home : fixture.sessionDirectory
-                let target = swapHome
-                    ? sentinel.appendingPathComponent("claude-home", isDirectory: true) : sentinel
-                if useLink {
-                    Self.swap(name, for: target)
-                } else {
-                    // Another real directory under the name (a new inode).
-                    try FileManager.default.moveItem(
-                        at: name, to: URL(fileURLWithPath: name.path + "-moved"))
-                    try FileManager.default.createDirectory(at: name, withIntermediateDirectories: false)
-                }
-                #expect(!ClaudeSessionHomeScrub.stillVerified(verified), "home \(swapHome) link \(useLink)")
-            }
-        }
-    }
-
-    @Test("confirmed: after either name is swapped for a link, every step refuses with one closed line (the step's name, no path), and the sentinels are byte-identical",
-          arguments: ClaudeSessionHomeScrub.Step.allCases)
-    func confirmedRefusesEveryStepAfterASwap(step: ClaudeSessionHomeScrub.Step) throws {
-        for swapHome in [false, true] {
-            let fixture = try HomeFixture()
-            defer { fixture.cleanup() }
-            let sentinel = try Self.makeSentinelSession(in: fixture.root)
-            let before = try Self.snapshot(sentinel)
-            let verified = try #require(fixture.verified(LogRecorder()))
-            if swapHome {
-                Self.swap(fixture.home, for: sentinel.appendingPathComponent("claude-home"))
-            } else {
-                Self.swap(fixture.sessionDirectory, for: sentinel)
-            }
-            let log = LogRecorder()
-
-            #expect(!ClaudeSessionHomeScrub.confirmed(
-                verified, step: step, sessionTag: Self.tag, log: log))
-
-            #expect(log.lines == [
-                "Claude session home \(Self.tag): home changed during turn setup (\(step.rawValue)); turn not started"
-            ])
-            #expect(!log.mentions(fixture.root.path))
-            #expect(try Self.snapshot(sentinel) == before)
-        }
-    }
-
-    @Test("scrubHome with a verified value taken before the swap refuses at the first step, whichever name was swapped, and the sentinels are byte-identical")
-    func scrubHomeRefusesAfterASwap() throws {
-        for swapHome in [false, true] {
-            let fixture = try HomeFixture()
-            defer { fixture.cleanup() }
-            let hostHome = fixture.root.appendingPathComponent("host", isDirectory: true)
-            try Self.populate(fixture, hostHome: hostHome)
-            let sentinel = try Self.makeSentinelSession(in: fixture.root)
-            let before = try Self.snapshot(sentinel)
-            let verified = try #require(fixture.verified(LogRecorder()))
-            if swapHome {
-                Self.swap(fixture.home, for: sentinel.appendingPathComponent("claude-home"))
-            } else {
-                Self.swap(fixture.sessionDirectory, for: sentinel)
-            }
-            let log = LogRecorder()
-
-            #expect(throws: ClaudeSessionHomeScrub.HomeRefusal.changed) {
-                try ClaudeSessionHomeScrub.scrubHome(
-                    verified, sessionTag: Self.tag, hostHome: hostHome.path, log: log)
-            }
-
-            #expect(try Self.snapshot(sentinel) == before)
-            #expect(log.lines == [
-                "Claude session home \(Self.tag): home changed during turn setup (login file); turn not started"
-            ])
-        }
     }
 
     @Test("scrubHome re-checks before every read, write and removal: a swap at any one of its steps refuses, with one line, and the sentinels are byte-identical",

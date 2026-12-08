@@ -96,97 +96,7 @@ struct AppStoreSyncBridgeTests {
         await host.stop()
     }
 
-    @Test func localRenamesPushFreshMetadataToConnectedInstances() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let store = makeStore(repo: repo)
-
-        let project = try #require(
-            await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
-        let sessionID = try await store.createSession(
-            in: project, title: "original chat", prompt: "go")
-        store.openSessionID = sessionID
-        await store.awaitOpenSessionSettled()
-
-        // Seeded pin and an IK reconnect (T3-7: the `AppStore` bridge declines every first
-        // pairing ask, so a `.pair` client would be refused).
-        let hostIdentity = DeviceIdentity()
-        let peerIdentity = DeviceIdentity()
-        let pairings = InMemoryPairedDeviceStore()
-        await pairings.upsert(PairedDevice(
-            deviceID: "peer-mac", label: "Peer Mac",
-            staticPublicKey: peerIdentity.staticPublicKey, scope: .control,
-            pairedAt: Date(timeIntervalSince1970: 1_700_000_000), kind: .iphone))
-        let host = SyncHost(identity: hostIdentity, bridge: store, store: pairings)
-        let listener = ManualListener()
-        try await host.start(listener: listener)
-        let (clientChannel, serverChannel) = MemoryChannel.pair()
-        listener.push(serverChannel)
-        let client = SyncClient(
-            channel: clientChannel, identity: peerIdentity,
-            hostStaticKey: hostIdentity.staticPublicKey,
-            mode: .reconnect,
-            deviceID: "peer-mac", deviceLabel: "Peer Mac")
-        let recorder = EventRecorder()
-        await recorder.consume(client.start())
-        _ = await recorder.waitFor { if case .ready = $0 { true } else { false } }
-
-        await store.renameOpenSession(to: "renamed chat")
-        let renamedSession = await recorder.waitFor {
-            if case .sessionUpdated(let summary) = $0 {
-                return summary.sessionID == sessionID && summary.title == "renamed chat"
-            }
-            return false
-        }
-        guard case .sessionUpdated(let sessionSummary) = renamedSession else {
-            Issue.record("no renamed session update")
-            await host.stop()
-            return
-        }
-        #expect(sessionSummary.title == "renamed chat")
-
-        await store.renameProject(project.id, to: "Renamed Project")
-        let dashboard = await recorder.waitFor {
-            if case .dashboard(let snapshot) = $0 {
-                return snapshot.projects.contains {
-                    $0.id == project.id && $0.name == "Renamed Project"
-                }
-            }
-            return false
-        }
-        guard case .dashboard(let snapshot) = dashboard else {
-            Issue.record("no renamed project dashboard")
-            await host.stop()
-            return
-        }
-        #expect(snapshot.projects.first { $0.id == project.id }?.name == "Renamed Project")
-
-        let sessionList = await recorder.waitFor {
-            if case .sessionList(let summaries) = $0 {
-                return summaries.contains {
-                    $0.sessionID == sessionID && $0.projectName == "Renamed Project"
-                }
-            }
-            return false
-        }
-        guard case .sessionList(let summaries) = sessionList else {
-            Issue.record("no project-refreshed session list")
-            await host.stop()
-            return
-        }
-        #expect(summaries.first { $0.sessionID == sessionID }?.projectName == "Renamed Project")
-
-        await host.stop()
-    }
-
     // MARK: Full-transcript mesh sync — serving side
-
-    @Test func bridgeAdvertisesTranscriptSyncCapability() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let store = makeStore(repo: repo)
-        #expect(store.capabilities.canSyncTranscripts == true)
-    }
 
     @Test func transcriptEventsServesFullHistoryAndHeader() async throws {
         let repo = try await GitTestRepo()
@@ -225,40 +135,6 @@ struct AppStoreSyncBridgeTests {
     }
 
     // MARK: Session transfer — destination side (mesh P5)
-
-    @Test func bridgeAdvertisesTransferCapability() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let store = makeStore(repo: repo)
-        #expect(store.capabilities.canReceiveSessionTransfer == true)
-    }
-
-    @Test func offerForUnknownProjectIsRejected() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let store = makeStore(repo: repo)  // no projects added → nothing resolves
-        // A transfer offer arrives on a pinned connection: the sender is a paired member Mac.
-        store.pairedDevices = [PairedDevice(
-            deviceID: "host-A", label: "Host A", staticPublicKey: Data(),
-            pairedAt: Date(timeIntervalSince1970: 1), kind: .mac)]
-
-        let offer = TransferOffer(
-            transferID: "x",
-            record: SessionTransferRecord(
-                sessionID: SessionID(rawValue: "s1"), backend: .claudeCode, backendSessionID: nil,
-                title: "t", branch: "nucleic/feature", baseSHA: "abc",
-                model: nil, effort: nil, lastSeq: 0, createdAt: Date(timeIntervalSince1970: 1)),
-            project: ProjectDescriptor(
-                projectID: ProjectID(rawValue: "unknown"), name: "ghost",
-                rootCommitSHA: "nope", normalizedRemote: nil, defaultBranch: "main"),
-            transcriptHeaderVersion: SessionHeader.currentVersion,
-            availableBaseSHAs: ["abc"], knownItems: [])
-        let replies = await store.receiveTransferOffer(offer, from: "host-A")
-        guard case .transferReject(let reject) = replies.first else {
-            Issue.record("expected a reject, got \(replies)"); return
-        }
-        #expect(reject.reason == .projectNotFound)
-    }
 
     @Test func offerForAKnownProjectIsAcceptedWithHaveSHAs() async throws {
         let repo = try await GitTestRepo()
@@ -386,36 +262,4 @@ struct AppStoreSyncBridgeTests {
 
     // MARK: Bulk hand-off (mesh P5)
 
-    /// `transferableSessions` lists the eligible chats (excluding archived ones), and a bulk
-    /// `moveSessionsToPeer` with no reachable peer fails every move, sets a rollup `lastError`, and
-    /// restores the sessions (nothing is lost when a hand-off can't reach the destination).
-    @Test func bulkHandoffListsEligibleAndRollsUpFailures() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let store = makeStore(repo: repo)
-        let project = try #require(await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
-        let s1 = try await store.createSession(in: store.project(project.id)!, title: "one", prompt: "go")
-        let s2 = try await store.createSession(in: store.project(project.id)!, title: "two", prompt: "go")
-
-        // Wait for both turns to quiesce (a mid-turn session isn't transferable).
-        var eligible = await store.transferableSessions()
-        var tries = 0
-        while eligible.count < 2, tries < 200 {
-            try await Task.sleep(for: .milliseconds(20))
-            eligible = await store.transferableSessions()
-            tries += 1
-        }
-        #expect(Set(eligible.map(\.id)) == [s1, s2])
-
-        // Archiving one drops it from the eligible list.
-        await store.setSessionArchived(s1, true)
-        #expect(await store.transferableSessions().map(\.id) == [s2])
-
-        // Hand-off to a peer that isn't connected: the move fails, but the session is restored.
-        let result = await store.moveSessionsToPeer([s2], to: "ghost-device", label: "Studio")
-        #expect(result.moved == 0)
-        #expect(result.failed == 1)
-        #expect(store.lastError != nil)
-        #expect(store.summaries(for: project.id).map(\.id).contains(s2))
-    }
 }

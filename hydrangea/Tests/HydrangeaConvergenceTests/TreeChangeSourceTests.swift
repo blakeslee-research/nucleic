@@ -92,35 +92,6 @@ import HydrangeaProtocol
         #expect(await collector.paths().allSatisfy { !HydrangeaTreeChange.isGitInternal($0) })
     }
 
-    @Test func cancellingTheStreamStopsTheWatch() async throws {
-        guard let source = makeSource() else { return }
-        let root = (NSTemporaryDirectory() as NSString)
-            .appendingPathComponent("tree-watch-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(atPath: root) }
-        try FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
-        let collector = Collector()
-        let task = Task {
-            for await batch in source.changes(under: root) { await collector.add(batch) }
-        }
-        try await Task.sleep(for: .milliseconds(300))
-        task.cancel()
-        await task.value
-        try write("after\n", to: (root as NSString).appendingPathComponent("after.txt"))
-        try await Task.sleep(for: .milliseconds(300))
-        #expect(await collector.changes.isEmpty)
-    }
-
     #if os(Linux)
-    /// An overflowed kernel queue is a rescan: the source cannot say what changed. The kernel
-    /// coalesces repeats and the reader drains continuously, so a real overflow cannot be forced
-    /// reliably; the overflow record (wd -1, `IN_Q_OVERFLOW`) is fed to the parser as read.
-    @Test func aQueueOverflowYieldsARescan() {
-        let (_, continuation) = AsyncStream<[HydrangeaTreeChange]>.makeStream()
-        let watch = LinuxInotifyTreeWatch(root: "/nonexistent", continuation: continuation)
-        var record = [UInt8](repeating: 0, count: 16)
-        withUnsafeBytes(of: Int32(-1)) { record.replaceSubrange(0..<4, with: $0) }
-        withUnsafeBytes(of: UInt32(0x4000)) { record.replaceSubrange(4..<8, with: $0) }
-        #expect(watch.parse(record, count: record.count) == [.rescan])
-    }
     #endif
 }

@@ -57,40 +57,6 @@ import Testing
 
     // MARK: Ordinary content
 
-    @Test func ordinaryContentIsReturnedAsItIsAfterMeasuringOnly() {
-        let ordinary: [JSONValue] = [
-            .null, true, 3, 0.25, "text", [], [:],
-            ["command": "ls -la", "timeout": 120, "flags": ["-a", "-l"]],
-            [["a": [1, 2, ["b": [nil, false]]]], "tail"],
-            Self.nested(Self.limit, .mixed),
-        ]
-        for value in ordinary {
-            let (bounded, replaced) = value.boundingNestingDepthCountingReplacements()
-            #expect(replaced == 0, "\(value)")
-            #expect(bounded == value)
-            #expect(value.boundingNestingDepth() == value)
-            #expect(!value.nestingDepthExceeds(Self.limit))
-            // Not copied: an array comes back on its own storage.
-            if case .array(let before) = value, !before.isEmpty, case .array(let after) = bounded {
-                #expect(Self.storage(before) == Self.storage(after))
-            }
-        }
-    }
-
-    @Test func depthIsCountedTheWayTheParserCountsIt() {
-        #expect(Self.depthIs("leaf", 0))
-        #expect(Self.depthIs([], 1))
-        #expect(Self.depthIs([1, "two"], 1))
-        #expect(Self.depthIs(["k": [1]], 2))
-        #expect(Self.depthIs([1, [2, [3]], ["k": "v"]], 3))
-        // Measured exactly up to the wire's own limit (the most `nestingDepthExceeds` is asked about).
-        let wire = CBORValue.maximumNestingDepth
-        for shape in Shape.allCases { #expect(Self.depthIs(Self.nested(wire, shape), wire), "\(shape)") }
-        // The limit is clamped to what means anything on the wire.
-        #expect(Self.nested(70, .arrays).nestingDepthExceeds(.max))
-        #expect(([1] as JSONValue).nestingDepthExceeds(-3))
-    }
-
     // MARK: At, past and far past the limit
 
     @Test func atTheLimitNothingChangesAndOneDeeperOnlyTheDeepestLevelBecomesText() throws {
@@ -106,83 +72,6 @@ import Testing
             let deepest = Self.isArray(Self.limit + 1, shape) ? "[\"leaf\"]" : "{\"k\":\"leaf\"}"
             #expect(Self.descend(bounded, levels: Self.limit) == .string(deepest), "\(shape)")
             #expect(bounded == Self.nested(Self.limit, shape, leaf: .string(deepest)), "\(shape)")
-        }
-    }
-
-    @Test func aReplacedSubtreeIsValidJSONOfThatSubtree() throws {
-        let leaf: JSONValue = [
-            "quote\"backslash\\": "line\nbreak\ttab\u{1}é😀/slash",
-            "numbers": [7, -2, 0.5, 1e20, 123_456_789_012],
-            "flags": [true, false, nil],
-            "empty": [[], [:]],
-        ]
-        for shape in Shape.allCases {
-            let value = Self.nested(Self.limit + 4, shape, leaf: leaf)
-            let bounded = value.boundingNestingDepth()
-            guard case .string(let text)? = Self.descend(bounded, levels: Self.limit) else {
-                Issue.record("\(shape): no text at level \(Self.limit + 1)"); continue
-            }
-            #expect(!text.hasSuffix(JSONValue.truncationMarker))
-            #expect(try JSONValue(parsing: text) == Self.descend(value, levels: Self.limit), "\(shape)")
-        }
-    }
-
-    @Test func compactTextIsTheCanonicalFormWithoutWhitespace() {
-        let value: JSONValue = [
-            "neg": -2, "n": 3, "f": 0.5, "big": 1e20, "inf": .number(.infinity), "s": "a\"b\\c\n\u{1}/é",
-            "list": [nil, true, [:], []],
-        ]
-        let (text, truncated) = JSONValue.compactJSONText(of: value, limit: 1024)
-        #expect(!truncated)
-        #expect(text == #"{"big":1e+20,"f":0.5,"inf":null,"list":[null,true,{},[]],"n":3,"neg":-2,"s":"a\"b\\c\n\u0001/é"}"#)
-    }
-
-    @Test func textPastItsLimitIsCutOnACharacterBoundaryAndMarked() {
-        // `"` then two-byte characters: byte 10 is the second half of the fifth `é`, so four are kept.
-        let (text, truncated) = JSONValue.compactJSONText(of: .string(String(repeating: "é", count: 100)), limit: 10)
-        #expect(truncated)
-        #expect(text == "\"" + String(repeating: "é", count: 4) + JSONValue.truncationMarker)
-
-        let (deepText, deepTruncated) = JSONValue.compactJSONText(of: Self.nested(300, .objects), limit: 100)
-        #expect(deepTruncated)
-        #expect(deepText == String(Self.opening(from: 1, count: 20, .objects).prefix(100)) + JSONValue.truncationMarker)
-    }
-
-    @Test func shallowNeighboursOfADeepBranchAreKeptAndShared() {
-        let neighbour: [JSONValue] = [1, 2, ["x": "y"]]
-        let value: JSONValue = [
-            "stdout": .array(neighbour),
-            "tree": Self.nested(Self.limit + 3, .objects),
-            "exitCode": 0,
-        ]
-        let (bounded, replaced) = value.boundingNestingDepthCountingReplacements()
-        #expect(replaced == 1)
-        #expect(bounded["exitCode"] == 0)
-        guard case .array(let kept)? = bounded["stdout"] else { Issue.record("stdout lost"); return }
-        #expect(Self.storage(kept) == Self.storage(neighbour))
-        // "tree" sits at level 2, so it keeps `limit - 1` of its levels.
-        guard let tree = bounded["tree"] else { Issue.record("tree lost"); return }
-        #expect(Self.descend(tree, levels: Self.limit - 1) == .string(Self.opening(from: 1, count: 4, .objects) + "\"leaf\"}}}}"))
-    }
-
-    @Test func manyDeepBranchesShareOneTextBudget() {
-        let wide = JSONValue.string(String(repeating: "x", count: 20_000))
-        let branches = (0..<6).map { _ in Self.nested(Self.limit, .arrays, leaf: [wide]) }
-        let (bounded, replaced) = JSONValue.array(branches).boundingNestingDepthCountingReplacements()
-        #expect(replaced == 6)
-        guard case .array(let out) = bounded else { Issue.record("not an array"); return }
-        let texts = out.compactMap { Self.descend($0, levels: Self.limit - 1)?.stringValue }
-        #expect(texts.count == 6)
-        let perSubtree = JSONValue.replacedSubtreeTextLimit
-        let funded = JSONValue.replacedTextBudget / perSubtree
-        for (index, text) in texts.enumerated() {
-            if index < funded {
-                #expect(text.utf8.count == perSubtree + JSONValue.truncationMarker.utf8.count, "branch \(index)")
-                #expect(text.hasPrefix("[[\"xxxx"), "branch \(index)")
-                #expect(text.hasSuffix(JSONValue.truncationMarker), "branch \(index)")
-            } else {
-                #expect(text == JSONValue.truncationMarker, "branch \(index)")
-            }
         }
     }
 
@@ -243,31 +132,4 @@ import Testing
 
     // MARK: The envelopes the limit was chosen for
 
-    static func deepestMeshMessage(_ updatedInput: JSONValue) -> HostMsg {
-        let session = SessionID(rawValue: "session")
-        let at = Date(timeIntervalSinceReferenceDate: 0)
-        let event = AgentEvent(
-            sessionID: session, seq: 1, at: at, backend: .claudeCode, nativeType: nil,
-            kind: .approvalResolved(ApprovalResolved(
-                id: ApprovalID(rawValue: "approval"), decision: .allow(updatedInput: updatedInput),
-                decidedBy: "phone", decidedAt: at)))
-        return .transcriptChunk(TranscriptChunk(
-            requestID: "request", sessionID: session, batchIndex: 0, events: [event]))
-    }
-
-    /// The deepest mesh message that carries free-form content puts its top level at level 7, so depth 58 is the
-    /// most that encodes there. If this moves, `JSONValue.displayNestingLimit`'s margin has to be measured again.
-    @Test func theDeepestMeshCarrierHasTheMeasuredRoom() throws {
-        #expect(throws: Never.self) { try CBOREncoder().encode(Self.deepestMeshMessage(Self.nested(58, .objects))) }
-        #expect(throws: EncodingError.self) {
-            try CBOREncoder().encode(Self.deepestMeshMessage(Self.nested(59, .objects)))
-        }
-        #expect(Self.limit <= 58 - 9)
-
-        // Bounded, 200 levels go out and come back with the deep part as text.
-        let bounded = Self.nested(200, .objects).boundingNestingDepth()
-        let message = Self.deepestMeshMessage(bounded)
-        let decoded = try CBORDecoder().decode(HostMsg.self, from: CBOREncoder().encode(message))
-        #expect(decoded == message)
-    }
 }

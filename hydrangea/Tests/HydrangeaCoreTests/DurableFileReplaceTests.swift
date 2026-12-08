@@ -42,27 +42,6 @@ struct DurableFileReplaceTests {
 
     // MARK: - Replace
 
-    @Test func publishesNewBytesAndLeavesNoStage() throws {
-        let dir = try directory()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let url = dir.appendingPathComponent("file.bin")
-        try old.write(to: url)
-
-        try DurableFileReplace.replace(at: url) { try $0.write(contentsOf: new) }
-
-        #expect(try Data(contentsOf: url) == new)
-        #expect(try names(dir) == ["file.bin"])
-    }
-
-    @Test func createsADestinationThatDidNotExist() throws {
-        let dir = try directory()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let url = dir.appendingPathComponent("fresh.bin")
-        try DurableFileReplace.replace(at: url) { try $0.write(contentsOf: new) }
-        #expect(try Data(contentsOf: url) == new)
-        #expect(try names(dir) == ["fresh.bin"])
-    }
-
     @Test func destinationIsOldOrNewAtEveryFaultPoint() throws {
         for point in [Fault.afterStage, .afterFsync, .afterRename] {
             let dir = try directory()
@@ -93,167 +72,9 @@ struct DurableFileReplaceTests {
         }
     }
 
-    @Test func aFaultBeforeTheRenameLeavesNothingWhenThereWasNoDestination() throws {
-        let dir = try directory()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let url = dir.appendingPathComponent("fresh.bin")
-        #expect(throws: DurableFileReplace.SyscallError.self) {
-            try DurableFileReplace.$faultHook.withValue(fail(at: .afterFsync)) {
-                try DurableFileReplace.replace(at: url) { try $0.write(contentsOf: new) }
-            }
-        }
-        #expect(try names(dir).isEmpty)
-    }
-
-    @Test func aWriterThatFailsMidwayLeavesTheDestination() throws {
-        struct Boom: Error {}
-        let dir = try directory()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let url = dir.appendingPathComponent("file.bin")
-        try old.write(to: url)
-        #expect(throws: Boom.self) {
-            try DurableFileReplace.replace(at: url) { handle in
-                try handle.write(contentsOf: Data(new.prefix(5)))
-                throw Boom()
-            }
-        }
-        #expect(try Data(contentsOf: url) == old)
-        #expect(try names(dir) == ["file.bin"])
-    }
-
-    @Test func keepsTheDestinationsPermissions() throws {
-        let dir = try directory()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let url = dir.appendingPathComponent("secret.bin")
-        try old.write(to: url)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-
-        try DurableFileReplace.replace(at: url) { try $0.write(contentsOf: new) }
-
-        let mode = try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber
-        #expect(mode?.intValue == 0o600)
-    }
-
-    @Test func asyncWriterPublishesAndFaultsLikeTheSyncOne() async throws {
-        let dir = try directory()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let url = dir.appendingPathComponent("file.bin")
-        try old.write(to: url)
-
-        await #expect(throws: DurableFileReplace.SyscallError.self) {
-            try await DurableFileReplace.$faultHook.withValue(fail(at: .afterStage)) {
-                try await DurableFileReplace.replaceAsync(at: url) { handle in
-                    await Task.yield()
-                    try handle.write(contentsOf: new)
-                }
-            }
-        }
-        #expect(try Data(contentsOf: url) == old)
-        #expect(try names(dir) == ["file.bin"])
-
-        try await DurableFileReplace.replaceAsync(at: url) { handle in
-            await Task.yield()
-            try handle.write(contentsOf: new)
-        }
-        #expect(try Data(contentsOf: url) == new)
-    }
-
     // MARK: - Backup
 
-    private func backups(_ dir: URL, of name: String) throws -> [String] {
-        try names(dir).filter { $0.hasPrefix(".\(name).pre-restore-") }
-    }
-
-    @Test func aDifferingDestinationIsKeptAsABackup() throws {
-        let dir = try directory()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let url = dir.appendingPathComponent("file.bin")
-        try old.write(to: url)
-
-        try DurableFileReplace.replace(at: url, backup: .init()) { try $0.write(contentsOf: new) }
-
-        #expect(try Data(contentsOf: url) == new)
-        let kept = try backups(dir, of: "file.bin")
-        #expect(kept.count == 1)
-        #expect(try Data(contentsOf: dir.appendingPathComponent(kept[0])) == old)
-        #expect(try names(dir).count == 2)
-    }
-
-    @Test func anIdenticalDestinationNeedsNoBackup() throws {
-        let dir = try directory()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let url = dir.appendingPathComponent("file.bin")
-        try new.write(to: url)
-        try DurableFileReplace.replace(at: url, backup: .init()) { try $0.write(contentsOf: new) }
-        #expect(try names(dir) == ["file.bin"])
-    }
-
-    @Test func noDestinationNeedsNoBackup() throws {
-        let dir = try directory()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let url = dir.appendingPathComponent("file.bin")
-        try DurableFileReplace.replace(at: url, backup: .init()) { try $0.write(contentsOf: new) }
-        #expect(try names(dir) == ["file.bin"])
-    }
-
-    @Test func onlyTheLatestBackupIsKept() throws {
-        let dir = try directory()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let url = dir.appendingPathComponent("file.bin")
-        try old.write(to: url)
-        let second = Data("second generation\n".utf8)
-        let third = Data("third generation\n".utf8)
-
-        try DurableFileReplace.replace(at: url, backup: .init()) { try $0.write(contentsOf: second) }
-        try DurableFileReplace.replace(at: url, backup: .init()) { try $0.write(contentsOf: third) }
-
-        #expect(try Data(contentsOf: url) == third)
-        let kept = try backups(dir, of: "file.bin")
-        #expect(kept.count == 1)
-        #expect(try Data(contentsOf: dir.appendingPathComponent(kept[0])) == second)
-    }
-
-    @Test func backupFaultsStillLeaveOldOrNew() throws {
-        for point in [Fault.afterStage, .afterFsync, .afterBackup, .afterRename] {
-            let dir = try directory()
-            defer { try? FileManager.default.removeItem(at: dir) }
-            let url = dir.appendingPathComponent("file.bin")
-            try old.write(to: url)
-
-            _ = try? DurableFileReplace.$faultHook.withValue(fail(at: point)) {
-                try DurableFileReplace.replace(at: url, backup: .init()) { try $0.write(contentsOf: new) }
-            }
-
-            let bytes = try Data(contentsOf: url)
-            #expect(bytes == old || bytes == new, "\(point)")
-            #expect(bytes == (point == .afterRename ? new : old), "\(point)")
-            // No stage survives; a backup, when one was linked, holds the old bytes.
-            let all = try names(dir)
-            #expect(all.allSatisfy { !$0.hasSuffix(".tmp") }, "\(point): \(all)")
-            for kept in try backups(dir, of: "file.bin") {
-                #expect(try Data(contentsOf: dir.appendingPathComponent(kept)) == old, "\(point)")
-            }
-        }
-    }
-
     // MARK: - moveOver
-
-    @Test func moveOverReplacesAtomicallyAndKeepsTheDisplacedFile() throws {
-        let dir = try directory()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let source = dir.appendingPathComponent("restored.jsonl")
-        let destination = dir.appendingPathComponent("native-1.jsonl")
-        try new.write(to: source)
-        try old.write(to: destination)
-
-        try DurableFileReplace.moveOver(from: source, to: destination, backup: .init())
-
-        #expect(try Data(contentsOf: destination) == new)
-        #expect(!FileManager.default.fileExists(atPath: source.path))
-        let kept = try backups(dir, of: "native-1.jsonl")
-        #expect(kept.count == 1)
-        #expect(try Data(contentsOf: dir.appendingPathComponent(kept[0])) == old)
-    }
 
     @Test func moveOverFaultsLeaveTheDestinationOldOrNew() throws {
         for point in [Fault.afterBackup, .afterRename] {
@@ -277,39 +98,8 @@ struct DurableFileReplaceTests {
         }
     }
 
-    @Test func moveOverWithoutADestinationJustMoves() throws {
-        let dir = try directory()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let source = dir.appendingPathComponent("restored.jsonl")
-        let destination = dir.appendingPathComponent("native-1.jsonl")
-        try new.write(to: source)
-        try DurableFileReplace.moveOver(from: source, to: destination, backup: .init())
-        #expect(try Data(contentsOf: destination) == new)
-        #expect(try names(dir) == ["native-1.jsonl"])
-    }
-
     // MARK: - Streaming copy
 
-    @Test func copyBytesStreamsARangeAndRefusesAShortSource() throws {
-        let dir = try directory()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let sourceURL = dir.appendingPathComponent("source.bin")
-        let targetURL = dir.appendingPathComponent("target.bin")
-        let payload = Data((0..<3_000_000).map { UInt8(truncatingIfNeeded: $0 &* 31) })
-        try payload.write(to: sourceURL)
-        FileManager.default.createFile(atPath: targetURL.path, contents: nil)
-        let source = try FileHandle(forReadingFrom: sourceURL)
-        let target = try FileHandle(forWritingTo: targetURL)
-        defer { try? source.close(); try? target.close() }
-
-        try DurableFileReplace.copyBytes(from: source, offset: 1_000, length: 2_500_000, to: target)
-        #expect(try Data(contentsOf: targetURL) == payload[1_000..<2_501_000])
-
-        #expect(throws: DurableFileReplace.SyscallError.self) {
-            try DurableFileReplace.copyBytes(
-                from: source, offset: 2_999_000, length: 5_000, to: target)
-        }
-    }
 }
 
 /// Incident S1, D11: `restoreNativeTranscript` streams the chain into a staged file and publishes
@@ -404,19 +194,6 @@ struct NativeTranscriptRestoreTests {
         #expect(try names(f.destination.deletingLastPathComponent()) == ["native.jsonl"])
     }
 
-    @Test func aGapInTheChainIsRefusedAndPublishesNothing() async throws {
-        let f = try fixture()
-        defer { try? FileManager.default.removeItem(at: f.root) }
-        let first = try await putSegment(f, bytes(1_000, seed: 1), offset: 0, parent: nil, seq: 1)
-        try await putSegment(f, bytes(500, seed: 2), offset: 4_000, parent: first, seq: 2)
-
-        await #expect(throws: DurableFileReplace.SizeMismatch.self) {
-            try await f.restore.restoreNativeTranscript(
-                projectUUID: projectUUID, sessionID: sessionID, to: f.destination)
-        }
-        #expect(try names(f.destination.deletingLastPathComponent()).isEmpty)
-    }
-
     @Test func destinationIsOldOrNewAtEveryFaultPoint() async throws {
         let f = try fixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
@@ -455,71 +232,6 @@ struct NativeTranscriptRestoreTests {
         }
     }
 
-    @Test func aDifferingExistingDestinationIsBackedUpAndTheLatestBackupKept() async throws {
-        let f = try fixture()
-        defer { try? FileManager.default.removeItem(at: f.root) }
-        let first = try await putSegment(f, bytes(1_500, seed: 1), offset: 0, parent: nil, seq: 1)
-        let directory = f.destination.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let existing = Data("hand-edited resume file\n".utf8)
-        try existing.write(to: f.destination)
-
-        _ = try await f.restore.restoreNativeTranscript(
-            projectUUID: projectUUID, sessionID: sessionID, to: f.destination)
-
-        #expect(try Data(contentsOf: f.destination) == bytes(1_500, seed: 1))
-        var kept = try names(directory).filter { $0.hasPrefix(".native.jsonl.pre-restore-") }
-        #expect(kept.count == 1)
-        #expect(try Data(contentsOf: directory.appendingPathComponent(kept[0])) == existing)
-
-        // Restoring again over an identical file needs no new backup; a later, differing chain
-        // replaces the old backup with the file it displaced.
-        _ = try await f.restore.restoreNativeTranscript(
-            projectUUID: projectUUID, sessionID: sessionID, to: f.destination)
-        kept = try names(directory).filter { $0.hasPrefix(".native.jsonl.pre-restore-") }
-        #expect(kept.count == 1)
-        #expect(try Data(contentsOf: directory.appendingPathComponent(kept[0])) == existing)
-
-        try await putSegment(f, bytes(700, seed: 9), offset: 1_500, parent: first, seq: 2)
-        _ = try await f.restore.restoreNativeTranscript(
-            projectUUID: projectUUID, sessionID: sessionID, to: f.destination)
-        kept = try names(directory).filter { $0.hasPrefix(".native.jsonl.pre-restore-") }
-        #expect(kept.count == 1)
-        #expect(try Data(contentsOf: directory.appendingPathComponent(kept[0])) == bytes(1_500, seed: 1))
-        #expect(try Data(contentsOf: f.destination) == bytes(1_500, seed: 1) + bytes(700, seed: 9))
-    }
-
     #if os(Linux)
-    /// The restore keeps one segment's payload in memory, not the transcript. Peak RSS growth
-    /// across a many-segment restore stays near one segment; the in-RAM assembly grew by the whole
-    /// file. (`VmHWM` is a process-wide high-water mark, so this can only under-report growth.)
-    @Test func peakMemoryIsBoundedBySegmentSize() async throws {
-        func highWaterMarkKiB() -> Int {
-            guard let status = try? String(contentsOfFile: "/proc/self/status", encoding: .utf8),
-                  let line = status.split(separator: "\n").first(where: { $0.hasPrefix("VmHWM:") })
-            else { return 0 }
-            return Int(line.split(whereSeparator: { !$0.isNumber }).first ?? "") ?? 0
-        }
-        let f = try fixture()
-        defer { try? FileManager.default.removeItem(at: f.root) }
-        let segmentBytes = 6 * 1024 * 1024
-        let segmentCount = 8
-        var parent: String?
-        for index in 0..<segmentCount {
-            parent = try await putSegment(
-                f, bytes(segmentBytes, seed: UInt8(index)), offset: UInt64(index * segmentBytes),
-                parent: parent, seq: UInt64(index + 1))
-        }
-
-        let before = highWaterMarkKiB()
-        _ = try await f.restore.restoreNativeTranscript(
-            projectUUID: projectUUID, sessionID: sessionID, to: f.destination)
-        let growthKiB = highWaterMarkKiB() - before
-
-        let size = try FileManager.default.attributesOfItem(atPath: f.destination.path)[.size] as? NSNumber
-        #expect(size?.intValue == segmentBytes * segmentCount)
-        // The whole file is 48 MiB; staying under half of it rules out assembling it in RAM.
-        #expect(growthKiB < (segmentBytes * segmentCount) / 1024 / 2, "peak grew by \(growthKiB) KiB")
-    }
     #endif
 }

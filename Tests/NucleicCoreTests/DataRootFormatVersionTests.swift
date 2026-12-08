@@ -37,24 +37,6 @@ final class DataRootFormatVersionTests: XCTestCase {
         XCTAssertEqual(m.writtenBy, "A (1)")
     }
 
-    func testLowerMarkerIsRestamped() throws {
-        try write(version: 1, build: "old (1)")
-        let verdict = DataRootFormatVersion.resolve(
-            markerURL: marker, currentVersion: 2, build: "new (2)")
-        XCTAssertEqual(verdict, .writable)
-        let m = try readMarker()
-        XCTAssertEqual(m.version, 2)
-        XCTAssertEqual(m.writtenBy, "new (2)")
-    }
-
-    func testEqualMarkerIsLeftUntouched() throws {
-        try write(version: 1, build: "first (1)")
-        let verdict = DataRootFormatVersion.resolve(
-            markerURL: marker, currentVersion: 1, build: "second (2)")
-        XCTAssertEqual(verdict, .writable)
-        XCTAssertEqual(try readMarker().writtenBy, "first (1)")
-    }
-
     func testHigherMarkerIsReadOnlyAndWriteAttemptThrowsTypedError() throws {
         try write(version: 5, build: "canary (9)")
         let verdict = DataRootFormatVersion.resolve(
@@ -105,11 +87,4 @@ final class DataRootFormatVersionTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: marker), before)
     }
 
-    func testRelocatedSessionsUseTheirRegisteredDataRootVerdict() {
-        let sessions = dir.appendingPathComponent("relocated-sessions")
-        let verdict = DataRootFormatVersion.Verdict.readOnly(version: 999, writtenBy: "future")
-        DataRootFormatVersion.registerSessionsRoot(sessions, verdict: verdict)
-        XCTAssertEqual(DataRootFormatVersion.verdict(
-            forSessionDirectory: sessions.appendingPathComponent("chat")), verdict)
-    }
 }

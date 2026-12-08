@@ -103,21 +103,6 @@ import Testing
         #expect(try await post(write, token: "tok") == .object([:]))
     }
 
-    @Test func stepBoundariesAreOffByDefault() {
-        #expect(!ClaudeCodeBackend.Configuration().stepBoundaries)
-        #expect(!ClaudeCodeBackend().supportsStepBoundaries)
-        #expect(ClaudeCodeBackend(configuration: .init(stepBoundaries: true)).supportsStepBoundaries)
-    }
-
-    @Test func pauseIsRefusedWhenOffOrIdle() async {
-        await #expect(throws: BackendError.self) {
-            _ = try await ClaudeCodeBackend().pauseAtNextStep()
-        }
-        await #expect(throws: BackendError.self) {
-            _ = try await ClaudeCodeBackend(configuration: .init(stepBoundaries: true))
-                .pauseAtNextStep()
-        }
-    }
 }
 
 private actor SeenCalls {

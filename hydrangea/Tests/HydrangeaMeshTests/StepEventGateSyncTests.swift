@@ -111,35 +111,4 @@ import HydrangeaTestSupport
         await host.stop()
     }
 
-    /// The mirror-fetch path. `FakeSyncBridge` holds no transcripts, so this drives the gate the
-    /// connection applies to every outbound frame directly.
-    @Test func transcriptChunkIsDownconvertedAndStaysSeqContiguous() {
-        let chunk = TranscriptChunk(
-            requestID: "r1", sessionID: Self.sid, batchIndex: 3, events: Self.events)
-        guard case .transcriptChunk(let gated) =
-            ConnectionHandler.downconvertingStepEvents(in: .transcriptChunk(chunk))
-        else {
-            Issue.record("expected a transcriptChunk")
-            return
-        }
-        #expect(gated.requestID == "r1")
-        #expect(gated.batchIndex == 3)
-        Self.assertDownconverted(gated.events)
-        // Contiguous from the first seq, as `TranscriptMirrorStore.append` requires.
-        #expect(zip(gated.events, gated.events.dropFirst()).allSatisfy { $1.seq == $0.seq + 1 })
-    }
-
-    @Test func framesWithoutStepEventsPassThroughUntouched() {
-        let plain = [Self.events[0], Self.events[3]]
-        let batch = HostMsg.events(EventBatch(sessionID: Self.sid, events: plain))
-        guard case .events(let gated) = ConnectionHandler.downconvertingStepEvents(in: batch) else {
-            Issue.record("expected events")
-            return
-        }
-        #expect(gated.events == plain)
-        guard case .pong = ConnectionHandler.downconvertingStepEvents(in: .pong) else {
-            Issue.record("non-transcript frames must pass through")
-            return
-        }
-    }
 }

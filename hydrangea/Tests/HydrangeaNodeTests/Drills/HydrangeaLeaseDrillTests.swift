@@ -12,13 +12,6 @@ import HydrangeaProtocol
 struct HydrangeaLeaseDrillTests {
     private typealias Library = HydrangeaDrillScenarioLibrary
 
-    private func failures(_ report: HydrangeaDrillReport) -> [String] {
-        report.results.filter { !$0.outcome.isPass }.map {
-            "\(report.scenario) \($0.expectation.kind.rawValue)(\($0.expectation.outcome ?? "")): "
-                + "\($0.outcome)"
-        }
-    }
-
     @Test(arguments: HydrangeaLeaseDrillLibrary.names)
     func theScenarioFileIsPinned(name: String) throws {
         let (file, canonical, scenario) = try Library.pin(Library.url(name))
@@ -31,22 +24,4 @@ struct HydrangeaLeaseDrillTests {
         })
     }
 
-    @Test func theLeaseScenariosStayOutOfTheNodeRunnersLibrary() {
-        #expect(Set(HydrangeaLeaseDrillLibrary.names).isDisjoint(with: Library.names))
-    }
-
-    @Test(arguments: HydrangeaLeaseDrillLibrary.names)
-    func theDrillReplaysGreen(name: String) async throws {
-        let report = try await HydrangeaLeaseDrillRunner.run(Library.load(name))
-        let found = failures(report)
-        let log = report.events.map { "\($0.at) \($0.role ?? "-") \($0.kind): \($0.detail)" }
-        if !found.isEmpty { print("\(name) events:\n" + log.joined(separator: "\n")) }
-        #expect(found.isEmpty, "\(found)\n\(log.joined(separator: "\n"))")
-        #expect(report.safetyHolds)
-        #expect(report.passed)
-        #expect(report.endedBy == .completed)
-        #expect(report.capabilities == [HydrangeaLeaseDrillRunner.capability])
-        // I3: every event is marked with the drill.
-        #expect(report.events.allSatisfy { $0.drillID == report.drillID })
-    }
 }

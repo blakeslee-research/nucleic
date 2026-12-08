@@ -415,18 +415,25 @@ enum ModelCatalog {
     /// Approximate input context-window size (tokens) for a model SKU, used by the
     /// composer's session context-usage indicator. The opted-in GPT-6.1 Sol and `[1m]` Claude
     /// variants get the 1M window; standard Opus 4.8 gets 256K.
+    ///
+    /// Claude's 1M-window models report the window Claude Code actually compacts at: its 400K
+    /// "auto" default, or 1M when the user opted back in or the chat is part of an Orchestra
+    /// (`orchestra`), which always runs at 1M (`AgentContextWindowSettings`).
     static func contextWindow(
         for sku: String,
+        orchestra: Bool = false,
         defaults: UserDefaults = ContainerServiceSettings.defaults
     ) -> Int {
         if AgentContextWindowSettings.usesOneMillionContext(for: sku, defaults: defaults) {
             return AgentContextWindowSettings.oneMillionContextTokens
         }
-        if sku.contains("[1m]") { return 1_000_000 }
-        if sku.hasPrefix("claude-fable") { return 1_000_000 }  // Fable 5.2: 1M (max and default)
-        if sku.hasPrefix("claude-sonnet-5-5") { return 1_000_000 }  // Sonnet 5.5: 1M
-        if sku.hasPrefix("claude-opus-5-5") { return 1_000_000 }  // Opus 5.5: 1M
-        if sku.hasPrefix("claude-haiku-5-5") { return 1_000_000 }  // Haiku 5.5: 1M
+        // Fable 5.2, Opus/Sonnet/Haiku 5.5 and the `[1m]` SKUs all have a 1M model window.
+        if AgentContextWindowSettings.isClaudeOneMillionModel(sku) {
+            return AgentContextWindowSettings.usesClaudeOneMillionContext(
+                for: sku, orchestra: orchestra, defaults: defaults)
+                ? AgentContextWindowSettings.oneMillionContextTokens
+                : AgentContextWindowSettings.claudeDefaultAutoCompactTokens
+        }
         if sku.hasPrefix("claude-opus-4-8") { return 256_000 }
         if sku.hasPrefix("gpt-5") { return 350_000 }  // codex gpt-5.x window (~353K observed)
         // The GPT-6 lineup hasn't been measured beyond Sol's opt-in 1M; inherit the gpt-5.x window
@@ -547,12 +554,9 @@ enum ModelCatalog {
         IntelligenceLevel(rawValue: UserDefaults.standard.integer(forKey: defaultIntelligenceLevelKey))
             ?? .fallback
     }
-    /// The pinned routing provider, or nil for "any connected".
-    static var storedIntelligencePinnedProvider: BackendID? {
-        guard let raw = UserDefaults.standard.string(forKey: intelligencePinnedProviderKey),
-            !raw.isEmpty
-        else { return nil }
-        return BackendID(rawValue: raw)
+    /// The providers routing may use (empty = "any connected"); see `IntelligenceProviderSelection`.
+    static var storedIntelligencePinnedProviders: Set<BackendID> {
+        IntelligenceProviderSelection.parse(UserDefaults.standard.string(forKey: intelligencePinnedProviderKey))
     }
     static var storedDefaultAuto: Bool {
         UserDefaults.standard.bool(forKey: defaultAutoKey)

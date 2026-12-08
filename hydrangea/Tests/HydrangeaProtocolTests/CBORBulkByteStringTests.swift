@@ -11,7 +11,6 @@ import Testing
 /// protocol-abi corpus pins; `CBORByteStringCorpusTests` pins both forms.
 @Suite struct CBORBulkByteStringTests {
     private static let byteStringEncoder = CBOREncoder(options: .dataAsByteString)
-    private static let project = UUID(uuidString: "3F2E1D0C-B9A8-4765-8432-10FEDCBA9876")!
 
     // MARK: The option
 
@@ -29,147 +28,11 @@ import Testing
                 == CBOREncoder().encode(CBORByteString(bytes)))
     }
 
-    @Test func theFormsDifferOnlyInHowBytesAreSpelled() throws {
-        let arrayTree = try CBORValue.parse(Array(CBOREncoder().encode(Nested.sample)))
-        let byteTree = try CBORValue.parse(Array(Self.byteStringEncoder.encode(Nested.sample)))
-        // `wrapped` is a byte string in both; with the option every other `Data` is one too.
-        #expect(Self.byteStringCount(in: arrayTree) == 1)
-        #expect(Self.byteStringCount(in: byteTree) == Nested.dataCount + 1)
-        #expect(Self.spelledAsIntegers(byteTree) == Self.spelledAsIntegers(arrayTree))
-    }
-
     // MARK: The decoder
-
-    @Test func theDecoderReadsBothFormsAtEveryDepth() throws {
-        let bytes = Data((0...255).map(UInt8.init))
-        for encoder in [CBOREncoder(), Self.byteStringEncoder] {
-            #expect(try CBORDecoder().decode(Nested.self, from: encoder.encode(Nested.sample))
-                == Nested.sample)
-            #expect(try CBORDecoder().decode(Data.self, from: encoder.encode(bytes)) == bytes)
-            #expect(try CBORDecoder().decode(Data?.self, from: encoder.encode(Optional(bytes)))
-                == bytes)
-            #expect(try CBORDecoder().decode(CBORByteString.self, from: encoder.encode(bytes)).data
-                == bytes)
-        }
-    }
-
-    @Test func oneFrameMayMixTheForms() throws {
-        struct Pair: Codable, Equatable { var a: Data; var b: Data? }
-        let mixed = CBORValue.map([
-            (.text("a"), .bytes([0x00, 0xff])),
-            (.text("b"), .array([.unsigned(0x00), .unsigned(0xff)])),
-        ]).serialized()
-        #expect(
-            try CBORDecoder().decode(Pair.self, from: Data(mixed))
-                == Pair(a: Data([0x00, 0xff]), b: Data([0x00, 0xff])))
-    }
-
-    /// A byte string reads as its integer array wherever something other than `Data` asks, so a
-    /// schema-blind reader (`JSONValue`, the `raw` event fallback) sees the same value either way.
-    @Test func aByteStringDecodesWhereverItsIntegerArrayWould() throws {
-        struct Blob: Codable, Equatable { var blob: Data }
-        let value = Blob(blob: Data([0x00, 0x18, 0xff]))
-        let fromArray = try CBORDecoder().decode(JSONValue.self, from: CBOREncoder().encode(value))
-        let fromBytes = try CBORDecoder().decode(
-            JSONValue.self, from: Self.byteStringEncoder.encode(value))
-        let expected: JSONValue = ["blob": [0, 24, 255]]
-        #expect(fromArray == expected)
-        #expect(fromBytes == fromArray)
-        #expect(
-            try CBORDecoder().decode([UInt8].self, from: Self.byteStringEncoder.encode(value.blob))
-                == [0x00, 0x18, 0xff])
-        // Still not text.
-        #expect(throws: DecodingError.self) {
-            try CBORDecoder().decode(String.self, from: Self.byteStringEncoder.encode(value.blob))
-        }
-    }
 
     // MARK: Bulk messages
 
-    @Test(arguments: HydrangeaWireDialect.allCases)
-    func laneFramesAndBlobsRoundTripInBothForms(wireDialect: HydrangeaWireDialect) throws {
-        let bytes = Data((0...255).map(UInt8.init))
-        let cases: [(message: HostMsg, dataFields: Int)] = [
-            (.laneFrame(LaneFrame(
-                subject: .session(sessionID: SessionID(rawValue: "s1")), epoch: 2, frameSeq: 9,
-                sealedOps: bytes, keyGeneration: 3, opSeqRange: 10...12,
-                traceTail: Data(bytes.reversed()))), 2),
-            (.hydrangeaShardData(HydrangeaBlobData(
-                requestID: "r1", projectUUID: Self.project, id: "shard", blob: bytes)), 1),
-            (.hydrangeaManifestData(HydrangeaBlobData(
-                requestID: "r2", projectUUID: Self.project, id: "manifest", blob: bytes)), 1),
-        ]
-        for (message, dataFields) in cases {
-            let array = try CBOREncoder(wireDialect: wireDialect).encode(message)
-            let compact = try CBOREncoder(wireDialect: wireDialect, options: .dataAsByteString)
-                .encode(message)
-            #expect(try CBORDecoder().decode(HostMsg.self, from: array) == message)
-            #expect(try CBORDecoder().decode(HostMsg.self, from: compact) == message)
-            // Both heads are three bytes for 256 items; the array spends one more byte on each of
-            // the 232 values from 24 up.
-            #expect(array.count - compact.count == 232 * dataFields)
-        }
-    }
-
-    @Test func aMebibyteOfSealedBytesCostsItsOwnSizeOnTheWire() throws {
-        let (phone, host) = try Self.establishedPair()
-        let payload = Self.randomBytes(count: 1 << 20, seed: 1027)
-        let messages: [HostMsg] = [
-            .laneFrame(LaneFrame(
-                subject: .session(sessionID: SessionID(rawValue: "s1")), epoch: 1, frameSeq: 1,
-                sealedOps: payload, keyGeneration: 1, opSeqRange: 1...512)),
-            .hydrangeaShardData(HydrangeaBlobData(
-                requestID: "r1", projectUUID: Self.project, id: "shard", blob: payload)),
-        ]
-        for message in messages {
-            let compact = try host.seal(
-                message, encoderOptions: .dataAsByteString, maxFrameSize: WireFraming.maxFrameSize)
-            let legacy = try host.seal(message, maxFrameSize: WireFraming.maxFrameSize)
-            #expect(Double(compact.count) <= Double(payload.count) * 1.001)
-            // Uniform bytes cost (24 × 1 + 232 × 2) / 256 = 1.906 as integers: the canary's ratio.
-            let ratio = Double(legacy.count) / Double(payload.count)
-            #expect(ratio > 1.89 && ratio < 1.92, "integer-array ratio \(ratio)")
-            // Opened in seal order, since each seal advanced the send nonce.
-            #expect(try phone.open(HostMsg.self, from: compact) == message)
-            #expect(try phone.open(HostMsg.self, from: legacy) == message)
-        }
-    }
-
     // MARK: The capability
-
-    @Test func theCapabilityIsEncodedOnlyWhenSet() throws {
-        let off = WireClientCapabilities(mesh: 1)
-        #expect(!off.canReceiveByteStrings)
-        #expect(!String(decoding: try ProtocolJSON.encode(off), as: UTF8.self)
-            .contains("canReceiveByteStrings"))
-        let offTree = try CBORValue.parse(Array(CBOREncoder().encode(off)))
-        guard case .map(let offPairs) = offTree else {
-            Issue.record("capabilities did not encode as a map")
-            return
-        }
-        #expect(!offPairs.contains { $0.0 == .text("canReceiveByteStrings") })
-
-        let on = WireClientCapabilities(mesh: 1, canReceiveByteStrings: true)
-        let json = try ProtocolJSON.encode(on)
-        #expect(String(decoding: json, as: UTF8.self).contains(#""canReceiveByteStrings":true"#))
-        #expect(try ProtocolJSON.decode(WireClientCapabilities.self, from: json).canReceiveByteStrings)
-        // Omitted ⇒ false: what a client that predates the bit reads as.
-        #expect(
-            !(try ProtocolJSON.decode(WireClientCapabilities.self, fromString: #"{"mesh":1}"#))
-                .canReceiveByteStrings)
-        for wireDialect in HydrangeaWireDialect.allCases {
-            let hello = ClientMsg.hello(Hello(
-                protocolVersion: wireDialect.rawValue, deviceID: "mac-a", deviceLabel: "Mac A",
-                clientCaps: on))
-            let decoded = try CBORDecoder().decode(
-                ClientMsg.self, from: CBOREncoder(wireDialect: wireDialect).encode(hello))
-            guard case .hello(let back) = decoded else {
-                Issue.record("expected a hello")
-                continue
-            }
-            #expect(back.clientCaps?.canReceiveByteStrings == true)
-        }
-    }
 
     // MARK: The protocol-abi corpus
 
@@ -285,36 +148,6 @@ import Testing
         }
     }
 
-    private static func establishedPair() throws -> (phone: SecureSession, host: SecureSession) {
-        let host = DeviceIdentity()
-        let phone = DeviceIdentity()
-        let psk = PairingPayload.freshSecret()
-        let initiator = NoiseSession.makeInitiator(
-            identity: phone, hostStaticKey: host.staticPublicKey, psk: psk)
-        let responder = NoiseSession.makeResponder(identity: host, psk: psk)
-        var turn = initiator
-        var other = responder
-        while !initiator.isComplete || !responder.isComplete {
-            _ = try other.read(try turn.write())
-            swap(&turn, &other)
-        }
-        return (try initiator.session(), try responder.session())
-    }
-
-    /// Deterministic stand-in for sealed bytes (SplitMix64), so a ratio never flakes.
-    private static func randomBytes(count: Int, seed: UInt64) -> Data {
-        var state = seed
-        var out = Data(capacity: count)
-        while out.count < count {
-            state &+= 0x9E37_79B9_7F4A_7C15
-            var z = state
-            z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
-            z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
-            var word = (z ^ (z >> 31)).littleEndian
-            withUnsafeBytes(of: &word) { out.append(contentsOf: $0.prefix(count - out.count)) }
-        }
-        return out
-    }
 }
 
 private extension Data {

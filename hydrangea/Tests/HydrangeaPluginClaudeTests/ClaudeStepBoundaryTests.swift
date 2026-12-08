@@ -66,12 +66,6 @@ import HydrangeaRuntime
         return calls
     }
 
-    @Test func verifiedCLIVersionMatchesTheRecordedEvidence() throws {
-        let env = try String(
-            contentsOf: Self.results.appendingPathComponent("env.txt"), encoding: .utf8)
-        #expect(env.contains("claude:      \(ClaudeStepBoundary.verifiedCLIVersion) (Claude Code)"))
-    }
-
     /// The F4 `predefer2` run: Read runs, the pause is armed, the Write's hook answers `defer`,
     /// and the CLI's result carries that Write as `deferred_tool_use`.
     @Test func deferAtTheSecondCallProducesTheRecordedCheckpoint() throws {
@@ -129,37 +123,6 @@ import HydrangeaRuntime
             AgentStepCheckpoint.self, from: ProtocolJSON.encode(checkpoint)) == checkpoint)
     }
 
-    /// The F4 step loop's first hop ran without a pause: every step closes at the turn's result.
-    @Test func anUnpausedTurnClosesItsLastStepAtTheResult() throws {
-        var tracker = ClaudeStepBoundary.Tracker()
-        let read = ClaudeStepBoundary.HookCall(
-            toolUseID: "toolu_a", toolName: "Read", input: .object([:]),
-            backendSessionID: "s", transcriptPath: nil)
-        let write = ClaudeStepBoundary.HookCall(
-            toolUseID: "toolu_b", toolName: "Write", input: .object([:]),
-            backendSessionID: "s", transcriptPath: nil)
-        _ = tracker.preToolUse(read, transcriptLength: nil)
-        let second = tracker.preToolUse(write, transcriptLength: 100)
-        #expect(second.answer == .proceed)
-        #expect(second.events.map(\.tag) == ["stepCompleted", "stepStarted"])
-        let end = tracker.turnEnded(transcriptLength: 250)
-        #expect(end == [.stepCompleted(StepCompleted(
-            stepIndex: 1, toolCallID: "toolu_b", toolName: "Write",
-            durability: StepDurabilityMarker(source: .claudeJSONL, byteOffset: 250)))])
-        #expect(tracker.completedSteps == 2)
-        // No defer, no checkpoint.
-        let run = RunSpec(
-            sessionID: Self.session, worktree: "/w", prompt: AgentInput(parts: []),
-            extensions: RunExtensions())
-        #expect(tracker.checkpoint(
-            sessionID: Self.session, fallbackBackendSessionID: "s", run: run, createdAt: Date())
-            == nil)
-        // An ordinary result line is not a pause.
-        let ordinary = #"{"type":"result","subtype":"success","stop_reason":"end_turn","terminal_reason":"completed","result":"DONE"}"#
-        #expect(ClaudeStepBoundary.isResultLine(ordinary))
-        #expect(ClaudeStepBoundary.deferredToolUse(inResultLine: ordinary) == nil)
-    }
-
     @Test func hookAnswersNeverBypassThePermissionGate() throws {
         // Proceed is "no decision": an `allow` here would skip `--permission-prompt-tool`.
         #expect(ClaudeStepBoundary.HookAnswer.proceed.wireJSON() == "{}")
@@ -171,40 +134,6 @@ import HydrangeaRuntime
             == Self.deferReason)
     }
 
-    @Test func hookInputParsingIgnoresOtherEvents() {
-        let post: JSONValue = .object([
-            "hook_event_name": .string("PostToolUse"), "tool_use_id": .string("t"),
-            "tool_name": .string("Read"),
-        ])
-        #expect(ClaudeStepBoundary.HookCall(hookInput: post) == nil)
-        #expect(ClaudeStepBoundary.HookCall(hookInput: .object(["tool_name": .string("Read")]))
-            == nil)
-    }
-
-    @Test func hookSettingsInstallOneHTTPHookAndMergeWithConfiguredSettings() throws {
-        let hook = ClaudeStepBoundary.hookSettings(baseURL: "http://127.0.0.1:4000", token: "tok")
-        let entry = try #require(hook["hooks"]?["PreToolUse"]?[0])
-        #expect(entry["matcher"]?.stringValue == "*")
-        let http = try #require(entry["hooks"]?[0])
-        #expect(http["type"]?.stringValue == "http")
-        #expect(http["url"]?.stringValue == "http://127.0.0.1:4000/claude-pre-tool-use")
-        #expect(http["headers"]?["Authorization"]?.stringValue == "Bearer tok")
-
-        let base = #"{"model":"x","hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[]}],"Stop":[]}}"#
-        let merged = ClaudeStepBoundary.mergedSettings(base: base, hookSettings: hook)
-        #expect(merged["model"]?.stringValue == "x")
-        #expect(merged["hooks"]?["Stop"] == .array([]))
-        #expect(merged["hooks"]?["PreToolUse"]?.arrayValue?.count == 2)
-        #expect(merged["hooks"]?["PreToolUse"]?[0]?["matcher"]?.stringValue == "Bash")
-        #expect(ClaudeStepBoundary.mergedSettings(base: nil, hookSettings: hook) == hook)
-    }
-
-    @Test func transcriptPathIsMadeRelativeToTheConfigHome() {
-        #expect(ClaudeStepBoundary.relativeTranscriptPath(
-            "/root/.claude/projects/-tmp-work/385c.jsonl") == "projects/-tmp-work/385c.jsonl")
-        #expect(ClaudeStepBoundary.relativeTranscriptPath("/tmp/elsewhere.jsonl") == nil)
-        #expect(ClaudeStepBoundary.relativeTranscriptPath(nil) == nil)
-    }
 }
 
 // MARK: - A5 resume at a step checkpoint
@@ -246,142 +175,6 @@ extension ClaudeStepBoundaryTests {
             sessionID: session, backendSessionID: backendSessionID, worktree: worktree,
             prompt: prompt, model: "claude-haiku-5-5", autoApprove: autoApprove, fork: fork,
             extensions: RunExtensions())
-    }
-
-    private func tempTranscript(_ transform: (String) -> String) throws -> String {
-        let source = try String(contentsOf: Self.recordedTranscript, encoding: .utf8)
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("claude-resume-\(UUID().uuidString).jsonl")
-        try transform(source).write(to: url, atomically: true, encoding: .utf8)
-        return url.path
-    }
-
-    @Test func theCheckpointMapsOntoAPromptlessResumeOfTheSameSession() throws {
-        let checkpoint = try Self.recordedCheckpoint()
-        let plan = try ClaudeStepBoundary.resumePlan(
-            checkpoint: checkpoint, spec: Self.spec(), transcriptPath: Self.recordedTranscript.path)
-        #expect(plan.arguments == ["--resume", Self.backendSession])
-        #expect(plan.pending.toolCallID == Self.deferredID)
-        #expect(plan.pending.toolName == "Write")
-        #expect(plan.stepIndex == 1)
-        #expect(plan.sourceWorktree == Self.worktree)
-        #expect(plan.destinationWorktree == Self.destinationWorktree)
-        // The recorded JSONL ends with the live marker the resume consumes.
-        #expect(ClaudeStepBoundary.hasDeferMarker(
-            transcriptPath: Self.recordedTranscript.path, toolUseID: Self.deferredID))
-    }
-
-    /// The F4 rewrite resume: the first hook is the deferred Write's id, the rewritten
-    /// `updatedInput` is exactly what the spike's hook produced for host B, and the step
-    /// numbering continues from the checkpoint.
-    @Test func theRefiredHookIsRewrittenAndStepsKeepFlowing() throws {
-        let checkpoint = try Self.recordedCheckpoint()
-        let plan = try ClaudeStepBoundary.resumePlan(
-            checkpoint: checkpoint, spec: Self.spec(), transcriptPath: nil)
-
-        let log = try String(
-            contentsOf: Self.results.appendingPathComponent("r-D2-diffnew-rewrite/hooks.log.txt"),
-            encoding: .utf8)
-        let fired = log.split(separator: "\n").filter { $0.contains("PreToolUse #") }
-            .compactMap { $0.split(separator: " ").first { $0.hasPrefix("id=") }?.dropFirst(3) }
-            .map(String.init)
-        try #require(fired.count == 2)
-        #expect(fired[0] == Self.deferredID)  // the same tool_use id, re-fired
-        let recorded = try #require(log.split(separator: "\n")
-            .first { $0.contains("rewrite updatedInput=") }
-            .flatMap { $0.components(separatedBy: "updatedInput=").last })
-
-        let original = checkpoint.pendingToolCall?.input ?? .null
-        let write = ClaudeStepBoundary.HookCall(
-            toolUseID: Self.deferredID, toolName: "Write", input: original,
-            backendSessionID: Self.backendSession, transcriptPath: nil)
-        let answer = try #require(plan.hookAnswer(for: write))
-        guard case .updateInput(let updated, let auto) = answer else {
-            Issue.record("expected an input rewrite")
-            return
-        }
-        #expect(auto)
-        #expect(updated == (try JSONValue(parsing: recorded)))
-        #expect(updated["file_path"]?.stringValue == "\(Self.destinationWorktree)/b.txt")
-        #expect(updated["content"] == original["content"])
-
-        // Steps: the pending call is step 1, the model's next call (a new id) is step 2.
-        var tracker = ClaudeStepBoundary.Tracker(resumingAfter: plan.stepIndex)
-        let first = tracker.preToolUse(write, transcriptLength: nil)
-        #expect(first.events == [.stepStarted(StepStarted(
-            stepIndex: 1, toolCallID: Self.deferredID, toolName: "Write"))])
-        let read = ClaudeStepBoundary.HookCall(
-            toolUseID: fired[1], toolName: "Read", input: .object([:]),
-            backendSessionID: Self.backendSession, transcriptPath: nil)
-        #expect(plan.hookAnswer(for: read) == nil)  // only the pending call is rewritten
-        let second = tracker.preToolUse(read, transcriptLength: 12_000)
-        #expect(second.events.map(\.tag) == ["stepCompleted", "stepStarted"])
-        #expect(tracker.completedSteps == 2)
-    }
-
-    @Test func noRewriteMeansNoDecisionSoThePermissionGateStillRuns() throws {
-        let checkpoint = try Self.recordedCheckpoint()
-        let plan = try ClaudeStepBoundary.resumePlan(
-            checkpoint: checkpoint, spec: Self.spec(worktree: Self.worktree), transcriptPath: nil)
-        let write = ClaudeStepBoundary.HookCall(
-            toolUseID: Self.deferredID, toolName: "Write",
-            input: checkpoint.pendingToolCall?.input ?? .null,
-            backendSessionID: Self.backendSession, transcriptPath: nil)
-        #expect(plan.hookAnswer(for: write) == nil)
-        // A destination that differs but leaves the input untouched (no path in it) is the same.
-        let moved = try ClaudeStepBoundary.resumePlan(
-            checkpoint: checkpoint, spec: Self.spec(), transcriptPath: nil)
-        let bash = ClaudeStepBoundary.HookCall(
-            toolUseID: Self.deferredID, toolName: "Bash",
-            input: .object(["command": .string("echo hi")]),
-            backendSessionID: nil, transcriptPath: nil)
-        #expect(moved.hookAnswer(for: bash) == nil)
-    }
-
-    @Test func aRewriteIsAskedNotAllowedUnlessTheRunAutoApproves() throws {
-        let input: JSONValue = .object(["file_path": .string("/b")])
-        let ask = try JSONValue(parsing: ClaudeStepBoundary.HookAnswer
-            .updateInput(input, autoApprove: false).wireJSON())
-        #expect(ask["hookSpecificOutput"]?["permissionDecision"]?.stringValue == "ask")
-        #expect(ask["hookSpecificOutput"]?["updatedInput"] == input)
-        let allow = try JSONValue(parsing: ClaudeStepBoundary.HookAnswer
-            .updateInput(input, autoApprove: true).wireJSON())
-        #expect(allow["hookSpecificOutput"]?["permissionDecision"]?.stringValue == "allow")
-        #expect(allow["hookSpecificOutput"]?["hookEventName"]?.stringValue == "PreToolUse")
-    }
-
-    @Test func aMissingMarkerIsATypedErrorNotACrash() throws {
-        let checkpoint = try Self.recordedCheckpoint()
-        // Marker dropped (F4 `drop-marker`): the CLI would say "No deferred tool marker found".
-        let dropped = try tempTranscript { source in
-            source.split(separator: "\n", omittingEmptySubsequences: false)
-                .filter { !$0.contains("hook_deferred_tool") }.joined(separator: "\n")
-        }
-        #expect(throws: StepResumeError.markerMissing(
-            toolUseID: Self.deferredID, transcript: dropped)) {
-            _ = try ClaudeStepBoundary.resumePlan(
-                checkpoint: checkpoint, spec: Self.spec(), transcriptPath: dropped)
-        }
-        // Stale marker: the call already ran once (its result follows the marker).
-        let stale = try tempTranscript {
-            $0 + #"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"\#(Self.deferredID)","content":"ok"}]}}"# + "\n"
-        }
-        #expect(throws: StepResumeError.markerMissing(
-            toolUseID: Self.deferredID, transcript: stale)) {
-            _ = try ClaudeStepBoundary.resumePlan(
-                checkpoint: checkpoint, spec: Self.spec(), transcriptPath: stale)
-        }
-        // A marker for a different call.
-        #expect(!ClaudeStepBoundary.hasDeferMarker(
-            transcriptPath: Self.recordedTranscript.path, toolUseID: "toolu_other"))
-        // An unreadable path is not checked here (the file may only exist in a container).
-        #expect(throws: Never.self) {
-            _ = try ClaudeStepBoundary.resumePlan(
-                checkpoint: checkpoint, spec: Self.spec(), transcriptPath: "/nonexistent/x.jsonl")
-        }
-        // The CLI's own text for the same failure.
-        #expect(ClaudeStepBoundary.isMarkerMissingMessage(
-            "Error: No deferred tool marker found in the resumed session"))
     }
 
     @Test func aCheckpointThatDoesNotFitIsRefusedBeforeAnyProcessStarts() throws {
@@ -435,45 +228,6 @@ extension ClaudeStepBoundaryTests {
         }
     }
 
-    @Test func pathRewritingIsWholePathAndLeavesFreeTextAlone() {
-        let from = "/tmp/f4-run/hostA/work", to = "/dest/w"
-        func rewrite(_ value: JSONValue) -> JSONValue {
-            ClaudeStepBoundary.rewritePaths(in: value, from: from, to: to)
-        }
-        #expect(rewrite(.string(from)) == .string(to))
-        #expect(rewrite(.string(from + "/src/a.swift")) == .string("/dest/w/src/a.swift"))
-        #expect(rewrite(.string(from + "2/a")) == .string(from + "2/a"))  // sibling directory
-        #expect(rewrite(.string("cd \(from) && ls")) == .string("cd \(from) && ls"))
-        #expect(rewrite(.object([
-            "edits": .array([.object(["path": .string(from + "/x")])]), "n": .number(1),
-        ])) == .object([
-            "edits": .array([.object(["path": .string("/dest/w/x")])]), "n": .number(1),
-        ]))
-        #expect(ClaudeStepBoundary.rewritePaths(in: .string(from + "/x"), from: from + "/", to: to + "/")
-            == .string("/dest/w/x"))
-        #expect(ClaudeStepBoundary.rewritePaths(in: .string(from), from: from, to: from)
-            == .string(from))
-    }
-
-    @Test func theTranscriptIsLocatedUnderTheConfigHome() throws {
-        let recorded = try Self.recordedCheckpoint()
-        let relative = "projects/-tmp-f4-run-hostA-work/\(Self.backendSession).jsonl"
-        let checkpoint = AgentStepCheckpoint(
-            sessionID: recorded.sessionID, backend: recorded.backend, turn: recorded.turn,
-            stepIndex: recorded.stepIndex,
-            native: .init(
-                backendSessionID: Self.backendSession, relativePath: relative,
-                byteLength: nil, sha256: nil, boundary: recorded.native.boundary),
-            pendingToolCall: recorded.pendingToolCall, pendingApprovals: [],
-            worktree: recorded.worktree, resume: recorded.resume, createdAt: recorded.createdAt)
-        let spec = Self.spec()
-        #expect(ClaudeStepBoundary.localTranscriptPath(
-            checkpoint: checkpoint, spec: spec, environment: ["CLAUDE_CONFIG_DIR": "/cfg"])
-            == "/cfg/" + relative)
-        #expect(ClaudeStepBoundary.localTranscriptPath(
-            checkpoint: checkpoint, spec: spec, environment: [:])
-            == NSHomeDirectory() + "/.claude/" + relative)
-    }
 }
 
 extension ClaudeStepBoundaryTests {

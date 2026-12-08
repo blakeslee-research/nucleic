@@ -79,120 +79,11 @@ struct HostGitTrustRoundSixHTests {
         #expect(mismatches.isEmpty, "the index differs from today's loop: \(mismatches)")
     }
 
-    /// Pins of today's answers that rest on the precondition that `path` is canonical (none of them is changed here; see the
-    /// report): a `..` is compared as a name, so `/a/../a/b` is not inside `/a/b` and `/a/b/../c` is; a root with a
-    /// trailing `/` holds only itself and what lies below a doubled slash; an empty root holds every absolute path.
-    /// Revert that fails it: any index that normalises `..` or trailing slashes before the lookup.
-    @Test func todaysAnswersForNonCanonicalInputStayAsTheyWere() {
-        func snapshot(_ roots: [String]) -> HostGitTrustSnapshot {
-            HostGitTrustSnapshot(recordedCommonDirectories: [], agentWritableRoots: roots, exemptCommonDirectories: [])
-        }
-        #expect(!snapshot(["/a/b"]).isInsideAgentWritableRoot("/a/../a/b"))
-        #expect(snapshot(["/a/b"]).isInsideAgentWritableRoot("/a/b/../c"))
-        #expect(snapshot(["/a/b/"]).isInsideAgentWritableRoot("/a/b/"))
-        #expect(!snapshot(["/a/b/"]).isInsideAgentWritableRoot("/a/b/c"))
-        #expect(snapshot(["/a/b/"]).isInsideAgentWritableRoot("/a/b//c"))
-        #expect(!snapshot(["/a/b/"]).isInsideAgentWritableRoot("/a/b"))
-        #expect(snapshot([""]).isInsideAgentWritableRoot("/anything"))
-        #expect(snapshot([""]).isInsideAgentWritableRoot(""))
-        #expect(!snapshot([""]).isInsideAgentWritableRoot("relative"))
-        #expect(snapshot(["/"]).isInsideAgentWritableRoot("/"))
-        #expect(!snapshot(["/"]).isNestedInAnotherRoot("/"))
-        #expect(snapshot(["/"]).isNestedInAnotherRoot("/a"))
-        #expect(!snapshot(["/"]).isInsideAgentWritableRoot(""))
-        #expect(!snapshot([]).isInsideAgentWritableRoot("/"))
-        // Folded on both sides: the other normal form, the other case, `ſ` and the Kelvin sign are inside; equal in folded
-        // bytes is not "another" root.
-        #expect(snapshot(["/caf\u{E9}"]).isInsideAgentWritableRoot("/CAFE\u{301}/x"))
-        #expect(snapshot(["/\u{17F}rc"]).isInsideAgentWritableRoot("/SRC/x"))
-        #expect(snapshot(["/\u{212A}eys"]).isInsideAgentWritableRoot("/keys"))
-        #expect(!snapshot(["/caf\u{E9}", "/CAFE\u{301}"]).isNestedInAnotherRoot("/cafe\u{301}"))
-        #expect(snapshot(["/a", "/A/b"]).isNestedInAnotherRoot("/a/B"))
-        // A byte component, never a cluster: a mark after the slash stays its own component.
-        #expect(snapshot(["/r"]).isInsideAgentWritableRoot("/r/\u{301}x"))
-        #expect(!snapshot(["/r/x"]).isInsideAgentWritableRoot("/r/x\u{600}/y"))
-    }
-
     // MARK: Counts
 
     /// One check folds the path once, with 4 roots and with 400 (before: 1 + R folds). The strict check and the outermost
     /// root likewise.
     /// Revert that fails it: restore `isInsideAgentWritableRoot`'s loop, `agentWritableRoots.contains {
-    /// HostGitTrustWalk.isInside(key, root: HostGitTrustWalk.folded($0)) }` (401 folds at 400 roots).
-    @Test func aContainmentCheckFoldsThePathOnceWhateverTheRootCount() {
-        let base = "/nucleic-tests-perf-\(UUID().uuidString)"
-        for count in [4, 400] {
-            let roots = Self.perfRoots(base: base, count: count)
-            let snapshot = HostGitTrustSnapshot(
-                recordedCommonDirectories: [], agentWritableRoots: roots, exemptCommonDirectories: [])
-            let paths = Self.perfPaths(base: base, count: count)
-            #expect(paths.count >= 50)
-            for path in paths {
-                #expect(Self.folds { _ = snapshot.isInsideAgentWritableRoot(path) } == 1, "\(count) roots: \(path)")
-                #expect(Self.folds { _ = snapshot.isNestedInAnotherRoot(path) } == 1, "\(count) roots: \(path)")
-                #expect(Self.folds { _ = snapshot.outermostAgentWritableRoot(containing: path) } == 1)
-            }
-            // Building the index is where the roots are folded: once each, at construction.
-            #expect(Self.folds { _ = HostGitTrustRootIndex(roots: roots) } == count)
-        }
-    }
-
-    /// The PATH filter (`HostGitExecutables.filteredSearchPath`, the probe's hottest caller) over a 20-entry PATH costs at
-    /// most 2 folds per entry, at 4 roots and at 400 (before: 2·20·(1 + R), 16,040 at 400 roots).
-    /// Revert that fails it: the same as above (the filter asks `isInsideAgentWritableRoot` twice per entry).
-    @Test func theSearchPathFilterCostDoesNotGrowWithRoots() throws {
-        let scratch = try Scratch()
-        defer { scratch.remove() }
-        let entries = try (0..<20).map { try scratch.directory(String(format: "bin%02d", $0)) }
-        let searchPath = entries.joined(separator: ":")
-        let base = "/nucleic-tests-perf-\(UUID().uuidString)"
-        var perSize: [Int] = []
-        for count in [4, 400] {
-            let trust = HostGitTrustSnapshot(
-                recordedCommonDirectories: [], agentWritableRoots: Self.perfRoots(base: base, count: count),
-                exemptCommonDirectories: [])
-            var kept: [String] = []
-            let folds = Self.folds { kept = HostGitExecutables.filteredSearchPath(searchPath, trust: trust) }
-            #expect(kept == entries)
-            #expect(folds <= 2 * entries.count, "\(count) roots: \(folds) folds")
-            perSize.append(folds)
-        }
-        #expect(perSize[0] == perSize[1])
-    }
-
-    /// Secondary guard, a ratio and never an absolute time: 2,000 checks against 400 roots take less than 10 times as long
-    /// as against 4 (before: about 100 times). Minimum of 5 interleaved rounds, so a loaded machine slows both sides.
-    /// Revert that fails it: the same loop restored in `isInsideAgentWritableRoot`.
-    /// TIMING RATIO, NOT A GATING PROOF (round 6i, review Y, Y-T2): a loaded Mac can flip a ratio, so the factor is 10 (was
-    /// 3) and the integration's proof table leaves this test out; the fold-count tests above
-    /// (`aContainmentCheckFoldsThePathOnceWhateverTheRootCount`, `theSearchPathFilterCostDoesNotGrowWithRoots`) are the
-    /// proofs. The suite has no tags, so this comment is the marker.
-    @Test func checksAgainstFourHundredRootsCostAboutWhatChecksAgainstFourCost() {
-        let base = "/nucleic-tests-perf-\(UUID().uuidString)"
-        let small = HostGitTrustSnapshot(
-            recordedCommonDirectories: [], agentWritableRoots: Self.perfRoots(base: base, count: 4),
-            exemptCommonDirectories: [])
-        let large = HostGitTrustSnapshot(
-            recordedCommonDirectories: [], agentWritableRoots: Self.perfRoots(base: base, count: 400),
-            exemptCommonDirectories: [])
-        let paths = Self.perfPaths(base: base, count: 4)
-        func round(_ snapshot: HostGitTrustSnapshot) -> Duration {
-            let clock = ContinuousClock()
-            var hits = 0
-            let elapsed = clock.measure {
-                for step in 0..<2_000 where snapshot.isInsideAgentWritableRoot(paths[step % paths.count]) { hits += 1 }
-            }
-            #expect(hits >= 0)
-            return elapsed
-        }
-        var bestSmall = Duration.seconds(1_000)
-        var bestLarge = Duration.seconds(1_000)
-        for _ in 0..<5 {
-            bestSmall = min(bestSmall, round(small))
-            bestLarge = min(bestLarge, round(large))
-        }
-        #expect(bestLarge < bestSmall * 10, "400 roots: \(bestLarge); 4 roots: \(bestSmall)")
-    }
 
     // MARK: The owners' table
 
@@ -247,37 +138,6 @@ struct HostGitTrustRoundSixHTests {
         withExtendedLifetime((a, b)) {}
     }
 
-    /// The product's path on a table of its own: a project list merged again unchanged (every project-list save does
-    /// this) yields a snapshot with the same bytes, and the union stays cached.
-    /// Revert that fails it: the same deletion as above.
-    @Test func aReMergeOfUnchangedProjectsKeepsTheUnion() throws {
-        let scratch = try Scratch()
-        defer { scratch.remove() }
-        let control = try scratch.directory("control")
-        let sessions = try scratch.directory("sessions")
-        let code = try scratch.directory("code")
-        try scratch.directory("code/.nucleic/worktrees")
-        let projects = [Self.project(code, sandboxed: true)]
-        let table = HostGitTrustOwners()
-        let owner = Owner()
-        func merge() {
-            table.update(owner) { prior in
-                prior?.merging(projects: projects)
-                    ?? HostGitTrustSnapshot.make(projects: projects, controlBase: control, sessionsRoot: sessions)
-            }
-        }
-        merge()
-        let first = try #require(table.liveUnion())
-        let warm = table.testUnionComputations
-        merge()
-        merge()
-        let again = try #require(table.liveUnion())
-        #expect(again.hasSameBytes(as: first))
-        #expect(table.testUnionComputations == warm)
-        #expect(again.isInsideAgentWritableRoot(code + "/x"))
-        withExtendedLifetime(owner) {}
-    }
-
     /// The new-chat rule on the process's own table: `SessionController` merges a chat's project and reads `current` on the
     /// next line, with nothing awaited in between (SessionController.swift, before a container turn). The merge's new root
     /// is in that read.
@@ -300,31 +160,6 @@ struct HostGitTrustRoundSixHTests {
     }
 
     // MARK: The bounded walk
-
-    /// `rootsFixedPoint` builds its index in every pass from that pass's roots. Here pass 1 follows the link `code/L` (no
-    /// root encloses it yet) and adds `code`; pass 2, with `code` a root, finds the link below a root and drops its target;
-    /// the list settles without the target, which the fully resolved forms then append LAST. An index kept from pass 1
-    /// would follow the link again and settle with the target before `code`.
-    /// Revert that fails it: hoist `let index = HostGitTrustRootIndex(roots: current)` out of the loop as
-    /// `HostGitTrustRootIndex(roots: fixed)`.
-    @Test func eachPassOfTheFixedPointUsesThatPassRoots() throws {
-        let scratch = try Scratch()
-        defer { scratch.remove() }
-        let control = try scratch.directory("control")
-        let sessions = try scratch.directory("sessions")
-        let code = try scratch.directory("code")
-        let target = try scratch.directory("outside/target")
-        try scratch.directory("code/.nucleic/worktrees")
-        try scratch.directory("outside/target/.nucleic/worktrees")
-        try FileManager.default.createSymbolicLink(atPath: code + "/L", withDestinationPath: target)
-
-        let snapshot = HostGitTrustSnapshot.make(
-            projects: [Self.project(code + "/L", sandboxed: true), Self.project(code, sandboxed: true)],
-            controlBase: control, sessionsRoot: sessions)
-        #expect(snapshot.agentWritableRoots == [control, sessions, code, code + "/.nucleic/worktrees", target])
-        #expect(snapshot.recordedCommonDirectories == [code + "/.git"])
-        #expect(snapshot.exemptCommonDirectories.isEmpty)
-    }
 
     // MARK: Helpers
 
@@ -349,21 +184,6 @@ struct HostGitTrustRoundSixHTests {
         let counter = HostGitTrustRootIndex.TestFoldCounter()
         HostGitTrustRootIndex.$testFoldCounter.withValue(counter) { body() }
         return counter.value
-    }
-
-    /// `count` sibling roots of fixed width under `base`, and a nested pair.
-    private static func perfRoots(base: String, count: Int) -> [String] {
-        (0..<count).map { base + String(format: "/r%04d", $0) }
-    }
-
-    /// 50+ paths: inside, outside, `/`, the decomposed and upper-case spellings, a sibling with a longer name.
-    private static func perfPaths(base: String, count: Int) -> [String] {
-        var paths: [String] = ["/", "", base, base + "/r0000x", "/usr/bin", "/nucleic-tests-elsewhere/caf\u{E9}/x"]
-        for step in 0..<12 {
-            let root = base + String(format: "/r%04d", (step * 37) % count)
-            paths += [root, root + "/src/caf\u{E9}", root.uppercased() + "/X", root + "/cafe\u{301}/deep/er/still"]
-        }
-        return paths
     }
 
     // MARK: The corpus

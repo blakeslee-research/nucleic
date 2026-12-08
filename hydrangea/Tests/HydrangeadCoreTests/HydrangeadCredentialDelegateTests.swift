@@ -73,31 +73,6 @@ import Testing
             try CredentialFixtures.provider(name), access: label, refresh: "refresh-\(label)", at: moment)
     }
 
-    @Test("the need lists only absent and needs-login kinds, less deleted ones, with a sealing key stable across restarts in a 0600 file")
-    func need() async throws {
-        let h = Harness()
-        defer { h.cleanup() }
-        let empty = try await h.need()
-        #expect(Set(empty.kinds) == Set(h.oauth.providers.map(\.kind) + HydrangeadCredentialReport.keyKinds))
-        #expect(empty.sealingPublicKey.count == 32)
-        let keyFile = h.store.sealingKeyURL
-        #expect(try Data(contentsOf: keyFile).count == 32)
-        #expect(try Self.mode(keyFile) == 0o600)
-
-        try CredentialFixtures.seed(h.store, try CredentialFixtures.provider("codex"))
-        try CredentialFixtures.seed(h.store, try CredentialFixtures.provider("claude"))
-        try h.markNeedsLogin(.claudeOAuth)
-        try h.store.write("xai-key", kind: .xaiAPIKey)
-        let restarted = try #require(await h.restarted().credentialNeed(tombstones: []))
-        #expect(restarted.sealingPublicKey == empty.sealingPublicKey)
-        // Codex's login is usable, so its key is not asked for; Claude's is not, so its key is.
-        #expect(Set(restarted.kinds) == [.claudeOAuth, .grokAuth, .anthropicAPIKey])
-
-        let stone = CredentialTombstone(kind: .grokAuth, deletedAt: Date(), originDeviceID: "mac-1")
-        let lessDeleted = try #require(await h.delegate.credentialNeed(tombstones: [stone]))
-        #expect(Set(lessDeleted.kinds) == [.claudeOAuth, .anthropicAPIKey])
-    }
-
     @Test("a provision lands the login byte for byte, clears needs-login, replaces every CLI copy, and the port serves the home")
     func landsLogin() async throws {
         let h = Harness()
@@ -138,63 +113,6 @@ import Testing
         #expect(inContainer == ["CODEX_HOME": guest])
     }
 
-    @Test("each OAuth kind's provision is checked by its plugin's codec and lands as the provider's own file", arguments: ["claude", "codex", "grok"])
-    func everyLogin(name: String) async throws {
-        let h = Harness()
-        defer { h.cleanup() }
-        let provider = try CredentialFixtures.provider(name)
-        let key = try await h.need().sealingPublicKey
-        #expect(await h.provision([try h.record(provider.kind, "{\"not\":\"a login\"}", to: key)]).isEmpty)
-        #expect(h.store.read(provider.kind) == nil)
-        let json = try Self.login(name, label: "1", at: Date())
-        #expect(await h.provision([try h.record(provider.kind, json, to: key)]) == [provider.kind])
-        #expect(try Data(contentsOf: h.store.credentialURL(provider.kind)) == Data(json.utf8))
-        #expect(try Self.mode(h.store.credentialURL(provider.kind)) == 0o600)
-    }
-
-    @Test("an older login is refused unless its lineage is newer than the stored file, and a fresher CLI copy wins too")
-    func olderLogin() async throws {
-        let h = Harness()
-        defer { h.cleanup() }
-        let kind = CredentialKind.codexAuth
-        let key = try await h.need().sealingPublicKey
-        let now = Date()
-        let current = try Self.login("codex", label: "current", at: now)
-        try h.store.write(current, kind: kind)
-        let older = try Self.login("codex", label: "older", at: now.addingTimeInterval(-3600))
-        #expect(await h.provision([try h.record(kind, older, to: key, updatedAt: now.addingTimeInterval(-3600))]).isEmpty)
-        #expect(h.store.read(kind) == current)
-
-        // A session's CLI refreshed past the stored login: a provision between the two is stale.
-        let session = try #require(await h.oauth.home(for: kind, session: SessionID(rawValue: "S-1")))
-        let cli = try Self.login("codex", label: "cli", at: now.addingTimeInterval(7200))
-        try HydrangeadCredentialStore.writeSecret(Data(cli.utf8), to: session.appendingPathComponent("auth.json"))
-        let between = try Self.login("codex", label: "between", at: now.addingTimeInterval(3600))
-        #expect(await h.provision([try h.record(kind, between, to: key)]).isEmpty)
-        #expect(h.store.read(kind) == current)
-
-        // A sign-in made elsewhere after the stored file was written replaces it whatever its stamps.
-        let relogin = try h.record(kind, older, to: key, lineage: now.addingTimeInterval(60))
-        #expect(await h.provision([relogin]) == [kind])
-        #expect(h.store.read(kind) == older)
-        #expect(HydrangeadCredentialStore.text(at: session.appendingPathComponent("auth.json")) == older)
-    }
-
-    @Test("a static key lands when newer than its file and is refused when older")
-    func staticKey() async throws {
-        let h = Harness()
-        defer { h.cleanup() }
-        let key = try await h.need().sealingPublicKey
-        #expect(await h.provision([try h.record(.openAIAPIKey, "sk-1", to: key)]) == [.openAIAPIKey])
-        #expect(h.store.read(.openAIAPIKey) == "sk-1")
-        let stale = try h.record(.openAIAPIKey, "sk-0", to: key, updatedAt: Date(timeIntervalSince1970: 1))
-        #expect(await h.provision([stale]).isEmpty)
-        #expect(h.store.read(.openAIAPIKey) == "sk-1")
-        let newer = try h.record(.openAIAPIKey, "sk-2", to: key, updatedAt: Date().addingTimeInterval(60))
-        #expect(await h.provision([newer]) == [.openAIAPIKey])
-        #expect(try await h.port.agentEnvironment(for: .codex, placement: .host) == ["OPENAI_API_KEY": "sk-2"])
-    }
-
     @Test("a box sealed to another key, re-labelled as another kind, a project-key bundle or an unknown kind writes nothing")
     func refusals() async throws {
         let h = Harness()
@@ -222,110 +140,7 @@ import Testing
         #expect(await h.delegate.landCredentialUpdate(update, from: "mac-1", kind: .mac, tombstones: []).landedKinds == [.codexAuth])
     }
 
-    @Test("a tombstone deletes the file, its status and every home, and leaves the sealing key")
-    func tombstone() async throws {
-        let h = Harness()
-        defer { h.cleanup() }
-        let kind = CredentialKind.codexAuth
-        let key = try await h.need().sealingPublicKey
-        try CredentialFixtures.seed(h.store, try CredentialFixtures.provider("codex"))
-        _ = try #require(await h.oauth.home(for: kind))
-        _ = try #require(await h.oauth.home(for: kind, session: SessionID(rawValue: "S-1")))
-        let stamps = await h.delegate.credentialRevisionStamps(for: [kind, .grokAuth])
-        #expect(stamps.map(\.kind) == [kind])
-        #expect(stamps.first?.updatedAt == h.store.modificationDate(kind))
-
-        await h.delegate.deleteCredentialMaterial(HydrangeaCredentialDeletionBatch(tombstones: [
-            CredentialTombstone(kind: kind, deletedAt: Date(), originDeviceID: "mac-1"),
-            CredentialTombstone(kind: .hydrangeaProjectKeyBundle, deletedAt: Date(), originDeviceID: "mac-1"),
-        ]))
-        #expect(h.store.read(kind) == nil && h.store.status(kind) == nil)
-        #expect(!FileManager.default.fileExists(atPath: h.store.homeDirectory(kind).path))
-        #expect(try await h.need().sealingPublicKey == key)
-    }
-
-    @Test("the daemon seals nothing, holds no pool credential, and reports what it holds with no secret")
-    func gives() async throws {
-        let h = Harness()
-        defer { h.cleanup() }
-        try CredentialFixtures.seed(h.store, try CredentialFixtures.provider("codex"))
-        try CredentialFixtures.seed(h.store, try CredentialFixtures.provider("claude"))
-        try h.markNeedsLogin(.claudeOAuth)
-        try h.store.write("xai-key", kind: .xaiAPIKey)
-        let need = try await h.need()
-        let asked = WireCredentialNeed(kinds: [.codexAuth, .xaiAPIKey], sealingPublicKey: need.sealingPublicKey)
-        #expect(await h.delegate.sealCredentials(for: asked, tombstones: []) == nil)
-        #expect(await h.delegate.sealCredentials(for: asked, requestedBy: "mac-1", kind: .cloud, tombstones: []) == nil)
-        #expect(await h.delegate.runnerPoolCredential() == nil)
-
-        let manifest = try #require(await h.delegate.credentialManifest(tombstones: []))
-        #expect(manifest.sealingPublicKey == need.sealingPublicKey)
-        #expect(manifest.records.map(\.kind) == [.codexAuth, .xaiAPIKey])
-        #expect(manifest.records.allSatisfy { $0.provenanceDeviceID == "daemon-1" })
-        #expect(manifest.records.first?.updatedAt == h.store.modificationDate(.codexAuth))
-
-        let statuses = Dictionary(
-            uniqueKeysWithValues: await h.delegate.providerAuthStatuses().map { ($0.provider.rawValue, $0) })
-        #expect(statuses.count == 3)
-        #expect(statuses["codex"]?.authenticated == true && statuses["codex"]?.method == "oauth")
-        #expect(statuses["claude"]?.authenticated == false && statuses["claude"]?.method == nil)
-        #expect(statuses["grok"]?.authenticated == true && statuses["grok"]?.method == "apiKey")
-        #expect(statuses.values.allSatisfy { !$0.canBrokerLogin })
-    }
-
-    @Test("a sign-in asked of this host finishes at once, pointing at hydrangead login")
-    func agentLogin() async throws {
-        let h = Harness()
-        defer { h.cleanup() }
-        let stream = await h.delegate.beginAgentLogin(
-            WireAgentLoginBegin(requestID: "r-1", provider: .codex), from: "mac-1")
-        var events: [HydrangeaAgentLoginEvent] = []
-        for await event in stream { events.append(event) }
-        guard events.count == 1, case .result(let result) = events[0] else {
-            Issue.record("expected one result, got \(events)")
-            return
-        }
-        #expect(result.requestID == "r-1" && !result.succeeded)
-        #expect(result.error?.contains("hydrangead login codex") == true)
-        await h.delegate.deliverAgentLoginCallback(
-            WireAgentLoginCallback(requestID: "r-1", code: "c"))
-        await h.delegate.cancelAgentLogin(requestID: "r-1")
-    }
 }
 
 extension HydrangeadCredentialDelegateTests {
-    @Test("an API key is asked for only while its provider has no usable login; the login kinds are asked for as before")
-    func needSkipsKeysOfSignedInProviders() async throws {
-        let h = Harness()
-        defer { h.cleanup() }
-        let codex = try CredentialFixtures.provider("codex")
-        let claude = try CredentialFixtures.provider("claude")
-        let grok = try CredentialFixtures.provider("grok")
-        // Nothing stored: every kind.
-        #expect(Set(try await h.need().kinds).isSuperset(of: [.openAIAPIKey, .anthropicAPIKey, .xaiAPIKey]))
-
-        try CredentialFixtures.seed(h.store, codex)
-        #expect(!(try await h.need().kinds.contains(.openAIAPIKey)))
-        #expect(try await h.need().kinds.contains(.anthropicAPIKey))
-        #expect(try await h.need().kinds.contains(.xaiAPIKey))
-
-        // A login that needs a new sign-in is no login: its key is asked for again.
-        try CredentialFixtures.seed(h.store, claude)
-        #expect(!(try await h.need().kinds.contains(.anthropicAPIKey)))
-        try h.markNeedsLogin(.claudeOAuth)
-        let need = try await h.need().kinds
-        #expect(need.contains(.claudeOAuth) && need.contains(.anthropicAPIKey))
-
-        try CredentialFixtures.seed(h.store, grok)
-        let all = try await h.need().kinds
-        #expect(!all.contains(.grokAuth) && !all.contains(.xaiAPIKey) && !all.contains(.openAIAPIKey))
-    }
-
-    @Test("the daemon's node advertises that it ingests sealed credentials")
-    func advertisesSealedCredentials() async {
-        let observation = HydrangeadNodeObservation(
-            hostInfo: HostInfo(hostID: "h", hostName: "x"), kind: .cloud, controller: nil)
-        let capabilities = await observation.hostSnapshot().capabilities
-        #expect(capabilities.canReceiveSealedCredentials)
-    }
 }

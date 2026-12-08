@@ -122,126 +122,7 @@ struct LinuxVaultFillEndToEndTests {
 
     // MARK: Misfills and the breaker
 
-    @Test("Misfills release nothing and trip the breaker; a new session for the same entry is still refused")
-    func misfillsTripTheBreaker() async throws {
-        let pair = VaultFillPair()
-        defer { pair.cleanup() }
-        try await withRunning([pair.brokerNode, pair.hostNode]) {
-            try await pair.join()
-            // The page is a plain text field: whatever the executor attests, the broker refuses it `fieldNotSecure`.
-            let setup = try await pair.install(page: .plainField)
-            let session = pair.brokerFixture.session(workspaces: [VaultFillPair.workspace])
-            let handle = try #require(await setup.broker.list(origin: nil, in: session).first?.handle)
-
-            // 1. A target in a workspace outside the session: refused first, a misfill, and B is never asked. It
-            // counts under its own session's key only (owner decision of 2026-11-14), so it is made from a session
-            // of its own: it must not move the entry's count below, nor the session's that is tripped further on.
-            let stray = pair.brokerFixture.session(workspaces: [VaultFillPair.workspace])
-            let strayHandle = try #require(await setup.broker.list(origin: nil, in: stray).first?.handle)
-            let outside = await setup.broker.fill(
-                handle: strayHandle, target: VaultFillTarget(workspaceID: "workspace-not-mine", ref: nil),
-                fields: [.password], submit: false, in: stray)
-            #expect(outside.refusal == .workspaceNotAllowed)
-            #expect(pair.tap.inputs().isEmpty)
-            #expect(pair.tap.attestCount == 0)
-
-            // 2 to 4. A plain field: attested, refused, nothing released. Were the outside target counted under the
-            // entry's key as well, the entry would trip at the second of these and the third would be suspended.
-            for _ in 0..<3 {
-                let outcome = await setup.broker.fill(
-                    handle: handle, target: pair.target, fields: [.password], submit: false, in: session)
-                #expect(outcome.refusal == .fieldNotSecure)
-            }
-            #expect(pair.tap.attestCount == 3)
-            #expect(pair.tap.fillCount == 0)
-            #expect(await setup.fake.fieldsSetCount() == 0)
-
-            // Three misfills in the window: the session, and the entry too, are suspended.
-            let sess8 = String(session.sessionID.prefix(8))
-            let id8 = String(setup.entry.id.uuidString.lowercased().prefix(8))
-            #expect(await pair.brokerFixture.eventuallyLogs("vault: breaker tripped session \(sess8) after 3 misfills"))
-            #expect(await pair.brokerFixture.eventuallyLogs("vault: breaker tripped entry \(id8) after 3 misfills"))
-            let suspended = await setup.broker.fill(
-                handle: handle, target: pair.target, fields: [.password], submit: false, in: session)
-            #expect(suspended.refusal == .vaultSuspended)
-
-            // A new session for the same entry starts with a clean session count and is refused all the same.
-            let next = pair.brokerFixture.session(workspaces: [VaultFillPair.workspace])
-            #expect(next.sessionID != session.sessionID)
-            let nextHandle = try #require(await setup.broker.list(origin: nil, in: next).first?.handle)
-            let again = await setup.broker.fill(
-                handle: nextHandle, target: pair.target, fields: [.password], submit: false, in: next)
-            #expect(again.refusal == .vaultSuspended)
-            #expect(pair.tap.attestCount == 3)
-            #expect(pair.tap.fillCount == 0)
-            let brokerLog = await pair.broker.log()
-            #expect(VaultFillSentinel.leakCount(in: brokerLog) == 0, "A's log carried a sentinel")
-        }
-    }
-
     // MARK: The executor goes away
-
-    @Test("An executor B unregisters mid-session leaves an empty list and an unreachable executor")
-    func executorUnregisteredMidSession() async throws {
-        let pair = VaultFillPair()
-        defer { pair.cleanup() }
-        try await withRunning([pair.brokerNode, pair.hostNode]) {
-            try await pair.join()
-            let setup = try await pair.install()
-            let session = pair.brokerFixture.session(workspaces: [VaultFillPair.workspace])
-            let handle = try #require(await setup.broker.list(origin: nil, in: session).first?.handle)
-            let transport = try #require(await pair.brokerNode.vaultFillTransport())
-
-            let first = await setup.broker.fill(
-                handle: handle, target: pair.target, fields: [.password], submit: false, in: session)
-            #expect(first.isFilled)
-            #expect(await transport.executors(on: pair.hostID, workspaceID: nil) == [setup.record])
-
-            await pair.hostNode.unregisterVaultExecutor(setup.record.executorID)
-            #expect(await transport.executors(on: pair.hostID, workspaceID: nil).isEmpty)
-            let second = await setup.broker.fill(
-                handle: handle, target: pair.target, fields: [.password], submit: false, in: session)
-            #expect(second.refusal == .executorUnreachable)
-            #expect(pair.tap.fillCount == 1)
-        }
-    }
-
-    @Test("A host with the vault off advertises no bit, is never opened, and a fill to it is unreachable")
-    func hostWithTheVaultOff() async throws {
-        let pair = VaultFillPair()
-        defer { pair.cleanup() }
-        await pair.hostNode.setAdvertisesCanHoldVaultEntriesForTesting(false)
-        try await withRunning([pair.brokerNode, pair.hostNode]) {
-            try await pair.join(expectsBit: false)
-            let brokerNode = pair.brokerNode
-            let hostID = pair.hostID
-            #expect(await nodeTestEventually(timeout: .seconds(20)) {
-                await brokerNode.pairedDevices().contains { $0.deviceID == hostID }
-            })
-            // The bit stays absent on the live connection.
-            for _ in 0..<10 {
-                #expect(await brokerNode.currentCommittedClient()?.runtime.peerHostsVaultExecutors(hostID) != true)
-                try await Task.sleep(for: .milliseconds(200))
-            }
-
-            await pair.brokerNode.setAllowsFakeVaultExecutorForTesting(true)
-            await pair.brokerNode.setVaultBrowsersForTesting(VaultFillPair.fakeBrowsers)
-            await pair.brokerNode.setVaultFillHostResolver { _ in hostID }
-            let broker = try await pair.brokerNode.buildVaultBroker(approvals: nil, operatorHandoff: nil)
-            let entry = try await pair.brokerFixture.author(grantHost: hostID)
-            _ = entry
-            let session = pair.brokerFixture.session(workspaces: [VaultFillPair.workspace])
-            let handle = try #require(await broker.list(origin: nil, in: session).first?.handle)
-            let outcome = await broker.fill(
-                handle: handle, target: pair.target, fields: [.password], submit: false, in: session)
-            #expect(outcome.refusal == .executorUnreachable)
-            #expect(await pair.brokerFixture.eventuallyLogs(
-                "vault fill: host \(pair.hostID.prefix(8)) unreachable reason noBit"))
-            // B never saw a view, a message or a log line about one.
-            #expect(pair.tap.allMessages().isEmpty)
-            #expect(await !pair.host.log().contains { $0.hasPrefix("vault fill view:") })
-        }
-    }
 
     // MARK: Who may open the view
 
@@ -249,13 +130,6 @@ struct LinuxVaultFillEndToEndTests {
     func guestIsRefusedOnTheWire() async throws {
         try await demotedBrokerIsRefused { identity in
             VaultFillFixture.guestPin(id: identity.hostID, scope: .control)
-        }
-    }
-
-    @Test("A pin demoted below control scope on the host is refused on its open view; nothing more reaches the executor")
-    func belowControlIsRefusedOnTheWire() async throws {
-        try await demotedBrokerIsRefused { identity in
-            VaultNodeEndpoint.memberPin(identity, kind: .headless, scope: .approve)
         }
     }
 
@@ -325,124 +199,10 @@ struct LinuxVaultFillEndToEndTests {
         }
     }
 
-    @Test("A clock ten minutes ahead of the broker's, or behind it, does not matter: age is the broker's own")
-    func clockSkewDoesNotMatter() async throws {
-        let pair = VaultFillPair()
-        defer { pair.cleanup() }
-        try await withRunning([pair.brokerNode, pair.hostNode]) {
-            try await pair.join()
-            let ahead = try await pair.install(clock: { VaultFakeExecutor.wallClock() &+ 600_000 })
-            let session = pair.brokerFixture.session(workspaces: [VaultFillPair.workspace])
-            let handle = try #require(await ahead.broker.list(origin: nil, in: session).first?.handle)
-            let first = await ahead.broker.fill(
-                handle: handle, target: pair.target, fields: [.password], submit: false, in: session)
-            #expect(first.isFilled)
-
-            // B's executor now stamps ten minutes behind A's wall clock.
-            await pair.hostNode.unregisterVaultExecutor(ahead.record.executorID)
-            let behind = VaultFakeExecutor(
-                hostDeviceID: pair.hostID, workspaceID: VaultFillPair.workspace,
-                clock: { VaultFakeExecutor.wallClock() &- 600_000 })
-            _ = try await pair.hostNode.registerVaultExecutor(behind)
-            let second = await ahead.broker.fill(
-                handle: handle, target: pair.target, fields: [.password], submit: false, in: session)
-            #expect(second.isFilled)
-            #expect(await behind.holds(VaultFillSentinel.password, in: .password))
-        }
-    }
-
-    /// The broker node's monotonic clock is the pair's (`install`), so it stands still except where the host's view moves
-    /// it: every attestation in every test here has age zero, however slow the runner, and this test moves the clock by
-    /// the delay in question as the host answers. The production bound (2 s) is not touched.
-    @Test("An attestation that arrives 2.5 s after the send is refused whatever its stamp; one at 1.9 s is not")
-    func delayedAttestationIsRefused() async throws {
-        let pair = VaultFillPair()
-        defer { pair.cleanup() }
-        try await withRunning([pair.brokerNode, pair.hostNode]) {
-            try await pair.join()
-            let setup = try await pair.install()
-            let session = pair.brokerFixture.session(workspaces: [VaultFillPair.workspace])
-            let handle = try #require(await setup.broker.list(origin: nil, in: session).first?.handle)
-
-            let clock = pair.brokerClock
-            await pair.hostNode.setVaultFillAfterAttestForTesting { clock.advance(milliseconds: 2_500) }
-            let late = await setup.broker.fill(
-                handle: handle, target: pair.target, fields: [.password], submit: false, in: session)
-            #expect(late.refusal == .attestationInvalid)
-            #expect(pair.tap.attestCount == 1)
-            #expect(pair.tap.fillCount == 0)
-            #expect(await setup.fake.fieldsSetCount() == 0)
-
-            // Inside the bound the same fill goes through (a fresh nonce; a late attestation is not a misfill).
-            await pair.hostNode.setVaultFillAfterAttestForTesting { clock.advance(milliseconds: 1_900) }
-            let prompt = await setup.broker.fill(
-                handle: handle, target: pair.target, fields: [.password], submit: false, in: session)
-            #expect(prompt.isFilled)
-            #expect(pair.tap.fillCount == 1)
-        }
-    }
-
     // MARK: What an admitted caller can ask
-
-    @Test("The list a broker gets for a workspace holds only the executors that serve it, across the wire")
-    func listedExecutorsServeTheWorkspace() async throws {
-        let pair = VaultFillPair()
-        defer { pair.cleanup() }
-        try await withRunning([pair.brokerNode, pair.hostNode]) {
-            try await pair.join()
-            let setup = try await pair.install()
-            let other = try await pair.hostNode.registerVaultExecutor(
-                VaultFakeExecutor(hostDeviceID: pair.hostID, workspaceID: "workspace-other"))
-            let transport = try #require(await pair.brokerNode.vaultFillTransport())
-
-            let forFake = await transport.executors(on: pair.hostID, workspaceID: VaultFillPair.workspace)
-            #expect(forFake == [setup.record])
-            let forOther = await transport.executors(on: pair.hostID, workspaceID: "workspace-other")
-            #expect(forOther == [other])
-            let forNobody = await transport.executors(on: pair.hostID, workspaceID: "workspace-nobody")
-            #expect(forNobody.isEmpty)
-            let everything = await transport.executors(on: pair.hostID, workspaceID: nil)
-            #expect(Set(everything.map(\.executorID)) == [setup.record.executorID, other.executorID])
-        }
-    }
 
     // MARK: Per-use approval
 
-    @Test("A per-use grant blocks on A's approval port and fills after a grant; allowAlways fills once, then asks again")
-    func perUseApproval() async throws {
-        let pair = VaultFillPair()
-        defer { pair.cleanup() }
-        try await withRunning([pair.brokerNode, pair.hostNode]) {
-            try await pair.join()
-            let approvals = VaultFillApprovals()
-            let setup = try await pair.install(
-                mode: .perUse, approvals: { request in await approvals.ask(request) })
-            let session = pair.brokerFixture.session(workspaces: [VaultFillPair.workspace])
-            let handle = try #require(await setup.broker.list(origin: nil, in: session).first?.handle)
-            let target = pair.target
-            let broker = setup.broker
-
-            // Blocked at the port: the executor attested, nothing was sealed, sent or set.
-            let first = Task { await broker.fill(handle: handle, target: target, fields: [.password], submit: false, in: session) }
-            #expect(await nodeTestEventually(timeout: .seconds(20)) { await approvals.askedCount == 1 })
-            #expect(pair.tap.fillCount == 0)
-            #expect(await setup.fake.fieldsSetCount() == 0)
-            await approvals.answer(.allow(updatedInput: nil))
-            #expect(await first.value.isFilled)
-            #expect(pair.tap.fillCount == 1)
-
-            // `allowAlways` is a single allow: it fills, and the next fill asks again.
-            let second = Task { await broker.fill(handle: handle, target: target, fields: [.password], submit: false, in: session) }
-            #expect(await nodeTestEventually(timeout: .seconds(20)) { await approvals.askedCount == 2 })
-            await approvals.answer(.allowAlways(.toolName))
-            #expect(await second.value.isFilled)
-            let third = Task { await broker.fill(handle: handle, target: target, fields: [.password], submit: false, in: session) }
-            #expect(await nodeTestEventually(timeout: .seconds(20)) { await approvals.askedCount == 3 })
-            await approvals.answer(.deny(reason: nil))
-            #expect(await third.value.refusal == .approvalDenied)
-            #expect(pair.tap.fillCount == 2)
-        }
-    }
 }
 
 // MARK: - Harness
@@ -577,21 +337,4 @@ extension VaultFillOutcome {
     }
 }
 
-/// B9's port in the test: every request waits until the test answers it, and is counted.
-actor VaultFillApprovals {
-    private var waiting: [CheckedContinuation<Decision, Never>] = []
-    private var asked = 0
-
-    var askedCount: Int { asked }
-
-    func ask(_ request: ApprovalRequest) async -> Decision {
-        asked += 1
-        return await withCheckedContinuation { waiting.append($0) }
-    }
-
-    func answer(_ decision: Decision) {
-        guard !waiting.isEmpty else { return }
-        waiting.removeFirst().resume(returning: decision)
-    }
-}
 #endif

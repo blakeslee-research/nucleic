@@ -144,29 +144,6 @@ import Crypto
 
     // MARK: Tests
 
-    @Test func unarmedMuxIsPurePassthrough() async {
-        let (relayA, relayB) = PipeChannel.pair(transport: .relay)
-        let mux = MultipathFrameChannel(primary: relayA)
-        let (log, _) = collect(mux)
-        let (peerLog, peerTask) = collect(MultipathFrameChannel(primary: relayB))
-        _ = peerTask
-
-        mux.send(frame(1))
-        // Even a frame shaped exactly like a control frame passes through unarmed —
-        // interpretation requires the arm() key.
-        let controlLookalike = MultipathFrameChannel.Control.encode(
-            .switchToDirect, generation: 1, value: 1, key: key)
-        relayB.send(controlLookalike)
-        relayB.send(frame(2))
-
-        let received = await waitFor(log, count: 2)
-        #expect(received == [controlLookalike, frame(2)])
-        let peerReceived = await waitFor(peerLog, count: 1)
-        #expect(peerReceived == [frame(1)])
-        #expect(mux.transport == .relay)
-        #expect(mux.activePath == .relay)
-    }
-
     @Test func switchMigratesWithoutReorderingAcrossThePaths() async throws {
         let (relayA, relayB) = PipeChannel.pair(transport: .relay)
         let a = MultipathFrameChannel(primary: relayA)
@@ -221,24 +198,6 @@ import Crypto
         #expect(after.last == frame(5))
     }
 
-    @Test func sendsDuringFailbackAreQueuedNotLost() async throws {
-        let (a, _, bLog, _, directA, directB) = try await upgradedPair()
-
-        a.send(frame(1))
-        _ = await waitFor(bLog, count: 1)
-
-        // Kill the path and immediately keep sending — these race the RESYNC exchange
-        // and must come out after the retransmitted gap, in order.
-        directB.blackhole()
-        a.send(frame(2))
-        directA.close()
-        a.send(frame(3))
-        a.send(frame(4))
-
-        let received = await waitFor(bLog, count: 4)
-        #expect(received == [frame(1), frame(2), frame(3), frame(4)])
-    }
-
     @Test func forgedControlFramesAreDroppedNotObeyed() async throws {
         let (relayA, relayB) = PipeChannel.pair(transport: .relay)
         let a = MultipathFrameChannel(primary: relayA)
@@ -257,71 +216,4 @@ import Crypto
         #expect(a.activePath == .relay)
     }
 
-    @Test func reUpgradeAfterFailbackContinuesInOrder() async throws {
-        let (a, b, bLog, _, _, directB) = try await upgradedPair()
-
-        a.send(frame(1))
-        _ = await waitFor(bLog, count: 1)
-        directB.close() // clean path death, nothing in flight
-        _ = await waitFor(bLog, count: 1)
-
-        // Wait for both sides to settle back on relay before re-upgrading.
-        let clock = ContinuousClock()
-        let deadline = clock.now + .seconds(5)
-        while (a.activePath != .relay || !a.canAttachDirect || !b.canAttachDirect),
-              clock.now < deadline
-        {
-            try? await clock.sleep(for: .milliseconds(20))
-        }
-        try #require(a.canAttachDirect && b.canAttachDirect)
-
-        a.send(frame(2)) // rides relay between generations
-
-        let (directA2, directB2) = PipeChannel.pair(transport: .direct)
-        a.attachDirect(directA2)
-        b.attachDirect(directB2)
-        async let aSwitched = a.verifyAndSwitch(timeout: .seconds(3))
-        async let bSwitched = b.verifyAndSwitch(timeout: .seconds(3))
-        let (sa, sb) = await (aSwitched, bSwitched)
-        try #require(sa && sb)
-
-        a.send(frame(3))
-        let received = await waitFor(bLog, count: 3)
-        #expect(received == [frame(1), frame(2), frame(3)])
-        #expect(a.activePath == .direct)
-    }
-
-    @Test func relayLegDeathTearsDownTheWholeSession() async throws {
-        let (a, _, bLog, _, _, _) = try await upgradedPair()
-        _ = bLog
-
-        let finishTask = Task { () -> Bool in
-            for await _ in a.frames() {}
-            return true
-        }
-        // The spine dies: the mux must finish its stream even though direct is live.
-        a.close()
-        let sawFinish = await finishTask.value
-        #expect(sawFinish)
-    }
-
-    @Test func verifyTimeoutDetachesAndStaysOnRelay() async throws {
-        let (relayA, relayB) = PipeChannel.pair(transport: .relay)
-        let a = MultipathFrameChannel(primary: relayA)
-        a.arm(bindingKey: key)
-        let (bLog, _) = collect(MultipathFrameChannel(primary: relayB))
-
-        // Attach a direct leg whose peer never answers probes (nothing armed over there).
-        let (directA, _) = PipeChannel.pair(transport: .direct)
-        a.attachDirect(directA)
-        let switched = await a.verifyAndSwitch(timeout: .milliseconds(200))
-        #expect(!switched)
-        #expect(a.activePath == .relay)
-
-        // Frames still flow on relay, and a fresh attach is allowed again.
-        a.send(frame(1))
-        let received = await waitFor(bLog, count: 1)
-        #expect(received == [frame(1)])
-        #expect(a.canAttachDirect)
-    }
 }

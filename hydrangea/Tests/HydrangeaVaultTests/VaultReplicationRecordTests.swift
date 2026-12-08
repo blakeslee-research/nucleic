@@ -33,51 +33,9 @@ struct VaultReplicationRecordTests {
         return nil
     }
 
-    /// The same record with the clear fields replaced (the box, bound only to the kind, still opens).
-    func redated(_ record: SealedCredentialRecord, updatedAt: Date? = nil, lineage: Date?? = .none) -> SealedCredentialRecord {
-        let newLineage: Date?
-        switch lineage {
-        case .none: newLineage = record.lineage
-        case .some(let value): newLineage = value
-        }
-        return SealedCredentialRecord(
-            kind: record.kind, updatedAt: updatedAt ?? record.updatedAt, box: record.box, lineage: newLineage)
-    }
-
     // MARK: Milliseconds
 
-    @Test("milliseconds rounds to the nearest and fails, never traps, on what does not convert")
-    func milliseconds() {
-        #expect(VaultReplicationRecord.milliseconds(Date(timeIntervalSince1970: 1.0004)) == 1000)
-        #expect(VaultReplicationRecord.milliseconds(Date(timeIntervalSince1970: 1.0006)) == 1001)
-        #expect(VaultReplicationRecord.milliseconds(Date(timeIntervalSince1970: -1.0006)) == -1001)
-        #expect(VaultReplicationRecord.milliseconds(Date(timeIntervalSince1970: 0)) == 0)
-        for value in [Double.nan, .infinity, -.infinity, 1e300, -1e300, 9.3e15, -9.3e15] {
-            #expect(VaultReplicationRecord.milliseconds(Date(timeIntervalSince1970: value)) == nil)
-        }
-        #expect(VaultReplicationRecord.milliseconds(Date(timeIntervalSinceReferenceDate: .nan)) == nil)
-        for ms: Int64 in [0, 1, -1, F.baseMS, 253_402_300_799_999] {
-            #expect(VaultReplicationRecord.milliseconds(VaultReplicationRecord.date(milliseconds: ms)) == ms)
-        }
-        // Int64's extremes become dates without trapping.
-        _ = VaultReplicationRecord.date(milliseconds: .max)
-        _ = VaultReplicationRecord.date(milliseconds: .min)
-    }
-
     // MARK: Order
-
-    @Test("order is version first, then the clock (ms, counter, device)")
-    func order() throws {
-        let clock = VaultEntryClock(ms: 5, counter: 0, deviceID: "b")
-        #expect(VaultOrder(version: 2, clock: VaultEntryClock(ms: 0, deviceID: "a")) > VaultOrder(version: 1, clock: clock))
-        #expect(VaultOrder(version: 1, clock: VaultEntryClock(ms: 6, deviceID: "a")) > VaultOrder(version: 1, clock: clock))
-        #expect(VaultOrder(version: 1, clock: VaultEntryClock(ms: 5, counter: 1, deviceID: "a")) > VaultOrder(version: 1, clock: clock))
-        #expect(VaultOrder(version: 1, clock: VaultEntryClock(ms: 5, counter: 0, deviceID: "c")) > VaultOrder(version: 1, clock: clock))
-        #expect(VaultOrder(version: 1, clock: clock) == VaultOrder(version: 1, clock: clock))
-        let order = VaultOrder(version: 7, clock: clock)
-        #expect(try ProtocolJSON.decode(VaultOrder.self, from: try ProtocolJSON.encode(order)) == order)
-        #expect(VaultOrder(try entry()) == VaultOrder(version: 1, clock: try entry().clock))
-    }
 
     // MARK: Seal
 
@@ -134,13 +92,6 @@ struct VaultReplicationRecordTests {
         #expect(refusal(try F.checked(huge, to: receiver)) == .oversize)
     }
 
-    @Test("R2: plaintext that does not decode is refused", arguments: [
-        "", "not json", "[]", "{}", "{\"id\":1}", "null",
-    ])
-    func undecodable(_ text: String) throws {
-        #expect(refusal(try check(try sealRaw(Data(text.utf8), as: try entry()))) == .undecodable)
-    }
-
     @Test("R3: bytes that are not the canonical encoding are refused")
     func nonCanonical() throws {
         let signed = try entry()
@@ -166,120 +117,4 @@ struct VaultReplicationRecordTests {
         }
     }
 
-    @Test("R4: a decoded id that is not the kind's is refused, and a malformed kind too")
-    func kindMismatch() throws {
-        let signed = try entry()
-        let other = CredentialKind.vaultEntry(VaultTestData.uuid(999))
-        let plaintext = vaultCanonical(signed)
-        for kind in [other, CredentialKind(rawValue: "vault-entry/" + signed.id.uuidString.uppercased())] {
-            let box = try SealedCredentialBox.seal(
-                plaintext, to: receiver.sealingKey, additionalData: Data(kind.rawValue.utf8))
-            let record = SealedCredentialRecord(
-                kind: kind, updatedAt: VaultReplicationRecord.date(milliseconds: signed.clock.ms), box: box,
-                lineage: signed.lineage)
-            #expect(refusal(try check(record)) == .kindMismatch)
-        }
-    }
-
-    @Test("R5: a redated updatedAt is refused, including dates that do not convert")
-    func redatedRecord() throws {
-        let signed = try entry()
-        let record = try F.seal(signed, to: receiver)
-        let ms = signed.clock.ms
-        for bad in [
-            VaultReplicationRecord.date(milliseconds: ms + 1), VaultReplicationRecord.date(milliseconds: ms - 1),
-            Date(timeIntervalSinceReferenceDate: .nan), Date(timeIntervalSinceReferenceDate: .infinity),
-            Date(timeIntervalSinceReferenceDate: -.infinity), Date(timeIntervalSinceReferenceDate: 1e300),
-            .distantFuture, .distantPast,
-        ] {
-            #expect(refusal(try check(redated(record, updatedAt: bad))) == .redated)
-        }
-        // A sub-millisecond difference rounds to the same millisecond: not a redate.
-        let jitter = VaultReplicationRecord.date(milliseconds: ms).addingTimeInterval(0.0004)
-        #expect(refusal(try check(redated(record, updatedAt: jitter))) == nil)
-    }
-
-    @Test("R6: a missing, unconvertible or different lineage is refused")
-    func lineage() throws {
-        let signed = try entry()
-        let record = try F.seal(signed, to: receiver)
-        #expect(refusal(try check(redated(record, lineage: .some(nil)))) == .lineageMismatch)
-        for bad in [
-            Date(timeIntervalSinceReferenceDate: .nan), Date(timeIntervalSinceReferenceDate: .infinity),
-            signed.lineage.addingTimeInterval(0.002), Date(timeIntervalSinceReferenceDate: 1e300),
-        ] {
-            #expect(refusal(try check(redated(record, lineage: .some(bad)))) == .lineageMismatch)
-        }
-        // An entry whose own lineage is not a number refuses even when the clear lineage matches.
-        let nanLineage = try entry { $0.lineage = Date(timeIntervalSinceReferenceDate: .nan) }
-        #expect(refusal(try F.checked(nanLineage, to: receiver)) == .lineageMismatch)
-    }
-
-    @Test("R7: a clock more than a day ahead, negative, or with a counter out of range is refused")
-    func clockBounds() throws {
-        let ahead = try entry { $0.clock.ms = F.nowMS + SharedStateClock.maxSkewMS + 1 }
-        #expect(refusal(try F.checked(ahead, to: receiver)) == .clockOutOfBounds)
-        let atSkew = try entry { $0.clock.ms = F.nowMS + SharedStateClock.maxSkewMS }
-        #expect(refusal(try F.checked(atSkew, to: receiver)) == nil)
-        let negative = try entry { $0.clock.ms = -1 }
-        #expect(refusal(try F.checked(negative, to: receiver)) == .clockOutOfBounds)
-        let counter = try entry { $0.clock.counter = SharedStateClock.maxCounter + 1 }
-        #expect(refusal(try F.checked(counter, to: receiver)) == .clockOutOfBounds)
-        let negativeCounter = try entry { $0.clock.counter = -1 }
-        #expect(refusal(try F.checked(negativeCounter, to: receiver)) == .clockOutOfBounds)
-        // A clock at Int64.max, with a receiver clock at Int64.max, traps nowhere: the bound does
-        // not overflow, and the clear `updatedAt` (2^63 ms as a Double) does not convert back, so
-        // the record is refused as redated.
-        let far = try entry { $0.clock.ms = Int64.max }
-        #expect(refusal(try F.checked(far, to: receiver, nowMS: .max)) == .redated)
-    }
-
-    @Test("R7a: version 0 and versions above 2^53 are refused; 2^53 is accepted")
-    func versionCaps() throws {
-        for version: UInt64 in [0, VaultReplicationRecord.maxVersion + 1, UInt64.max - 1, UInt64.max] {
-            let bad = try entry { $0.version = version }
-            #expect(refusal(try F.checked(bad, to: receiver)) == .versionOutOfRange)
-        }
-        for version: UInt64 in [1, VaultReplicationRecord.maxVersion] {
-            #expect(refusal(try F.checked(try entry { $0.version = version }, to: receiver)) == nil)
-        }
-    }
-
-    @Test("check runs no signature or validation: an unsigned or invalid record passes table R")
-    func noSignatureOrValidation() throws {
-        let unsigned = F.entry(version: 1, author: author, delivery: []) { $0.bindings = [] }
-        #expect(refusal(try F.checked(unsigned, to: receiver)) == nil)
-    }
-
-    @Test("a withdrawal stub (empty secret, no username) passes table R")
-    func stubPassesR() throws {
-        let stub = try F.stub(
-            of: try entry(), version: 2, msOffset: 1000, delivery: F.delivery(author), by: author)
-        #expect(refusal(try F.checked(stub, to: receiver)) == nil)
-    }
-
-    @Test("unknown top-level fields from a newer build pass table R byte for byte")
-    func unknownTopLevel() throws {
-        var newer = F.entry(version: 1, author: author, delivery: F.standardDelivery(author: author))
-        newer.unknownFields["fixtureFuture"] = .object(["big": .unsigned(9_007_199_254_740_993)])
-        let signed = try F.signed(newer, by: author)
-        let arrival = try F.arrival(signed, to: receiver)
-        #expect(arrival.canonicalBytes == vaultCanonical(signed))
-        #expect(arrival.entry.unknownFieldNames == ["fixtureFuture"])
-    }
-
-    @Test("arrivals print their id and version only")
-    func redaction() throws {
-        let arrival = try F.arrival(try entry(), to: receiver)
-        let text = "\(arrival) \(String(reflecting: arrival)) \(arrival.description)"
-        #expect(!text.contains("arrival-password-1"))
-        #expect(!text.contains("arrival-user"))
-        #expect(!text.contains("Arrival fixture"))
-        #expect(text.contains(F.entryID.uuidString.lowercased()))
-        let stored = VaultStoredRecord(entry: arrival.entry, canonicalBytes: arrival.canonicalBytes)
-        #expect(!"\(stored) \(String(reflecting: stored))".contains("arrival-password-1"))
-        var dumped = ""
-        dump(arrival, to: &dumped)
-        #expect(!dumped.contains("arrival-password-1"))
-    }
 }

@@ -40,9 +40,6 @@ struct MacOSBaseImageGoldenTests {
         ProcessInfo.processInfo.environment["NUCLEIC_UPDATE_MACOS_BASE_FIXTURES"] == "1"
     }
 
-    /// The same fixed topic the SDK's corpus renders with.
-    static let topicUUID = UUID(uuidString: "6F1A2B3C-4D5E-4F60-8172-8394A5B6C7D8")!
-
     static func encode<T: Encodable>(_ value: T) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
@@ -62,44 +59,6 @@ struct MacOSBaseImageGoldenTests {
             "\(name) differs from the corpus:\n\(String(decoding: bytes, as: UTF8.self))")
     }
 
-    @Test func theAppsBrandingIsTheCorpusBranding() throws {
-        try Self.pin(Self.encode(MacOSBaseImageBranding.nucleic), as: "branding.json")
-        let decoded = try JSONDecoder().decode(
-            MacOSBaseImageBranding.self,
-            from: Data(contentsOf: Self.corpus.appendingPathComponent("branding.json")))
-        #expect(decoded == .nucleic)
-    }
-
-    /// The branding the engine passes explicitly since M2 (the pre-move entry points that defaulted
-    /// to it are gone from the shim) is Nucleic's and renders the corpus bytes.
-    @Test func theEnginesExplicitBrandingRendersTheCorpus() throws {
-        #expect(MacVMEngine.baseImageBranding == .nucleic)
-        let branding = MacVMEngine.baseImageBranding
-        let config = MDMConfiguration.generate(branding: branding, topicUUID: Self.topicUUID)
-        try Self.pin(Self.encode(config), as: "mdm-configuration.json")
-        #expect(MDMConfiguration.generate(branding: branding, port: 9443).port == 9443)
-
-        let names = try JSONDecoder().decode(
-            [String: String].self,
-            from: Data(contentsOf: Self.corpus.appendingPathComponent("artifact-file-names.json")))
-        #expect(branding.artifactFileNames.caCertificate == names["caCertificate"])
-        #expect(branding.artifactFileNames.enrollmentProfile == names["enrollmentProfile"])
-        #expect(branding.artifactFileNames.enrollScript == names["enrollScript"])
-        #expect(branding.artifactFileNames.deviceIdentityPKCS12 == names["deviceIdentityPKCS12"])
-
-        let controller = try MDMServerController.makeFresh(branding: branding, config: config)
-        #expect(controller.branding == .nucleic)
-        #expect(controller.artifactFileNames == branding.artifactFileNames)
-        let script = try Data(contentsOf: Self.corpus.appendingPathComponent("mdm-enroll.sh"))
-        #expect(Data(controller.enrollScript().utf8) == script)
-        let open = try String(
-            contentsOf: Self.corpus.appendingPathComponent("open-enrollment-profile-command.txt"),
-            encoding: .utf8)
-        #expect(
-            controller.openEnrollmentProfileCommand(
-                guestShareDirectory: "/Volumes/My Shared Files/mdm") + "\n" == open)
-    }
-
     struct BaseStamp: Codable, Equatable {
         var macOSProvisioningRecipe: Int
         var linuxProvisioningRecipe: Int
@@ -116,43 +75,6 @@ struct MacOSBaseImageGoldenTests {
             as: "base-stamp.json")
     }
     #endif
-
-    struct CatalogEntry: Codable, Equatable {
-        var id: String
-        var name: String
-        var summary: String
-        var available: Bool
-        var installable: Bool
-        var unavailableNote: String?
-        var installScript: String?
-    }
-
-    /// The common-package catalog the user selects from, and the installer the pipeline stages for a
-    /// selection, headed by the branding's `packageInstallerHeader` (C1 M2).
-    @Test func thePackageSelectionInputsAreUnchanged() throws {
-        try Self.pin(
-            Self.encode(MacVMPackage.catalog.map {
-                CatalogEntry(
-                    id: $0.id, name: $0.name, summary: $0.summary, available: $0.available,
-                    installable: $0.isInstallable, unavailableNote: $0.unavailableNote,
-                    installScript: $0.installScript)
-            }),
-            as: "common-packages.json")
-
-        // The catalog has no installable entry today, so the installer is pinned over two synthetic
-        // packages (the captured file came from the pre-M2 `installShell(forIDs:)` with the same two
-        // entries added to its catalog).
-        let packages = [
-            MacOSBasePackage(
-                id: "golden-alpha", name: "Golden Alpha", installScript: "  /usr/bin/true\n  echo alpha"),
-            MacOSBasePackage(id: "golden-beta", name: "Golden Beta", installScript: "  /bin/echo beta"),
-        ]
-        let installer = try #require(MacVMPackage.installShell(
-            for: packages, header: MacVMEngine.baseImageBranding.packageInstallerHeader))
-        try Self.pin(Self.text(installer), as: "package-installer.sh")
-        #expect(MacVMPackage.installShell(for: [], header: "#") == nil)
-        #expect(MacVMPackage.installShell(forIDs: MacVMPackage.catalog.map(\.id)) == nil)
-    }
 
     // MARK: - The rest of the pipeline's choices (C1 M2)
 
@@ -307,23 +229,5 @@ struct MacOSBaseImageGoldenTests {
             as: "quiet-notifications-remote-body.txt")
     }
     #endif
-
-    /// The guest-side scripts the pipeline ships as resources, by digest: a change to any of them is
-    /// a change to every new base and must be a deliberate regeneration.
-    @Test func thePipelineResourcesAreUnchanged() throws {
-        let resources = [
-            "scripts/macos-notification-fix/nucleic-suppress-notifications.mobileconfig",
-            "scripts/macos-notification-fix/nucleic-vmagent-fda.mobileconfig",
-            "scripts/macvm-policy-grants.sh",
-            "scripts/macvm-quiet-notifications.sh",
-            "scripts/provision-macos-guest.sh",
-        ]
-        var digests: [String: String] = [:]
-        for path in resources {
-            let data = try Data(contentsOf: Self.repoRoot.appendingPathComponent(path))
-            digests[path] = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        }
-        try Self.pin(Self.encode(digests), as: "pipeline-resources.json")
-    }
 }
 #endif

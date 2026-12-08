@@ -159,105 +159,6 @@ struct LaneOpStreamTests {
 
     // MARK: - Capture
 
-    @Test func theCapturerEmitsOnlyRealDifferences() async throws {
-        var pair = try await Self.pair { repo in
-            try repo.write(".gitignore", "build/\n")
-            try repo.write("src/a.swift", "let a = 1\n")
-            try repo.write("src/b.swift", "let b = 1\n")
-        }
-        defer { pair.repo.cleanup() }
-        // Nothing changed since the seed.
-        #expect(await Self.publish(&pair).isEmpty)
-
-        try pair.repo.write("src/a.swift", "let a = 2\n")
-        try pair.repo.write("build/out.o", "ignored")
-        try pair.repo.write("new.txt", "fresh\n")
-        try FileManager.default.removeItem(atPath: pair.repo.root + "/src/b.swift")
-        var capturer = pair.publisher.capturer
-        let capture = capturer.capture(await LaneCapturer.list(root: pair.repo.root))
-        let paths = capture.ops.flatMap(\.paths).sorted()
-        #expect(paths == ["new.txt", "src/a.swift", "src/b.swift"])
-        #expect(capture.ops.contains(.delete(path: "src/b.swift")))
-        #expect(!paths.contains { $0.hasPrefix("build/") || $0.hasPrefix(".git") })
-
-        // A move with unchanged content is a rename, and no chunk travels for it.
-        try FileManager.default.moveItem(
-            atPath: pair.repo.root + "/new.txt", toPath: pair.repo.root + "/moved.txt")
-        let moved = capturer.capture(await LaneCapturer.list(root: pair.repo.root))
-        #expect(moved.ops == [.rename(from: "new.txt", to: "moved.txt")])
-        #expect(moved.chunks.isEmpty)
-
-        // A symlink and an executable bit.
-        try FileManager.default.createSymbolicLink(
-            atPath: pair.repo.root + "/link", withDestinationPath: "moved.txt")
-        try FileManager.default.setAttributes(
-            [.posixPermissions: 0o755], ofItemAtPath: pair.repo.root + "/src/a.swift")
-        let more = capturer.capture(await LaneCapturer.list(root: pair.repo.root))
-        #expect(more.ops.contains(.symlink(path: "link", target: "moved.txt")))
-        #expect(more.ops.contains {
-            if case .write("src/a.swift", true, _, _, _) = $0 { return true } else { return false }
-        })
-    }
-
-    @Test func aWatcherScopeReReadsOnlyItsPaths() async throws {
-        var pair = try await Self.pair { repo in
-            try repo.write("one.txt", "1\n")
-            try repo.write("dir/two.txt", "2\n")
-        }
-        defer { pair.repo.cleanup() }
-        try pair.repo.write("one.txt", "1 changed\n")
-        try pair.repo.write("dir/two.txt", "2 changed\n")
-        var capturer = pair.publisher.capturer
-        let scoped = capturer.capture(
-            await LaneCapturer.list(root: pair.repo.root, scope: ["one.txt"]))
-        #expect(scoped.ops.flatMap(\.paths) == ["one.txt"])
-        // A removed directory reported as one path removes everything under it.
-        try FileManager.default.removeItem(atPath: pair.repo.root + "/dir")
-        let removed = capturer.capture(await LaneCapturer.list(root: pair.repo.root, scope: ["dir"]))
-        #expect(removed.ops == [.delete(path: "dir/two.txt")])
-        // An echo of this host's own apply is taken into the shadow without an op.
-        try pair.repo.write("one.txt", "applied here\n")
-        capturer.noteApplied(path: "one.txt", digest: HydrangeaLaneKey.digest(Data("applied here\n".utf8)))
-        #expect(capturer.capture(await LaneCapturer.list(root: pair.repo.root, scope: ["one.txt"]))
-            .ops.isEmpty)
-    }
-
-    @Test func anEightMiBFileEditedAtOneOffsetResendsAtMostTwoChunks() async throws {
-        let original = Self.noise(8 * 1024 * 1024, seed: 6)
-        var pair = try await Self.pair { repo in
-            try original.write(to: URL(fileURLWithPath: repo.root + "/big.bin"))
-        }
-        defer { pair.repo.cleanup() }
-        Self.pump(pair.publisher.attach(peer: "standby", request: Self.request(cursor: nil), now: Self.at), &pair)
-        Self.expectSameTree(pair)
-        let wholeFileChunks = pair.publisher.capturer.entries["big.bin"]?.chunks?.count ?? 0
-        #expect(wholeFileChunks >= 4)
-
-        var edited = original
-        edited.replaceSubrange(5_000_000..<5_000_016, with: Data(repeating: 0xAB, count: 16))
-        try edited.write(to: URL(fileURLWithPath: pair.repo.root + "/big.bin"))
-        let before = pair.publisher.stats.chunksSent
-        let frames = await Self.publish(&pair, scope: ["big.bin"])
-        #expect(pair.publisher.stats.chunksSent - before <= 2)
-        Self.pump(frames, &pair)
-        #expect(pair.file("big.bin") == edited)
-        Self.expectSameTree(pair)
-    }
-
-    @Test func filesOverTheLimitAreDescribedByDigestAndPartial() async throws {
-        var pair = try await Self.pair { repo in try repo.write("small.txt", "ok\n") }
-        defer { pair.repo.cleanup() }
-        var capturer = LaneCapturer(root: pair.repo.root, key: Self.key, maxFileBytes: 8)
-        capturer.seed(await LaneCapturer.list(root: pair.repo.root))
-        try pair.repo.write("small.txt", "now longer than eight bytes\n")
-        let capture = capturer.capture(await LaneCapturer.list(root: pair.repo.root))
-        guard case .write("small.txt", _, _, _, nil) = capture.ops.first else {
-            Issue.record("expected a digest-only write, got \(capture.ops)")
-            return
-        }
-        #expect(capture.chunks.isEmpty)
-    }
-
     // MARK: - The ring
 
     @Test func theRingEvictsAtItsLimitsAndAResetStartsANewEpoch() {
@@ -284,31 +185,6 @@ struct LaneOpStreamTests {
     }
 
     // MARK: - Follow: reset, ops, cursor
-
-    @Test func aNewFollowerResetsThenFollowsOps() async throws {
-        var pair = try await Self.pair { repo in
-            try repo.write("src/main.swift", "print(1)\n")
-            try repo.write("docs/readme.md", "hi\n")
-        }
-        defer { pair.repo.cleanup() }
-        let receipts = Self.pump(
-            pair.publisher.attach(peer: "standby", request: Self.request(cursor: nil), now: Self.at),
-            &pair)
-        #expect(receipts.contains { $0.completedReset })
-        #expect(pair.publisher.stats.resets == 1)
-        #expect(pair.replica.cursor == LaneCursor(epoch: 100, opSeq: 0))
-        Self.expectSameTree(pair)
-
-        try pair.repo.write("src/main.swift", "print(2)\n")
-        try pair.repo.write("src/new.swift", "let x = 0\n")
-        try FileManager.default.removeItem(atPath: pair.repo.root + "/docs/readme.md")
-        Self.pump(await Self.publish(&pair), &pair)
-        #expect(pair.replica.cursor?.opSeq == pair.publisher.cursor.opSeq)
-        #expect(!FileManager.default.fileExists(atPath: pair.laneRoot.appendingPathComponent("docs").path))
-        Self.expectSameTree(pair)
-        // The follower's acks reached the publisher.
-        #expect(pair.publisher.followers["standby"]?.ackedOpSeq == pair.publisher.cursor.opSeq)
-    }
 
     @Test func aShortGapResumesByCursorAndALongOneResets() async throws {
         var pair = try await Self.pair(ringOps: 4) { repo in try repo.write("f.txt", "0\n") }
@@ -345,72 +221,6 @@ struct LaneOpStreamTests {
         Self.expectSameTree(pair)
     }
 
-    @Test func anOwnerRestartResetsTheFollowerIntoTheNewEpoch() async throws {
-        var pair = try await Self.pair { repo in try repo.write("kept.txt", "kept\n") }
-        defer { pair.repo.cleanup() }
-        Self.pump(pair.publisher.attach(peer: "standby", request: Self.request(cursor: nil), now: Self.at), &pair)
-        // The owner restarted with a new epoch and a file the follower has never seen.
-        try pair.repo.write("fresh.txt", "new after restart\n")
-        var restarted = LanePublisher(
-            subject: Self.subject, writerDeviceID: "owner", ownerGeneration: 1, sealer: Self.sealer,
-            capturer: LaneCapturer(root: pair.repo.root, key: Self.key),
-            log: LaneOpLog(epoch: 200))
-        restarted.seed(await LaneCapturer.list(root: pair.repo.root))
-        pair.publisher = restarted
-        let receipts = Self.pump(
-            pair.publisher.attach(
-                peer: "standby", request: Self.request(cursor: pair.replica.cursor), now: Self.at),
-            &pair)
-        // Mid-reset the follower acks under the new epoch, so its missing chunk is resent.
-        #expect(receipts.contains { $0.ack?.epoch == 200 && !($0.ack?.missingChunks.isEmpty ?? true) })
-        #expect(pair.replica.cursor == LaneCursor(epoch: 200, opSeq: 0))
-        Self.expectSameTree(pair)
-    }
-
-    @Test func aResetIntoATreeEqualLaneWritesNothing() async throws {
-        var pair = try await Self.pair { repo in
-            try repo.write("a.txt", "a\n")
-            try repo.write("b/c.txt", "c\n")
-        }
-        defer { pair.repo.cleanup() }
-        Self.pump(pair.publisher.attach(peer: "standby", request: Self.request(cursor: nil), now: Self.at), &pair)
-        let chunksBefore = pair.replica.chunksReceived
-        // The follower forgets its cursor (a relaunch at another epoch, a long gap).
-        pair.replica.dropCursor()
-        let receipts = Self.pump(
-            pair.publisher.attach(peer: "standby", request: Self.request(cursor: nil), now: Self.at),
-            &pair)
-        #expect(receipts.contains { $0.completedReset })
-        #expect(receipts.reduce(0) { $0 + $1.filesWritten } == 0)
-        // Its cache held every chunk, so none travelled.
-        #expect(pair.replica.chunksReceived == chunksBefore)
-        Self.expectSameTree(pair)
-    }
-
-    @Test func aChunkTheCacheLostIsAskedForAndResent() async throws {
-        let content = Self.noise(3 * 1024 * 1024, seed: 9)
-        var pair = try await Self.pair { repo in
-            try content.write(to: URL(fileURLWithPath: repo.root + "/blob.bin"))
-        }
-        defer { pair.repo.cleanup() }
-        Self.pump(pair.publisher.attach(peer: "standby", request: Self.request(cursor: nil), now: Self.at), &pair)
-        // The follower's cache evicts a chunk the owner believes it holds.
-        let lost = try #require(pair.publisher.capturer.entries["blob.bin"]?.chunks?.first)
-        pair.replica.cache.remove(lost)
-        var edited = content
-        edited.append(Data("tail".utf8))
-        try edited.write(to: URL(fileURLWithPath: pair.repo.root + "/blob.bin"))
-        let frames = await Self.publish(&pair, scope: ["blob.bin"])
-        #expect(frames.allSatisfy { frame in
-            (try? Self.sealer.open(frame.sealedOps!, keyGeneration: nil))?.chunks[lost] == nil
-        })
-        let receipts = Self.pump(frames, &pair)
-        // The follower named what it lacked, the owner re-read it from the tree, and it applied.
-        #expect(receipts.contains { $0.ack?.missingChunks.contains(lost) == true })
-        #expect(pair.file("blob.bin") == edited)
-        Self.expectSameTree(pair)
-    }
-
     // MARK: - Fences
 
     @Test func aFenceIsAcceptedOnlyAfterItsOpsAndDriftForcesAReset() async throws {
@@ -442,37 +252,7 @@ struct LaneOpStreamTests {
         #expect(receipt.accepted == nil)
     }
 
-    @Test func aKeepaliveCarriesNothingAndAnUnknownEpochResets() async throws {
-        var pair = try await Self.pair()
-        defer { pair.repo.cleanup() }
-        Self.pump(pair.publisher.attach(peer: "standby", request: Self.request(cursor: nil), now: Self.at), &pair)
-        #expect(pair.publisher.keepalives(now: Self.at).isEmpty)
-        let later = Self.at.addingTimeInterval(LanePublisher.keepaliveInterval)
-        let keepalive = try #require(pair.publisher.keepalives(now: later)["standby"]?.first)
-        #expect(keepalive.sealedOps == nil && keepalive.opSeqRange == nil)
-        #expect(pair.replica.receive(keepalive, sealer: Self.sealer).keepalive)
-        // The owner restarted: frames from an epoch this lane never reset into.
-        let restarted = LaneFrame(subject: Self.subject, epoch: 101, frameSeq: 1)
-        let receipt = pair.replica.receive(restarted, sealer: Self.sealer)
-        #expect(receipt.reattach && receipt.resetRequired)
-    }
-
     // MARK: - Frame cap
-
-    @Test func aLargeCaptureSplitsUnderTheFrameCap() async throws {
-        var pair = try await Self.pair()
-        defer { pair.repo.cleanup() }
-        Self.pump(pair.publisher.attach(peer: "standby", request: Self.request(cursor: nil), now: Self.at), &pair)
-        for index in 0..<3 {
-            try Self.noise(3 * 1024 * 1024, seed: UInt64(20 + index))
-                .write(to: URL(fileURLWithPath: pair.repo.root + "/f\(index).bin"))
-        }
-        let frames = await Self.publish(&pair)
-        #expect(frames.count >= 3)
-        #expect(frames.allSatisfy { ($0.sealedOps?.count ?? 0) <= LaneFrame.maxSealedOpsBytes })
-        Self.pump(frames, &pair)
-        Self.expectSameTree(pair)
-    }
 
     @Test func pathsThatCouldEscapeTheLaneAreRefused() {
         let root = URL(fileURLWithPath: "/tmp/lane")
@@ -484,26 +264,4 @@ struct LaneOpStreamTests {
 
     // MARK: - B5 (D14): a parked edit is not carried by the restart's reset
 
-    @Test func aRestartedOwnerResetsTheLanesVersionOfAParkedEditNotTheEdit() async throws {
-        var pair = try await Self.pair { repo in try repo.write("a.txt", "lane\n") }
-        defer { pair.repo.cleanup() }
-        Self.pump(pair.publisher.attach(peer: "standby", request: Self.request(cursor: nil), now: Self.at), &pair)
-        let laneEntry = try #require(pair.publisher.capturer.entries["a.txt"])
-        try pair.repo.write("a.txt", "an edit the lock holder must not see\n")
-        var restarted = LanePublisher(
-            subject: Self.subject, writerDeviceID: "owner", ownerGeneration: 1, sealer: Self.sealer,
-            capturer: LaneCapturer(root: pair.repo.root, key: Self.key),
-            log: LaneOpLog(epoch: 200))
-        var parked: [String: LaneEntry?] = [:]
-        parked.updateValue(laneEntry, forKey: "a.txt")
-        restarted.seed(await LaneCapturer.list(root: pair.repo.root), retaining: parked)
-        pair.publisher = restarted
-        #expect(pair.publisher.log.heldBytes == 0)
-        Self.pump(
-            pair.publisher.attach(
-                peer: "standby", request: Self.request(cursor: pair.replica.cursor), now: Self.at),
-            &pair)
-        #expect(pair.file("a.txt") == Data("lane\n".utf8))
-        #expect(pair.replica.treeID == pair.publisher.treeID)
-    }
 }

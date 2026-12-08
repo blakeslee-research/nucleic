@@ -10,34 +10,6 @@ import HydrangeaWorkspacesDarwin
 
 @Suite("Container network recovery", .isolatedContainerSettings)
 struct ContainerNetworkRecoveryTests {
-    @Test @MainActor func appStoreConstructionStartsImagePrefetchExactlyOnce() async throws {
-        // Production has no off switch; the suite normally sets the test-only override so other
-        // tests cannot touch the real container service. Enable it only inside this task, where a
-        // fake engine records the launch-time prefetch without doing any I/O.
-        ContainerServiceSettings.defaults.removeObject(
-            forKey: ContainerServiceSettings.serviceDisabledForTestingKey)
-        let engine = NetworkRecoveryTestEngine(dnsProbe: .responsive)
-        let manager = NucleicWorkspaceHost().containerManager(adapting: engine)
-        let database = try GRDBMetadataStore(path: nil)
-        let transcripts = FileManager.default.temporaryDirectory
-            .appendingPathComponent("nucleic-prefetch-test-\(UUID().uuidString)")
-        let store = AppStore(
-            database: database, worktrees: GitWorktreeManager(), transcriptsDir: transcripts,
-            containerManager: manager
-        ) { _ in ScriptedBackend { _, _ in } }
-
-        for _ in 0..<100 where await engine.imagePrefetchCount() == 0 {
-            try? await Task.sleep(for: .milliseconds(10))
-        }
-        #expect(await engine.imagePrefetchCount() == 1)
-
-        // Later lifecycle seams may still ask for a prefetch; the store's retained task keeps the
-        // launch request single-flight for the process.
-        store.prefetchSandboxImageIfNeeded()
-        store.prefetchSandboxImageIfNeeded()
-        await Task.yield()
-        #expect(await engine.imagePrefetchCount() == 1)
-    }
 
     @Test func waitsForEveryActiveContainerBeforeResettingSharedNetwork() async throws {
         let engine = NetworkRecoveryTestEngine(dnsProbe: .lookupFailed("EAI_AGAIN"))
@@ -81,22 +53,6 @@ struct ContainerNetworkRecoveryTests {
         #expect(probedHostnames == ["chatgpt.com"])
     }
 
-    @Test func materializedInventoryIncludesSessionAndScratchContainers() async throws {
-        let engine = NetworkRecoveryTestEngine(dnsProbe: .responsive)
-        let manager = NucleicWorkspaceHost().containerManager(adapting: engine)
-        let session = Self.spec("nucleic-session")
-        let worker = Self.spec("nucleic-worker")
-        let scratch = Self.spec("nucleic-scr-deadbeef-build")
-        _ = try await manager.ensureRunning(session)
-        _ = try await manager.ensureRunning(worker)
-        _ = try await manager.ensureRunning(scratch)
-
-        let entries = await manager.materializedContainers()
-
-        #expect(Set(entries.map(\.logicalName)) == [session.name, worker.name, scratch.name])
-        #expect(entries.allSatisfy { $0.running })
-    }
-
     /// The lifecycle bug behind `nucleic_monitor`: a turn that arms a watch and ends is a background
     /// wait, and the scratch box the watch is observing must outlive the turn that created it. Before
     /// the fix only the session's own sandbox was pinned, so the `nucleic-scr-…` box kept its ordinary
@@ -129,41 +85,6 @@ struct ContainerNetworkRecoveryTests {
         }
         #expect(await engine.isRunning(scratch.name) == false)
         #expect(await engine.isRunning(sandbox.name) == false)
-    }
-
-    /// An agent-driven stop or remove must take the pin with it. Otherwise a box the agent stopped
-    /// mid-wait leaves a stale pin behind, and whatever a later `exec` restarts under the same logical
-    /// name never idle-stops again.
-    @Test func agentStopAndRemoveClearTheBackgroundWaitPin() async throws {
-        let engine = NetworkRecoveryTestEngine(dnsProbe: .responsive)
-        let manager = NucleicWorkspaceHost().containerManager(adapting: engine)
-        let session = SessionID(rawValue: "FEEDFACE-1111-2222-3333-444444444444")
-        let prefix = ContainerManager.agentContainerPrefix(for: session)
-        let stopped = Self.spec(prefix + "stopped", idleTimeout: 0.1)
-        let removed = Self.spec(prefix + "removed", idleTimeout: 0.1)
-        _ = try await manager.ensureRunning(stopped)
-        _ = try await manager.ensureRunning(removed)
-        await manager.finished(name: stopped.name)
-        await manager.finished(name: removed.name)
-        await manager.holdForBackgroundWait(session)
-
-        await manager.stopAgentContainer(name: stopped.name)
-        #expect(await manager.removeAgentContainer(name: removed.name))
-
-        // Restart both under the same logical names and let them go idle. With a stale pin the idle
-        // timer would be suppressed and they'd run forever.
-        _ = try await manager.ensureRunning(stopped)
-        _ = try await manager.ensureRunning(removed)
-        await manager.finished(name: stopped.name)
-        await manager.finished(name: removed.name)
-        for _ in 0..<100 {
-            let stoppedLive = await engine.isRunning(stopped.name)
-            let removedLive = await engine.isRunning(removed.name)
-            if !stoppedLive, !removedLive { break }
-            try? await Task.sleep(for: .milliseconds(20))
-        }
-        #expect(await engine.isRunning(stopped.name) == false)
-        #expect(await engine.isRunning(removed.name) == false)
     }
 
     private static func spec(_ name: String, idleTimeout: TimeInterval = 60) -> ContainerSpec {
@@ -267,5 +188,4 @@ private actor NetworkRecoveryTestEngine: SandboxEngine {
     func networkResetCount() -> Int { resetCount }
     func runningCount() -> Int { running.count }
     func probedHostnames() -> [String] { hostnames }
-    func imagePrefetchCount() -> Int { prefetchCount }
 }

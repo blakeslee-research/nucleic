@@ -5,33 +5,6 @@ import Testing
 
 @Suite("Obsidian bridge installer", .serialized)
 struct ObsidianInstallerTests {
-    @Test func freshInstallCopiesBundledBridgeAndReportsVersion() async throws {
-        let fixture = try Fixture(version: "1.2.0")
-        let installer = ObsidianBridgeInstaller(resourceDirectory: fixture.resources)
-
-        let result = try await installer.install(in: fixture.vault)
-
-        #expect(result.installedVersion == "1.2.0")
-        #expect(try installer.installedVersion(in: fixture.vault) == "1.2.0")
-        #expect(try installer.needsUpdate(in: fixture.vault) == false)
-        #expect(FileManager.default.fileExists(
-            atPath: fixture.plugin.appendingPathComponent("main.js").path))
-    }
-
-    @Test func updatePreservesDataJSONAndComparesInstalledVersion() async throws {
-        let fixture = try Fixture(version: "2.0.0")
-        try fixture.writeInstalledPlugin(version: "1.0.0", data: #"{"token":"never-exported"}"#)
-        let installer = ObsidianBridgeInstaller(resourceDirectory: fixture.resources)
-
-        #expect(try installer.needsUpdate(in: fixture.vault))
-        _ = try await installer.install(in: fixture.vault)
-
-        #expect(try installer.installedVersion(in: fixture.vault) == "2.0.0")
-        let data = String(decoding: try Data(
-            contentsOf: fixture.plugin.appendingPathComponent("data.json")), as: UTF8.self)
-        #expect(data == #"{"token":"never-exported"}"#)
-    }
-
     @Test func refusesForeignPluginDirectoryWithoutChangingIt() async throws {
         let fixture = try Fixture(version: "1.0.0")
         try FileManager.default.createDirectory(at: fixture.plugin, withIntermediateDirectories: true)

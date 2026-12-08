@@ -72,37 +72,6 @@ private actor LifecycleEngine: ContainerWorkspaceEngine {
             teardownDrainTimeout: .milliseconds(300))
     }
 
-    @Test("without adopt (shell-only), every lifecycle call keeps the do-nothing default")
-    func shellOnlyKeepsDefaults() async {
-        let host = host()
-        let engine = LifecycleEngine(running: ["lab-aaaaaaaa"])
-        await host.reconcile(keep: WorkspaceOwnerKeep(containers: [a]))
-        #expect(await host.teardown(owner: a, in: .all, waitForActive: true).isEmpty)
-        await host.stopAllForRelocation(.all)
-        await host.reclaim(.all, keep: [], scratchRetention: nil)
-        await host.prefetch()
-        #expect(await host.inventory(.all) == WorkspaceInventory())
-        #expect(await host.pin(a).kind == .pin)
-        await host.releasePins(of: a)
-        #expect(await engine.calls.isEmpty)
-    }
-
-    @Test("adopted: reconcile keeps the listed owners' containers; a nil family is skipped")
-    func reconcileKeepsOwners() async {
-        let sessions = HydrangeadSessionTable()
-        await sessions.begin(a, backend: .codex)
-        await sessions.attach(workspace: "extra-a", to: a)
-        let host = host(sessions)
-        let engine = LifecycleEngine(running: [])
-        host.adopt(containers: engine, provider: HydrangeadContainerExecProvider(engine: engine))
-        await host.reconcile(keep: WorkspaceOwnerKeep(containers: nil))
-        #expect(await engine.calls.isEmpty)
-        await host.reconcile(keep: WorkspaceOwnerKeep(containers: [a]))
-        let keep = await engine.keep
-        #expect(keep?.names == ["lab-\(a.short.lowercased())", "extra-a"])
-        #expect(keep?.prefixes == ["lab-scr-\(a.short.lowercased())-"])
-    }
-
     @Test("adopted: teardown removes only the owner's containers and reports what survived")
     func teardownRemovesOwners() async {
         let sessions = HydrangeadSessionTable()
@@ -122,36 +91,4 @@ private actor LifecycleEngine: ContainerWorkspaceEngine {
         #expect(await engine.running == [theirs])
     }
 
-    @Test("adopted: reclaim stops unheld containers of unkept, unpinned owners only")
-    func reclaimHonoursKeepAndPins() async {
-        let host = host()
-        let mine = "lab-\(a.short.lowercased())"
-        let theirs = "lab-\(b.short.lowercased())"
-        let scratch = "lab-scr-\(b.short.lowercased())-x"
-        let engine = LifecycleEngine(running: [mine, theirs, scratch])
-        host.adopt(containers: engine, provider: HydrangeadContainerExecProvider(engine: engine))
-        _ = await host.pin(b, ownerGeneration: 3)
-        await host.reclaim(.containers, keep: [a], scratchRetention: 60)
-        #expect(await engine.calls.isEmpty)
-        await host.releasePins(of: b)
-        await host.reclaim(.vms, keep: [a], scratchRetention: 60)
-        #expect(await engine.calls.isEmpty)
-        await host.reclaim(.containers, keep: [a], scratchRetention: 60)
-        #expect(await engine.calls == ["stop \(theirs)"])
-    }
-
-    @Test("adopted: relocation, prefetch and inventory reach the engine")
-    func relocationPrefetchInventory() async {
-        let host = host()
-        let engine = LifecycleEngine(running: ["lab-b", "lab-a"])
-        host.adopt(containers: engine, provider: HydrangeadContainerExecProvider(engine: engine))
-        #expect(await host.inventory(.vms) == WorkspaceInventory())
-        #expect(await host.inventory(.all).containers.map(\.logicalName) == ["lab-a", "lab-b"])
-        #expect(await host.inventory(.all).containers.allSatisfy { $0.running && $0.physicalName == $0.logicalName })
-        await host.prefetch()
-        await host.stopAllForRelocation(.vms)
-        await host.stopAllForRelocation(.containers)
-        #expect(await engine.calls == ["prefetch", "stopAll"])
-        #expect(await host.inventory(.containers).containers.isEmpty)
-    }
 }

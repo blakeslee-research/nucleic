@@ -13,22 +13,6 @@ import HydrangeaTestSupport
     "Mac-to-Mac pairing end to end", .serialized, .isolatedContainerSettings,
     .serializedHydrangeaNodeOverride)
 struct MacToMacPairingEndToEndTests {
-    @Test("Pairing QR keeps only the four preferred LAN candidates")
-    func pairingQRCapsLANCandidates() async throws {
-        let hosts = (1...12).map { "10.0.0.\($0)" }
-        try await withFixture(acceptingLANHosts: hosts) { fixture in
-            let code = try await fixture.openPairingWindow()
-            let payload = try PairingPayload(qrString: code)
-            let expected = hosts.prefix(4).map {
-                WireLANEndpoint(host: $0, port: fixture.accepting.port)
-            }
-
-            #expect(payload.lanCandidates == expected)
-            #expect(payload.lanHost == hosts[0])
-            #expect(payload.lanPort == fixture.accepting.port)
-        }
-    }
-
     @Test("Join drives the AppStore approval route and converges both nodes")
     func joinThroughAppStoreCompletesTheWholeCeremony() async throws {
         try await withFixture(seedRosterPeer: true) { fixture in
@@ -118,78 +102,6 @@ struct MacToMacPairingEndToEndTests {
         }
     }
 
-    @Test("Cancel through AppStore is terminal and pins neither side")
-    func cancelThroughAppStorePinsNothing() async throws {
-        try await withFixture { fixture in
-            let code = try await fixture.openPairingWindow()
-            let join = Task { try await fixture.joiningNode.joinMesh(with: code) }
-            let request = try await fixture.projectedRequest()
-
-            fixture.acceptingApp.store.answerPendingMacPairing(
-                false,
-                requestID: request.requestID)
-
-            await expectPairingFailure(join)
-            #expect(await fixture.accepting.store.all().isEmpty)
-            #expect(await fixture.joining.store.all().isEmpty)
-            #expect(await hydrangeaEventually {
-                await MainActor.run {
-                    fixture.acceptingApp.store.macPairApprovalState == .closed
-                }
-            })
-            #expect(fixture.acceptingApp.store.pendingMacPairRequest == nil)
-        }
-    }
-
-    @Test("A stale AppStore request ID is a no-op")
-    func staleRequestIDDoesNotSettleTheCeremony() async throws {
-        try await withFixture { fixture in
-            let code = try await fixture.openPairingWindow()
-            let join = Task { try await fixture.joiningNode.joinMesh(with: code) }
-            let request = try await fixture.projectedRequest()
-
-            fixture.acceptingApp.store.answerPendingMacPairing(true, requestID: UUID())
-            #expect(fixture.acceptingApp.store.pendingMacPairRequest == request)
-            #expect(fixture.acceptingApp.store.macPairApprovalState == .awaiting(request))
-            #expect(await fixture.accepting.store.all().isEmpty)
-            #expect(await fixture.joining.store.all().isEmpty)
-
-            fixture.acceptingApp.store.answerPendingMacPairing(
-                false,
-                requestID: request.requestID)
-            await expectPairingFailure(join)
-            #expect(await fixture.accepting.store.all().isEmpty)
-            #expect(await fixture.joining.store.all().isEmpty)
-        }
-    }
-
-    @Test("Approval after the node timeout fails closed")
-    func approvalAfterTimeoutPinsNothing() async throws {
-        let clock = PairingEndToEndClock()
-        try await withFixture(acceptingClock: clock) { fixture in
-            let code = try await fixture.openPairingWindow()
-            let join = Task { try await fixture.joiningNode.joinMesh(with: code) }
-            let request = try await fixture.projectedRequest()
-
-            await clock.waitUntilSleeping(for: .seconds(120))
-            await clock.releaseOne(for: .seconds(120))
-            await expectPairingFailure(join)
-            #expect(await hydrangeaEventually {
-                await MainActor.run {
-                    fixture.acceptingApp.store.macPairApprovalState == .closed
-                }
-            })
-
-            fixture.acceptingApp.store.answerPendingMacPairing(
-                true,
-                requestID: request.requestID)
-            #expect(fixture.acceptingApp.store.macPairApprovalState == .closed)
-            #expect(fixture.acceptingApp.store.pendingMacPairRequest == nil)
-            #expect(await fixture.accepting.store.all().isEmpty)
-            #expect(await fixture.joining.store.all().isEmpty)
-        }
-    }
-
     private func withFixture(
         seedRosterPeer: Bool = false,
         acceptingClock: PairingEndToEndClock? = nil,
@@ -207,13 +119,6 @@ struct MacToMacPairingEndToEndTests {
             await fixture.stop()
             throw error
         }
-    }
-
-    private func expectPairingFailure(_ task: Task<MeshPeer, Error>) async {
-        do {
-            _ = try await task.value
-            Issue.record("Pairing unexpectedly succeeded")
-        } catch {}
     }
 }
 

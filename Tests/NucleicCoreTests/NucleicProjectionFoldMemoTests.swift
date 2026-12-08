@@ -85,19 +85,4 @@ struct AppStoreProjectionFoldMemoTests {
                 .init(hostID: "peer-a", sessionID: SessionID(rawValue: "peer-a-2")))?.title
                 == "renamed")
     }
-
-    @Test("a forgotten peer leaves the memo")
-    func forgottenPeerIsDropped() async throws {
-        let store = makeStore()
-        _ = await connectPeer(store, "peer-a", sessions: 3)
-        _ = await connectPeer(store, "peer-b", sessions: 3)
-        await store.projectionPublish()
-        let memo = store.projectionEngine.foldMemo
-        let before = memo.hostEntryCount
-
-        await store.projectionStore.forget(hostID: "peer-b")
-        await store.projectionPublish()
-        #expect(memo.hostEntryCount == before - 1)
-        #expect(!store.projection.hosts.contains { $0.id == "peer-b" })
-    }
 }

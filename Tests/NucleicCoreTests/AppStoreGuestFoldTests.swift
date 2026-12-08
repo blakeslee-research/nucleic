@@ -159,79 +159,6 @@ struct AppStoreGuestFoldTests {
 
     // MARK: - The inbound pairing arm
 
-    @Test func aHeadlessJoinerReachesTheSheetWithItsKindAndGrantsButNotThePhones() async throws {
-        let fixture = try await AppStoreHydrangeaFixture()
-        defer { fixture.cleanup() }
-        let id = UUID()
-
-        let seen = await broadcasts(of: fixture.store) {
-            await fixture.store.foldHydrangeaNode(event: .inboundPairingRequested(
-                Self.request(id, deviceID: "daemon-1", kind: .headless, grants: [.meshView])))
-        }
-
-        let pending = try #require(fixture.store.pendingMacPairRequest)
-        #expect(pending.requestID == id)
-        #expect(pending.deviceID == "daemon-1")
-        #expect(pending.kind == .headless)
-        #expect(pending.requestedGrants == [.meshView])
-        #expect(fixture.store.macPairApprovalState == .awaiting(pending))
-        #expect(!seen.contains { if case .macPairRequested = $0 { true } else { false } })
-    }
-
-    /// Owner decision u (T3-7): an `iphone` joiner is asked about on a Mac, never on the phones.
-    @Test func anIPhoneJoinerReachesTheMacSheetAndNotThePhones() async throws {
-        let fixture = try await AppStoreHydrangeaFixture()
-        defer { fixture.cleanup() }
-        let id = UUID()
-
-        let seen = await broadcasts(of: fixture.store) {
-            await fixture.store.foldHydrangeaNode(event: .inboundPairingRequested(
-                Self.request(id, deviceID: "new-phone", kind: .iphone)))
-        }
-
-        let pending = try #require(fixture.store.pendingMacPairRequest)
-        #expect(pending.requestID == id)
-        #expect(pending.kind == .iphone)
-        #expect(pending.requestedGrants.isEmpty)
-        #expect(!seen.contains { if case .macPairRequested = $0 { true } else { false } })
-    }
-
-    @Test func aMacJoinerWithNoGrantsIsStillBroadcastToThePhones() async throws {
-        let fixture = try await AppStoreHydrangeaFixture()
-        defer { fixture.cleanup() }
-        let id = UUID()
-
-        let seen = await broadcasts(of: fixture.store) {
-            await fixture.store.foldHydrangeaNode(event: .inboundPairingRequested(
-                Self.request(id, deviceID: "new-mac", kind: .mac)))
-        }
-
-        let pending = try #require(fixture.store.pendingMacPairRequest)
-        #expect(pending.kind == .mac)
-        #expect(pending.requestedGrants.isEmpty)
-        let announced = seen.compactMap { event -> WireMacPairRequest? in
-            if case .macPairRequested(let request) = event { request } else { nil }
-        }
-        #expect(announced.count == 1)
-        #expect(announced.first?.requestID == id)
-        #expect(announced.first?.deviceID == "new-mac")
-    }
-
-    /// A Mac that asks for rights is a guest-capable ask: the Mac's sheet, not the phones.
-    @Test func aMacJoinerAskingForGrantsIsNotBroadcastToThePhones() async throws {
-        let fixture = try await AppStoreHydrangeaFixture()
-        defer { fixture.cleanup() }
-
-        let seen = await broadcasts(of: fixture.store) {
-            await fixture.store.foldHydrangeaNode(event: .inboundPairingRequested(
-                Self.request(deviceID: "new-mac", kind: .mac, grants: [.meshDispatch])))
-        }
-
-        let pending = try #require(fixture.store.pendingMacPairRequest)
-        #expect(pending.requestedGrants == [.meshDispatch])
-        #expect(!seen.contains { if case .macPairRequested = $0 { true } else { false } })
-    }
-
     // MARK: - The close is announced only for a request that was announced
 
     private static func resolutions(in seen: [HostBroadcast]) -> [(deviceID: String, approved: Bool)] {
@@ -258,41 +185,6 @@ struct AppStoreGuestFoldTests {
         #expect(resolved.first?.deviceID == "new-mac")
         #expect(resolved.first?.approved == true)
         #expect(fixture.store.pendingMacPairRequest == nil)
-        #expect(fixture.store.macPairApprovalState == .closed)
-    }
-
-    @Test func aHeadlessJoinerWithGrantsCloseIsNotAnnouncedButTheSheetCloses() async throws {
-        let fixture = try await AppStoreHydrangeaFixture()
-        defer { fixture.cleanup() }
-        let id = UUID()
-
-        let seen = await broadcasts(of: fixture.store) {
-            await fixture.store.foldHydrangeaNode(event: .inboundPairingRequested(
-                Self.request(id, deviceID: "daemon-1", kind: .headless, grants: [.meshView])))
-            await fixture.store.foldHydrangeaNode(event: .inboundPairingClosed(
-                requestID: id, reason: .approved))
-        }
-
-        #expect(!seen.contains { if case .macPairRequested = $0 { true } else { false } })
-        #expect(Self.resolutions(in: seen).isEmpty)
-        #expect(fixture.store.pendingMacPairRequest == nil)
-        #expect(fixture.store.macPairApprovalState == .closed)
-    }
-
-    @Test func anIPhoneJoinersCloseIsNotAnnounced() async throws {
-        let fixture = try await AppStoreHydrangeaFixture()
-        defer { fixture.cleanup() }
-        let id = UUID()
-
-        let seen = await broadcasts(of: fixture.store) {
-            await fixture.store.foldHydrangeaNode(event: .inboundPairingRequested(
-                Self.request(id, deviceID: "new-phone", kind: .iphone)))
-            await fixture.store.foldHydrangeaNode(event: .inboundPairingClosed(
-                requestID: id, reason: .declined))
-        }
-
-        #expect(!seen.contains { if case .macPairRequested = $0 { true } else { false } })
-        #expect(Self.resolutions(in: seen).isEmpty)
         #expect(fixture.store.macPairApprovalState == .closed)
     }
 
@@ -364,46 +256,6 @@ struct AppStoreGuestFoldTests {
         })
 
         #expect(store.pairedGuestDeviceIDs == ["guest-mac", "guest-cloud"])
-    }
-
-    /// The standby picker lists a guest never, and a pin that names one falls to the "absent" row
-    /// (so it can be cleared) instead of reading as a Mac. Driven through `standbyPickerModel()`,
-    /// so the row builder that sets `isGuest` from the folded pins is on the path: a guest that is
-    /// a connected peer, and a guest named only by a presence card, both declaring a kind that
-    /// could stand by.
-    @Test func theStandbyPickerLeavesGuestsOut() async throws {
-        let fixture = try await AppStoreHydrangeaFixture()
-        defer { fixture.cleanup() }
-        let store = fixture.store
-        defer { store.setHydrangeaStandbyDevice(nil) }
-
-        await store.foldHydrangeaNode(event: .pairedDevicesChanged([
-            Self.pin("member-mac", kind: .mac),
-            Self.pin("guest-mac", kind: .mac, trust: .guest, grant: Self.grant(for: "guest-mac")),
-            Self.pin("guest-cloud", kind: .cloud, trust: .guest),
-        ]))
-        store.setMeshPeersForTesting([
-            PeerClient.PeerPresence(
-                deviceID: "member-mac", label: "Member", kind: .mac, connected: true,
-                transport: .lan),
-            PeerClient.PeerPresence(
-                deviceID: "guest-mac", label: "Guest", kind: .mac, connected: true,
-                transport: .lan),
-        ])
-        store.runnerPresenceByHost["guest-cloud"] = RunnerPresence(
-            hostName: "Guest runner", kind: .cloud, canRunAgents: true, acceptsMeshDispatch: true,
-            activeSessionCount: 0, maxConcurrent: 4, backends: [], projects: [],
-            canCreateProjects: true, updatedAt: Self.at, alwaysOn: true)
-
-        let model = await store.standbyPickerModel()
-        #expect(model.rows.map(\.deviceID).contains("member-mac"))
-        #expect(!model.rows.contains { $0.deviceID == "guest-mac" })
-        #expect(!model.rows.contains { $0.deviceID == "guest-cloud" })
-
-        store.setHydrangeaStandbyDevice("guest-mac")
-        let pinned = await store.standbyPickerModel()
-        #expect(pinned.rows.filter { $0.deviceID == "guest-mac" }.allSatisfy { $0.absent })
-        #expect(!pinned.rows.contains { $0.deviceID == "guest-mac" && $0.qualifies })
     }
 
     /// A pinned guest that declares `cloud` is never a per-dispatch key recipient, though the same

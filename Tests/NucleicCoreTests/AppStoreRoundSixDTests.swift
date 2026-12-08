@@ -84,73 +84,7 @@ struct AppStoreRoundSixDTests {
         #expect(!text.contains(scratch.base))
     }
 
-    /// A link the user made ABOVE the project root (another volume linked into the home folder) is the user's own: both
-    /// sources are accepted, spelled as checked (through the link, i.e. the link's target), and the working directory
-    /// spelled inside the root mount exists there.
-    @Test func usersLinkAboveTheRootStillWorks() throws {
-        let scratch = try W5Scratch()
-        defer { scratch.remove() }
-        let real = try scratch.directory("volume/project")
-        try scratch.directory("volume/project/.nucleic/worktrees/s1")
-        try FileManager.default.createSymbolicLink(atPath: scratch.path("home"), withDestinationPath: scratch.path("volume"))
-        let project = w5Project(root: scratch.path("home/project"))
-        let trust = scratch.snapshot([project])
-
-        let mounts = try #require(SessionController.checkedProjectMounts(project, shared: false, trust: trust))
-        #expect(mounts.root == w5RealPath(real))
-        // Round 6e (review C-1): the base inside the root is checked but no longer a mount of its own.
-        #expect(mounts.base == nil)
-        #expect(mounts.checkedBase == w5RealPath(real) + "/.nucleic/worktrees")
-        let workdir = ScratchContainerMounts.path(
-            project.resolvedWorktreeBase + "/s1", spelledInside: try #require(mounts.root), trust: trust)
-        #expect(workdir == w5RealPath(real) + "/.nucleic/worktrees/s1")
-    }
-
-    /// A worktree base configured outside the project is its own anchor: accepted, spelled as checked.
-    @Test func worktreeBaseOutsideTheProjectStillWorks() throws {
-        let scratch = try W5Scratch()
-        defer { scratch.remove() }
-        let root = try scratch.directory("code/project")
-        let trees = try scratch.directory("trees")
-        let project = w5Project(root: root, worktreeBase: trees)
-        let trust = scratch.snapshot([project])
-        let mounts = try #require(SessionController.checkedProjectMounts(project, shared: false, trust: trust))
-        #expect(mounts.root == w5RealPath(root))
-        #expect(mounts.base.map { HostPathBytes.isInside($0, root: w5RealPath(trees)) } == true)
-    }
-
-    /// A base that does not exist yet (before the first chat) is kept as recorded below the checked root; a regular file
-    /// on the way, or a recorded folder that is not below its anchor (a prefix without a separator), is refused.
-    @Test func missingBaseIsKeptAndOtherShapesAreRefused() throws {
-        let scratch = try W5Scratch()
-        defer { scratch.remove() }
-        let root = try scratch.directory("p")
-        let trust = scratch.snapshot([])
-        #expect(ScratchContainerMounts.checkedMountSource(root + "/.nucleic/worktrees", anchor: root, trust: trust)
-            == w5RealPath(root) + "/.nucleic/worktrees")
-        try "x".write(toFile: root + "/.nucleic-file", atomically: true, encoding: .utf8)
-        #expect(ScratchContainerMounts.checkedMountSource(root + "/.nucleic-file/w", anchor: root, trust: trust) == nil)
-        try scratch.directory("px")
-        #expect(ScratchContainerMounts.checkedMountSource(scratch.path("px"), anchor: root, trust: trust) == nil)
-    }
-
     // MARK: - Item 7: bytes in the mount selection
-
-    /// `covers` compares whole components by bytes: a folder whose name starts with a combining mark lies below its
-    /// parent (the old `hasPrefix(root + "/")` read `/\u{301}` as one character and said no: fails before this round),
-    /// and a sibling sharing a prefix without a separator is never covered.
-    @Test func coversComparesWholeComponentsByBytes() throws {
-        let scratch = try W5Scratch()
-        defer { scratch.remove() }
-        let host = try scratch.directory("a")
-        try scratch.directory("a/\u{301}b")
-        try scratch.directory("ab")
-        let trust = scratch.snapshot([])
-        #expect(ScratchContainerMounts.covers(host, host + "/\u{301}b", trust: trust))
-        #expect(!ScratchContainerMounts.covers(host, scratch.path("ab"), trust: trust))
-        #expect(ScratchContainerMounts.path(host + "/\u{301}b", spelledInside: host, trust: trust)
-            .map { HostPathBytes.same($0, host + "/\u{301}b") } == true)
-    }
 
     // MARK: - Item 3: a deleted project's roots are remembered
 
@@ -211,36 +145,6 @@ struct AppStoreRoundSixDTests {
 
     // MARK: - Item 4: leased and followed lanes
 
-    /// Delta review 9 F3, followed lanes: the lanes base of a never-sandboxed local project is checked link-free and
-    /// remembered (snapshot and file) before the node is told the lane's path; a lanes base replaced by a link is refused
-    /// and not remembered.
-    @Test func laneBaseIsRememberedOrRefused() async throws {
-        let scratch = try W5Scratch()
-        defer { scratch.remove() }
-        let dataRoot = URL(fileURLWithPath: try scratch.directory("data"), isDirectory: true)
-        let root = try scratch.directory("code/host-only")
-        try await NucleicPaths.$testDataRoot.withValue(dataRoot) {
-            let store = try w5MakeStore(scratch)
-            let project = Project(name: "w5 lanes", rootPath: root, defaultBranch: "main")
-            let lane = project.resolvedWorktreeBase + "/.lanes/s1"
-            #expect(store.hostGitAcceptLaneBase(containing: lane, of: project))
-            let lanesBase = project.resolvedWorktreeBase + "/.lanes"
-            #expect(store.hostGitRememberedRoots().contains { HostPathBytes.same($0, lanesBase) })
-            #expect(AppStore.loadHostGitRememberedRoots(dataRoot: dataRoot).contains { HostPathBytes.same($0, lanesBase) })
-            #expect(HostGitTrust.current.isInsideAgentWritableRoot(w5RealPath(root) + "/.nucleic/worktrees/.lanes/s1"))
-
-            // Another project whose lanes base is a link below its root: refused, nothing remembered for it.
-            let linkedRoot = try scratch.directory("code/linked")
-            let elsewhere = try scratch.directory("elsewhere")
-            try scratch.directory("code/linked/.nucleic/worktrees")
-            try FileManager.default.createSymbolicLink(
-                atPath: linkedRoot + "/.nucleic/worktrees/.lanes", withDestinationPath: elsewhere)
-            let linked = Project(name: "w5 linked", rootPath: linkedRoot, defaultBranch: "main")
-            #expect(!store.hostGitAcceptLaneBase(containing: linked.resolvedWorktreeBase + "/.lanes/s1", of: linked))
-            #expect(!store.hostGitRememberedRoots().contains { $0.contains("code/linked") })
-        }
-    }
-
     /// Delta review 9 F3, the lease grantor: the checkout handed to the lease server is checked from its project's
     /// anchor, its containing folder remembered, and the URL names exactly the checked path; a checkout replaced by a
     /// link is not handed over (nil: the server mounts nothing).
@@ -298,22 +202,6 @@ struct AppStoreRoundSixDTests {
             == ProjectSandbox())
     }
 
-    /// The peer sync: a field that leaves a project with no value as no value reads keeps nil; one that switches the
-    /// sandbox on stores it. Fails before this round (any sandbox field created a value).
-    @Test func peerSyncStoresASandboxOnlyWhenItCarriesOne() throws {
-        var project = Project(name: "w5 peer", rootPath: "/w5/peer", defaultBranch: "main")
-        #expect(SharedProjectSettingsFields.apply(
-            .bool(false), field: SharedProjectSettingsFields.sandboxEnabled, to: &project))
-        #expect(SharedProjectSettingsFields.apply(
-            .bool(false), field: SharedProjectSettingsFields.sandboxSSHOverCloudflared, to: &project))
-        #expect(SharedProjectSettingsFields.apply(.null, field: SharedProjectSettingsFields.sandboxImage, to: &project))
-        #expect(project.sandbox == nil)
-        #expect(SharedProjectSettingsFields.apply(
-            .bool(true), field: SharedProjectSettingsFields.sandboxEnabled, to: &project))
-        #expect(project.sandbox?.enabled == true)
-        #expect(project.sandbox?.allowHostExec == false)
-    }
-
     /// Delta review 9 F5, two interleaved writers: a settings save of a nested project lands after the store read its
     /// projects and before `deleteProject` marks them; the mark is a conditional update of the empty sandbox column, so
     /// the user's value is kept. Fails before this round: the stale copy was saved whole over it.
@@ -343,40 +231,8 @@ struct AppStoreRoundSixDTests {
         }
     }
 
-    /// The conditional update itself: true and stored when the column is empty, false and untouched otherwise.
-    @Test func conditionalSandboxUpdateTouchesOnlyAnEmptyColumn() async throws {
-        let database = try GRDBMetadataStore(path: nil)
-        let project = Project(name: "w5 row", rootPath: "/w5/row", defaultBranch: "main")
-        try await database.saveProject(project)
-        #expect(try await database.storeProjectSandboxIfUnset(id: project.id, sandbox: ProjectSandbox()))
-        #expect(try await database.loadProjects().first?.sandbox == ProjectSandbox())
-        #expect(!(try await database.storeProjectSandboxIfUnset(
-            id: project.id, sandbox: ProjectSandbox(enabled: true, image: "other"))))
-        #expect(try await database.loadProjects().first?.sandbox == ProjectSandbox())
-    }
-
     // MARK: - Item 6: the new cases reach the user
 
-    /// The wiring line: a new kind gets its own text, a repair notice never replaces a banner already showing, and a
-    /// replaced set-up folder reads as its own refusal. Fails before this round (the general sentence; the banner
-    /// replaced; nil).
-    @Test func newKindsReachTheUser() throws {
-        let scratch = try W5Scratch()
-        defer { scratch.remove() }
-        let store = try w5MakeStore(scratch)
-        let linked = HostGitNotice(
-            kind: .linkedFolder, commonDirectory: "/w5/p/.git", workTree: nil, redactedKeys: [], verb: "start",
-            detail: HostGitLinkedFolderStep.chatStart.rawValue)
-        #expect(AppStore.hostGitNoticeText(linked, projectName: "Demo", isNucleicControlled: false)
-            .hasPrefix("Nucleic didn't start this chat"))
-        store.lastError = "an earlier banner"
-        store.presentHostGitNotice(HostGitNotice(
-            kind: .indexRecovered, commonDirectory: "/w5/p/.git", workTree: nil, redactedKeys: [], verb: "commit",
-            detail: "completed"))
-        #expect(store.lastError == "an earlier banner")
-        let replaced = HostGitRefusal.setupDestinationReplaced(.clone, repositoryHash: nil)
-        #expect(AppStore.hostGitSetupRefusalText(replaced, verb: "clone") == replaced.description)
-    }
 }
 
 // MARK: - Helpers

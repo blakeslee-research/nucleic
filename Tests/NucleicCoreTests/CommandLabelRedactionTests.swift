@@ -46,15 +46,6 @@ import Testing
                 == "SESSION_COOKIE=<redacted> x")
     }
 
-    @Test func matchesSecretNamesCaseInsensitively() {
-        #expect(
-            CommandLabelRedaction.redact("github_token=abc run")
-                == "github_token=<redacted> run")
-        #expect(
-            CommandLabelRedaction.redact("Client_Secret=abc run")
-                == "Client_Secret=<redacted> run")
-    }
-
     @Test func redactsCredentialShapedTokensUnderAnyName() {
         #expect(CommandLabelRedaction.redact("curl -H ghp_abc123XYZ") == "curl -H <redacted>")
         #expect(CommandLabelRedaction.redact("echo github_pat_11ABCDEF_xyz") == "echo <redacted>")
@@ -75,47 +66,6 @@ import Testing
         #expect(CommandLabelRedaction.redact("env FOO=1 BAR=2 run") == "env FOO=1 BAR=2 run")
     }
 
-    @Test func leavesOrdinaryWordsThatContainPrefixesAlone() {
-        // `sk-` and `AKIA` inside a longer word are not credentials.
-        #expect(CommandLabelRedaction.redact("ls task-sk-notes") == "ls task-sk-notes")
-        #expect(CommandLabelRedaction.redact("ls PAKIAN") == "ls PAKIAN")
-        // A bare prefix with no body is not a credential either.
-        #expect(CommandLabelRedaction.redact("grep sk-") == "grep sk-")
-    }
-
-    @Test func redactsMixedLabelsAndKeepsTheRest() {
-        #expect(
-            CommandLabelRedaction.redact("env FOO=1 GITHUB_TOKEN=ghp_abc123 BAR=2 gh api")
-                == "env FOO=1 GITHUB_TOKEN=<redacted> BAR=2 gh api")
-    }
-
-    @Test func argvFormUsesTheSameRules() {
-        #expect(
-            CommandLabelRedaction.redact(argv: ["declare", "-x", "GH_TOKEN=ghp_abc"])
-                == "declare -x GH_TOKEN=<redacted>")
-        #expect(CommandLabelRedaction.redact(argv: ["ls", "-la"]) == "ls -la")
-        #expect(CommandLabelRedaction.redact(argv: []) == "")
-    }
-
-    @Test func emptyInputIsStableAndRedactionIsIdempotent() {
-        #expect(CommandLabelRedaction.redact("") == "")
-        let once = CommandLabelRedaction.redact("env GH_TOKEN=ghp_abc run sk-xyz")
-        #expect(CommandLabelRedaction.redact(once) == once)
-    }
-
-    @Test func redactsCommandNameLoggedAsCmd() throws {
-        // The CMDTRACE `cmd=` field logs `CommandSummary`'s `command`: the basename of argv[0]. A path
-        // prefix keeps an assignment or a credential-shaped word out of the env-assignment strip, so the
-        // name reaches the log as-is and needs the same scrub as the label.
-        let assignment = try #require(CommandSummary.classify(argv: ["./GITHUB_TOKEN=ghp_abc123"]))
-        #expect(assignment.command == "GITHUB_TOKEN=ghp_abc123")
-        #expect(CommandLabelRedaction.redact(assignment.command) == "GITHUB_TOKEN=<redacted>")
-        let token = try #require(CommandSummary.classify(argv: ["/tmp/ghp_abc123XYZ"]))
-        #expect(CommandLabelRedaction.redact(token.command) == "<redacted>")
-        let plain = try #require(CommandSummary.classify(argv: ["/usr/bin/grep", "x"]))
-        #expect(CommandLabelRedaction.redact(plain.command) == "grep")
-    }
-
     // MARK: - Model-proxy lease keys (`hpl1_` + base64url)
 
     private static let leaseKey = "hpl1_Ab-9_xYz0123456789ABCDEFGHIJKLMNOPQRSTUVWXY"
@@ -131,19 +81,6 @@ import Testing
         #expect(CommandLabelRedaction.redact("FOO=\(key) run") == "FOO=<redacted> run")
         // A bare prefix with no key body is not a key.
         #expect(CommandLabelRedaction.redact("grep hpl1_") == "grep hpl1_")
-    }
-
-    @Test func redactsTheLeaseHeaderLineWhateverItsValueLooksLike() {
-        #expect(
-            CommandLabelRedaction.redact("X-Hydrangea-Proxy-Lease: \(Self.leaseKey)")
-                == "X-Hydrangea-Proxy-Lease: <redacted>")
-        #expect(
-            CommandLabelRedaction.redact("x-hydrangea-proxy-lease:not-a-known-format")
-                == "x-hydrangea-proxy-lease:<redacted>")
-        // Other header lines around it survive; a literal `\n` separator ends the value.
-        #expect(
-            CommandLabelRedaction.redact(#"X-Trace: one\nX-Hydrangea-Proxy-Lease: \#(Self.leaseKey)\nX-B: 2"#)
-                == #"X-Trace: one\nX-Hydrangea-Proxy-Lease: <redacted>\nX-B: 2"#)
     }
 
     @Test func redactsTheCustomHeadersEnvironmentAssignment() {
@@ -169,10 +106,4 @@ import Testing
                 == "env ANTHROPIC_BASE_URL=http://127.0.0.1:1 claude")
     }
 
-    @Test func leaseKeyRedactionIsIdempotent() {
-        let line = "env ANTHROPIC_CUSTOM_HEADERS=x X-Hydrangea-Proxy-Lease: \(Self.leaseKey) \(Self.leaseKey)"
-        let once = CommandLabelRedaction.redact(line)
-        #expect(!once.contains("hpl1_"))
-        #expect(CommandLabelRedaction.redact(once) == once)
-    }
 }

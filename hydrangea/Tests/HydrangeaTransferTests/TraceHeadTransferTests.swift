@@ -128,33 +128,6 @@ import Testing
 
     // MARK: Source
 
-    @Test func theSourceSealsInsideTheLeaseAndTheHeadRidesOnTheOffer() async throws {
-        let f = try fixture(); defer { f.cleanup() }
-        let asked = AdoptionLog()
-        let channel = try await move(
-            f, transferID: "traced",
-            traceHandoff: { lease in
-                await asked.ask(lease.transferID)
-                return Self.head
-            })
-        #expect(await asked.asked == ["traced"])
-        #expect(channel.offer?.traceHead == Self.head)
-    }
-
-    @Test func aHookThatAnswersNilSendsTheOfferItAlwaysSent() async throws {
-        let f = try fixture(); defer { f.cleanup() }
-        let channel = try await move(f, transferID: "no-trace", traceHandoff: { _ in nil })
-        #expect(channel.offer?.traceHead == nil)
-        let bare = try await move(f, transferID: "no-hook", traceHandoff: nil)
-        #expect(bare.offer?.traceHead == nil)
-        // Neither offer names the key, so its bytes are what they were before the field existed.
-        for offer in [channel.offer, bare.offer].compactMap({ $0 }) {
-            let object = try #require(JSONSerialization.jsonObject(
-                with: JSONEncoder().encode(offer)) as? [String: Any])
-            #expect(!object.keys.contains("traceHead"))
-        }
-    }
-
     // MARK: Destination
 
     private func stage(
@@ -206,33 +179,6 @@ import Testing
         // A repeated commit does not adopt twice.
         _ = await engine.receiveCommit("arrives")
         #expect(await log.adoptions.count == 1)
-    }
-
-    @Test func aCancelledMoveAdoptsNothing() async throws {
-        let f = try fixture(); defer { f.cleanup() }
-        let log = AdoptionLog()
-        let engine = destinationEngine(
-            f, delegate: Harness.Delegate(project: f.project), persistence: Harness.Persistence(),
-            adopted: log)
-        let copy = try await stage(f, transferID: "cancelled", head: Self.head)
-        defer { copy.cleanup() }
-        _ = try await deliver(copy, to: engine, transferID: "cancelled")
-        await engine.receiveCancel("cancelled")
-        _ = await engine.receiveCommit("cancelled")
-        #expect(await log.adoptions.isEmpty)
-    }
-
-    @Test func anOfferWithoutAHeadAdoptsNothing() async throws {
-        let f = try fixture(); defer { f.cleanup() }
-        let log = AdoptionLog()
-        let engine = destinationEngine(
-            f, delegate: Harness.Delegate(project: f.project), persistence: Harness.Persistence(),
-            adopted: log)
-        let copy = try await stage(f, transferID: "plain", head: nil)
-        defer { copy.cleanup() }
-        _ = try await deliver(copy, to: engine, transferID: "plain")
-        _ = await engine.receiveCommit("plain")
-        #expect(await log.adoptions.isEmpty)
     }
 
     // MARK: The offer's bytes

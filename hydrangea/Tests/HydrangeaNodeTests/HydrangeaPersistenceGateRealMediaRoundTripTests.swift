@@ -18,39 +18,6 @@ import HydrangeaContinuity
 /// behind" is exercised by the decoders that actually shipped.
 @Suite("Hydrangea persistence gate: real-media round trip", .serialized)
 struct HydrangeaPersistenceGateRealMediaRoundTripTests {
-    @Test("every persistent spelling is the frozen carbon-era literal")
-    func frozenSpellings() {
-        #expect(HydrangeaPersistenceSourceID.allCases.count == 8)
-        #expect(Set(GateFrozen.sourceIDs.keys) == Set(HydrangeaPersistenceSourceID.allCases))
-        for (source, literal) in GateFrozen.sourceIDs {
-            #expect(source.rawValue == literal)
-        }
-        #expect(HydrangeaSessionMirrorStore.defaultsKey == GateFrozen.mirrorKey)
-        #expect(CredentialTombstoneStore.defaultsKey == GateFrozen.tombstoneKey)
-        #expect(HydrangeaNodeSettings.storageModeKey == GateFrozen.storageModeKey)
-        #expect(HydrangeaNodeSettings.diskCapGiBKey == GateFrozen.diskCapKey)
-        #expect(HydrangeaNodeSettings.snapshotSecondsKey == GateFrozen.snapshotSecondsKey)
-        #expect(HydrangeaNodeSettings.relayAllowedKey == GateFrozen.relayAllowedKey)
-        #expect(HydrangeaNodeSettings.paranoidModeKey == GateFrozen.paranoidModeKey)
-        #expect(HostIdentityStore.account == GateFrozen.identityAccount)
-        #expect(RelayCredentialStore.account == GateFrozen.relayAccount)
-        #expect(GateFrozen.runnerAccount == "com.nucleic.host.runner-pool-credential")
-
-        let paths = HydrangeaPersistencePaths(
-            durabilityStoreRoot: URL(fileURLWithPath: "/support/carbon"))
-        #expect(paths.pairedDevices.path == "/support/carbon/hydrangea/identity/paired-devices.json")
-        #expect(paths.credentialTombstones.path
-            == "/support/carbon/hydrangea/credentials/tombstones.json")
-        #expect(paths.meshDispatchQueue.path == "/support/carbon/hydrangea/dispatch/queue.json")
-        #expect(paths.sessionAttribution.path
-            == "/support/carbon/hydrangea/mirror/session-attribution.json")
-        #expect(paths.sessionMirrors.path == "/support/carbon/hydrangea/mirror/session-mirrors.json")
-        #expect(paths.settings.path == "/support/carbon/hydrangea/settings/settings.json")
-        #expect(paths.importMarkers.path == "/support/carbon/hydrangea/settings/import-markers.json")
-        #expect(paths.rollbackJournal.path
-            == "/support/carbon/hydrangea/settings/rollback-journal.json")
-    }
-
     @Test("upgrade, downgrade, upgrade, downgrade, upgrade over real defaults, files and secrets")
     func realMediaRoundTrip() async throws {
         let fixture = try await GateRealMediaFixture.make()

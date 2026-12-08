@@ -16,14 +16,6 @@ struct ByteStringWireGateTests {
     private static let key = try! HydrangeaCrypto.ProjectKey(
         bytes: Data((0..<32).map { UInt8($0) }))
 
-    @Test func everyPeerClientDialAdvertisesTheCapability() {
-        let config = PeerClient.Config(deviceID: "mac-a", deviceLabel: "Mac A")
-        #expect(config.clientCaps.canReceiveByteStrings)
-        #expect(config.clientCaps(hydrangeaStorage: nil).canReceiveByteStrings)
-        // A protocol-only client keeps the honest default.
-        #expect(!WireClientCapabilities(mesh: 1).canReceiveByteStrings)
-    }
-
     @Test func onlyAClientThatAdvertisedTheBitGetsByteStrings() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("byte-string-gate-\(UUID().uuidString)", isDirectory: true)

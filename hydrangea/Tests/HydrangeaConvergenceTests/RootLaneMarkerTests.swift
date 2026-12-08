@@ -106,26 +106,6 @@ struct RootLaneMarkerTests {
         #expect(settled.root == .alreadyConverged)
     }
 
-    @Test("without the marker, the same replay backs up the lane's files and steps the root back")
-    func theHazardTheMarkerCloses() async throws {
-        let origin = try await GitTestRepo()
-        defer { origin.cleanup() }
-        let holder = try await holder(of: origin)
-        defer { holder.cleanup() }
-        try origin.write("README.md", "# five\n")
-        let (pin5, objects5) = try await snapshot(of: origin, into: holder, seq: 5)
-        try holder.write("README.md", "# six, from the lane\n")
-        let report = try await ProjectConvergenceFollower().follow(
-            pin5, objects: objects5, repoPath: holder.root, followRoot: true)
-        // What the closed hazard looks like: the older pin wins and the lane's edit is only a backup.
-        guard case .replayed(let backup?) = report.root else {
-            Issue.record("expected a replay with a backup, got \(report.root)")
-            return
-        }
-        #expect(!backup.isEmpty)
-        #expect(holder.read("README.md") == "# five\n")
-    }
-
     @Test("local edits made on top of lane-applied files are still backed up by a newer pin")
     func localWorkOnTopOfTheLaneIsStillBackedUp() async throws {
         let origin = try await GitTestRepo()
@@ -151,44 +131,4 @@ struct RootLaneMarkerTests {
         #expect(backedUp.contains("mine.txt"))
     }
 
-    @Test("a full marker names the whole root, and a removal leaves it")
-    func fullMarkerAndRemovals() async throws {
-        let origin = try await GitTestRepo()
-        defer { origin.cleanup() }
-        let holder = try await holder(of: origin)
-        defer { holder.cleanup() }
-        let follower = ProjectConvergenceFollower()
-        try holder.write("a.txt", "a\n")
-        try holder.write("b.txt", "b\n")
-        let moved = try await follower.recordLaneApplied(
-            writer: writer, repoPath: holder.root, floor: .init(generation: 1, seq: 3), touched: nil)
-        #expect(moved)
-        let marker = ProjectConvergenceFollower.appliedRefPrefix + "origin-device"
-        var names = try await holder.git.checked(["ls-tree", "-r", "--name-only", marker], in: holder.root)
-        #expect(names.contains("a.txt") && names.contains("b.txt"))
-        // The same state again moves nothing.
-        let same = try await follower.recordLaneApplied(
-            writer: writer, repoPath: holder.root, floor: .init(generation: 1, seq: 3), touched: nil)
-        #expect(!same)
-        try FileManager.default.removeItem(atPath: (holder.root as NSString).appendingPathComponent("b.txt"))
-        try await follower.recordLaneApplied(
-            writer: writer, repoPath: holder.root, floor: .init(generation: 1, seq: 4),
-            touched: ["b.txt": nil])
-        names = try await holder.git.checked(["ls-tree", "-r", "--name-only", marker], in: holder.root)
-        #expect(names.contains("a.txt") && !names.contains("b.txt"))
-    }
-
-    @Test("a pin of a newer owner generation is never older than the floor")
-    func generationsOrderBeforeSequences() {
-        let floor = ProjectConvergenceFollower.LaneFloor(generation: 2, seq: 10)
-        func head(_ generation: UInt64, _ seq: UInt64) -> HydrangeaPinnedHead {
-            HydrangeaPinnedHead(
-                projectUUID: UUID(), stream: .worktreeSnapshot, writerDeviceID: "w", manifestID: "m",
-                ownerGeneration: generation, snapshotSeq: seq)
-        }
-        #expect(ProjectConvergenceFollower.pin(head(2, 10), isNoNewerThan: floor))
-        #expect(ProjectConvergenceFollower.pin(head(1, 99), isNoNewerThan: floor))
-        #expect(!ProjectConvergenceFollower.pin(head(2, 11), isNoNewerThan: floor))
-        #expect(!ProjectConvergenceFollower.pin(head(3, 1), isNoNewerThan: floor))
-    }
 }

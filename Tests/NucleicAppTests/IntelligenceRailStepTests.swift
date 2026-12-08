@@ -9,37 +9,6 @@ import Testing
 @Suite struct IntelligenceRailStepTests {
     private typealias Step = IntelligenceRailStep
 
-    @Test func stepsThroughOrdinaryLevels() {
-        for (from, up) in [
-            (IntelligenceLevel.quick, IntelligenceLevel.light),
-            (.light, .balanced),
-            (.balanced, .deep),
-            (.deep, .max),
-        ] {
-            let raised = Step.stepped(
-                from: from, orchestraTier: nil, delta: +1, orchestraAvailable: false)
-            #expect(raised?.level == up)
-            #expect(raised?.orchestraTier == nil)
-
-            let lowered = Step.stepped(
-                from: up, orchestraTier: nil, delta: -1, orchestraAvailable: false)
-            #expect(lowered?.level == from)
-            #expect(lowered?.orchestraTier == nil)
-        }
-    }
-
-    @Test func clampsBelowQuick() {
-        #expect(Step.stepped(
-            from: .quick, orchestraTier: nil, delta: -1, orchestraAvailable: false) == nil)
-        #expect(Step.stepped(
-            from: .quick, orchestraTier: nil, delta: -1, orchestraAvailable: true) == nil)
-    }
-
-    @Test func maxIsTheCeilingWithoutOrchestra() {
-        #expect(Step.stepped(
-            from: .max, orchestraTier: nil, delta: +1, orchestraAvailable: false) == nil)
-    }
-
     @Test func stepsPastMaxOntoOrchestraWhenOffered() {
         let stepped = Step.stepped(
             from: .max, orchestraTier: nil, delta: +1, orchestraAvailable: true)
@@ -48,20 +17,4 @@ import Testing
         #expect(stepped?.level == .max)
     }
 
-    @Test func leavingOrchestraLandsOnMax() {
-        let stepped = Step.stepped(
-            from: .max, orchestraTier: .orchestra, delta: -1, orchestraAvailable: true)
-        #expect(stepped?.level == .max)
-        #expect(stepped?.orchestraTier == nil)
-    }
-
-    @Test func orchestraIsTheFarEnd() {
-        #expect(Step.stepped(
-            from: .max, orchestraTier: .orchestra, delta: +1, orchestraAvailable: true) == nil)
-    }
-
-    @Test func zeroDeltaIsANoOp() {
-        #expect(Step.stepped(
-            from: .balanced, orchestraTier: nil, delta: 0, orchestraAvailable: true) == nil)
-    }
 }

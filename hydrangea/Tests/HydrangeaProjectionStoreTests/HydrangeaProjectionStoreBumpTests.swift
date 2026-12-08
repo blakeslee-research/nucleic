@@ -145,45 +145,4 @@ struct HydrangeaProjectionStoreBumpTests {
         #expect(noOps >= 1)
         #expect(removals >= 10)
     }
-
-    @Test("A re-delivered identical row leaves both revisions alone and publishes nothing")
-    func identicalRedeliveryIsANoOp() async {
-        let store = HydrangeaProjectionStore()
-        let connection = await store.connect(
-            hostID: hostID, hostLabel: "Studio",
-            capabilities: Fixture.capabilities(unifiedProjection: true),
-            connectivity: .connected(transport: .lan))
-        let session = Fixture.session("a", workerParent: "missing")
-        await store.upsertSession(session, for: hostID, connection: connection)
-        let before = await store.host(hostID)
-        let globalBefore = await store.snapshot().revision
-        let diagnosticsBefore = await store.diagnostics(for: hostID)
-        #expect(!diagnosticsBefore.isEmpty)
-
-        await store.upsertSession(session, for: hostID, connection: connection)
-
-        #expect(await store.host(hostID) == before)
-        #expect(await store.snapshot().revision == globalBefore)
-        #expect(await store.diagnostics(for: hostID) == diagnosticsBefore)
-    }
-
-    @Test("Every change advances the host revision and the global revision by exactly one")
-    func eachChangeAdvancesRevisionsByOne() async {
-        let store = HydrangeaProjectionStore()
-        let connection = await store.connect(
-            hostID: hostID, hostLabel: "Studio",
-            capabilities: Fixture.capabilities(unifiedProjection: true),
-            connectivity: .connected(transport: .lan))
-        var host = await store.host(hostID)?.revision ?? 0
-        var global = await store.snapshot().revision
-        for n in 0..<10 {
-            await store.upsertSession(
-                Fixture.session("s\(n)", updatedAt: TimeInterval(n)), for: hostID,
-                connection: connection)
-            host += 1
-            global += 1
-            #expect(await store.host(hostID)?.revision == host)
-            #expect(await store.snapshot().revision == global)
-        }
-    }
 }

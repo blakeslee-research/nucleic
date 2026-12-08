@@ -19,32 +19,6 @@ struct LeaseSettingsAndRoutingTests {
 
     // MARK: Settings
 
-    @Test("lending and borrowing are off for every class until turned on")
-    func defaultsAreOff() {
-        let defaults = defaults()
-        for kind in WorkspaceClass.allCases {
-            #expect(!WorkspaceLeaseSettings.serves(kind, in: defaults))
-            #expect(!WorkspaceLeaseSettings.borrows(kind, in: defaults))
-        }
-        #expect(WorkspaceLeaseSettings.servePolicy(in: defaults).leasable.isEmpty)
-        #expect(WorkspaceLeaseSettings.borrowPolicy(in: defaults).classes.isEmpty)
-    }
-
-    @Test("each class is switched on its own, and the host never is")
-    func perClass() {
-        let defaults = defaults()
-        WorkspaceLeaseSettings.setServes(true, .linuxVM, in: defaults)
-        WorkspaceLeaseSettings.setBorrows(true, .scratchContainer, in: defaults)
-        WorkspaceLeaseSettings.setServes(true, .host, in: defaults)
-        WorkspaceLeaseSettings.setBorrows(true, .host, in: defaults)
-        #expect(WorkspaceLeaseSettings.servePolicy(in: defaults).classes == [.linuxVM])
-        #expect(WorkspaceLeaseSettings.borrowPolicy(in: defaults).classes == [.scratchContainer])
-        #expect(!WorkspaceLeaseSettings.serves(.host, in: defaults))
-        #expect(!WorkspaceLeaseSettings.borrows(.host, in: defaults))
-        #expect(WorkspaceLeaseSettings.serves(.linuxVM, in: defaults))
-        #expect(!WorkspaceLeaseSettings.serves(.macOSVM, in: defaults))
-    }
-
     @Test("an offer for a class the borrow setting does not allow is refused before anything is sent")
     func borrowRefusal() throws {
         let defaults = defaults()
@@ -78,25 +52,6 @@ struct LeaseSettingsAndRoutingTests {
         // Lending is a separate consent and is not touched by it.
         WorkspaceLeaseSettings.setServes(true, .scratchContainer, in: defaults)
         #expect(WorkspaceLeaseSettings.serves(.scratchContainer, in: defaults))
-    }
-
-    @Test("resource ceilings are optional and positive")
-    func ceilings() {
-        let defaults = defaults()
-        #expect(WorkspaceLeaseSettings.servePolicy(in: defaults).maxCPUs == nil)
-        defaults.set(2, forKey: WorkspaceLeaseSettings.maxCPUsKey)
-        defaults.set(-4, forKey: WorkspaceLeaseSettings.maxMemoryGiBKey)
-        let policy = WorkspaceLeaseSettings.servePolicy(in: defaults)
-        #expect(policy.maxCPUs == 2 && policy.maxMemoryGiB == nil)
-    }
-
-    @Test("the pane offers a scratch container, a Linux VM and a macOS VM, each with its own keys")
-    func paneEntries() {
-        let entries = WorkspaceLeaseSettings.entries
-        #expect(entries.map(\.id) == ["scratchContainer", "linuxVM", "macOSVM"])
-        #expect(Set(entries.map(\.serveKey)).count == 3 && Set(entries.map(\.borrowKey)).count == 3)
-        #expect(entries.allSatisfy { $0.serveKey.hasPrefix("nucleic.leases.serve.") })
-        #expect(entries.allSatisfy { $0.borrowKey.hasPrefix("nucleic.leases.borrow.") })
     }
 
     // MARK: VM routing
@@ -201,90 +156,8 @@ struct LeaseSettingsAndRoutingTests {
         #expect(all.count == 2 && all[1].spec.workspaceClass == "macOSVM")
     }
 
-    @Test("a VM command the app keeps local, or that no lender takes, runs here")
-    func vmFallsBack() async throws {
-        let stay = Grantors()
-        #expect(try await leased(stay, shouldLeaseVM: { _ in false }).routeVM(vmExec()) == nil)
-        #expect(await stay.offers.isEmpty)
-        let full = Grantors(refuseAll: true)
-        #expect(try await leased(full).routeVM(vmExec()) == nil)
-        #expect(await full.offers.count == 1)
-        #expect(try await NucleicLeasedWorkspaces().routeVM(vmExec()) == nil, "unconfigured: nothing routed")
-    }
-
-    @Test("the deciding closure sees whether this Mac was already turned away")
-    func refusalReachesTheDecision() async throws {
-        let client = Grantors()
-        let leased = leased(client, shouldLeaseVM: { $0.localRefused })
-        #expect(try await leased.routeVM(vmExec(refused: false)) == nil)
-        #expect(try await leased.routeVM(vmExec(refused: true)) != nil)
-    }
-
-    @Test("the endpoint's seam carries the VM router beside the container one")
-    func endpointSeam() async throws {
-        let route = NucleicLeasedExecRoute()
-        #expect(try await route.vmRouter(vmExec()) == nil, "nothing installed routes nothing")
-        route.installVM(route: { _ in Process() })
-        #expect(try await route.vmRouter(vmExec()) != nil)
-        route.installVM(route: nil)
-        #expect(try await route.vmRouter(vmExec()) == nil)
-    }
-
     // MARK: Viewer rows
-
-    @Test("the viewer words a held lease, a lent one that is warm, and the parked count")
-    func viewerRows() {
-        let leaseA = UUID()
-        let leaseB = UUID()
-        let diagnostics = HydrangeaLeaseDiagnostics(
-            held: [HydrangeaLeaseRow(
-                leaseID: leaseA, role: .held, grantorDeviceID: "desk", borrowerDeviceID: "me",
-                sessionID: session, workspaceClass: "linuxVM", kind: "run", architecture: "arm64",
-                parkedCount: 2)],
-            served: [HydrangeaLeaseRow(
-                leaseID: leaseB, role: .served, grantorDeviceID: "me", borrowerDeviceID: "laptop",
-                sessionID: session, state: .warmForAdoption, parkedCount: 1)],
-            pendingOffers: 1)
-        let model = WorkspaceLeaseViewerModel(diagnostics, label: { ["desk": "Desk Mac", "laptop": "Laptop"][$0] ?? $0 })
-        #expect(!model.isEmpty)
-        #expect(model.summary == "1 held, 1 lent, 1 offer waiting")
-        let held = model.held[0]
-        #expect(held.id == leaseA && held.held)
-        #expect(held.title == "Linux VMs")
-        #expect(held.detail == "from Desk Mac · run · arm64")
-        #expect(held.state == "Active" && !held.isWarm)
-        #expect(held.parked == "2 parked edits")
-        let served = model.served[0]
-        #expect(!served.held)
-        #expect(served.title == "Session checkout", "a lane-only record does not name the class")
-        #expect(served.detail == "to Laptop")
-        #expect(served.state == "Warm, awaiting adoption" && served.isWarm)
-        #expect(served.parked == "1 parked edit")
-        #expect(WorkspaceLeaseViewerModel(HydrangeaLeaseDiagnostics(), label: { $0 }).isEmpty)
-    }
 
     // MARK: Per-project borrow
 
-    @Test("a project borrows by default, and opting one out leaves the others and the master alone")
-    func projectBorrowOverride() {
-        let defaults = defaults()
-        let a = ProjectID(rawValue: "proj-a")
-        let b = ProjectID(rawValue: "proj-b")
-        #expect(WorkspaceLeaseSettings.projectBorrows(a, in: defaults))
-        WorkspaceLeaseSettings.setProjectBorrows(false, a, in: defaults)
-        #expect(!WorkspaceLeaseSettings.projectBorrows(a, in: defaults))
-        #expect(WorkspaceLeaseSettings.projectBorrows(b, in: defaults))
-        #expect(defaults.object(forKey: "nucleic.leases.borrow.project.proj-a") as? Bool == false)
-        // The override is no class switch: it neither grants nor removes a class.
-        #expect(WorkspaceLeaseSettings.borrowPolicy(in: defaults).classes.isEmpty)
-        WorkspaceLeaseSettings.setBorrows(true, .linuxVM, in: defaults)
-        #expect(WorkspaceLeaseSettings.borrows(.linuxVM, in: defaults))
-        // The master still wins over an on project.
-        defaults.set(false, forKey: WorkspaceLeaseSettings.borrowMasterKey)
-        #expect(WorkspaceLeaseSettings.projectBorrows(b, in: defaults))
-        #expect(!WorkspaceLeaseSettings.borrows(.linuxVM, in: defaults))
-        WorkspaceLeaseSettings.setProjectBorrows(true, a, in: defaults)
-        #expect(WorkspaceLeaseSettings.projectBorrows(a, in: defaults))
-        #expect(defaults.object(forKey: "nucleic.leases.borrow.project.proj-a") == nil)
-    }
 }

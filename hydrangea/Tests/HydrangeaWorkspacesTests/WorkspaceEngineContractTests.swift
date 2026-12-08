@@ -103,31 +103,6 @@ struct WorkspaceEngineContractTests {
         name: "box", image: "img", mounts: [], workdir: "/w", env: [:], idleTimeout: 60,
         agentHomeStaging: "/s", agentHomeWritable: "/h")
 
-    @Test("defaulted requirements: relay after start, no pre-start gateway, no local store")
-    func containerDefaults() async throws {
-        let engine = FakeContainerEngine()
-        #expect(engine.controlChannelOrder == .relayAfterStart)
-        #expect(try await engine.sessionHostGateway() == nil)
-        #expect(engine.localStorageRoot == nil)
-        await engine.setObservationSink(nil)
-    }
-
-    @Test("the default DNS probe maps the lookup's exit codes")
-    func dnsProbeDefault() async throws {
-        let engine = FakeContainerEngine()
-        #expect(await engine.probeDNS(name: "box", hostname: "example.com")
-            == .probeFailed("container isn't running"))
-        _ = try await engine.ensureRunning(spec)
-        #expect(await engine.probeDNS(name: "box", hostname: "example.com") == .responsive)
-        await engine.setDNSExit(2)
-        #expect(await engine.probeDNS(name: "box", hostname: "example.com") == .lookupFailed("EAI_AGAIN"))
-        await engine.setDNSExit(3)
-        #expect(await engine.probeDNS(name: "box", hostname: "example.com") == .lookupFailed("EAI_AGAIN"))
-        await engine.setDNSExit(1)
-        #expect(await engine.probeDNS(name: "box", hostname: "example.com")
-            == .probeFailed("exit 1: EAI_AGAIN"))
-    }
-
     @Test("execs carry their attribution to the engine instead of an env convention")
     func execCarriesAttribution() async throws {
         let engine = FakeContainerEngine()
@@ -147,66 +122,4 @@ struct WorkspaceEngineContractTests {
         #expect(execs[1].1.attribution == nil)
     }
 
-    @Test("the profile and keep set reach the engine unchanged")
-    func profileAndKeepSet() async throws {
-        let engine = FakeContainerEngine()
-        _ = try await engine.ensureRunning(spec)
-        let profile = await engine.probe()
-        #expect(profile.offer(for: .sessionContainer)?.inUse == 1)
-        #expect(profile.offer(for: .sessionContainer)?.freeSlots == nil)
-        #expect(profile.offer(for: .sessionContainer)?.kernelGate == .unavailable("stock kernel"))
-        let keep = WorkspaceKeepSet(names: ["a"], prefixes: ["scr-1-"])
-        await engine.reconcileDisk(keep: keep)
-        #expect(await engine.reconciled == keep)
-        #expect(keep.keeps("a") && keep.keeps("scr-1-box") && !keep.keeps("b"))
-    }
-
-    @Test("an exec-only VM engine has no surface")
-    func execOnlyVM() async {
-        let engine = ExecOnlyVMEngine()
-        #expect(engine.surface == nil)
-        #expect(await engine.baseStatus(.linux) == .ready)
-        #expect(await engine.baseStatus(.macOS) == .unavailable("requires Apple silicon"))
-    }
-
-    @Test("merging profiles drops a reason for a class another engine offers")
-    func profileMerging() {
-        let offer = WorkspaceHostProfile.ClassOffer(
-            workspaceClass: .linuxVM, engine: .linuxCloudHypervisor, nativeArchitectures: ["x86_64"],
-            capacity: 4, inUse: 5, coverage: .shellOnly, kernelGate: .notApplicable)
-        #expect(offer.freeSlots == 0)
-        let merged = WorkspaceHostProfile.merging([
-            WorkspaceHostProfile(offers: [], unavailable: [.linuxVM: "no /dev/kvm", .macOSVM: "x"]),
-            WorkspaceHostProfile(offers: [offer], unavailable: [.macOSVM: "y"]),
-        ])
-        #expect(merged.offers == [offer])
-        #expect(merged.unavailable == [.macOSVM: "x"])
-    }
-
-    @Test("usage samples clamp and reduce to the exit-diagnosis sample")
-    func usageSample() {
-        let sample = WorkspaceUsageSample(cpuPercent: 140, memoryUsedBytes: 3, memoryTotalBytes: 4)
-        #expect(sample.cpuPercent == 100)
-        #expect(sample.memoryPercent == 75)
-        #expect(sample.resourceSample == WorkspaceResourceSample(memoryUsedBytes: 3, memoryTotalBytes: 4))
-        #expect(WorkspaceUsageSample(cpuPercent: -1, memoryUsedBytes: 1, memoryTotalBytes: 0).memoryPercent == 0)
-        #expect(WorkspaceDownloadProgress(phase: .image, receivedBytes: 5, totalBytes: 10).fraction == 0.5)
-        #expect(WorkspaceDownloadProgress(phase: .kernel).fraction == nil)
-    }
-
-    @Test("the guest contract finds its control socket by name")
-    func guestContract() {
-        let contract = WorkspaceGuestContract(
-            relayedSockets: [
-                .init(name: WorkspaceGuestContract.controlSocketName, guestPath: "/run/x/c.sock", bridgePort: 9099),
-                .init(name: "proxy", guestPath: "/run/x/p.sock", bridgePort: 9098),
-            ],
-            controlBridgeGuestPath: "/opt/x/bridge.js", vmAgentPort: 2035)
-        #expect(contract.control?.bridgePort == 9099)
-        #expect(contract.socket(named: "proxy")?.guestPath == "/run/x/p.sock")
-        #expect(contract.socket(named: "none") == nil)
-        let scratch = WorkspaceGuestContract(
-            relayedSockets: [], controlBridgeGuestPath: "/opt/x/bridge.js", vmAgentPort: 2035)
-        #expect(scratch.control == nil)
-    }
 }

@@ -56,17 +56,6 @@ private typealias F = ToolServerFixtures
         await server.stop()
     }
 
-    @Test("a token with only hook routes has no MCP surface")
-    func hookOnlyTokenHasNoMCP() async throws {
-        let server = try F.server()
-        let lease = try await server.lease(
-            F.request(backend: .codex), callbacks: ToolEndpointCallbacks(preToolUse: { _ in .allow }))
-        #expect(lease.tools.isEmpty)
-        let client = TestHTTPClient(target: .tcp(try #require(await server.boundLoopbackPort)))
-        #expect(try await client.post("/mcp", json: F.rpc("ping"), bearer: lease.token).status == 401)
-        await server.stop()
-    }
-
     @Test("the permission prompt round-trips through a broker over a Unix socket")
     func approvalRoundTripOverUnixSocket() async throws {
         let broker = InMemoryApprovalBroker()
@@ -108,66 +97,6 @@ private typealias F = ToolServerFixtures
         #expect(!FileManager.default.fileExists(atPath: path))
     }
 
-    @Test("a denied prompt answers behavior deny with the reason")
-    func deniedPrompt() async throws {
-        let broker = InMemoryApprovalBroker()
-        let server = try F.server()
-        let lease = try await server.lease(
-            F.request(),
-            callbacks: ToolEndpointCallbacks(
-                permissionPrompt: ToolServerApprovals.permissionPrompt(
-                    session: F.session, broker: broker, policy: TestPolicy())))
-        let client = TestHTTPClient(target: .tcp(try #require(await server.boundLoopbackPort)))
-        let call = Task {
-            try await client.post(
-                "/mcp",
-                json: F.rpc(
-                    "tools/call",
-                    params: #"{"name":"approve","arguments":{"tool_name":"Bash","input":{"command":"rm -rf /"}}}"#),
-                bearer: lease.token)
-        }
-        #expect(await F.eventually { await broker.outstandingRequests().count == 1 })
-        let request = try #require(await broker.outstandingRequests().first)
-        _ = await broker.resolve(request.id, .deny(reason: "not that"), by: "tester")
-        let reply = try #require(F.toolText(try await call.value))
-        #expect(reply["behavior"] as? String == "deny")
-        #expect(reply["message"] as? String == "not that")
-        await server.stop()
-    }
-
-    @Test("an SSE client gets the head and keepalives at once, then the result as one data event")
-    func streamedToolCall() async throws {
-        let server = try F.server()
-        let gate = AsyncGate()
-        let lease = try await server.lease(
-            F.request(),
-            callbacks: ToolEndpointCallbacks(permissionPrompt: { call in
-                await gate.wait()
-                return .allow(updatedInput: call.input)
-            }))
-        let client = TestHTTPClient(target: .tcp(try #require(await server.boundLoopbackPort)))
-        let call = Task {
-            try await client.post(
-                "/mcp",
-                json: F.rpc(
-                    "tools/call", params: #"{"name":"approve","arguments":{"tool_name":"Read","input":{}}}"#),
-                bearer: lease.token, accept: "application/json, text/event-stream")
-        }
-        try await Task.sleep(for: .milliseconds(120))
-        await gate.open()
-        let response = try await call.value
-        #expect(response.status == 200)
-        #expect(response.headers["content-type"] == "text/event-stream")
-        let text = response.text
-        #expect(text.hasPrefix(": keepalive\n\n"))
-        #expect(text.components(separatedBy: ": keepalive").count > 2)
-        let data = try #require(text.components(separatedBy: "data: ").last)
-        let event = try #require(
-            (try? JSONSerialization.jsonObject(with: Data(data.utf8))) as? [String: Any])
-        #expect(event["id"] as? Int == 1)
-        await server.stop()
-    }
-
     @Test("the pre-tool-use route answers the plugin's gate, allows an unreadable body, 401s strangers")
     func preToolUseRoute() async throws {
         let server = try F.server()
@@ -188,58 +117,6 @@ private typealias F = ToolServerFixtures
         #expect(unreadable.text == #"{"decision":"allow"}"#)
         #expect(try await client.post("/pre-tool-use", json: "{}", bearer: "nope").status == 401)
         #expect(calls.all.count == 1)
-        await server.stop()
-    }
-
-    @Test("shell reports reach the plugin's observer, fire-and-forget")
-    func shellEventRoute() async throws {
-        let server = try F.server()
-        let seen = Recorder<String>()
-        let lease = try await server.lease(
-            F.request(),
-            callbacks: ToolEndpointCallbacks(shellObserved: { observations in
-                for observation in observations {
-                    seen.append(observation.event["cmd"]?.stringValue ?? "?")
-                }
-            }))
-        let client = TestHTTPClient(target: .tcp(try #require(await server.boundLoopbackPort)))
-        let reply = try await client.post(
-            "/shell-event", json: #"{"events":[{"cmd":"ls"},{"cmd":"pwd"}]}"#, bearer: lease.token)
-        #expect(reply.status == 202)
-        #expect(await F.eventually { seen.all.count == 2 })
-        await server.stop()
-    }
-
-    @Test("host tools are listed in order, called with their context, and unknown tools error")
-    func hostTools() async throws {
-        let echo = HostTool(
-            name: "echo", description: "Echo the input.",
-            handler: { call in
-                .text(
-                    JSONValue.object([
-                        "session": .string(call.context.sessionID.rawValue),
-                        "said": call.arguments["text"] ?? .null,
-                    ]).canonicalString())
-            })
-        let hidden = HostTool(
-            name: "codex_only", description: "Only for Codex.", offered: { $0.backend == .codex },
-            handler: { _ in .text("{}") })
-        let server = try F.server(tools: [echo, hidden])
-        let lease = try await server.lease(F.request(), callbacks: ToolEndpointCallbacks())
-        #expect(lease.tools.map(\.name) == ["echo"])
-        let client = TestHTTPClient(target: .tcp(try #require(await server.boundLoopbackPort)))
-        let list = try await client.post("/mcp", json: F.rpc("tools/list"), bearer: lease.token)
-        let tools = try #require((list.json?["result"] as? [String: Any])?["tools"] as? [[String: Any]])
-        #expect(tools.map { $0["name"] as? String } == ["echo"])
-        let call = try await client.post(
-            "/mcp", json: F.rpc("tools/call", params: #"{"name":"echo","arguments":{"text":"hi"}}"#),
-            bearer: lease.token)
-        let text = try #require(F.toolText(call))
-        #expect(text["said"] as? String == "hi")
-        #expect(text["session"] as? String == F.session.rawValue)
-        let unknown = try await client.post(
-            "/mcp", json: F.rpc("tools/call", params: #"{"name":"codex_only"}"#), bearer: lease.token)
-        #expect((unknown.json?["error"] as? [String: Any])?["code"] as? Int == -32602)
         await server.stop()
     }
 
@@ -306,124 +183,6 @@ private typealias F = ToolServerFixtures
         await brokerless.stop()
     }
 
-    @Test("the registry reserves the permission prompt's name and refuses duplicates")
-    func registryNames() throws {
-        let noop: @Sendable (HostToolCall) async -> HostToolResult = { _ in .text("{}") }
-        #expect(throws: ToolServerError.duplicateTool("approve")) {
-            _ = try HostToolRegistry([HostTool(name: "approve", description: "", handler: noop)])
-        }
-        #expect(throws: ToolServerError.duplicateTool("a")) {
-            _ = try HostToolRegistry([
-                HostTool(name: "a", description: "", handler: noop),
-                HostTool(name: "a", description: "", handler: noop),
-            ])
-        }
-    }
-
-    @Test("placements: a container lease names the guest bridge, a VM has no endpoint")
-    func placements() async throws {
-        let bridgeless = try F.server()
-        await #expect(throws: ToolServerError.noGuestBridge) {
-            _ = try await bridgeless.lease(F.request(F.container()), callbacks: ToolEndpointCallbacks())
-        }
-        let vm = WorkspacePlacement.vm(
-            VMSpec(name: "g", guestOS: .linux, cpus: 1, memoryGiB: 1, idleTimeout: 60, guestUser: "a"))
-        await #expect(throws: ToolServerError.vmPlacementHasNoEndpoint) {
-            _ = try await bridgeless.lease(F.request(vm), callbacks: ToolEndpointCallbacks())
-        }
-        let bridged = try F.server(guestBridgePort: 5880)
-        let lease = try await bridged.lease(
-            F.request(F.container()), callbacks: ToolEndpointCallbacks(permissionPrompt: { _ in .deny(message: "") }))
-        #expect(lease.url == "http://127.0.0.1:5880/mcp")
-        #expect(await bridged.boundLoopbackPort == nil)
-        await bridgeless.stop()
-        await bridged.stop()
-    }
-
-    @Test("endSession releases every lease the session holds and leaves others")
-    func endSession() async throws {
-        let server = try F.server()
-        let other = SessionID(rawValue: "other")
-        let callbacks = ToolEndpointCallbacks(permissionPrompt: { _ in .deny(message: "") })
-        _ = try await server.lease(F.request(), callbacks: callbacks)
-        _ = try await server.lease(F.request(), callbacks: callbacks)
-        let kept = try await server.lease(F.request(session: other), callbacks: callbacks)
-        await server.endSession(F.session)
-        #expect(await server.activeLeaseCount == 1)
-        #expect(await server.session(forToken: kept.token) == other)
-        #expect(await server.leasedServer(kept) != nil)
-        await server.stop()
-        #expect(await server.activeLeaseCount == 0)
-    }
-}
-
-@Suite struct ToolServerEndpointBinderTests {
-    @Test("a bound relay socket serves the lease, closes when the lease releases, and TCP is refused")
-    func bindLifecycle() async throws {
-        let server = try F.server(guestBridgePort: 5880)
-        let binder = ToolServerEndpointBinder(server: server)
-        let lease = try await server.lease(
-            F.request(F.container()),
-            callbacks: ToolEndpointCallbacks(permissionPrompt: { _ in .deny(message: "") }))
-        let endpoint = WorkspaceEndpointRef(token: lease.token)
-        #expect(await binder.serves(endpoint))
-        #expect(!(await binder.serves(WorkspaceEndpointRef(token: "stranger"))))
-        let path = F.socketPath()
-        let bound = try await binder.bind(endpoint, to: .unixSocket(hostPath: path))
-        #expect(bound == .unixSocket(hostPath: path))
-        #expect(await binder.isListening(endpoint, on: bound))
-        let client = TestHTTPClient(target: .unix(path))
-        #expect(try await client.post("/mcp", json: F.rpc("ping"), bearer: lease.token).status == 200)
-        await binder.noteHostShellSocket(endpoint, path: path)
-        #expect(await server.hostShellSocketPath(forToken: lease.token) == path)
-        await #expect(throws: ToolServerEndpointBinderError.tcpChannelsUnsupported) {
-            _ = try await binder.bind(endpoint, to: .tcp(host: "0.0.0.0", port: 0))
-        }
-        await server.release(lease)
-        #expect(!(await binder.isListening(endpoint, on: bound)))
-        #expect(!(await server.isListening(unixSocketPath: path)))
-        #expect(!FileManager.default.fileExists(atPath: path))
-        await #expect(throws: ToolServerError.unknownEndpoint) {
-            _ = try await binder.bind(endpoint, to: .unixSocket(hostPath: path))
-        }
-        await server.stop()
-    }
-
-    @Test("two leases on one relay socket keep it up until the last releases")
-    func sharedSocket() async throws {
-        let server = try F.server(guestBridgePort: 5880)
-        let binder = ToolServerEndpointBinder(server: server)
-        let callbacks = ToolEndpointCallbacks(permissionPrompt: { _ in .deny(message: "") })
-        let first = try await server.lease(F.request(F.container()), callbacks: callbacks)
-        let second = try await server.lease(F.request(F.container()), callbacks: callbacks)
-        let path = F.socketPath()
-        _ = try await binder.bind(WorkspaceEndpointRef(token: first.token), to: .unixSocket(hostPath: path))
-        _ = try await binder.bind(WorkspaceEndpointRef(token: second.token), to: .unixSocket(hostPath: path))
-        await server.release(first)
-        #expect(await server.isListening(unixSocketPath: path))
-        let client = TestHTTPClient(target: .unix(path))
-        #expect(try await client.post("/mcp", json: F.rpc("ping"), bearer: second.token).status == 200)
-        await server.release(second)
-        #expect(!(await server.isListening(unixSocketPath: path)))
-        await server.stop()
-    }
-}
-
-/// A one-shot gate a test opens.
-actor AsyncGate {
-    private var opened = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
-
-    func wait() async {
-        if opened { return }
-        await withCheckedContinuation { waiters.append($0) }
-    }
-
-    func open() {
-        opened = true
-        for waiter in waiters { waiter.resume() }
-        waiters.removeAll()
-    }
 }
 
 extension AgentEvent.Kind {

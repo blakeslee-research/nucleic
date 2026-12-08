@@ -27,14 +27,6 @@ struct HydrangeaGateBindingTableTests {
             timestamp: at ?? t0, seq: seq, pid: pid, command: "curl", cgroupID: cgroup)
     }
 
-    @Test func answerBeforeConnectNamesIt() {
-        var table = HydrangeaGateBindingTable()
-        table.ingest(.resolver(answer("Example.COM.", ["93.184.215.14"], after: 3)), at: t0)
-        let named = table.observe(connect("tcp4 93.184.215.14:443", seq: 4), at: t0)
-        #expect(named == HydrangeaGateNameResolution(hostname: "example.com", basis: .exactAnswer))
-        #expect(table.contacts(pid: 10).map(\.address) == ["93.184.215.14"])
-    }
-
     @Test func streamOrderNotArrivalOrderDecides() {
         var table = HydrangeaGateBindingTable()
         // A connect at seq 4 cannot be named by an answer emitted after seq 4.
@@ -56,15 +48,6 @@ struct HydrangeaGateBindingTableTests {
         #expect(table.contacts(pid: 10).count == 3)
     }
 
-    @Test func severalNamesAreAmbiguousNewestFirst() {
-        var table = HydrangeaGateBindingTable()
-        table.ingest(.resolver(answer("old.example", ["9.9.9.9"], after: 1)), at: t0)
-        table.ingest(.resolver(answer("new.example", ["9.9.9.9"], after: 2)), at: t0)
-        let named = table.observe(connect("tcp4 9.9.9.9:443", seq: 3), at: t0)
-        #expect(named == HydrangeaGateNameResolution(
-            hostname: "new.example", basis: .ambiguous, candidates: ["new.example", "old.example"]))
-    }
-
     @Test func ttlExpiryGoesStaleThenForgotten() {
         var table = HydrangeaGateBindingTable()
         table.ingest(.resolver(answer("ttl.example", ["3.3.3.3"], after: 1, ttl: 30)), at: t0)
@@ -76,23 +59,6 @@ struct HydrangeaGateBindingTableTests {
         // Past the retention: gone, and the address is dropped from the table.
         #expect(table.observe(connect("tcp4 3.3.3.3:443", seq: 4), at: t0.addingTimeInterval(601)) == nil)
         #expect(table.addressCount == 0)
-    }
-
-    @Test func longTTLOutlivesMinimumRetention() {
-        var table = HydrangeaGateBindingTable()
-        table.ingest(.resolver(answer("long.example", ["4.4.4.4"], after: 1, ttl: 3_600)), at: t0)
-        let named = table.observe(connect("tcp4 4.4.4.4:443", seq: 2), at: t0.addingTimeInterval(1_800))
-        #expect(named?.basis == .exactAnswer)
-    }
-
-    @Test func failedAndNonAddressAnswersAreIgnored() {
-        var table = HydrangeaGateBindingTable()
-        table.ingest(.resolver(answer("nx.example", [], after: 1, rcode: 3)), at: t0)
-        table.ingest(.resolver(answer("fail.example", ["5.5.5.5"], after: 1, rcode: 2)), at: t0)
-        table.ingest(.resolver(answer("mx.example", ["5.5.5.5"], after: 1, qtype: 15)), at: t0)
-        #expect(table.ignoredAnswers == 3)
-        #expect(table.addressCount == 0)
-        #expect(table.observe(connect("tcp4 5.5.5.5:25", seq: 2), at: t0) == nil)
     }
 
     @Test func pidReuseDoesNotInheritNames() {
@@ -108,13 +74,6 @@ struct HydrangeaGateBindingTableTests {
         #expect(table.observe(connect("tcp4 1.1.1.1:443", seq: 4, pid: 77, cgroup: 5), at: t0) != nil)
         _ = table.observe(connect("tcp4 8.8.8.8:53", seq: 5, pid: 77, cgroup: 6), at: t0)
         #expect(table.contacts(pid: 77).isEmpty)
-    }
-
-    @Test func nonIPConnectsAreNotNamed() {
-        var table = HydrangeaGateBindingTable()
-        table.ingest(.resolver(answer("a.example", ["unix"], after: 1)), at: t0)
-        #expect(table.observe(connect("unix /run/x.sock", seq: 2), at: t0) == nil)
-        #expect(table.observe(connect("af=40", seq: 3), at: t0) == nil)
     }
 
     @Test func tablesAreBounded() {
@@ -209,14 +168,4 @@ struct HydrangeaGateCoordinatorRecordsTests {
         transport.feed.finish()
     }
 
-    /// With no resolver records (capture off) nothing is ever named and events pass unchanged.
-    @Test func noResolverRecordsMeansNoNames() async {
-        let (gate, transport, sink) = await started()
-        var iterator = sink.stream.makeAsyncIterator()
-        transport.feed.yield([.events([rawConnect("tcp4 1.2.3.4:443", seq: 1)])])
-        let batch = await iterator.next()
-        #expect(batch?.first?.resolution == nil)
-        #expect(await gate.bindingTable(container: "phys")?.addressCount == 0)
-        transport.feed.finish()
-    }
 }

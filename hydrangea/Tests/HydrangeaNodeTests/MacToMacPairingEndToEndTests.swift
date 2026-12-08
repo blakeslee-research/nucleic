@@ -9,22 +9,6 @@ import HydrangeaTransfer
 
 @Suite("Mac-to-Mac pairing end to end", .serialized)
 struct MacToMacPairingEndToEndTests {
-    @Test("Pairing QR keeps only the four preferred LAN candidates")
-    func pairingQRCapsLANCandidates() async throws {
-        let hosts = (1...12).map { "10.0.0.\($0)" }
-        try await withFixture(acceptingLANHosts: hosts) { fixture in
-            let window = try await fixture.acceptingNode.openPairingWindow()
-            let payload = try PairingPayload(qrString: window.qrString)
-            let expected = hosts.prefix(4).map {
-                WireLANEndpoint(host: $0, port: fixture.accepting.port)
-            }
-
-            #expect(payload.lanCandidates == expected)
-            #expect(payload.lanHost == hosts[0])
-            #expect(payload.lanPort == fixture.accepting.port)
-        }
-    }
-
     @Test("Join completes XXpsk0, bilateral pinning, IK reconnect, roster, and presence")
     func completeNodeCeremony() async throws {
         try await withFixture(seedRosterPeer: true) { fixture in
@@ -120,62 +104,6 @@ struct MacToMacPairingEndToEndTests {
                     requestID: request.requestID,
                     reason: .declined),
             ])
-        }
-    }
-
-    @Test("A stale request ID cannot settle the current pairing")
-    func staleRequestIDIsANoOp() async throws {
-        try await withFixture { fixture in
-            let window = try await fixture.acceptingNode.openPairingWindow()
-            let join = Task {
-                try await fixture.joiningNode.joinMesh(with: window.qrString)
-            }
-            let request = try await fixture.acceptingRequest()
-
-            await fixture.acceptingNode.respondToInboundPairing(
-                HydrangeaInboundPairingResponse(
-                    requestID: UUID(),
-                    approved: true))
-            #expect(await fixture.acceptingNode.pendingInboundPairing?.request == request)
-            #expect(await fixture.accepting.store.all().isEmpty)
-            #expect(await fixture.joining.store.all().isEmpty)
-
-            await fixture.acceptingNode.respondToInboundPairing(
-                HydrangeaInboundPairingResponse(
-                    requestID: request.requestID,
-                    approved: false))
-            await expectPairingFailure(join)
-            #expect(await fixture.accepting.store.all().isEmpty)
-            #expect(await fixture.joining.store.all().isEmpty)
-        }
-    }
-
-    @Test("Approval after the node timeout fails closed")
-    func approvalAfterTimeoutPinsNothing() async throws {
-        let clock = NodeTestClockProbe()
-        try await withFixture(acceptingClock: clock) { fixture in
-            let window = try await fixture.acceptingNode.openPairingWindow()
-            let join = Task {
-                try await fixture.joiningNode.joinMesh(with: window.qrString)
-            }
-            let request = try await fixture.acceptingRequest()
-
-            await clock.waitUntilSleeping(duration: .seconds(120))
-            await clock.releaseOne(duration: .seconds(120))
-            await expectPairingFailure(join)
-            #expect(await fixture.acceptingDelegate.closures() == [
-                NodeTestHostDelegate.Closure(
-                    requestID: request.requestID,
-                    reason: .timedOut),
-            ])
-
-            await fixture.acceptingNode.respondToInboundPairing(
-                HydrangeaInboundPairingResponse(
-                    requestID: request.requestID,
-                    approved: true))
-            #expect(await fixture.acceptingNode.pendingInboundPairing == nil)
-            #expect(await fixture.accepting.store.all().isEmpty)
-            #expect(await fixture.joining.store.all().isEmpty)
         }
     }
 

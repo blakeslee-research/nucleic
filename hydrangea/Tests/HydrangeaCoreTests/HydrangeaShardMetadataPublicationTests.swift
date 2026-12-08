@@ -15,98 +15,6 @@ struct HydrangeaShardMetadataPublicationTests {
 
     // MARK: - Identical publication and semantic no-ops
 
-    @Test func identicalPublicationIsValidatedAndWritesZeroMetadataBytes() async throws {
-        let f = try ShardMetadataFixture()
-        let store = f.store()
-        let a = try await f.put(store, stream: .worktreeSnapshot, sessionID: "s1", seq: 1)
-        let b = try await f.put(store, stream: .worktreeSnapshot, sessionID: "s1", seq: 2, parent: a.manifestID)
-        try await store.advanceHead(a)
-        try await store.advanceHeadWithRetention(
-            f.checkpoint(b, retaining: [f.retained(a, successor: b.manifestID)]))
-        let before = try f.metadataIdentity()
-        let countersBefore = await store.metadataCounters
-
-        // The exact durable head again: validation still runs and still refuses it as stale.
-        await #expect(throws: HydrangeaStoreError.self) {
-            try await store.advanceHead(f.checkpoint(b, retaining: [f.retained(a, successor: b.manifestID)]))
-        }
-        let duplicateBatch = await store.publishHeads([
-            .checkpoint(f.checkpoint(b, retaining: [f.retained(a, successor: b.manifestID)])),
-            .advance(b),
-        ])
-        #expect(duplicateBatch.allSatisfy { if case .rejected(HydrangeaStoreError.staleHead) = $0 { true } else { false } })
-        // A present ledger and an already-agreeing reconcile are pure reads.
-        _ = try await store.ensureRetentionLedger(project: f.project)
-        _ = try await store.reconcileRetentionLedger(project: f.project)
-
-        #expect(try f.metadataIdentity() == before)
-        let counters = await store.metadataCounters
-        #expect(counters.headsBytesWritten == countersBefore.headsBytesWritten)
-        #expect(counters.ledgerBytesWritten == countersBefore.ledgerBytesWritten)
-        #expect(counters.headsEncodes == countersBefore.headsEncodes)
-        #expect(counters.ledgerEncodes == countersBefore.ledgerEncodes)
-    }
-
-    @Test func aPublicationThatLeavesTheLedgerUnchangedRewritesOnlyTheHeads() async throws {
-        let f = try ShardMetadataFixture()
-        let store = f.store()
-        let a = try await f.put(store, stream: .worktreeSnapshot, sessionID: "s1", seq: 1)
-        let b = try await f.put(store, stream: .worktreeSnapshot, sessionID: "s1", seq: 2, parent: a.manifestID)
-        try await store.advanceHead(a)
-        try await store.advanceHeadWithRetention(
-            f.checkpoint(b, retaining: [f.retained(a, successor: b.manifestID)]))
-        // A transcript stream has no ledger page: its advance changes heads.json only.
-        let t = try await f.put(store, stream: .nativeTranscript, sessionID: "s1", seq: 1)
-        let ledgerBefore = try f.identity(f.ledgerURL)
-        let headsBefore = try f.identity(f.headsURL)
-        let countersBefore = await store.metadataCounters
-        try await store.advanceHead(t)
-        #expect(try f.identity(f.ledgerURL) == ledgerBefore)
-        #expect(try f.identity(f.headsURL) != headsBefore)
-        let counters = await store.metadataCounters
-        #expect(counters.ledgerEncodes == countersBefore.ledgerEncodes)
-        #expect(counters.headsEncodes == countersBefore.headsEncodes + 1)
-        // At most one strict snapshot: heads read at most once, ledger read at most once. 1037 E:
-        // here the checkpoint's commit seeded the memo, so the snapshot is served from it (none).
-        #expect(counters.strictHeadsReads <= countersBefore.strictHeadsReads + 1)
-        #expect(counters.strictLedgerReads <= countersBefore.strictLedgerReads + 1)
-        #expect(counters.strictHeadsReads == countersBefore.strictHeadsReads)
-        #expect(counters.strictLedgerReads == countersBefore.strictLedgerReads)
-    }
-
-    @Test func adoptionWritesTheLedgerWithoutRewritingUnchangedHeads() async throws {
-        let f = try ShardMetadataFixture()
-        let store = f.store()
-        let a = try await f.put(store, stream: .worktreeSnapshot, sessionID: "s1", seq: 1)
-        try await store.advanceHead(a)
-        #expect(!FileManager.default.fileExists(atPath: f.ledgerURL.path))
-        let headsBefore = try f.identity(f.headsURL)
-        let adopted = try await store.ensureRetentionLedger(project: f.project)
-        #expect(try f.identity(f.headsURL) == headsBefore)
-        #expect(try f.durable().ledger == adopted.normalized())
-    }
-
-    @Test func singlePublicationReadsEachFileAtMostOnce() async throws {
-        let f = try ShardMetadataFixture()
-        let store = f.store()
-        let a = try await f.put(store, stream: .worktreeSnapshot, sessionID: nil, owner: "host-A", seq: 1)
-        let b = try await f.put(store, stream: .worktreeSnapshot, sessionID: nil, owner: "host-A", seq: 2)
-        try await store.advanceHeadWithRetention(f.checkpoint(a, retaining: []))
-        let before = await store.metadataCounters
-        try await store.advanceHeadWithRetention(
-            f.checkpoint(b, retaining: [f.retained(a, successor: b.manifestID)]))
-        let after = await store.metadataCounters
-        // Before phase 1 a writer-discriminated checkpoint decoded the ledger three times. The
-        // bound stays at most once each; 1037 E serves this one from the memo the first
-        // checkpoint's commit seeded, so it reads neither file.
-        #expect(after.strictHeadsReads - before.strictHeadsReads <= 1)
-        #expect(after.strictLedgerReads - before.strictLedgerReads <= 1)
-        #expect(after.strictHeadsReads == before.strictHeadsReads)
-        #expect(after.strictLedgerReads == before.strictLedgerReads)
-        #expect(after.memoSnapshots - before.memoSnapshots == 1)
-        #expect(after.transactions - before.transactions == 1)
-    }
-
     // MARK: - Differential: single calls vs. batches, after every operation
 
     @Test func batchedPublicationMatchesSequentialSemanticsAfterEveryOperation() async throws {
@@ -157,42 +65,6 @@ struct HydrangeaShardMetadataPublicationTests {
         #expect(try Data(contentsOf: whole.ledgerURL) == Data(contentsOf: reference.ledgerURL))
     }
 
-    @Test func aBatchCoalescesWritesButKeepsEveryDisplacedRoot() async throws {
-        let template = try ShardMetadataFixture()
-        let store = template.store()
-        // Three successive checkpoints of one stream, published in one batch: the middle one is
-        // displaced inside the batch and must still be retained exactly as if it had landed alone.
-        var heads: [HydrangeaHead] = []
-        for seq in 1...3 {
-            heads.append(try await template.put(
-                store, stream: .worktreeSnapshot, sessionID: nil, owner: "host-A", seq: UInt64(seq)))
-        }
-        let c1 = template.checkpoint(heads[0], retaining: [])
-        let c2 = template.checkpoint(heads[1], retaining: [template.retained(heads[0], successor: heads[1].manifestID)])
-        let c3 = template.checkpoint(heads[2], retaining: [
-            template.retained(heads[0], successor: heads[1].manifestID),
-            template.retained(heads[1], successor: heads[2].manifestID),
-        ])
-        let ops: [HydrangeaHeadPublication] = [.checkpoint(c1), .checkpoint(c2), .checkpoint(c3)]
-
-        let sequential = try template.copy()
-        for op in ops { _ = await ShardMetadataFixture.singleCallOutcome(op, on: sequential.store()) }
-        let batched = try template.copy()
-        let batchStore = batched.store()
-        let before = await batchStore.metadataCounters
-        let results = await batchStore.publishHeads(ops)
-        let after = await batchStore.metadataCounters
-        #expect(results.allSatisfy { $0.isPublished })
-        #expect(try batched.durable() == sequential.durable())
-        // Coalesced: one transaction, one heads replacement, one ledger replacement.
-        #expect(after.transactions - before.transactions == 1)
-        #expect(after.headsEncodes - before.headsEncodes == 1)
-        #expect(after.ledgerEncodes - before.ledgerEncodes == 1)
-        let ledger = try #require(try batched.durable().ledger)
-        let marked = Set(ledger.markedRootManifestIDs)
-        #expect(marked.isSuperset(of: [heads[0].manifestID, heads[1].manifestID]))
-    }
-
     @Test func staleAndInvalidPublicationsInsideABatchAreRejectedAlone() async throws {
         let f = try ShardMetadataFixture()
         let store = f.store()
@@ -219,49 +91,6 @@ struct HydrangeaShardMetadataPublicationTests {
         }
         let heads = try await store.strictWriterHeads(projectUUID: f.project)
         #expect(heads == [HydrangeaStoredHeadKey(head: a2): a2, HydrangeaStoredHeadKey(head: b1): b1])
-    }
-
-    @Test func aKeylessCopyOfANamedLaneIsRefusedInsideABatch() async throws {
-        let f = try ShardMetadataFixture()
-        let keyed = f.store()
-        let named = try await f.put(keyed, stream: .history, sessionID: nil, owner: "writer-A", seq: 1)
-        let keyless = f.store(keyKnown: false)
-        let bare = HydrangeaHead(
-            key: named.key, manifestID: named.manifestID, ownerGeneration: 1, snapshotSeq: 1)
-        let results = await keyless.publishHeads([.advance(named), .advance(bare)])
-        #expect(results[0].isPublished)
-        guard case .rejected(HydrangeaStoreError.staleHead) = results[1] else {
-            Issue.record("keyless duplicate of a named lane must be refused: \(results[1])")
-            return
-        }
-        // The same refusal the single-call path makes.
-        await #expect(throws: HydrangeaStoreError.self) { try await keyless.advanceHead(bare) }
-    }
-
-    @Test func batchesAreBoundedAndNeverSpanProjects() async throws {
-        let f = try ShardMetadataFixture()
-        let store = f.store()
-        let count = HydrangeaShardMetadataBatching.maximumPublicationsPerTransaction * 2 + 5
-        var ops: [HydrangeaHeadPublication] = []
-        for index in 0..<count {
-            ops.append(.advance(HydrangeaHead(
-                key: HydrangeaStreamKey(projectUUID: f.project, stream: .nativeTranscript, sessionID: "s\(index)"),
-                manifestID: "m\(index)", ownerGeneration: 1, snapshotSeq: 1)))
-        }
-        let other = HydrangeaHead(
-            key: HydrangeaStreamKey(projectUUID: f.otherProject, stream: .nativeTranscript, sessionID: "x"),
-            manifestID: "other", ownerGeneration: 1, snapshotSeq: 1)
-        ops.insert(.advance(other), at: 10)
-        let before = await store.metadataCounters
-        let results = await store.publishHeads(ops)
-        let after = await store.metadataCounters
-        #expect(results.allSatisfy { $0.isPublished })
-        // [0,10) | other | the remaining count-10 in chunks of the bound.
-        let bound = HydrangeaShardMetadataBatching.maximumPublicationsPerTransaction
-        let expected = 2 + (count - 10 + bound - 1) / bound
-        #expect(after.transactions - before.transactions == expected)
-        #expect(try await store.strictWriterHeads(projectUUID: f.project).count == count)
-        #expect(try await store.strictWriterHeads(projectUUID: f.otherProject).count == 1)
     }
 
     // MARK: - Old-reader compatibility

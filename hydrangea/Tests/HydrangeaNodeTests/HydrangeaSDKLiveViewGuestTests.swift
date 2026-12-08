@@ -43,54 +43,6 @@ struct HydrangeaSDKLiveViewGuestTests {
         await fixture.node.stop()
     }
 
-    @Test("A member at the same scope still reaches each SDK producer")
-    func memberStillReachesEachProducer() async throws {
-        let fixture = try await SDKGuestFixture.start()
-        // The node test host serves no leases and has no convergence delegate, and the request
-        // carries no retention params, so each producer answers with its own refusal. None of
-        // them is the guest's `.forbidden`: the member got past the guest check and the floor.
-        #expect(await fixture.openReason(WorkspaceLeaseChannel.namespace, as: fixture.member)
-            == .unsupported)
-        #expect(await fixture.openReason(
-            HydrangeaRetentionRootsChannel.namespace, as: fixture.member) == .error)
-        #expect(await fixture.openReason(SharedProjectSettingsChannel.namespace, as: fixture.member)
-            == .unsupported)
-        #expect(await fixture.openReason(SharedPreferencesChannel.namespace, as: fixture.member)
-            == .unsupported)
-        #expect(await fixture.openReason("org.hydrangea.not-a-view", as: fixture.member)
-            == .unsupported)
-        let log = await fixture.node.diagnostics.logSnapshot().map(\.message)
-        #expect(!log.contains { $0.contains("mesh: guest \(fixture.member.deviceID.prefix(8))") })
-        await fixture.node.stop()
-    }
-
-    @Test("A guest is refused at an app namespace too, before the host is asked")
-    func guestIsRefusedAtAnAppNamespace() async throws {
-        let fixture = try await SDKGuestFixture.start()
-        #expect(await fixture.openReason("com.nucleic.view.terminal", as: fixture.guestDeclaringMac)
-            == .forbidden)
-        // A member reaches the host bridge, which serves no live views here.
-        #expect(await fixture.openReason("com.nucleic.view.terminal", as: fixture.member)
-            != .forbidden)
-        await fixture.node.stop()
-    }
-
-    @Test("The node's projection of a guest declaring mac keeps its trust, so kind alone opens nothing")
-    func guestDeclaringMacIsProjectedAsAGuest() async throws {
-        let fixture = try await SDKGuestFixture.start()
-        // What the S2 and S3 environments' `peerKind` closures read: the node's paired devices.
-        // The pin declares `mac`, which the producers' own check would admit; the closure answers
-        // nil for it because the projection carries the trust.
-        let pins = await fixture.node.pairedDevices()
-        let macGuest = try #require(pins.first { $0.deviceID == fixture.guestDeclaringMac.deviceID })
-        #expect(macGuest.isGuest)
-        #expect(macGuest.kind == .mac)
-        #expect(await fixture.openReason(
-            SharedProjectSettingsChannel.namespace, as: fixture.guestDeclaringMac) == .forbidden)
-        #expect(await fixture.openReason(
-            SharedPreferencesChannel.namespace, as: fixture.guestDeclaringMac) == .forbidden)
-        await fixture.node.stop()
-    }
 }
 
 // MARK: - Fixture

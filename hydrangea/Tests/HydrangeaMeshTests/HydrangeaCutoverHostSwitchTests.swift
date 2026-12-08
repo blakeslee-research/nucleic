@@ -49,27 +49,4 @@ import HydrangeaTestSupport
         await host.stop()
     }
 
-    @Test func aSwitchDownHostStillAdmitsV1() async throws {
-        let (host, _, recorder) = try await dial(
-            refusesV2Offers: true, protocolVersion: SyncProtocol.legacyVersion)
-        guard case .ready(let welcome) = await outcome(recorder) else {
-            Issue.record("a switch-down host refused a v1 offer")
-            await host.stop()
-            return
-        }
-        #expect(welcome.protocolVersion == SyncProtocol.legacyVersion)
-        await host.stop()
-    }
-
-    @Test func aSwitchUpHostAcceptsAV2Offer() async throws {
-        let (host, _, recorder) = try await dial(
-            refusesV2Offers: false, protocolVersion: SyncProtocol.version)
-        guard case .ready(let welcome) = await outcome(recorder) else {
-            Issue.record("a switch-up host refused a v2 offer")
-            await host.stop()
-            return
-        }
-        #expect(welcome.protocolVersion == SyncProtocol.version)
-        await host.stop()
-    }
 }

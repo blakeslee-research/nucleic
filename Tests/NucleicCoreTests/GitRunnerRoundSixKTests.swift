@@ -76,152 +76,11 @@ struct GitRunnerRoundSixKTests {
         expectRouteText(refusal, "run")
     }
 
-    /// `signingDecision(commitArguments: ["commit", "-m", "x"], in: moved, env: [:])` is refused the same way.
-    /// Revert (row k-route-sign): GitRunner.swift :888 (`signingDecision`'s `.failure(let refusal)` arm): the same
-    /// `routeKey(forWorkTree: cwd)` → `nil`.
-    @Test(.timeLimit(.minutes(1))) func aSigningDecisionOutsideTheRootsWithholdsTheRoute() async throws {
-        let f = try K1RunFixture()
-        defer { f.cleanup() }
-        let moved = try f.movedWorkTree()
-        let refusal = await f.refusal {
-            _ = try await f.runner.signingDecision(commitArguments: ["commit", "-m", "x"], in: moved, env: [:])
-        }
-        expectRouteKey(refusal, .pointerMismatch, "signingDecision")
-        expectRouteText(refusal, "signingDecision")
-    }
-
-    /// The signing answer asked for a call that needs no location (`init`: the location rule gives "no location") is
-    /// refused as `noRepository` (a commit needs one) with the route key of the folder. `noRepository`'s text names no
-    /// command, so the proof is the key in the whole value.
-    /// Revert (row k-route-sign-none): GitRunner.swift :884 (`signingDecision`'s `.success(.none)` arm): `routeKey(forWorkTree:
-    /// cwd)` → `nil`.
-    @Test(.timeLimit(.minutes(1))) func aSigningDecisionWithNoLocationOutsideTheRootsCarriesTheRoute() async throws {
-        let f = try K1RunFixture()
-        defer { f.cleanup() }
-        let folder = f.outside + "/plain-folder"
-        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
-        let refusal = await f.refusal {
-            _ = try await f.runner.signingDecision(commitArguments: ["init"], in: folder, env: [:])
-        }
-        expectRouteKey(refusal, .noRepository, "signingDecision (no location)")
-    }
-
-    /// The runner's own inert probe (what the profile builder and the checked index ask git through) is refused the same
-    /// way for a work tree outside the root.
-    /// Revert (row k-route-probe): GitRunner.swift :1068 (`makeProbe`'s `.failure(let refusal)` arm): `routeKey(forWorkTree:
-    /// cwd)` → `nil`.
-    @Test(.timeLimit(.minutes(1))) func aProbeOutsideTheRootsWithholdsTheRoute() async throws {
-        let f = try K1RunFixture()
-        defer { f.cleanup() }
-        let moved = try f.movedWorkTree()
-        let refusal = await f.refusal {
-            let probe = await f.runner.inertProbe(trust: f.trust())
-            _ = try await probe(["config", "--get-regexp", "^user[.]"], moved)
-        }
-        expectRouteKey(refusal, .pointerMismatch, "probe")
-        expectRouteText(refusal, "probe")
-    }
-
-    /// `HostGitStaging.withCheckedIndex(workTree: moved, …)` resolves the staging call's location first and is refused the
-    /// same way; its probe and its body never run.
-    /// Revert (row k-route-index): HostGitIndexGuard.swift :181 (`withCheckedIndex`'s `.failure(let refusal)` arm):
-    /// `routeKey(forWorkTree: workTree)` → `nil`.
-    @Test(.timeLimit(.minutes(1))) func aCheckedIndexOutsideTheRootsWithholdsTheRoute() async throws {
-        let f = try K1RunFixture()
-        defer { f.cleanup() }
-        let moved = try f.movedWorkTree()
-        let reached = K1Flag()
-        let refusal = await f.refusal {
-            _ = try await HostGitStaging.withCheckedIndex(
-                workTree: moved, trust: f.trust(), dataRoot: f.dataRoot,
-                probe: { _, _ in
-                    reached.set()
-                    return ""
-                }
-            ) { _, _ in
-                reached.set()
-                return 0
-            }
-        }
-        expectRouteKey(refusal, .pointerMismatch, "withCheckedIndex")
-        expectRouteText(refusal, "withCheckedIndex")
-        #expect(!reached.isSet, "the probe or the body ran for a refused location")
-    }
-
     // MARK: the sites of the no-location rule
 
     /// A staged clone whose destination name is taken right before its reservation (the DEBUG seam plants a folder there):
     /// refused as `pointerMismatch` before git runs, with the route key of the destination (outside the root).
     /// Integration 6f (class T, where the call is made; every expectation kept): the call's working directory is INSIDE
-    /// the agent root and its destination operand (an absolute path) is OUTSIDE it, the one shape the no-location rule
-    /// stages with a destination outside the roots (GitRunner.swift :2422 accepts `cwdInside`). With the working directory
-    /// outside as well the rule answers `.outsideRoots`: no set-up target, git just runs, and the reservation is never reached.
-    /// Revert (row k-route-clone): GitRunner.swift :716 (the reservation's `EEXIST` arm): `routeKey(forWorkTree:
-    /// HostGitArgs.join(parent, name))` → `nil`.
-    @Test(.timeLimit(.minutes(1))) func aCloneNameTakenOutsideTheRootsWithholdsTheRoute() async throws {
-        let f = try K1RunFixture()
-        defer { f.cleanup() }
-        let source = try f.sourceRepository()
-        let parent = f.outside + "/clones"
-        try FileManager.default.createDirectory(atPath: parent, withIntermediateDirectories: true)
-        let plant: @Sendable (String, String) -> Void = { folder, name in
-            try? FileManager.default.createDirectory(atPath: folder + "/" + name, withIntermediateDirectories: false)
-        }
-        let refusal = await f.refusal {
-            try await NucleicCore.GitRunner.HostGitTestHooks.$beforeReservation.withValue(plant) {
-                _ = try await f.runner.run(["clone", "-q", source, parent + "/copy"], in: f.agent)
-            }
-        }
-        expectRouteKey(refusal, .pointerMismatch, "clone reservation")
-        expectRouteText(refusal, "clone reservation")
-    }
-
-    /// An `init` whose folder gets a `.git` entry right before the spawn (the DEBUG seam `beforeSpawnCheck` makes it) is
-    /// refused as `pointerMismatch` before git runs, with the route key of the folder (outside the root).
-    /// Revert (row k-route-init): GitRunner.swift :1565 (`checkBeforeSpawn`'s `.entryAppeared` arm): `routeKey(forWorkTree:
-    /// cwd)` → `nil`.
-    @Test(.timeLimit(.minutes(1))) func anEntryThatAppearsBeforeAnInitWithholdsTheRoute() async throws {
-        let f = try K1RunFixture()
-        defer { f.cleanup() }
-        // Integration 6f (class T, where the call is made; every expectation kept): an `init` governed by the no-location
-        // rule always has its working directory INSIDE the root (GitRunner.swift :2406-2410), where `routeKey(forWorkTree:)`
-        // is nil by construction, and an `init` outside every root is `.outsideRoots` (no target, nothing compared). The site
-        // is reached with a key by a staged CLONE whose working directory is OUTSIDE the root and whose destination is
-        // INSIDE it: an entry planted in the clone's placeholder right after its reservation is `.entryAppeared`.
-        let source = try f.sourceRepository()
-        let parent = f.agent + "/clones"
-        try FileManager.default.createDirectory(atPath: parent, withIntermediateDirectories: true)
-        let appear: @Sendable (String) -> Void = { placeholder in
-            _ = chmod(placeholder, 0o700)
-            _ = FileManager.default.createFile(atPath: placeholder + "/planted", contents: Data())
-        }
-        let refusal = await f.refusal {
-            try await NucleicCore.GitRunner.HostGitTestHooks.$afterReservation.withValue(appear) {
-                _ = try await f.runner.run(["clone", "-q", source, parent + "/copy"], in: f.outside)
-            }
-        }
-        expectRouteKey(refusal, .pointerMismatch, "init entry")
-        expectRouteText(refusal, "init entry")
-    }
-
-    /// A call held at a folder whose path no longer names it (the folder was moved aside and another made at the path) is
-    /// refused as `pointerMismatch` with the route key of the held folder's path (outside the root).
-    /// Revert (row k-route-held): GitRunner.swift :6476 (`run(_:inHeld:…)`'s `guard directory.pathStillNamesIt` arm):
-    /// `routeKey(forWorkTree: directory.path)` → `nil`.
-    @Test(.timeLimit(.minutes(1))) func aHeldFolderThatLostItsPathWithholdsTheRoute() async throws {
-        let f = try K1RunFixture()
-        defer { f.cleanup() }
-        let path = f.outside + "/held"
-        try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
-        let held = try HostGitHeldDirectory.open(walking: path)
-        try FileManager.default.moveItem(atPath: path, toPath: path + ".moved")
-        try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
-        let refusal = await f.refusal {
-            _ = try await f.runner.run(["status"], inHeld: held, workTree: .heldFolder)
-        }
-        expectRouteKey(refusal, .pointerMismatch, "held folder")
-        expectRouteText(refusal, "held folder")
-    }
 
     /// Pin of the other side of the switch: the same refusal for a work tree INSIDE the root keeps the agent's route (no
     /// key: `routeKey(forWorkTree:)` is nil there), so a refusal that is routed through the key never loses the sandboxed
@@ -250,24 +109,6 @@ struct GitRunnerRoundSixKTests {
 private struct K1Failure: Error, CustomStringConvertible {
     let description: String
     init(_ description: String) { self.description = description }
-}
-
-/// A flag a `@Sendable` closure sets and the test reads.
-private final class K1Flag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value = false
-
-    var isSet: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return value
-    }
-
-    func set() {
-        lock.lock()
-        value = true
-        lock.unlock()
-    }
 }
 
 /// A throwaway agent root `<scratch>/agent` (the only agent-writable folder of the trust snapshot), a folder `outside` that

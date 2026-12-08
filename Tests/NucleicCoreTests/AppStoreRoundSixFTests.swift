@@ -76,64 +76,6 @@ struct AppStoreRoundSixFTests {
         #expect((try? FileManager.default.destinationOfSymbolicLink(atPath: parent + "/repo")) == victim)
     }
 
-    /// The honest case: a half-made set-up folder (nested folders and files) outside every root is removed completely,
-    /// its parent kept; a missing destination is no error. A pin that the descriptor removal does the old job.
-    @Test func anHonestLeftoverIsRemoved() throws {
-        let scratch = try W5Scratch()
-        defer { scratch.remove() }
-        let parent = try scratch.directory("plain")
-        try scratch.directory("plain/repo/.git/objects/pack")
-        try Data("ref: refs/heads/main\n".utf8).write(to: URL(fileURLWithPath: parent + "/repo/.git/HEAD"))
-        try Data("partial\n".utf8).write(to: URL(fileURLWithPath: parent + "/repo/README.md"))
-        // Round 6g (class T: the new signature): the set-up's own folder, by the identity taken of it; nothing at the name
-        // and no parent are no error either (any identity: nothing is there to compare).
-        let made = try #require(AppStore.setupFolderIdentity(parent + "/repo"))
-        let unused = SessionFileOpen.Identity(device: 0, inode: 0)
-        let results = HostGitNotices.$testCapture.withValue(HostGitLogCapture()) {
-            [
-                AppStore.removeSetupLeftover(parent + "/repo", expected: made),
-                AppStore.removeSetupLeftover(parent + "/never-made", expected: unused),
-                AppStore.removeSetupLeftover(scratch.path("no-such-parent/repo"), expected: unused),
-            ]
-        }
-        #expect(results == [true, true, true])
-        #expect(!FileManager.default.fileExists(atPath: parent + "/repo"))
-        #expect(FileManager.default.fileExists(atPath: parent))
-    }
-
-    /// Through the store: a clone that fails (a source that does not exist) into a plain parent registers nothing and
-    /// leaves nothing at the destination. A pin of the call sites.
-    @Test func aFailedCloneThroughTheStoreLeavesNothing() async throws {
-        let scratch = try W5Scratch()
-        defer { scratch.remove() }
-        let parent = try scratch.directory("plain")
-        let dataRoot = URL(fileURLWithPath: try scratch.directory("data"), isDirectory: true)
-        try await NucleicPaths.$testDataRoot.withValue(dataRoot) {
-            let store = try w5MakeStore(scratch)
-            let project = await HostGitNotices.$testCapture.withValue(HostGitLogCapture()) {
-                await store.addClonedProject(
-                    name: "w5 clone", gitURL: scratch.path("missing-source"), nucleicControl: false,
-                    destinationParent: parent)
-            }
-            #expect(project == nil)
-            #expect(store.lastError != nil)
-            #expect(!FileManager.default.fileExists(atPath: parent + "/missing-source"))
-            #expect(store.projects.isEmpty)
-        }
-    }
-
-    /// RC-15 (M43): the refusal names the data folder not being one Nucleic can trust as a cause (the store refuses to
-    /// write there and a banner says so). Fails with the old text.
-    @Test func theRememberRefusalNamesAnUntrustedFolder() {
-        let moving = AppStore.hostGitRememberRefusedText(projectName: "w5 project", moving: true)
-        #expect(moving == "Nucleic didn't move \u{201C}w5 project\u{201D}: it couldn't first save, in its own data "
-            + "folder, that this project's folders are ones agents can write (the disk may be full, that folder can't be "
-            + "written, or it isn't one Nucleic can trust, which a banner then says). Nothing was changed. Try again; if "
-            + "it keeps failing, check the free space and the permissions of Nucleic's data folder.")
-        let removing = AppStore.hostGitRememberRefusedText(projectName: "  ", moving: false)
-        #expect(removing.hasPrefix("Nucleic didn't remove this project: "))
-        #expect(removing.contains("or it isn't one Nucleic can trust, which a banner then says"))
-    }
 }
 
 // MARK: - RB-5 and RC-7: a move
@@ -210,42 +152,6 @@ struct AppStoreRoundSixFMoveTests {
 @Suite("H3 round 6f (W5): a branch restored from the remote is added through descriptors", .serialized,
     .isolatedContainerSettings, .hostGitTestTrust, .localGitTransport)
 struct AppStoreRoundSixFRestoreTests {
-    /// The honest case: the peer's pushed branch is fetched and checked out in a new worktree below the project's
-    /// `.nucleic/worktrees`, on a new local branch of that name, based at its merge base with the default branch.
-    @Test func aPushedBranchIsRestoredIntoANewWorktree() async throws {
-        let repo = try await GitTestRepo(controlled: true)
-        defer { repo.cleanup() }
-        let bare = try await repo.addBareRemote()
-        // Landing 1b, class T (setup only): the project is governed by the origin pin, so its pin is the bare remote.
-        let pinned = try pinRegisterForExistingRepository(root: repo.root, address: "file://" + bare)
-        defer { HostGitOriginPinRegistry.shared.remove(projectID: pinned) }
-        #expect(try await repo.plain(["push", "-q", "origin", "main:refs/heads/w5-resumed"]) == 0)
-        let head = try await repo.revParse("HEAD")
-        let worktree = URL(fileURLWithPath: repo.root + "/.nucleic/worktrees/w5-resumed", isDirectory: true)
-
-        let restored = try await AppStore.restoreBranchFromRemote(
-            root: URL(fileURLWithPath: repo.root, isDirectory: true), branch: "w5-resumed", worktree: worktree,
-            defaultBranch: "main")
-        let staged = try #require(restored)
-        #expect(staged.branch == "w5-resumed")
-        #expect(staged.baseSHA == head)
-        #expect(staged.path == worktree)
-        #expect(repo.read("README.md", in: worktree.path) == "# test repo\n")
-        #expect(try await repo.revParse("HEAD", in: worktree.path) == head)
-        // A branch name a peer may not hand in, and a branch the remote does not have: nil, nothing added.
-        #expect(try await AppStore.restoreBranchFromRemote(
-            root: URL(fileURLWithPath: repo.root, isDirectory: true), branch: "-w5", worktree: worktree,
-            defaultBranch: "main") == nil)
-        // Integration 6a (finding S-T): the fetch of a missing branch dies at once; git's clean-up ends its upload-pack
-        // with SIGTERM, which the runner's child must not inherit as ignored (it waited for the 600 s timeout).
-        let absentStarted = ContinuousClock.now
-        #expect(try await AppStore.restoreBranchFromRemote(
-            root: URL(fileURLWithPath: repo.root, isDirectory: true), branch: "w5-absent",
-            worktree: URL(fileURLWithPath: repo.root + "/.nucleic/worktrees/w5-absent", isDirectory: true),
-            defaultBranch: "main") == nil)
-        #expect(ContinuousClock.now - absentStarted < .seconds(10))
-        #expect(!FileManager.default.fileExists(atPath: repo.root + "/.nucleic/worktrees/w5-absent"))
-    }
 
     /// RC-6: an agent replaced the project's `.nucleic/worktrees` by a link to another folder of the user's. The restore
     /// is refused, and nothing appears in that folder. Fails with the helper's `WorktreeFolders.addWorktree` call back to

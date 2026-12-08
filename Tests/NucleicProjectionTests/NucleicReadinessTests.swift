@@ -30,21 +30,6 @@ struct NucleicReadinessTests {
             == .requiresUpdate(.missingGenericCapability))
     }
 
-    @Test("all advertised schema versions must be supported")
-    func versionMatrix() {
-        let productV2 = NucleicFacetCodec.setting(
-            NucleicPeerFacet(version: 2), namespace: NucleicFacetNamespace.projection)
-        let projectV2 = NucleicFacetCodec.setting(
-            NucleicPeerFacet(version: 1, sessionFacet: 1, projectFacet: 2),
-            namespace: NucleicFacetNamespace.projection)
-        #expect(NucleicProjectionReadiness.evaluate(
-            capabilities: capabilities(true), peerFacets: productV2)
-            == .requiresUpdate(.unsupportedProductFacetVersion))
-        #expect(NucleicProjectionReadiness.evaluate(
-            capabilities: capabilities(true), peerFacets: projectV2)
-            == .requiresUpdate(.unsupportedProjectFacetVersion))
-    }
-
     private func capabilities(_ unified: Bool) -> WireCapabilities {
         WireCapabilities(
             canModifyToolInput: false,

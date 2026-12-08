@@ -1657,9 +1657,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// tool call names a path outside this chat's project, and the cost of *not* catching one is a
     /// chat that quietly does its work in the wrong repo. The app layer pushes the Settings value.
     public var projectMisrouteEnabled = true
-    /// Restrict routing to one provider (the Settings pin; nil = any connected). Honored for
+    /// Restrict routing to these providers (the Settings selection; empty = any connected). Honored for
     /// remote-originated routing exactly as the Mac's composers honor it for their own.
-    public var intelligencePinnedProvider: BackendID?
+    public var intelligencePinnedProviders: Set<BackendID> = []
     /// The last rail catalog fanned out to devices, so the posture hooks can re-push on genuine
     /// change only — the steady-state usage/status polls must not re-send an identical 45-row
     /// catalog over a metered relay (see `refreshRemoteIntelligenceCatalog`).
@@ -16982,7 +16982,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     ///
     /// What the supervisor cannot state is a model. That stays entirely with the router, the only
     /// place that can weigh the user's connected providers, pin, and live quota — see
-    /// ``OrchestraTaskIntent``. The Settings provider pin ("Claude only" / "OpenAI only") is passed
+    /// ``OrchestraTaskIntent``. The Settings provider selection (any combination of providers) is passed
     /// exactly as the new-chat composer passes it, so a worker can't land on a provider the user
     /// excluded. One model is off the table before the router even looks: an
     /// Orchestra supervisor's own SKU is reserved for it (``orchestraReservedWorkerModel``), and a
@@ -17015,7 +17015,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             purpose: purpose,
             level: intent.level ?? defaultIntelligenceLevel,
             connected: connectedProviders,
-            pinned: intelligencePinnedProvider,
+            pinned: intelligencePinnedProviders,
             degraded: degradedRoutingProviders,
             limits: intelligenceRoutingLimits,
             excluding: reserved.map {
@@ -24578,7 +24578,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     private var contextSwitchRoutingContext: ContextSwitchRoutingContext {
         ContextSwitchRoutingContext(
             connected: connectedProviders,
-            pinned: intelligencePinnedProvider,
+            pinned: intelligencePinnedProviders,
             degraded: degradedRoutingProviders,
             limits: intelligenceRoutingLimits,
             codexPro: isCodexPro,

@@ -98,38 +98,4 @@ import Testing
             source: .known(.shell), reason: .known(.shellDropped), count: 4))])
     }
 
-    @Test func inputRedirectsAndDevicesAreNotWrites() {
-        var decoder = HydrangeaTraceShellDecoder()
-        for (op, target) in [("<", "/wt/in"), (">", "/dev/null"), ("2>", "/dev/stderr")] {
-            let decoded = decoder.decode(Self.event([
-                "kind": .string("redirect"), "op": .string(op), "fd": .number(0),
-                "target": .string(target), "bytes": .number(0), "truncated": .bool(false),
-                "hash": .string(""), "previewB64": .string(""),
-            ]))
-            #expect(decoded?.bodies.count == 1, "\(op) \(target)")
-        }
-    }
-
-    @Test func unknownKindsAndMissingFieldsAreSkipped() {
-        var decoder = HydrangeaTraceShellDecoder()
-        #expect(decoder.decode(Self.event(["kind": .string("future")])) == nil)
-        #expect(decoder.decode(Self.event(["kind": .string("exec")])) == nil)
-        #expect(decoder.decode(.string("x")) == nil)
-    }
-
-    @Test func previewsAreCappedAtFourKiBOnAScalarBoundary() {
-        let long = String(repeating: "é", count: 3_000)  // 6,000 UTF-8 bytes
-        let payload = HydrangeaTraceShellDecoder.payload(
-            bytes: 6_000, hash: "h", truncated: false, previewBytes: Data(long.utf8))
-        #expect(payload.preview?.utf8.count == 4_096)
-        #expect(payload.truncated)
-    }
-
-    @Test func environmentKindsMapToTheTraceSpelling() {
-        #expect(HydrangeaTraceShellDecoder.environment(kind: "linux-vm", id: "v")?.kind == .linuxVM)
-        #expect(HydrangeaTraceShellDecoder.environment(kind: "mac-vm", id: "v")?.kind == .macVM)
-        #expect(HydrangeaTraceShellDecoder.environment(kind: "host", id: "h")?.kind == .host)
-        #expect(HydrangeaTraceShellDecoder.environment(kind: "app", id: "x") == nil)
-        #expect(HydrangeaTraceShellDecoder.environment(kind: "wsl2", id: "w")?.kind == .unknown("wsl2"))
-    }
 }

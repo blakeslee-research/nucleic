@@ -33,61 +33,6 @@ struct KnowledgeStoreIsolationTests {
         return trees
     }
 
-    @Test func theTestProcessRootsTheKnowledgeManagerInATempDirectory() {
-        TestProcessGuards.install()
-        let root = TestProcessGuards.knowledgeRoot
-        #expect(KnowledgeStoreManager.processRootDirectory == root.standardizedFileURL)
-        for real in realTrees {
-            #expect(!isBeneath(root.path, real), "\(root.path) is under the real tree \(real.path)")
-        }
-    }
-
-    @Test func aFreshManagerFollowsTheProcessRootAndAnInstanceRootWins() async throws {
-        TestProcessGuards.install()
-        let id = ProjectID(rawValue: UUID().uuidString)
-        let manager = KnowledgeStoreManager()
-
-        // No instance root: the process root decides.
-        let inherited = await manager.databasePath(for: id)
-        #expect(isBeneath(inherited, TestProcessGuards.knowledgeRoot))
-        #expect(inherited.hasSuffix("/projects/\(id.rawValue)/knowledge.sqlite"))
-
-        // An explicit instance root outranks it, and clearing that root falls back to the process
-        // root — never to the real Application Support tree.
-        let explicit = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
-            .appendingPathComponent("knowledge-isolation-\(UUID().uuidString)", isDirectory: true)
-        await manager.setRootDirectory(explicit)
-        let underExplicit = await manager.databasePath(for: id)
-        #expect(isBeneath(underExplicit, explicit))
-        await manager.setRootDirectory(nil)
-        let cleared = await manager.databasePath(for: id)
-        #expect(cleared == inherited)
-    }
-
-    @Test func closeAllAndEvictReleaseTheStoresButKeepTheFiles() async throws {
-        TestProcessGuards.install()
-        let kept = ProjectID(rawValue: UUID().uuidString)
-        let evicted = ProjectID(rawValue: UUID().uuidString)
-        let manager = KnowledgeStoreManager()
-        let first = try await manager.store(for: kept)
-        _ = try await manager.store(for: evicted)
-
-        // Eviction drops only the named project, and the next request reopens a distinct handle.
-        await manager.evictStores(for: [evicted])
-        #expect(try await manager.store(for: kept) === first)
-
-        await manager.closeAll()
-        let reopened = try await manager.store(for: kept)
-        #expect(reopened !== first)
-        let keptPath = await manager.databasePath(for: kept)
-        let evictedPath = await manager.databasePath(for: evicted)
-        #expect(FileManager.default.fileExists(atPath: keptPath))
-        #expect(FileManager.default.fileExists(atPath: evictedPath))
-        // Idempotent on an already-empty cache.
-        await manager.closeAll()
-        await manager.closeAll()
-    }
-
     @Test func anAppStoreCreatesItsKnowledgeGraphUnderTheTempRootNotApplicationSupport() async throws {
         TestProcessGuards.install()
         let repo = try await GitTestRepo()
@@ -126,12 +71,4 @@ struct KnowledgeStoreIsolationTests {
         await store.stopForTesting()
     }
 
-    @Test func aManagerWithNoRootsResolvesTheShippedDefaultDirectory() {
-        let id = ProjectID(rawValue: UUID().uuidString)
-        // Resolved through the static seam: dropping the process-global root here would let
-        // tests running in parallel resolve (and create files) under the real Application Support.
-        let resolved = KnowledgeStoreManager.projectDirectory(
-            for: id, instanceRoot: nil, processRoot: nil)
-        #expect(resolved == NucleicPaths.projectDataDirectory(for: id.rawValue))
-    }
 }

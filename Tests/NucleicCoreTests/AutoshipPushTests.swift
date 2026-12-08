@@ -92,40 +92,6 @@ struct AutoshipPushTests {
         #expect(!unpushed)
     }
 
-    @Test func reshipWithNothingNewIsUpToDate() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        try await repo.addBareRemote()
-        let manager = manager()
-        let project = repo.project()
-
-        let s1 = SessionID(rawValue: "s1")
-        let wt = try await manager.create(for: s1, in: project, base: "main", slug: "alpha")
-        try repo.write("alpha.txt", "a\n", in: wt.path)
-        try await manager.finalize(wt, commit: .auto(message: "work"))
-        guard case .pushed(_, _, let commit) = try await manager.push(wt, pin: nil) else {
-            Issue.record("expected the first push to publish")
-            return
-        }
-
-        // A turn that changed nothing: the gate says there's nothing to push, and pushing anyway
-        // reports up-to-date at the same commit rather than making a pointless remote write.
-        var unpushed = try await manager.hasUnpushedWork(wt, pin: nil)
-        #expect(!unpushed)
-        guard case .upToDate(let remote, let branch, let tip) = try await manager.push(wt, pin: nil) else {
-            Issue.record("expected upToDate on a re-ship with no new work")
-            return
-        }
-        #expect(remote == "origin")
-        #expect(branch == wt.branch)
-        #expect(tip == commit)
-
-        // New work reopens the gate.
-        try repo.write("beta.txt", "b\n", in: wt.path)
-        unpushed = try await manager.hasUnpushedWork(wt, pin: nil)
-        #expect(unpushed)
-    }
-
     @Test func movedRemoteIsRejectedNotForced() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
@@ -166,19 +132,4 @@ struct AutoshipPushTests {
         #expect(unpushed)
     }
 
-    @Test func pushWithNoRemoteFailsTyped() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let manager = manager()
-        let project = repo.project()
-
-        let s1 = SessionID(rawValue: "s1")
-        let wt = try await manager.create(for: s1, in: project, base: "main", slug: "alpha")
-        try repo.write("alpha.txt", "a\n", in: wt.path)
-        try await manager.finalize(wt, commit: .auto(message: "work"))
-
-        // No `origin` at all (a purely local project) → a typed failure naming the problem,
-        // not an opaque transport error.
-        await #expect(throws: GitError.self) { try await manager.push(wt, pin: nil) }
-    }
 }

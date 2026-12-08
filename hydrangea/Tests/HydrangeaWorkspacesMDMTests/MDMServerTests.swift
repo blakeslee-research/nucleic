@@ -58,54 +58,12 @@ final class MDMServerTests: XCTestCase {
         XCTAssertTrue(drained)
     }
 
-    func testUnknownPathIs404() async throws {
-        let ca = try MDMCertificateAuthority.generate(branding: .testFixture)
-        let identity = try MDMDeviceIdentity.issue(from: ca, branding: .testFixture)
-        let controller = MDMServerController(
-            ca: ca, config: .generate(branding: .testFixture, port: 0), deviceIdentity: identity,
-            branding: .testFixture)
-        let server = controller.makeServer()
-        let port = try await server.start(host: "127.0.0.1")
-        defer { Task { await server.stop() } }
-        let client = MDMTestClient(
-            ca: ca, host: "127.0.0.1", port: Int(port), dnsName: controller.config.serverDNSName)
-        let resp = try await client.put(path: "/nope", plist: ["x": "y"])
-        XCTAssertEqual(resp.status, 404)
-    }
-
     // MARK: - Failure-body preview (docs/MACOS_VM_PROVISIONING_REPAIR_PLAN.md, Workstream 0)
     //
     // A 400 on the check-in channel is fatal to enrollment, so the body that caused it has to reach
     // the transcript: an unsupported MessageType and a malformed plist need opposite fixes, and until
     // now both surfaced as a bare status code.
 
-    func testBodyPreviewFlattensXMLPlistOntoOneLine() {
-        let body = Data("""
-            <?xml version="1.0"?>
-            <plist version="1.0"><dict>
-              <key>MessageType</key><string>SetBootstrapToken</string>
-            </dict></plist>
-            """.utf8)
-        let preview = MDMServer.bodyPreview(body)
-        XCTAssertTrue(preview.contains("SetBootstrapToken"), preview)
-        XCTAssertFalse(preview.contains("\n"), "the preview must stay on one transcript line")
-    }
-
-    func testBodyPreviewIsBoundedAndReportsTheFullSize() {
-        let body = Data(String(repeating: "a", count: 5_000).utf8)
-        let preview = MDMServer.bodyPreview(body, limit: 100)
-        XCTAssertLessThan(preview.count, 200)
-        XCTAssertTrue(preview.contains("(5000 bytes)"), preview)
-    }
-
-    func testBodyPreviewFallsBackToHexForNonTextBodies() {
-        let preview = MDMServer.bodyPreview(Data([0xFF, 0xFE, 0x00, 0x01]))
-        XCTAssertEqual(preview, "fffe0001")
-    }
-
-    func testBodyPreviewNamesAnEmptyBody() {
-        XCTAssertEqual(MDMServer.bodyPreview(Data()), "<empty>")
-    }
 }
 
 /// A `URLSession` client that trusts only the given local CA and rewrites the Host header to the

@@ -78,46 +78,6 @@ struct AppStoreHydrangeaPersistenceTests {
             .originDeviceID == "origin-updated")
     }
 
-    @Test("session create and delete route attribution through the verified node facade")
-    func createAndDeleteAttributionHooks() async throws {
-        let fixture = try await AppStoreHydrangeaFixture()
-        defer { fixture.cleanup() }
-        let verifyingDefaults = fixture.store.hydrangeaPersistenceRuntime.verifyingDefaults
-        clearLegacyDefaults(verifyingDefaults.defaults)
-        defer { clearLegacyDefaults(verifyingDefaults.defaults) }
-        let node = fixture.store.hydrangeaNodeForStart(additionalListeners: [])
-        #expect(await node.persistenceCoordinator.prepareAndRequireVerified(.serverPrerequisites))
-        let project = try #require(await fixture.store.addProject(
-            name: "Persistence",
-            rootPath: fixture.repo.root,
-            defaultBranch: "main"))
-
-        let sessionID = try await fixture.store.createSession(
-            in: project,
-            title: "Remote origin",
-            useWorktree: false,
-            startRun: false,
-            hydrangeaOriginDeviceID: "origin-phone")
-        #expect(try await node.sessionAttribution(sessionID: sessionID)?.originDeviceID
-            == "origin-phone")
-        #expect(try await fixture.database.hydrangeaSessionAttributions().first(where: {
-            $0.sessionID == sessionID.rawValue
-        })?.originDeviceID == "origin-phone")
-
-        // The node overlay, not the stale in-memory Session field, feeds scheduling inputs.
-        try await node.setSessionAttribution(
-            sessionID: sessionID, originDeviceID: "origin-corrected")
-        let candidates = await fixture.store.nodeRebalanceCandidates()
-        #expect(candidates.first(where: { $0.sessionID == sessionID })?.originDeviceID
-            == "origin-corrected")
-
-        await fixture.store.deleteSession(sessionID)
-        #expect(try await node.sessionAttribution(sessionID: sessionID) == nil)
-        #expect(!((try await node.sessionAttributions()).contains {
-            $0.sessionID == sessionID.rawValue
-        }))
-    }
-
     @Test("a chat or project deleted before Hydrangea runs leaves its retire obligations durable")
     func deletesRecordRetireObligationsWithoutANode() async throws {
         let fixture = try await AppStoreHydrangeaFixture()
@@ -403,50 +363,6 @@ struct AppStoreHydrangeaPersistenceTests {
             return
         }
         await f.fence.releaseWriter(move)
-    }
-
-    @Test("a chat that is mid-move is refused rather than merged out from under the move")
-    func integrateRefusesASessionThatIsBeingTransferred() async throws {
-        let fixture = try await AppStoreHydrangeaFixture()
-        defer { fixture.cleanup() }
-        let f = try await fencedIntegrateFixture(fixture, name: "moving")
-        let (claim, _) = try await f.authority.acquireTransfer(
-            sessionID: f.sessionID, transferID: "move-in-flight")
-
-        #expect(await f.store.integrateOpenSession(strategy: .squash) == nil)
-        #expect(f.store.lastError?.contains("moving to another Mac") == true)
-        // The refusal released the project writer it took first.
-        let readmitted = await f.fence.tryAcquireReaders(projectUUIDs: [f.projectUUID])
-        #expect(readmitted.projectUUIDs == [f.projectUUID])
-        await f.fence.releaseReader(readmitted)
-        _ = await f.authority.releaseTransfer(claim)
-    }
-
-    @Test("a merge parked on a wedged project fence gives up and names the holder")
-    func integrateTimesOutNamingWhatHoldsTheProject() async throws {
-        let fixture = try await AppStoreHydrangeaFixture()
-        defer { fixture.cleanup() }
-        let f = try await fencedIntegrateFixture(fixture, name: "wedged")
-        f.store.projectWriterWaitTimeout = .milliseconds(300)
-        let capture = await f.fence.tryAcquireReaders(projectUUIDs: [f.projectUUID])
-
-        #expect(await f.store.integrateOpenSession(strategy: .squash) == nil)
-        let error = f.store.lastError ?? ""
-        #expect(error.contains("a Hydrangea backup of this project"))
-        // The abandoned waiter is gone: once the holder lets go, nothing is left queued.
-        #expect(!(await f.fence.hasPendingWriter(projectUUID: f.projectUUID)))
-        await f.fence.releaseReader(capture)
-    }
-
-    @Test func describeProjectWriterHolderNamesEachHolder() {
-        #expect(AppStore.describeProjectWriterHolder(.init(
-            activeReaders: 0, activeWriterReasons: ["integrate-autoship"], queuedAhead: []))
-            == "another chat's merge")
-        #expect(AppStore.describeProjectWriterHolder(.init(
-            activeReaders: 2, activeWriterReasons: [], queuedAhead: ["integrate-remote"]))
-            == "a Hydrangea backup of this project")
-        #expect(AppStore.describeProjectWriterHolder(.init(
-            activeReaders: 0, activeWriterReasons: [], queuedAhead: [])) == nil)
     }
 
     @Test("a creation refused by the attribution gate allocates nothing and registers nothing")

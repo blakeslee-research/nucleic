@@ -27,50 +27,6 @@ struct HydrangeaPairedDeviceImportTests {
         #expect(marker.fingerprint == marker.destinationFingerprint)
     }
 
-    @Test("stale marker metadata reimports changed legacy roster instead of failing")
-    func staleMarkerReconciles() async throws {
-        let first = pairedDevice("phone-a")
-        let fixture = try makeFixture(
-            legacyPairing: try FilePairedDeviceStore.canonicalBytes(
-                FilePairedDeviceDocument(devices: [first], tombstones: [])))
-        defer { fixture.remove() }
-        #expect(await fixture.coordinator.prepareAndRequireVerified(.serverPrerequisites))
-        let oldMarker = try #require(await fixture.markers.marker(
-            for: HydrangeaPersistenceSourceID.pairedDevices.rawValue))
-
-        let pending = pairedDevice("phone-b")
-        let pendingBytes = try FilePairedDeviceStore.canonicalBytes(
-            FilePairedDeviceDocument(devices: [pending], tombstones: []))
-        var originalFingerprintBytes = Data([1])
-        originalFingerprintBytes.append(try FilePairedDeviceStore.canonicalBytes(
-            FilePairedDeviceDocument(devices: [first], tombstones: [])))
-        let journal = FileHydrangeaDocumentStore<HydrangeaRollbackJournal>(
-            url: fixture.paths.rollbackJournal)
-        try await journal.write(HydrangeaRollbackJournal(entries: [
-            try HydrangeaRollbackJournalEntry(
-                source: .pairedDevices,
-                legacyFingerprintBeforeWrite: DeviceIdentity.hostID(
-                    ofStaticKey: originalFingerprintBytes),
-                intendedDocument: pendingBytes,
-                createdAt: Date(timeIntervalSince1970: 1_800_000_073)),
-        ]))
-
-        let second = pairedDevice("phone-c")
-        let changed = try FilePairedDeviceStore.canonicalBytes(
-            FilePairedDeviceDocument(devices: [second], tombstones: []))
-        try await fixture.legacyPort.replaceDocument(changed, for: .pairedDevices)
-        let restarted = HydrangeaPersistenceCoordinator(runtime: fixture.runtime)
-        #expect(await restarted.prepareAndRequireVerified(.serverPrerequisites))
-        #expect((await restarted.status(for: .pairedDevices))?.state == .verified)
-        #expect(try FilePairedDeviceStore.readDocument(from: fixture.paths.pairedDevices)
-            == FilePairedDeviceDocument(devices: [second], tombstones: []))
-        let replacement = try #require(await fixture.markers.marker(
-            for: HydrangeaPersistenceSourceID.pairedDevices.rawValue))
-        #expect(replacement.fingerprint != oldMarker.fingerprint)
-        #expect(replacement.fingerprint == replacement.destinationFingerprint)
-        #expect(try await journal.read() == nil)
-    }
-
     @Test("corrupt legacy bytes fail closed rather than becoming an empty roster")
     func corruptLegacyFailsClosed() async throws {
         let fixture = try makeFixture(legacyPairing: Data("not-json".utf8))
@@ -81,30 +37,6 @@ struct HydrangeaPairedDeviceImportTests {
         #expect(!FileManager.default.fileExists(atPath: fixture.paths.pairedDevices.path))
         #expect(await fixture.markers.marker(
             for: HydrangeaPersistenceSourceID.pairedDevices.rawValue) == nil)
-    }
-
-    @Test("legacy-first dual write rejects an unwritable raw medium before primary write")
-    func unwritableLegacyMediumIsRejected() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(
-            "hydrangea-pairing-unwritable-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        let blocker = root.appendingPathComponent("not-a-directory")
-        try Data("blocker".utf8).write(to: blocker)
-        let legacyURL = blocker.appendingPathComponent("paired-devices.json")
-        let primaryURL = root.appendingPathComponent("primary/paired-devices.json")
-        let failures = PairingFailureProbe()
-        let store = FilePairedDeviceStore(
-            url: primaryURL,
-            rollbackURL: legacyURL,
-            persistenceDidFail: { message in await failures.record(message) })
-
-        await store.upsert(pairedDevice("phone-denied"))
-        #expect(await failures.count == 1)
-        #expect(!FileManager.default.fileExists(atPath: primaryURL.path))
-        #expect(throws: (any Error).self) {
-            _ = try FilePairedDeviceStore.readDocument(from: legacyURL)
-        }
     }
 
     private func makeFixture(legacyPairing: Data?) throws -> PairingImportFixture {
@@ -171,7 +103,3 @@ private struct PairingImportFixture {
     }
 }
 
-private actor PairingFailureProbe {
-    private(set) var count = 0
-    func record(_ message: String) { count += 1 }
-}

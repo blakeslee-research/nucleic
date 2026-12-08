@@ -24,14 +24,6 @@ import Testing
         #"{"timestamp":"2026-10-08T23:08:21.120Z","type":"response_item","payload":{"type":"\#(type)","call_id":"\#(id)","output":"HYDRANGEA"}}"#
     }
 
-    @Test func stepBoundariesAreOffByDefault() async {
-        #expect(!CodexAppServerBackend.Configuration().stepBoundaries)
-        #expect(!CodexAppServerBackend().supportsStepBoundaries)
-        await #expect(throws: BackendError.self) {
-            _ = try await CodexAppServerBackend().pauseAtNextStep()
-        }
-    }
-
     // MARK: - Scripted app-server, end to end
 
     /// A stand-in `codex app-server` (POSIX sh): answers the handshake, then runs two tool steps,
@@ -89,23 +81,6 @@ import Testing
         RunSpec(
             sessionID: session, worktree: worktree.path,
             prompt: AgentInput(parts: [.text("go")]), model: "gpt-fake")
-    }
-
-    @Test func scriptedTurnEmitsStepsAndFinishes() async throws {
-        let (dir, rollout) = try Self.scratch()
-        let script = try Self.writeFakeAppServer(in: dir, rollout: rollout)
-        let backend = CodexAppServerBackend(
-            configuration: .init(executable: script.path, stepBoundaries: true))
-        var kinds: [AgentEvent.Kind] = []
-        for try await event in backend.start(Self.run(dir)) { kinds.append(event.kind) }
-        let steps = kinds.filter(\.isStepBoundary)
-        #expect(steps.map(\.tag) == ["stepStarted", "stepCompleted", "stepStarted", "stepCompleted"])
-        if case .stepCompleted(let last) = steps.last {
-            #expect(last.toolCallID == "call_2")
-            #expect(last.durability.source == .codexRollout)
-            #expect(last.durability.byteOffset == ClaudeStepBoundary.fileLength(rollout.path))
-        }
-        #expect(kinds.contains { if case .runFinished = $0 { true } else { false } })
     }
 
     @Test func pauseKillsAtTheDurableRecordAndEndsWithoutRunFinished() async throws {

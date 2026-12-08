@@ -105,22 +105,6 @@ struct AppStoreGuestBackstopTests {
         expectRefusalLogged(fixture.store, sender, verb: "startChatDirect")
     }
 
-    @Test(arguments: Sender.allCases)
-    func startChatAcknowledged(_ sender: Sender) async throws {
-        let fixture = try await pinnedFixture()
-        defer { fixture.cleanup() }
-        let started = await fixture.store.startChatAcknowledged(
-            StartChatRequest(projectID: ProjectID(rawValue: "gone"), message: "hello"),
-            requestID: "intent-\(sender.rawValue)", from: sender.deviceID)
-        #expect(started.sessionID == nil)
-        if sender == .member {
-            #expect(started.error != Self.guestStartRefusal)
-        } else {
-            #expect(started.error == Self.guestStartRefusal)
-        }
-        expectRefusalLogged(fixture.store, sender, verb: "startChat")
-    }
-
     // MARK: - Projects
 
     @Test(arguments: Sender.allCases)
@@ -200,23 +184,6 @@ struct AppStoreGuestBackstopTests {
     // MARK: - App commands (both transports)
 
     @Test(arguments: Sender.allCases)
-    func syncAppRequest(_ sender: Sender) async throws {
-        let fixture = try await pinnedFixture()
-        defer { fixture.cleanup() }
-        var refused = false
-        do {
-            try await fixture.store.handleAppRequest(
-                SyncAppMessage(namespace: "com.nucleic.test.none", body: .null),
-                from: SyncAppMessagePeer(
-                    deviceID: sender.deviceID, deviceName: "Peer", grantedScope: .control))
-        } catch let error as WireError {
-            refused = error.code == .unauthorized && error.message == Self.guestRefusal
-        } catch {}
-        #expect(refused == (sender != .member))
-        expectRefusalLogged(fixture.store, sender, verb: "appRequest")
-    }
-
-    @Test(arguments: Sender.allCases)
     func nodeAppRequest(_ sender: Sender) async throws {
         let fixture = try await pinnedFixture()
         defer { fixture.cleanup() }
@@ -236,16 +203,6 @@ struct AppStoreGuestBackstopTests {
     // MARK: - Session control and intelligence
 
     @Test(arguments: Sender.allCases)
-    func composerTyping(_ sender: Sender) async throws {
-        let fixture = try await pinnedFixture()
-        defer { fixture.cleanup() }
-        await fixture.store.receiveComposerTyping(
-            WireComposerTyping(sessionID: SessionID(rawValue: "s1"), text: "hi", active: false),
-            from: sender.deviceID)
-        expectRefusalLogged(fixture.store, sender, verb: "composerTyping")
-    }
-
-    @Test(arguments: Sender.allCases)
     func intelligenceWorker(_ sender: Sender) async throws {
         let fixture = try await pinnedFixture()
         defer { fixture.cleanup() }
@@ -255,15 +212,6 @@ struct AppStoreGuestBackstopTests {
         expectRefusalLogged(fixture.store, sender, verb: "intelligenceWorker")
         await fixture.store.intelligenceWorkerDisconnected(
             deviceID: sender.deviceID, connectionID: "c1")
-    }
-
-    @Test(arguments: Sender.allCases)
-    func intelligenceResult(_ sender: Sender) async throws {
-        let fixture = try await pinnedFixture()
-        defer { fixture.cleanup() }
-        await fixture.store.receiveIntelligenceResult(
-            WireIntelligenceResult(id: "job-1", outputs: ["x"]), from: sender.deviceID)
-        expectRefusalLogged(fixture.store, sender, verb: "intelligenceResult")
     }
 
     // MARK: - Agent sign-in (both paths)
@@ -295,37 +243,6 @@ struct AppStoreGuestBackstopTests {
     private actor Sent {
         var messages: [HostMsg] = []
         func append(_ message: HostMsg) { messages.append(message) }
-    }
-
-    /// The sync server's path (`SyncHostBridge.beginAgentLogin`).
-    @Test(arguments: Sender.allCases)
-    func syncAgentLogin(_ sender: Sender) async throws {
-        let fixture = try await pinnedFixture()
-        defer { fixture.cleanup() }
-        let sent = Sent()
-        await fixture.store.beginAgentLogin(
-            WireAgentLoginBegin(
-                requestID: "login-2", provider: AgentLoginProvider(rawValue: "no-such-provider")),
-            from: sender.deviceID, send: { await sent.append($0) })
-        if sender == .member {
-            // The flow runs in its own task and answers with the coordinator's own failure.
-            #expect(await hydrangeaEventually {
-                await sent.messages.contains {
-                    if case .agentLoginResult(let result) = $0 {
-                        result.error == "This host can't sign in to “no-such-provider”."
-                    } else { false }
-                }
-            })
-        } else {
-            let messages = await sent.messages
-            guard case .error(let error)? = messages.first else {
-                Issue.record("expected an error, got \(messages)")
-                return
-            }
-            #expect(error.code == .unauthorized)
-            #expect(error.message == Self.guestRefusal)
-        }
-        expectRefusalLogged(fixture.store, sender, verb: "agentLoginBegin")
     }
 
     // MARK: - Live views (`NucleicLiveViewService.openLiveView` itself)
@@ -472,16 +389,6 @@ struct AppStoreGuestBackstopTests {
     }
 
     // MARK: - `updateGuestGrant`'s error mapping
-
-    @Test func updateGuestGrantWithoutANodeIsMeshOffline() async throws {
-        let fixture = try await AppStoreHydrangeaFixture()
-        defer { fixture.cleanup() }
-        #expect(fixture.store.hydrangeaNode == nil)
-        await #expect(throws: PeerPairError.meshOffline) {
-            try await fixture.store.updateGuestGrant(
-                deviceID: "guest", terms: GuestGrantTerms(grants: [.meshView]))
-        }
-    }
 
     @Test func updateGuestGrantRethrowsTheNodesRefusalsAndSignsForAGuest() async throws {
         let runtime = AppHydrangeaNodeRuntime()

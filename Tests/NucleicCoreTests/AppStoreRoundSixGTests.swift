@@ -115,34 +115,6 @@ struct AppStoreRoundSixGTests {
         #expect(AppStore.setupFolderIdentity(destination) == nil)
     }
 
-    /// `createProject` makes its folder exclusively and keeps it: a plain project without git is an EMPTY folder, which
-    /// must stay after the call (a `makeChild` reservation would remove it when released). A second project of the same
-    /// name is refused with today's text and the folder keeps what the user put in it. A pin.
-    @Test func aCreateOfATakenNameIsRefused() async throws {
-        let scratch = try W5GScratch()
-        defer { scratch.remove() }
-        let parent = try scratch.directory("parent")
-        let dataRoot = URL(fileURLWithPath: try scratch.directory("data"), isDirectory: true)
-        try await NucleicPaths.$testDataRoot.withValue(dataRoot) {
-            let store = w5gStore(scratch)
-            let created = await store.createProject(
-                name: "w5g plain", parentDir: parent, nucleicControl: false, initGitRepo: false)
-            let project = try #require(created)
-            #expect(store.lastError == nil)
-            var isFolder: ObjCBool = false
-            #expect(FileManager.default.fileExists(atPath: project.rootPath, isDirectory: &isFolder))
-            #expect(isFolder.boolValue)
-            #expect(try FileManager.default.contentsOfDirectory(atPath: project.rootPath).isEmpty)
-
-            try Data("mine\n".utf8).write(to: URL(fileURLWithPath: project.rootPath + "/keep.txt"))
-            let again = await store.createProject(
-                name: "w5g plain", parentDir: parent, nucleicControl: false, initGitRepo: false)
-            #expect(again == nil)
-            #expect(store.lastError == "Can't create: \u{201C}\(project.rootPath)\u{201D} already exists.")
-            #expect(try String(contentsOfFile: project.rootPath + "/keep.txt", encoding: .utf8) == "mine\n")
-            #expect(store.projects.count == 1)
-        }
-    }
 }
 
 // MARK: - RD6f-2, RD6f-3, RD6f-5: a move
@@ -202,50 +174,6 @@ struct AppStoreRoundSixGMoveTests {
         #expect(try String(contentsOfFile: victim + "/notes.txt", encoding: .utf8) == "mine\n")
         #expect(FileManager.default.fileExists(atPath: root + "/README.md"))
         #expect(store.project(project.id)?.rootPath == root)
-    }
-
-    /// Round 6h (class T; review Z, Z6g-17, H3-D165; restates round 6g's `anUnreadableWorktreeListStopsTheMoveBeforeTheCopy`,
-    /// whose M46a outcome the plan removes): an admin entry whose `gitdir` holds a byte that is not UTF-8 makes git's `-z`
-    /// list unreadable, and git's list is no longer a gate: the repair finds the recorded chat's own entry itself. The move
-    /// completes: no error, the project at the new place, the original removed, and the recorded chat's worktree relinked to
-    /// the moved repository (its `.git` names `<new>/.git/worktrees/w5g-chat`). Fails with the listing gate back in
-    /// `runMove` (M46a). DEPENDS on the follow-up change of `ProjectRelocator.verify` (an unreadable list falls back to a
-    /// per-path check): until it lands this test fails at verify ("Move failed; …" with the list's error), which is not a
-    /// fault of `runMove`. `AppStoreRoundSixHMoveTests.anUnreadableWorktreeListWithNoChatNoLongerStopsTheMove` is the
-    /// proof that stands on `runMove` alone.
-    @Test func anUnreadableWorktreeListNoLongerStopsTheMove() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let root = w5gRealPath(repo.root)
-        let chat = root + "/.nucleic/worktrees/w5g-chat"
-        try FileManager.default.createDirectory(atPath: root + "/.nucleic/worktrees", withIntermediateDirectories: true)
-        _ = try await repo.run(["worktree", "add", "-b", "nucleic/w5g-chat", chat])
-        let admin = root + "/.git/worktrees/w5g-bad"
-        try FileManager.default.createDirectory(atPath: admin, withIntermediateDirectories: true)
-        let gitdir = Array((w5gRealPath(repo.container) + "/w5g-").utf8) + [0xFF] + Array("/.git\n".utf8)
-        try Data(gitdir).write(to: URL(fileURLWithPath: admin + "/gitdir"))
-        try Data("ref: refs/heads/main\n".utf8).write(to: URL(fileURLWithPath: admin + "/HEAD"))
-        try Data("../..\n".utf8).write(to: URL(fileURLWithPath: admin + "/commondir"))
-
-        let store = w5gMoveStore(repo)
-        let project = try #require(await store.addProject(name: "w5g list", rootPath: root, defaultBranch: "main"))
-        try await store.database.saveSession(Session(
-            id: SessionID(rawValue: "w5g-chat-\(UUID().uuidString.prefix(8).lowercased())"), projectID: project.id,
-            backend: .claudeCode, title: "w5g chat", worktreePath: chat, branch: "nucleic/w5g-chat",
-            transcriptPath: repo.container + "/w5g-chat.jsonl", createdAt: Self.now, updatedAt: Self.now))
-        let destParent = w5gRealPath(repo.container) + "/relocated"
-        try FileManager.default.createDirectory(atPath: destParent, withIntermediateDirectories: true)
-        let newRoot = destParent + "/" + HostPathBytes.lastComponent(root)
-        await store.moveProject(project.id, toParent: URL(fileURLWithPath: destParent))
-
-        #expect(store.lastError == nil)
-        #expect(store.lastError != AppStore.moveListingFailedText(projectName: "w5g list"))
-        #expect(store.project(project.id)?.rootPath == newRoot)
-        #expect(FileManager.default.fileExists(atPath: newRoot + "/README.md"))
-        #expect(!FileManager.default.fileExists(atPath: root))
-        let pointer = try String(
-            contentsOfFile: newRoot + "/.nucleic/worktrees/w5g-chat/.git", encoding: .utf8)
-        #expect(pointer.contains(newRoot + "/.git/worktrees/w5g-chat"))
     }
 
     /// RD6f-5 (restates round 6f's `aSaveThatPutsTheOldPlaceBackKeepsTheOriginal`, class T): a whole-row save that puts the

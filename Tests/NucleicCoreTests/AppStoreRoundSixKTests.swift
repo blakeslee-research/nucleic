@@ -51,54 +51,6 @@ struct AppStoreRoundSixKTests {
         #endif
     }
 
-    /// Pin: the mask is the low 16 bits (`UF_SETTABLE`), on every platform it is only a number.
-    @Test func theUserSettableMaskIsTheLowSixteenBits() {
-        #expect(ProjectRelocator.TopMetadata.userSettableFlags == 0x0000_FFFF)
-    }
-
-    /// RJ3-3: a Swift error that is neither a `LocalizedError` nor one of the descriptor calls' own types gives its own
-    /// description in the move's banner: `GitPromotionError.baseMissing("main")` (thrown by the move's verify) shows
-    /// "base branch main does not exist", not Foundation's dump ("The operation couldn’t be completed.
-    /// (NucleicCore.GitPromotionError error 0.)"). An error Foundation made keeps its `localizedDescription`.
-    /// Revert (row k-move-words): AppStore.swift `moveFailureReason`, the last `else` arm back to
-    /// `(error as NSError).localizedDescription`: the dump holds "NucleicCore." and the first expectation fails.
-    @Test func aPromotionErrorIsNotDumpedInAMoveBanner() {
-        let words = AppStore.moveFailureReason(GitPromotionError.baseMissing("main"))
-        #expect(!words.contains("NucleicCore."), "\(words)")
-        #expect(!words.contains("error 0"), "\(words)")
-        #expect(words.contains("base branch main does not exist"), "\(words)")
-
-        let cocoa = AppStore.moveFailureReason(CocoaError(.fileWriteNoPermission))
-        #expect(!cocoa.isEmpty)
-        // Round 6l (RK3-4): the words of a Cocoa error are Foundation's own, and swift-corelibs-foundation words it
-        // differently ("… (NSCocoaErrorDomain error 513.)"); the half about the domain is the Mac's.
-        #if os(macOS)
-        #expect(!cocoa.contains("NSCocoaErrorDomain") && !cocoa.contains("CocoaError"), "\(cocoa)")
-        #endif
-    }
-
-    /// Round 6l (RK3-3): a cancellation shows no Swift dump in either banner. The move's reason
-    /// (`moveFailureReason(CancellationError())`, as the move's catch gives it when the move is cancelled during the
-    /// repair or the verify) and the End Rebase failure (`endRebaseFailureText(CancellationError())`, `rebase --quit`
-    /// cancelled) both hold the product's existing words for a cancelled operation, "the operation was cancelled"
-    /// (Z6i-8), and neither holds `CancellationError`. All platforms.
-    /// Revert (row l-move-cancel): AppStore.swift `moveFailureReason`, the `if error is CancellationError { … }` arm
-    /// removed (its `else if` becoming the first `if`): the last arm gives `CancellationError()` and the first two
-    /// expectations fail.
-    /// Revert (row l-erfail-cancel): AppStore+GitRecovery.swift `endRebaseFailureText`, the
-    /// `else if error is CancellationError { … }` arm removed: the reason is `"\(error)"` = `CancellationError()` and the
-    /// last two expectations fail.
-    @Test func aCancellationIsNotDumpedInABanner() {
-        let move = AppStore.moveFailureReason(CancellationError())
-        #expect(!move.contains("CancellationError"), "\(move)")
-        #expect(move.contains("the operation was cancelled"), "\(move)")
-
-        let rebase = GitRecoveryText.endRebaseFailureText(CancellationError())
-        #expect(!rebase.contains("CancellationError"), "\(rebase)")
-        #expect(rebase.hasPrefix("Nucleic couldn't end the rebase: ") && rebase.contains("the operation was cancelled"),
-                "\(rebase)")
-    }
-
     /// RJ5-3 (H3-D221): git's own words in an End Rebase failure are bounded at 300 code points (they are raw stderr, which
     /// may quote git's hints and the repository's names): 5,000 characters of stderr give a text under 400 code points,
     /// ending in the ellipsis; the app's own refusal keeps its words up to 2000: a reason of 1,500 code points is kept

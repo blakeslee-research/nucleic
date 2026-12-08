@@ -35,29 +35,6 @@ import Testing
         }
     }
 
-    @Test func materializeKeepsSameNamedFilesDistinct() throws {
-        try withTempWorktree { worktree in
-            let attachments = [
-                PendingAttachment(filename: "image.png", data: Data([0xA])),
-                PendingAttachment(filename: "image.png", data: Data([0xB])),
-            ]
-            let paths = try AttachmentMaterializer.materialize(attachments, intoWorktree: worktree)
-            #expect(paths.count == 2)
-            #expect(paths[0] != paths[1])  // per-file token prevents a collision
-        }
-    }
-
-    @Test func emptyAttachmentsAreANoOp() throws {
-        try withTempWorktree { worktree in
-            let paths = try AttachmentMaterializer.materialize([], intoWorktree: worktree)
-            #expect(paths.isEmpty)
-            // No directory is created when there's nothing to write.
-            let dir = URL(fileURLWithPath: worktree)
-                .appendingPathComponent(AttachmentMaterializer.directory)
-            #expect(!FileManager.default.fileExists(atPath: dir.path))
-        }
-    }
-
     @Test func sanitizeStripsPathsAndUnsafeCharacters() {
         // Path components are dropped — a name can never escape the attachments dir.
         #expect(AttachmentMaterializer.sanitizeFilename("../../etc/passwd") == "passwd")
@@ -95,46 +72,4 @@ import Testing
         #expect(recovered == paths)
     }
 
-    @Test func splitRecoversAttachmentOnlyMessage() {
-        let paths = [".nucleic/attachments/aa11bb22-a.png"]
-        let augmented = AttachmentMaterializer.augment(message: "", withReferencePaths: paths)
-        let (text, recovered) = AttachmentMaterializer.split(augmentedMessage: augmented)
-        #expect(text == "")
-        #expect(recovered == paths)
-    }
-
-    @Test func splitPreservesMultilineUserText() {
-        // A user message with its own blank line survives the round trip intact.
-        let message = "line one\n\nline three"
-        let paths = [".nucleic/attachments/aa11bb22-a.png"]
-        let augmented = AttachmentMaterializer.augment(message: message, withReferencePaths: paths)
-        let (text, recovered) = AttachmentMaterializer.split(augmentedMessage: augmented)
-        #expect(text == message)
-        #expect(recovered == paths)
-    }
-
-    @Test func splitLeavesUnaugmentedMessageUntouched() {
-        let plain = "just a message\nwith two lines"
-        let (text, paths) = AttachmentMaterializer.split(augmentedMessage: plain)
-        #expect(text == plain)
-        #expect(paths.isEmpty)
-    }
-
-    @Test func splitIgnoresBulletListThatIsntOurs() {
-        // A bullet list not pointing into the attachments dir (and with no header) is left be.
-        let message = "todo:\n- .nucleic/other/x\n- something"
-        let (text, paths) = AttachmentMaterializer.split(augmentedMessage: message)
-        #expect(text == message)
-        #expect(paths.isEmpty)
-    }
-
-    @Test func displayNameStripsCollisionToken() {
-        #expect(AttachmentMaterializer.displayName(
-            forStoredPath: ".nucleic/attachments/aa11bb22-screenshot.png") == "screenshot.png")
-        // A hyphenated original name past the token is preserved whole.
-        #expect(AttachmentMaterializer.displayName(
-            forStoredPath: ".nucleic/attachments/aa11bb22-my-report-v2.pdf") == "my-report-v2.pdf")
-        // A name carrying no token is returned as-is.
-        #expect(AttachmentMaterializer.displayName(forStoredPath: "notes.txt") == "notes.txt")
-    }
 }

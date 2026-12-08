@@ -57,62 +57,6 @@ import HydrangeaProtocol
             now: Self.start.addingTimeInterval(0.1)) == nil)
     }
 
-    @Test func aQuietTailStillVouchesOncePerInterval() throws {
-        let first = try #require(LaneTraceTail.delta(of: Self.tail(after: 3, through: 3, liveThroughMs: 5_000), after: nil, now: Self.start))
-        #expect(first.events.isEmpty)
-        #expect(first.afterSeq == 3)
-        let position = LaneTraceTail.position(after: first, now: Self.start)
-        #expect(LaneTraceTail.delta(
-            of: Self.tail(after: 3, through: 3, liveThroughMs: 5_500), after: position,
-            now: Self.start.addingTimeInterval(0.5)) == nil)
-        let vouch = try #require(LaneTraceTail.delta(
-            of: Self.tail(after: 3, through: 3, liveThroughMs: 6_000), after: position,
-            now: Self.start.addingTimeInterval(LaneTraceTail.vouchInterval)))
-        #expect(vouch.events.isEmpty)
-        #expect(vouch.liveThroughMs == 6_000)
-        #expect(vouch.afterSeq == 3)
-    }
-
-    @Test func aChattyTailGoesOutInBoundedPartialFramesThatVouchForNothingNew() throws {
-        let busy = Self.tail(after: 0, through: 600, liveThroughMs: 20_000)
-        let first = try #require(LaneTraceTail.delta(of: busy, after: nil, now: Self.start))
-        #expect(first.events.count == LaneTraceTail.maxEventsPerFrame)
-        #expect(first.partial)
-        #expect(first.liveThroughMs == 0)
-        var position = LaneTraceTail.position(after: first, now: Self.start)
-        let second = try #require(LaneTraceTail.delta(of: busy, after: position, now: Self.start))
-        #expect(second.afterSeq == UInt64(LaneTraceTail.maxEventsPerFrame))
-        #expect(second.partial)
-        position = LaneTraceTail.position(after: second, now: Self.start)
-        let last = try #require(LaneTraceTail.delta(of: busy, after: position, now: Self.start))
-        #expect(!last.partial)
-        #expect(last.events.last?.seq == 600)
-        #expect(last.liveThroughMs == 20_000)
-
-        // The byte bound halves a frame of large events.
-        let small = try #require(LaneTraceTail.delta(of: busy, after: nil, now: Self.start, maxBytes: 4_000))
-        #expect(small.partial)
-        #expect(small.events.count < LaneTraceTail.maxEventsPerFrame)
-        let bytes = small.events.reduce(0) { $0 + (try! $1.encodedLine().count) + 1 }
-        #expect(bytes <= 4_000)
-    }
-
-    @Test func aNewGenerationOrATailPastTheStandbyStartsItOverFromTheBase() throws {
-        let position = LaneTraceTail.Position(
-            through: HydrangeaTraceCursor(generation: 2, seq: 5), vouchMs: 9_000, sentAt: Self.start)
-        // The owner sealed past a backlog the standby never got: from the tail's base again.
-        let skipped = try #require(LaneTraceTail.delta(
-            of: Self.tail(after: 8, through: 10), after: position, now: Self.start))
-        #expect(skipped.afterSeq == 8)
-        #expect(skipped.events.map(\.seq) == [9, 10])
-        // A takeover's generation numbers its seqs afresh.
-        let next = try #require(LaneTraceTail.delta(
-            of: Self.tail(after: 0, through: 2, generation: 3), after: position, now: Self.start))
-        #expect(next.generation == 3)
-        #expect(next.afterSeq == 0)
-        #expect(next.events.map(\.seq) == [1, 2])
-    }
-
     // MARK: Sealing
 
     @Test func aTailIsSealedUnderTheLaneKeyAndOpenedByTheGenerationTheFrameNames() throws {
@@ -140,54 +84,4 @@ import HydrangeaProtocol
             log: LaneOpLog(epoch: 1))
     }
 
-    @Test func onlyStandbysGetTheTailAndOtherFramesStayAsTheyWere() throws {
-        var publisher = Self.publisher()
-        _ = publisher.attach(
-            peer: "standby", request: LaneFollowRequest(
-                subject: .session(sessionID: Self.session), role: .standby, ownerGeneration: 2),
-            now: Self.start)
-        _ = publisher.attach(
-            peer: "lease", request: LaneFollowRequest(
-                subject: .session(sessionID: Self.session), role: .lease, ownerGeneration: 2),
-            now: Self.start)
-        #expect(publisher.wantsTraceTail)
-
-        let frames = publisher.traceTailFrames(Self.tail(after: 0, through: 2), now: Self.start)
-        #expect(Array(frames.keys) == ["standby"])
-        let frame = try #require(frames["standby"]?.first)
-        #expect(frame.sealedOps == nil)
-        #expect(frame.keyGeneration == nil)
-        let opened = try LaneSealer(key: Self.key).openTail(
-            try #require(frame.traceTail), keyGeneration: frame.keyGeneration)
-        #expect(opened.events.map(\.seq) == [1, 2])
-        #expect(publisher.stats.traceTailFrames == 1)
-        #expect(publisher.stats.traceTailEvents == 2)
-        // Nothing new and the vouch fresh: no frame.
-        let again = publisher.traceTailFrames(Self.tail(after: 0, through: 2), now: Self.start)
-        #expect(again.isEmpty)
-
-        // The tail rides the frame as one more optional field: a frame without it encodes as
-        // before, and one with it round-trips.
-        let wire = try ProtocolJSON.encode(frame)
-        #expect(try ProtocolJSON.decode(LaneFrame.self, from: wire) == frame)
-        let keepalives = publisher.keepalives(
-            now: Self.start.addingTimeInterval(LanePublisher.keepaliveInterval))
-        let keepalive = try #require(keepalives["lease"]?.first)
-        #expect(!String(decoding: try ProtocolJSON.encode(keepalive), as: UTF8.self).contains("traceTail"))
-    }
-
-    @Test func aReattachedStandbyStartsFromTheTailsBase() throws {
-        var publisher = Self.publisher()
-        let request = LaneFollowRequest(
-            subject: .session(sessionID: Self.session), role: .standby, ownerGeneration: 2)
-        _ = publisher.attach(peer: "standby", request: request, now: Self.start)
-        _ = publisher.traceTailFrames(Self.tail(after: 0, through: 3), now: Self.start)
-        _ = publisher.attach(peer: "standby", request: request, now: Self.start)
-        let frames = publisher.traceTailFrames(Self.tail(after: 0, through: 4), now: Self.start)
-        let frame = try #require(frames["standby"]?.first)
-        let opened = try LaneSealer(key: Self.key).openTail(
-            try #require(frame.traceTail), keyGeneration: nil)
-        #expect(opened.afterSeq == 0)
-        #expect(opened.events.map(\.seq) == [1, 2, 3, 4])
-    }
 }

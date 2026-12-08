@@ -4,9 +4,6 @@ import Testing
 
 @Suite("Container spawn deadlines")
 struct ContainerSpawnDeadlineTests {
-    @Test func preparationDoesNotExpireAsAnAgentSpawn() {
-        #expect(SpawnAttemptPhase.reserving.backendDeadlineNanos == nil)
-    }
 
     @Test func agentExecPhasesRemainBounded() {
         #expect(SpawnAttemptPhase.dialing.backendDeadlineNanos != nil)

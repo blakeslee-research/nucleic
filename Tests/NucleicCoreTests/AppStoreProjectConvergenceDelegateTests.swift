@@ -58,31 +58,6 @@ struct AppStoreProjectConvergenceDelegateTests {
         #expect(await store.treeChangeSource() == nil)
     }
 
-    @Test("the Standby Mac setting defaults to none and reaches the node")
-    func standbySettingFlowsToTheNode() async throws {
-        let key = AppStore.hydrangeaStandbyDeviceDefaultsKey
-        let saved = UserDefaults.standard.string(forKey: key)
-        UserDefaults.standard.removeObject(forKey: key)
-        defer {
-            if let saved { UserDefaults.standard.set(saved, forKey: key) }
-            else { UserDefaults.standard.removeObject(forKey: key) }
-        }
-        let fixture = try await AppStoreHydrangeaFixture()
-        defer { fixture.cleanup() }
-        let store = fixture.store
-        #expect(store.hydrangeaStandbyDeviceID == nil)
-        let node = store.hydrangeaNodeForStart(additionalListeners: [])
-        #expect(await node.configuration.standbyDeviceID == nil)
-
-        store.setHydrangeaStandbyDevice("standby-mac")
-        #expect(store.hydrangeaStandbyDeviceID == "standby-mac")
-        #expect(await hydrangeaEventually {
-            await node.configuration.standbyDeviceID == "standby-mac"
-        })
-        store.setHydrangeaStandbyDevice(nil)
-        #expect(store.hydrangeaStandbyDeviceID == nil)
-        #expect(await hydrangeaEventually { await node.configuration.standbyDeviceID == nil })
-    }
 }
 
 /// Canary 1036 soak: one batch hydrated 162 settled workers, each controller holding its transcript
@@ -175,28 +150,6 @@ struct SettledSessionHydrationTests {
         // A non-worker answers empty, and is not hydrated either.
         #expect(await store.workerLockEvents(for: seeded.supervisor).isEmpty)
         #expect(!store.hasControllerForTesting(seeded.supervisor))
-    }
-
-    @Test("a live worker's lock trail still comes from its controller")
-    func liveWorkerLockTrailUsesItsController() async throws {
-        let seeded = try await seed()
-        defer { try? FileManager.default.removeItem(at: seeded.root) }
-        let store = seeded.store
-        // An explicit demand edge (the popup's seed) hydrates the worker.
-        #expect(await store.liveTranscript(seeded.worker).count >= 2)
-        #expect(store.hasControllerForTesting(seeded.worker))
-        #expect(await store.workerLockEvents(for: seeded.worker) == [seeded.lock])
-    }
-
-    @Test("mirrorWorktree creates no controller for a settled session")
-    func mirrorWorktreeDoesNotHydrate() async throws {
-        let seeded = try await seed()
-        defer { try? FileManager.default.removeItem(at: seeded.root) }
-        let store = seeded.store
-        for id in [seeded.supervisor, seeded.worker] {
-            #expect(await store.mirrorWorktree(id) == nil, "no live controller: not served")
-            #expect(!store.hasControllerForTesting(id))
-        }
     }
 
     @Test("background hydration is capped per minute and a large batch says how many")

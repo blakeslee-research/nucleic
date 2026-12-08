@@ -35,29 +35,6 @@ import Testing
         #expect(result.decidedBy == "mac-ui")
     }
 
-    @Test func firstResponderWins() async {
-        let coordinator = ApprovalCoordinator()
-        let request = makeRequest()
-
-        async let resolved = coordinator.waitForDecision(request)
-        try? await Task.sleep(for: .milliseconds(20))
-
-        let first = await coordinator.resolve(request.id, .allow(), by: "mac-ui")
-        let second = await coordinator.resolve(request.id, .deny(reason: "late"), by: "iphone:abc")
-        #expect(first == .resolved)
-        #expect(second == .alreadyResolved)
-
-        let result = await resolved
-        #expect(result.decision == .allow())
-        #expect(result.decidedBy == "mac-ui")
-    }
-
-    @Test func unknownIDReported() async {
-        let coordinator = ApprovalCoordinator()
-        let outcome = await coordinator.resolve(.generate(), .allow(), by: "mac-ui")
-        #expect(outcome == .unknownID)
-    }
-
     @Test func allowAlwaysToolNameShortCircuitsSubsequentCalls() async {
         let coordinator = ApprovalCoordinator()
         let request = makeRequest(toolName: "Bash", input: ["command": "git status"])

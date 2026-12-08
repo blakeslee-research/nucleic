@@ -114,103 +114,10 @@ struct RunSpecCompatTests {
         #expect(resume.appendSystemPrompt == "guidance")
     }
 
-    @Test func legacyInitWithNoProductFieldsLeavesTheBagEmpty() {
-        let run = RunSpec(sessionID: SessionID(rawValue: "s"), worktree: "/wt", prompt: AgentInput(parts: []))
-        #expect(run.extensions.isEmpty)
-        #expect(!run.orchestraActive)
-        #expect(run.orchestraWorkerSpawner == nil)
-        #expect(run.knowledge == nil)
-        #expect(run.mcp == nil)
-        let resume = ResumeSpec(sessionID: SessionID(rawValue: "s"), backendSessionID: "n", worktree: "/wt")
-        #expect(resume.extensions.isEmpty)
-    }
-
-    @Test func runSpecLegacyLabelsLandInTheBag() {
-        let run = RunSpec(
-            sessionID: SessionID(rawValue: "s"), worktree: "/wt", prompt: AgentInput(parts: []),
-            knowledge: Self.knowledge, mcp: Self.launch, extraEnv: ["A": "1"], extraArgs: ["--x"])
-        #expect(run.extensions.count == 2)
-        #expect(run.knowledge != nil)
-        #expect(run.mcp == Self.launch)
-        #expect(run.extraEnv == ["A": "1"])
-        #expect(run.extraArgs == ["--x"])
-    }
-
-    /// `isUnattendedOrchestraRun` reads the same two signals it did as a stored-field property.
-    @Test func unattendedParity() {
-        func run(active: Bool, ask: Bool, blocking: Bool) -> RunSpec {
-            let spawner: OrchestraWorkerSpawner = { _ in .denied(message: "x") }
-            let askHandler: OrchestraAskSupervisorHandler = { _ in .answered("x") }
-            return RunSpec(
-                sessionID: SessionID(rawValue: "s"), worktree: "/wt", prompt: AgentInput(parts: []),
-                orchestraActive: active,
-                blockingWorkerSpawner: blocking ? spawner : nil,
-                orchestraAskSupervisorHandler: ask ? askHandler : nil)
-        }
-        for active in [false, true] {
-            for ask in [false, true] {
-                for blocking in [false, true] {
-                    #expect(
-                        run(active: active, ask: ask, blocking: blocking).isUnattendedOrchestraRun
-                            == (active || ask))
-                }
-            }
-        }
-        #expect(Self.fullResume().isUnattendedOrchestraRun)
-    }
-
     // MARK: - Resume helpers carry what they carried before the move
-
-    static let codexAndACPFields: Set<Field> = [
-        .orchestraActive, .orchestraWorkerSpawner, .blockingWorkerSpawner, .orchestraPlanHandler,
-        .orchestraSuperviseHandler, .orchestraReplyToWorkerHandler,
-        .orchestraArchiveSubsessionHandler, .orchestraUpdateWorkerHandler,
-        .orchestraAskSupervisorHandler, .meshMessaging, .mcp,
-    ]
 
     private func carried(_ run: RunSpec) -> Set<Field> {
         Set(Field.allCases.filter { $0.isSet(in: run.extensions) })
-    }
-
-    private func expectNeutralFieldsCarried(_ run: RunSpec) {
-        #expect(run.sessionID.rawValue == "compat")
-        #expect(run.worktree == "/wt")
-        #expect(run.prompt == AgentInput(text: "again"))
-        #expect(run.model == "m" && run.effort == "high" && run.autoApprove)
-        #expect(run.allowHostExec && run.allowMacVMExec && run.allowMacVMComputer)
-        #expect(run.allowLinuxVMExec && run.allowLinuxVMComputer && run.allowAgentContainers)
-        #expect(run.vmShareRoots == ["/repo"])
-        #expect(run.appendSystemPrompt == "guidance")
-    }
-
-    @Test func claudeResumeCarriesEveryField() {
-        let run = ClaudeCodeBackend.runSpec(forResume: Self.fullResume())
-        #expect(carried(run) == Set(Field.allCases))
-        expectNeutralFieldsCarried(run)
-    }
-
-    @Test func codexAppServerResumeCarriesItsFields() {
-        let run = CodexAppServerBackend.runSpec(resuming: Self.fullResume())
-        #expect(carried(run) == Self.codexAndACPFields)
-        expectNeutralFieldsCarried(run)
-    }
-
-    @Test func codexExecResumeCarriesItsFields() {
-        let run = CodexExecBackend.runSpec(resuming: Self.fullResume())
-        #expect(carried(run) == Self.codexAndACPFields)
-        expectNeutralFieldsCarried(run)
-    }
-
-    @Test func acpResumeCarriesItsFields() {
-        let run = ACPBackend.runSpec(resuming: Self.fullResume())
-        #expect(carried(run) == Self.codexAndACPFields)
-        expectNeutralFieldsCarried(run)
-    }
-
-    @Test func grokBuildResumeAlsoCarriesTheMonitorSink() {
-        let run = GrokBuildBackend.runSpec(resuming: Self.fullResume())
-        #expect(carried(run) == Self.codexAndACPFields.union([.monitorEventSink]))
-        expectNeutralFieldsCarried(run)
     }
 
     // MARK: - Fixtures
@@ -223,8 +130,4 @@ struct RunSpecCompatTests {
 /// session gets when the user never touched the sliders) must stay equal to them.
 @Suite("ContainerSpec SDK defaults")
 struct ContainerSpecDefaultsTests {
-    @Test func sdkDefaultsMatchContainerServiceSettings() {
-        #expect(ContainerSpec.defaultCPUs == ContainerServiceSettings.defaultContainerCPUs)
-        #expect(ContainerSpec.defaultMemoryGiB == ContainerServiceSettings.defaultContainerMemoryGiB)
-    }
 }

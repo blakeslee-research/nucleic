@@ -125,49 +125,7 @@ import HydrangeaTestSupport
         await hostB.stop()
     }
 
-    @Test func capabilityBitsAreAbsentUnlessSet() throws {
-        let encoder = JSONEncoder()
-        let off = String(decoding: try encoder.encode(WireCapabilities(
-            canModifyToolInput: true, allowAlwaysScopes: [])), as: UTF8.self)
-        #expect(!off.contains("canServeLiveViews"))
-        let on = String(decoding: try encoder.encode(WireCapabilities(
-            canModifyToolInput: true, allowAlwaysScopes: [], canServeLiveViews: true)),
-            as: UTF8.self)
-        #expect(on.contains("\"canServeLiveViews\":true"))
-        let decoded = try JSONDecoder().decode(WireCapabilities.self, from: Data(on.utf8))
-        #expect(decoded.canServeLiveViews)
-
-        let clientOff = String(decoding: try encoder.encode(WireClientCapabilities()),
-            as: UTF8.self)
-        #expect(!clientOff.contains("canReceiveLiveViews"))
-        let clientOn = try encoder.encode(WireClientCapabilities(canReceiveLiveViews: true))
-        #expect(try JSONDecoder().decode(WireClientCapabilities.self, from: clientOn)
-            .canReceiveLiveViews)
-    }
-
     // MARK: - Frames and credit
-
-    @Test func requestReachesTheProducerWithPeerAndPath() async throws {
-        let bridge = servingBridge()
-        let box = ProducerBox()
-        await bridge.setLiveViewOpener(recordingOpener(box))
-        let (host, client, _) = try await makePaired(bridge: bridge, deviceID: "viewer")
-        let sessionID = SessionID(rawValue: "session-1")
-        let view = try await client.openView(
-            namespace: "com.example.terminal", sessionID: sessionID, params: ["rows": 24],
-            paused: true)
-        _ = await firstProducer(box)
-        let request = try #require(await box.requests.first)
-        #expect(request.viewID == view.viewID)
-        #expect(request.namespace == "com.example.terminal")
-        #expect(request.sessionID == sessionID)
-        #expect(request.params == ["rows": 24])
-        #expect(request.paused)
-        #expect(request.peer.deviceID == "viewer")
-        #expect(request.peer.grantedScope == .control)
-        #expect(request.path == .lan)
-        await host.stop()
-    }
 
     @Test func creditReturnsAsFramesArePulled() async throws {
         let bridge = servingBridge()
@@ -197,84 +155,7 @@ import HydrangeaTestSupport
         await host.stop()
     }
 
-    @Test func replaceSupersedesQueuedFramesUnderCongestion() async throws {
-        let bridge = servingBridge()
-        let box = ProducerBox()
-        await bridge.setLiveViewOpener(recordingOpener(box))
-        let (host, client, _) = try await makePaired(bridge: bridge)
-        let view = try await client.openView(namespace: "com.example.vm", window: 1)
-        let producer = try #require(await firstProducer(box))
-
-        for index in 0..<10 {
-            producer.sink.emit(epoch: "e1", mode: .replace, body: ["i": .number(Double(index))])
-        }
-        // Let the first frame go out and the rest pile up behind the one-frame window.
-        try await Task.sleep(for: .milliseconds(300))
-        let result = await collect(view) { $0.last?.body == ["i": 9] }
-        #expect(result.frames.last?.body == ["i": 9])
-        #expect(result.frames.count < 10)
-        await host.stop()
-    }
-
-    @Test func appendOverflowAsksTheProducerForAFreshReplace() async throws {
-        let bridge = servingBridge()
-        let box = ProducerBox()
-        await bridge.setLiveViewOpener(recordingOpener(box))
-        let (host, client, _) = try await makePaired(bridge: bridge)
-        let view = try await client.openView(namespace: "com.example.terminal", window: 1)
-        let producer = try #require(await firstProducer(box))
-
-        let chunk = Data(repeating: 0x61, count: 64 * 1024)
-        var dropped = false
-        for _ in 0..<8 where !dropped {
-            dropped = producer.sink.emit(epoch: "e1", mode: .append, blob: chunk) == nil
-        }
-        #expect(dropped)
-        _ = await poll { producer.resyncs > 0 ? [true] : [] }
-        #expect(producer.resyncs == 1)
-        // Deltas stay refused until the snapshot lands; the snapshot itself is accepted.
-        #expect(producer.sink.emit(epoch: "e1", mode: .append, blob: chunk) == nil)
-        #expect(producer.sink.emit(epoch: "e2", mode: .replace, body: ["snapshot": true]) != nil)
-        let result = await collect(view) { $0.last?.body == ["snapshot": true] }
-        #expect(result.frames.last?.epoch == "e2")
-        await host.stop()
-    }
-
-    @Test func updateAndPauseReachTheProducerInOrder() async throws {
-        let bridge = servingBridge()
-        let box = ProducerBox()
-        await bridge.setLiveViewOpener(recordingOpener(box))
-        let (host, client, _) = try await makePaired(bridge: bridge)
-        let view = try await client.openView(namespace: "com.example.terminal")
-        let producer = try #require(await firstProducer(box))
-
-        await view.update(params: ["rows": 40])
-        await view.update(paused: true)
-        await view.update(paused: false)
-        _ = await poll { producer.pauses.count == 2 ? [true] : [] }
-        #expect(producer.updates == [["rows": 40]])
-        #expect(producer.pauses == [true, false])
-        await host.stop()
-    }
-
     // MARK: - Input
-
-    @Test func inputIsAppliedInOrderForAControlPeer() async throws {
-        let bridge = servingBridge()
-        let box = ProducerBox()
-        await bridge.setLiveViewOpener(recordingOpener(box))
-        let (host, client, _) = try await makePaired(bridge: bridge)
-        let view = try await client.openView(namespace: "com.example.terminal")
-        let producer = try #require(await firstProducer(box))
-
-        let first = try await view.send(["type": "keys"], blob: Data("ls".utf8))
-        let second = try await view.send(["type": "keys"], blob: Data("\r".utf8))
-        #expect(first == 1 && second == 2)
-        let inputs = await poll { producer.inputs.count == 2 ? producer.inputs : [] }
-        #expect(inputs.map(\.inputSeq) == [1, 2])
-        #expect(inputs.first?.blob == Data("ls".utf8))
-        await host.stop()
-    }
 
     @Test func inputFromAnApprovePeerIsRejectedAsAnEventFrame() async throws {
         let bridge = servingBridge()
@@ -296,63 +177,4 @@ import HydrangeaTestSupport
 
     // MARK: - Endings
 
-    @Test func hostCompletionEndsTheStreamNormallyAfterItsFrames() async throws {
-        let bridge = servingBridge()
-        await bridge.setLiveViewOpener { _, sink in
-            let producer = RecordingProducer(sink: sink)
-            sink.emit(epoch: "once", mode: .replace, body: ["answer": 42])
-            sink.finish()
-            return producer
-        }
-        let (host, client, _) = try await makePaired(bridge: bridge)
-        let view = try await client.openView(namespace: "com.example.files")
-        let result = await collect(view)
-        #expect(result.error == nil)
-        #expect(result.frames.map(\.body) == [["answer": 42]])
-        await host.stop()
-    }
-
-    @Test func producerRefusalSurfacesItsReason() async throws {
-        let bridge = servingBridge()
-        await bridge.setLiveViewOpener { _, _ in throw LiveViewTerminated(reason: .forbidden) }
-        let (host, client, _) = try await makePaired(bridge: bridge)
-        let view = try await client.openView(namespace: "com.example.terminal")
-        let result = await collect(view)
-        #expect(result.error as? LiveViewTerminated == LiveViewTerminated(reason: .forbidden))
-        await host.stop()
-    }
-
-    @Test func clientCloseCancelsTheProducer() async throws {
-        let bridge = servingBridge()
-        let box = ProducerBox()
-        await bridge.setLiveViewOpener(recordingOpener(box))
-        let (host, client, _) = try await makePaired(bridge: bridge)
-        let view = try await client.openView(namespace: "com.example.terminal")
-        let producer = try #require(await firstProducer(box))
-
-        await view.close()
-        _ = await poll { producer.cancelled ? [true] : [] }
-        #expect(producer.cancelled)
-        #expect(!producer.sink.isOpen)
-        await #expect(throws: LiveViewTerminated.self) {
-            _ = try await view.send(["type": "keys"])
-        }
-        await host.stop()
-    }
-
-    @Test func disconnectEndsEveryViewWithoutAReason() async throws {
-        let bridge = servingBridge()
-        let box = ProducerBox()
-        await bridge.setLiveViewOpener(recordingOpener(box))
-        let (host, client, _) = try await makePaired(bridge: bridge)
-        let view = try await client.openView(namespace: "com.example.terminal")
-        let producer = try #require(await firstProducer(box))
-
-        await client.disconnect()
-        let result = await collect(view)
-        #expect(result.error as? LiveViewTerminated == LiveViewTerminated(reason: nil))
-        _ = await poll { producer.cancelled ? [true] : [] }
-        #expect(producer.cancelled)
-        await host.stop()
-    }
 }

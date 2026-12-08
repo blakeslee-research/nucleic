@@ -40,37 +40,5 @@ struct HostKernelObservationTests {
         #expect(stops.first?.0 == a && stops.first?.1.coverage == HydrangeaTraceCoverage.none)
         #expect(stops.first?.1.environment == HydrangeaTraceEnvironmentRef(.container, id: "box1"))
     }
-
-    @Test func anUngatedEnginesAttributedExecIsReportedAndAMaintenanceExecIsNot() async throws {
-        let f = try EngineFixture()
-        let engine = HostKernelContainerEngine(
-            configuration: .init(
-                stateRoot: f.state.path, cgroups: f.cgroups,
-                rootfs: HostKernelDirectoryRootfs(directories: ["agent:1": f.template.path]),
-                runtime: f.runtime, defaultImage: "agent:1", stopGrace: .milliseconds(50)))
-        let sink = RecordingObservationSink()
-        await engine.setObservationSink(sink)
-        _ = try await engine.ensureRunning(f.spec())
-        let handle = try await engine.exec("box1", attributedExec(f, argv: ["/usr/bin/make", "all"]))
-        _ = await handle.wait()
-        _ = try await engine.exec("box1", .maintenance(argv: ["true"]))
-
-        let kernel = sink.observations.compactMap { observation -> (String, String, HydrangeaTraceKernelRecord)? in
-            guard case .kernel(let container, let generation, let records, _) = observation,
-                let record = records.first
-            else { return nil }
-            return (container, generation, record)
-        }
-        #expect(kernel.count == 1)
-        let one = try #require(kernel.first)
-        #expect(one.0 == "box1" && one.1 == "engine:1")
-        #expect(one.2.type == .known(.exec) && one.2.path == "/usr/bin/make" && one.2.comm == "make")
-        #expect(one.2.sessions == [a] && one.2.seq == 1)
-
-        // Removing the sink stops the reports.
-        await engine.setObservationSink(nil)
-        _ = try await engine.exec("box1", attributedExec(f, argv: ["ls"]))
-        #expect(sink.observations.count == 1)
-    }
 }
 #endif

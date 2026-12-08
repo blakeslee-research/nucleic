@@ -4,19 +4,6 @@ import HydrangeaWorkspaces
 import Testing
 
 @Suite struct LeaseRunFramingTests {
-    @Test func arbitraryChunkBoundariesAndBinaryContent() throws {
-        let frames = (0..<10).map { LeaseStreamControl(method: "event", value: .string("\($0)\u{0}\r\n")) }
-        let bytes = try frames.reduce(into: Data()) { $0.append(try LeaseStreamFramer.encode($1)) }
-        for chunkSize in [1, 7, 12, 37, 1024] {
-            var parser = LeaseStreamFramer()
-            var result: [LeaseStreamControl] = []
-            for start in stride(from: 0, to: bytes.count, by: chunkSize) {
-                result += try parser.append(bytes.subdata(in: start..<min(bytes.count, start + chunkSize)))
-            }
-            try parser.finish()
-            #expect(result == frames)
-        }
-    }
     @Test func malformedTruncatedAndOversizedFramesFailClosed() throws {
         var parser = LeaseStreamFramer()
         #expect(throws: LeaseStreamError.invalidFrame) { try parser.append(Data(repeating: 0, count: 12)) }

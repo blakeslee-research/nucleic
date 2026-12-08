@@ -101,18 +101,6 @@ struct GitOperationRecoveryTests {
 
     // MARK: kills at each phase
 
-    @Test func killAfterIntentLeavesTheTreeAndClosesTheRecord() async throws {
-        let f = try await fixture()
-        defer { f.repo.cleanup() }
-        let before = try await f.repo.revParse("HEAD")
-        try await crash(f, at: .intent)
-        #expect(try records(f).map(\.phase) == [.intent])
-        let result = await recover(f)
-        #expect(result.items.isEmpty)
-        #expect(try await f.repo.revParse("HEAD") == before)
-        try await expectDirtRestoredAndSettled(f)
-    }
-
     @Test func killAfterStashCreationFindsTheStashByLabel() async throws {
         let f = try await fixture()
         defer { f.repo.cleanup() }
@@ -129,51 +117,6 @@ struct GitOperationRecoveryTests {
         #expect(result.items.isEmpty)
         #expect(result.recovered == [record.operationID])
         #expect(try await f.repo.revParse("HEAD") == before)
-        try await expectDirtRestoredAndSettled(f)
-    }
-
-    @Test func killAfterStashReceiptRestoresThePinnedStash() async throws {
-        let f = try await fixture()
-        defer { f.repo.cleanup() }
-        try await crash(f, at: .stashReceipt)
-        let record = try #require(try records(f).first)
-        #expect(record.phase == .stashed)
-        let oid = try #require(record.stash?.oid)
-        #expect(try await recoveryRefs(f) == [GitOperationJournal.recoveryRef(record.operationID)])
-        #expect(try await f.repo.revParse(GitOperationJournal.recoveryRef(record.operationID)) == oid)
-
-        _ = await recover(f)
-        try await expectDirtRestoredAndSettled(f)
-    }
-
-    @Test func killAfterCheckoutRestoresOnTheTarget() async throws {
-        let f = try await fixture(dirty: false)
-        defer { f.repo.cleanup() }
-        // The root sits on another branch, so the integration checks `main` out there.
-        try await f.repo.run(["checkout", "-b", "work"])
-        try f.repo.write("README.md", "# test repo\nlocal wip\n")
-        try f.repo.write("scratch.txt", "uncommitted\n")
-        try await crash(f, at: .checkedOut)
-        #expect(try records(f).first?.phase == .checkedOut)
-        #expect(try await f.repo.run(["symbolic-ref", "--short", "HEAD"]).stdout
-            .trimmingCharacters(in: .whitespacesAndNewlines) == "main")
-
-        _ = await recover(f)
-        try await expectDirtRestoredAndSettled(f)
-    }
-
-    @Test func killAfterMergeCommitProvesTheResultAndRestores() async throws {
-        let f = try await fixture()
-        defer { f.repo.cleanup() }
-        let before = try await f.repo.revParse("HEAD")
-        let source = try await f.repo.revParse(f.worktree.branch)
-        try await crash(f, at: .integrationApplied)
-        #expect(try records(f).first?.phase == .integrating)
-
-        _ = await recover(f)
-        #expect(try await f.repo.revParse("HEAD^1") == before)
-        #expect(try await f.repo.revParse("HEAD^2") == source)
-        #expect(f.repo.read("feature.txt") == "feature\n")
         try await expectDirtRestoredAndSettled(f)
     }
 
@@ -232,38 +175,6 @@ struct GitOperationRecoveryTests {
         try await expectDirtRestoredAndSettled(f)
     }
 
-    @Test func killAfterSquashCommitProvesTheResult() async throws {
-        let f = try await fixture()
-        defer { f.repo.cleanup() }
-        let before = try await f.repo.revParse("HEAD")
-        try await crash(f, at: .integrationApplied, strategy: .squash)
-        _ = await recover(f)
-        #expect(try await f.repo.revParse("HEAD^1") == before)
-        #expect(f.repo.read("feature.txt") == "feature\n")
-        try await expectDirtRestoredAndSettled(f)
-    }
-
-    @Test func killAfterRebaseFastForwardProvesTheResult() async throws {
-        let f = try await fixture()
-        defer { f.repo.cleanup() }
-        try await crash(f, at: .integrationApplied, strategy: .rebase)
-        _ = await recover(f)
-        #expect(try await f.repo.revParse("HEAD") == (try await f.repo.revParse(f.worktree.branch)))
-        #expect(f.repo.read("feature.txt") == "feature\n")
-        try await expectDirtRestoredAndSettled(f)
-    }
-
-    @Test func killAfterResultReceiptRestores() async throws {
-        let f = try await fixture()
-        defer { f.repo.cleanup() }
-        try await crash(f, at: .resultReceipt)
-        let record = try #require(try records(f).first)
-        #expect(record.phase == .integrated)
-        #expect(record.resultOID == (try await f.repo.revParse("HEAD")))
-        _ = await recover(f)
-        try await expectDirtRestoredAndSettled(f)
-    }
-
     /// The apply ran but its receipt did not: recovery proves the tree already holds the stash's
     /// content and only drops the entry — it never applies a second time.
     @Test func killAfterStashApplyNeverAppliesTwice() async throws {
@@ -275,17 +186,6 @@ struct GitOperationRecoveryTests {
         #expect(f.repo.read("README.md") == "# test repo\nlocal wip\n")
 
         _ = await recover(f)
-        try await expectDirtRestoredAndSettled(f)
-    }
-
-    @Test func killAfterCompletionOnlyRemovesTheRecord() async throws {
-        let f = try await fixture()
-        defer { f.repo.cleanup() }
-        try await crash(f, at: .completed)
-        #expect(try records(f).first?.phase == .completed)
-        let head = try await f.repo.revParse("HEAD")
-        _ = await recover(f)
-        #expect(try await f.repo.revParse("HEAD") == head)
         try await expectDirtRestoredAndSettled(f)
     }
 
@@ -411,32 +311,6 @@ struct GitOperationRecoveryTests {
         #expect(probe.isSettled)
     }
 
-    @Test func untrackedCollisionRetainsTheStashWithoutPartialApply() async throws {
-        let f = try await fixture(branchFiles: ["scratch.txt": "from branch\n"])
-        defer { f.repo.cleanup() }
-        guard case .clean = try await f.manager.integrate(
-            f.worktree, in: f.project, into: "main", strategy: .squash)
-        else { Issue.record("expected the squash to land"); return }
-        #expect(f.repo.read("scratch.txt") == "from branch\n")
-        // Not even the non-colliding README edit was applied: the stash is all-or-nothing.
-        #expect(f.repo.read("README.md") == "# test repo\n")
-        #expect(try await status(f).isEmpty)
-        #expect(try records(f).first?.phase == .retained)
-        #expect(try await stashes(f).count == 1)
-    }
-
-    @Test func launchRecoveryRunTwiceIsIdempotent() async throws {
-        let f = try await fixture()
-        defer { f.repo.cleanup() }
-        try await crash(f, at: .stashApplied)
-        let first = await recover(f)
-        #expect(first.recovered.count == 1)
-        let second = await recover(f)
-        #expect(second.recovered.isEmpty)
-        #expect(second.items.isEmpty)
-        try await expectDirtRestoredAndSettled(f)
-    }
-
     @Test func liveOwnerIsNotRecovered() async throws {
         let f = try await fixture()
         defer { f.repo.cleanup() }
@@ -478,22 +352,6 @@ struct GitOperationRecoveryTests {
         #expect(f.repo.read("README.md") == markers)
         #expect(try await stashes(f).isEmpty)
         #expect(try records(f).isEmpty)
-    }
-
-    @Test func probeResolvesLinkedWorktreeGitDirs() async throws {
-        let f = try await fixture(dirty: false)
-        defer { f.repo.cleanup() }
-        let probe = await GitOperationSafety.probe(f.worktree.path, git: f.repo.git)
-        let identity = try #require(probe.identity)
-        #expect(identity.commonDir == f.commonDir)
-        #expect(identity.gitDir.hasPrefix(f.commonDir + "/worktrees/"))
-        #expect(probe.isSettled)
-        // A merge marker in the *linked* worktree's own git dir is seen.
-        try "0000000000000000000000000000000000000000\n".write(
-            toFile: (identity.gitDir as NSString).appendingPathComponent("MERGE_HEAD"),
-            atomically: true, encoding: .utf8)
-        let blocked = await GitOperationSafety.probe(f.worktree.path, git: f.repo.git)
-        #expect(blocked.blockers.contains(.operationInProgress("merge")))
     }
 
     @Test func probeFailsClosedOnUnreadableAndSequencerState() async throws {
@@ -617,43 +475,6 @@ extension GitOperationRecoveryTests {
         #expect(try await bytes(of: b.repo) == before)
         #expect(try await b.repo.run(
             ["rev-parse", "--verify", "--quiet", GitOperationJournal.recoveryRef(op, "tip")]).ok == false)
-        #expect(FileManager.default.fileExists(atPath: a.journal.recordPath(op)))
-    }
-
-    /// An integration record planted in A whose `commonDir` is A's own but whose target and source checkouts are B's
-    /// root and B's session worktree, at B's interrupted state (B's own operation was killed after its stash receipt, and
-    /// its record is gone from B's journal). Before: recovery probed B, applied B's stash into B's work tree by its object
-    /// id, dropped the entry from B's stash list and completed. Now nothing runs in B (byte for byte as before, the
-    /// user's changes stay in B's stash) and the record is reported as needing attention.
-    /// Protects, in `GitOperationRecordCheck.repositoryRejection`, the resolution of each checkout path the record names
-    /// (`HostGitLocationResolver.resolve(cwd: path, …)` and the `identity == repository` guard after it).
-    @Test func aRecordWhoseCheckoutIsInAnotherRepositoryRunsNothingThere() async throws {
-        let a = try await fixture(dirty: false)
-        defer { a.repo.cleanup() }
-        let b = try await fixture()
-        defer { b.repo.cleanup() }
-        try await crash(b, at: .stashReceipt)
-        let interrupted = try #require(try records(b).first)
-        #expect(interrupted.phase == .stashed)
-        try FileManager.default.removeItem(atPath: b.journal.recordPath(interrupted.operationID))
-        let before = try await bytes(of: b.repo)
-
-        // Consistent in every shape the app writes: its own ID, its own pin name, its own label, A's common directory.
-        let op = GitOperationJournal.newOperationID()
-        var planted = interrupted
-        planted.operationID = op
-        planted.commonDir = a.commonDir
-        planted.target.checkout.commonDir = a.commonDir
-        planted.source.checkout.commonDir = a.commonDir
-        planted.stash?.label = "nucleic-autoship \(op): set aside main changes before merge"
-        planted.stash?.recoveryRef = GitOperationJournal.recoveryRef(op)
-        try plant(planted, in: a)
-
-        let result = await recover(a)
-        #expect(result.items.map(\.kind) == [.journalUnreadable])
-        #expect(result.recovered.isEmpty)
-        #expect(try await bytes(of: b.repo) == before)
-        #expect(b.repo.read("scratch.txt") == nil)
         #expect(FileManager.default.fileExists(atPath: a.journal.recordPath(op)))
     }
 

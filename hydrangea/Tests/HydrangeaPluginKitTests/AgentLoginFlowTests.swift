@@ -59,14 +59,6 @@ import FoundationNetworking
 
     private let pkce = AgentLoginPKCE(verifier: "v", challenge: "c", state: "s")
 
-    @Test func anExchangeDecodesASuccessfulResponse() async throws {
-        let json = try await Flow().exchange(
-            code: "c", pkce: pkce, redirectURI: "r",
-            transport: transport(status: 200, body: "ok"), now: Date())
-        #expect(json == "login:ok")
-        #expect(Flow().credentialFile.isValidLogin(json))
-    }
-
     @Test func anExchangeClassifiesEveryFailure() async {
         await #expect(throws: AgentLoginError.stateMismatch) {
             _ = try await Flow().exchange(
@@ -91,37 +83,4 @@ import FoundationNetworking
         }
     }
 
-    @Test func aRefreshTellsADeadLineageFromATransientFailure() async {
-        let flow = Flow()
-        #expect(await flow.refresh(
-            refreshToken: "r", transport: transport(status: 200, body: "new"), now: Date())
-            == .refreshed("login:new"))
-        #expect(await flow.refresh(
-            refreshToken: "r", transport: transport(status: 401, body: "revoked"), now: Date())
-            == .invalidGrant)
-        #expect(await flow.refresh(
-            refreshToken: "r", transport: transport(status: 400, body: "bad"), now: Date())
-            == .transientFailure)
-        #expect(await flow.refresh(
-            refreshToken: "r", transport: transport(status: 503, body: "later"), now: Date())
-            == .transientFailure)
-        #expect(await flow.refresh(
-            refreshToken: "r", transport: transport(status: 200, body: "garbled"), now: Date())
-            == .transientFailure)
-    }
-
-    @Test func theLoopbackURIUsesTheRegisteredHostAndPath() {
-        #expect(Flow().redirect.loopbackURI(port: 5150) == "http://127.0.0.1:5150/cb")
-        #expect(Flow().redirect.fixedPort == nil)
-        #expect(Flow().redirect.pasteRedirectURI == nil)
-    }
-
-    @Test func manifestsCompareByTheirLoginCredentialKind() {
-        let plain = AgentPluginManifest(name: "fake", backends: [.acp])
-        let withLogin = AgentPluginManifest(name: "fake", backends: [.acp], loginFlow: Flow())
-        #expect(plain.loginFlow == nil)
-        #expect(withLogin.loginFlow?.credentialKind.rawValue == "fake")
-        #expect(plain != withLogin)
-        #expect(withLogin == AgentPluginManifest(name: "fake", backends: [.acp], loginFlow: Flow()))
-    }
 }

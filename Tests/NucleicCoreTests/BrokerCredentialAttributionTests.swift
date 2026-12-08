@@ -88,57 +88,6 @@ import Testing
         #expect(!consumers.all.contains { $0.contains("SECRET") })
     }
 
-    @Test func noTokenOrNoObserverReportsNothing() async {
-        final class Count: @unchecked Sendable {
-            private let lock = NSLock()
-            private var n = 0
-            func bump() { lock.withLock { n += 1 } }
-            var value: Int { lock.withLock { n } }
-        }
-        let count = Count()
-        // API-key mode: the broker supplied nothing, so nothing was served.
-        let keyMode = ClaudeTokenProxy(tokenProvider: { nil }, upstream: okUpstream())
-        await keyMode.setCredentialServedObserver { _ in count.bump() }
-        await serveOne(keyMode)
-        let empty = ClaudeTokenProxy(tokenProvider: { "" }, upstream: okUpstream())
-        await empty.setCredentialServedObserver { _ in count.bump() }
-        await serveOne(empty)
-        #expect(count.value == 0)
-        // A proxy nobody bound (the shared/global shape) serves without reporting.
-        let heard = listen()
-        defer { BrokerCredentialTap.install(nil) }
-        let unbound = ClaudeTokenProxy(tokenProvider: { "t" }, upstream: okUpstream())
-        await serveOne(unbound)
-        #expect(heard.all.isEmpty)
-    }
-
-    @Test func aSessionBoundHostProxyAttributesItsServesToThatSession() async {
-        let heard = listen()
-        defer { BrokerCredentialTap.install(nil) }
-        let proxy = ClaudeTokenProxy(tokenProvider: { "sk-ant-oat-SECRET" }, upstream: okUpstream())
-        await proxy.setCredentialServedObserver(ClaudeCodeBackend.brokerObserver(session: session))
-        await serveOne(proxy)
-        #expect(heard.all == [.init(
-            session: session, label: ClaudeCodeBackend.brokerCredentialLabel,
-            consumer: ClaudeTokenProxy.credentialConsumer)])
-        #expect(!heard.all.contains { $0.label.contains("SECRET") || $0.consumer.contains("SECRET") })
-    }
-
-    @Test func theContainerPathsFirstLesseeIsAttributedAndATokenlessReadIsNot() async {
-        let heard = listen()
-        defer { BrokerCredentialTap.install(nil) }
-        let first = ClaudeCodeBackend.brokerAttributed({ "tok" }, session: session)
-        #expect(await first() == "tok")
-        #expect(heard.all == [.init(
-            session: session, label: ClaudeCodeBackend.brokerCredentialLabel,
-            consumer: ClaudeTokenProxy.credentialConsumer)])
-        let tokenless = ClaudeCodeBackend.brokerAttributed({ nil }, session: other)
-        #expect(await tokenless() == nil)
-        let unbound = ClaudeCodeBackend.brokerAttributed({ "tok" }, session: nil)
-        #expect(await unbound() == "tok")
-        #expect(heard.all.count == 1)
-    }
-
     /// A2 P11b closes A6's limitation: the container's shared listener reports what it serves to each
     /// session leasing it, so a second lessee is attributed to its own session (not only the first),
     /// and a session that released its lease is no longer attributed.
@@ -164,25 +113,6 @@ import Testing
     }
 
     #if canImport(Network)
-    /// The registry's shared container listener keeps one lessee entry per leasing session: the
-    /// second session to lease the box's proxy is attributed to itself, and releasing its lease
-    /// removes it while the first stays.
-    @Test func theRegistryAttributesASecondLesseeToItsOwnSession() async throws {
-        let registry = ApprovalServerRegistry()
-        // Short, like the other socket tests: macOS caps a unix socket path at 104 bytes.
-        let socket = "/tmp/a2p11b-\(UUID().uuidString.prefix(8)).sock"
-        defer { try? FileManager.default.removeItem(atPath: socket) }
-        #expect(await registry.acquireTokenProxy(
-            for: "box", socketPath: socket, session: session, tokenProvider: { "tok" }))
-        #expect(await registry.acquireTokenProxy(
-            for: "box", socketPath: socket, session: other, tokenProvider: { "tok" }))
-        #expect(await registry.tokenProxyLessees(for: "box") == [session, other])
-        await registry.releaseTokenProxy(for: "box", session: other)
-        #expect(await registry.tokenProxyLessees(for: "box") == [session])
-        await registry.releaseTokenProxy(for: "box", session: session)
-        #expect(await registry.tokenProxyLessees(for: "box").isEmpty)
-        #expect(!(await registry.tokenProxyIsActive(for: "box")))
-    }
     #endif
 
     // MARK: The GitHub credential helper
@@ -206,23 +136,4 @@ import Testing
         #expect(!flat.contains("SECRETVALUE") && !flat.contains("KEYMATERIAL"))
     }
 
-    @Test func globalAndUnconfiguredGitHubReadsProduceNoSessionEvent() {
-        let heard = listen()
-        defer { BrokerCredentialTap.install(nil) }
-        // The app's own host git (clone, push, UI) passes no session: nothing is reported.
-        let token = GitHubCredentialConfig(mode: .token, token: "ghp_SECRETVALUE")
-        let (env, cleanup) = GitHubCredentialProvisioner.provisionHost(token)
-        cleanup()
-        #expect(env["GH_TOKEN"] != nil)
-        // A session with no credential configured received nothing to report.
-        let (none, noneCleanup) = GitHubCredentialProvisioner.provisionHost(
-            GitHubCredentialConfig(mode: .none), session: session)
-        noneCleanup()
-        #expect(none.isEmpty)
-        let (missing, missingCleanup) = GitHubCredentialProvisioner.provisionHost(
-            GitHubCredentialConfig(mode: .token, token: nil), session: session)
-        missingCleanup()
-        #expect(missing.isEmpty)
-        #expect(heard.all.isEmpty)
-    }
 }

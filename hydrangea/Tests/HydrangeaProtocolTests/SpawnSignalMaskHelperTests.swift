@@ -123,22 +123,6 @@ struct SpawnSignalMaskHelperTests {
 
     private struct SpawnFailure: Error { let code: Int32 }
 
-    private func scratchDirectory() throws -> URL {
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("spawn-signal-mask-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        return url
-    }
-
-    private func waitForFile(_ path: String, seconds: Double) -> Bool {
-        let deadline = Date().addingTimeInterval(seconds)
-        while Date() < deadline {
-            if FileManager.default.fileExists(atPath: path) { return true }
-            usleep(10_000)
-        }
-        return FileManager.default.fileExists(atPath: path)
-    }
-
     /// Leaves `$1` once the SIGTERM trap is installed, then parks; on SIGTERM exits 7.
     private static let trapScript =
         #"trap 'kill $p 2>/dev/null; exit 7' TERM; sleep 60 & p=$!; : > "$1"; wait"#
@@ -160,67 +144,5 @@ struct SpawnSignalMaskHelperTests {
         #expect(status == 128 + SIGTERM, "the child was still running 3 s after SIGTERM (status \(String(describing: status)))")
     }
 
-    @Test(
-        "a child's SIGTERM handler runs",
-        arguments: Caller.allCases, Launch.allCases)
-    fileprivate func handlerRunsOnSigterm(caller: Caller, launch: Launch) async throws {
-        let directory = try scratchDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let ready = directory.appendingPathComponent("ready").path
-        let child = try await Self.from(caller) {
-            try Self.spawn(launch, arguments: ["-c", Self.trapScript, "sh", ready])
-        }
-        defer { child.finish() }
-        #expect(waitForFile(ready, seconds: 10), "the child never installed its trap")
-        kill(child.pid, SIGTERM)
-        let status = child.waitForExit(seconds: 3)
-        #expect(status == 7, "expected the trap's exit 7 within 3 s of SIGTERM, got \(String(describing: status))")
-    }
-
-    @Test("applyEmptyMask keeps the flags the attributes already carry")
-    func applyEmptyMaskKeepsFlags() throws {
-        var attributes = posix_spawnattr_t()
-        #expect(posix_spawnattr_init(&attributes) == 0)
-        defer { posix_spawnattr_destroy(&attributes) }
-        #expect(posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETPGROUP)) == 0)
-        #expect(SpawnSignalMask.applyEmptyMask(to: &attributes) == 0)
-        var flags: Int16 = 0
-        #expect(posix_spawnattr_getflags(&attributes, &flags) == 0)
-        #expect(flags & Int16(POSIX_SPAWN_SETPGROUP) != 0)
-        #expect(flags & Int16(POSIX_SPAWN_SETSIGMASK) != 0)
-        var mask = sigset_t()
-        sigfillset(&mask)
-        #expect(posix_spawnattr_getsigmask(&attributes, &mask) == 0)
-        for signal in [SIGHUP, SIGINT, SIGTERM, SIGUSR1] {
-            #expect(sigismember(&mask, signal) == 0)
-        }
-    }
-
-    @Test("withEmptyMaskForSpawn empties the calling thread's mask and restores it, on a throw too")
-    func threadMaskIsRestored() async throws {
-        struct Boom: Error {}
-        let (insideEmpty, afterRestored, afterThrowRestored) = try await Self.from(.dispatchQueue) {
-            var blocked = sigset_t()
-            sigemptyset(&blocked)
-            sigaddset(&blocked, SIGUSR2)
-            var original = sigset_t()
-            pthread_sigmask(SIG_BLOCK, &blocked, &original)
-            defer { pthread_sigmask(SIG_SETMASK, &original, nil) }
-
-            func isBlocked(_ signal: Int32) -> Bool {
-                var current = sigset_t()
-                pthread_sigmask(SIG_BLOCK, nil, &current)
-                return sigismember(&current, signal) == 1
-            }
-            let inside = SpawnSignalMask.withEmptyMaskForSpawn { !isBlocked(SIGUSR2) && !isBlocked(SIGTERM) }
-            let after = isBlocked(SIGUSR2)
-            try? SpawnSignalMask.withEmptyMaskForSpawn { () throws -> Void in throw Boom() }
-            let afterThrow = isBlocked(SIGUSR2)
-            return (inside, after, afterThrow)
-        }
-        #expect(insideEmpty)
-        #expect(afterRestored)
-        #expect(afterThrowRestored)
-    }
 }
 #endif

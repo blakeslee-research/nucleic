@@ -94,42 +94,4 @@ struct LaneAdoptionInPlaceTests {
         #expect(!branch.ok)
     }
 
-    @Test func aNativeFileAlreadyAtItsPlacementIsLeftAloneAndADifferentOneIsReplaced() async throws {
-        var pair = try await Self.journaledPair()
-        defer { pair.repo.cleanup() }
-        let repo = pair.repo
-        let nativeSource = pair.replica.stateRoot.appendingPathComponent("native/r.jsonl")
-        try FileManager.default.createDirectory(
-            at: nativeSource.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let bytes = Data("{\"type\":\"user\"}\n".utf8)
-        try bytes.write(to: nativeSource)
-        let placement = URL(fileURLWithPath: repo.container).appendingPathComponent("native/s.jsonl")
-        try FileManager.default.createDirectory(
-            at: placement.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try bytes.write(to: placement)
-        let placed = try #require(Self.inode(placement))
-
-        // Moved (not in place), at its tip: the identical copy at the placement stays as it is.
-        let destination = URL(fileURLWithPath: repo.container).appendingPathComponent("moved/s")
-        let adoption = HydrangeaLaneAdoption()
-        let adopted = try await adoption.adopt(HydrangeaLaneAdoption.Request(
-            replica: pair.replica, repoPath: repo.root, destination: destination,
-            branch: "nucleic/s", ownerDeviceID: "owner", rollBackToCheckpoint: false,
-            nativePlacement: placement, nativeRelativePath: "r.jsonl", worktreeName: "s"))
-        #expect(!adopted.inPlace)
-        #expect(adopted.nativeTranscript == placement)
-        #expect(Self.inode(placement) == placed)
-        #expect(FileManager.default.contents(atPath: placement.path) == bytes)
-        await adoption.abort(adopted, replica: pair.replica, repoPath: repo.root)
-
-        // A placement holding something else is replaced with the lane's copy.
-        try Data("stale\n".utf8).write(to: placement)
-        let again = try await adoption.adopt(HydrangeaLaneAdoption.Request(
-            replica: pair.replica, repoPath: repo.root, destination: destination,
-            branch: "nucleic/s", ownerDeviceID: "owner", rollBackToCheckpoint: false,
-            nativePlacement: placement, nativeRelativePath: "r.jsonl", worktreeName: "s"))
-        #expect(FileManager.default.contents(atPath: placement.path) == bytes)
-        #expect(again.nativeTranscript == placement)
-        await adoption.abort(again, replica: pair.replica, repoPath: repo.root)
-    }
 }

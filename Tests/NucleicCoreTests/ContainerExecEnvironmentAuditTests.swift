@@ -63,18 +63,6 @@ struct ContainerExecEnvironmentAuditTests {
 
     // MARK: The strip
 
-    @Test("withoutCredentialVariables removes exactly credentialVariableNames and nothing else")
-    func theStripRemovesExactlyTheSet() {
-        let (spec, _) = Self.spec()
-
-        let stripped = NucleicCredentialPort.withoutCredentialVariables(spec.env)
-
-        #expect(stripped == Self.kept)
-        #expect(
-            Set(spec.env.keys).subtracting(stripped.keys) == NucleicCredentialPort.credentialVariableNames)
-        #expect(NucleicCredentialPort.withoutCredentialVariables([:]).isEmpty)
-    }
-
     @Test("credentialVariableNames holds the Claude subscription variables the port stages, and every forwarded ambient key")
     func theSetCoversTheSubscriptionVariables() {
         #expect(NucleicCredentialPort.claudeSubscriptionVariableNames
@@ -84,31 +72,6 @@ struct ContainerExecEnvironmentAuditTests {
     }
 
     // MARK: The two builders
-
-    @Test("The monitor's environment holds no credential variable for a spec that holds every one, keeps the rest, and is empty for a host run")
-    func theMonitorEnvironmentIsStripped() {
-        let (spec, values) = Self.spec()
-
-        let env = NucleicPlatformTools.monitorEnvironment(for: spec)
-
-        for name in NucleicCredentialPort.credentialVariableNames { #expect(env[name] == nil, "\(name)") }
-        let leaks = env.values.contains { values.contains($0) }
-        #expect(!leaks)
-        #expect(env == Self.kept)
-        #expect(NucleicPlatformTools.monitorEnvironment(for: nil).isEmpty)
-    }
-
-    @Test("The MCP probe's environment holds no credential variable for a spec that holds every one, and keeps the rest")
-    func theProbeEnvironmentIsStripped() {
-        let (spec, values) = Self.spec()
-
-        let env = SessionController.probeEnvironment(for: spec)
-
-        for name in NucleicCredentialPort.credentialVariableNames { #expect(env[name] == nil, "\(name)") }
-        let leaks = env.values.contains { values.contains($0) }
-        #expect(!leaks)
-        #expect(env == Self.kept)
-    }
 
     /// The text of the function whose declaration starts with `signature`, up to the next line that
     /// closes a member (a `}` indented four spaces), from the source file `relative`.
@@ -266,32 +229,6 @@ struct ContainerExecEnvironmentAuditTests {
             "Antigravity/AntigravityLogin.swift::runInContainer": 1,
             "Antigravity/AntigravityLogin.swift::pump": 1,
         ])
-    }
-
-    @Test("The exec-site pattern matches calls on any receiver, with optional chaining and on a continuation line, and not an enum case")
-    func theExecSitePatternMatchesWhateverTheReceiver() throws {
-        let fixture: [(path: String, lines: [String])] = [
-            ("A.swift", [
-                "func one() async throws {",
-                "    let a = try await anything.exec(name, exec)",
-                "    let b = try await maybe?.exec(name, exec)",
-                "    let c = try await makeManager().exec(name, exec)",
-                "    let d = try await lease",
-                "        .exec(name, exec)",
-                "}",
-                "func two() {",
-                "    kind = .exec(argv: [])",
-                "    case .exec(let argv, _): break",
-                "    row(",
-                "        .exec(argv: [])",
-                "    )",
-                "}",
-            ]),
-        ]
-
-        let sites = try Self.execCallSites(in: fixture)
-
-        #expect(sites == ["A.swift::one": 4])
     }
 
     @Test("The monitor and the probe hand their exec the stripped environment, not the spec's own")

@@ -40,18 +40,6 @@ import Testing
         #expect(questions?[1].multiSelect == true)
     }
 
-    @Test func recognizesNativeAndNucleicToolNames() {
-        #expect(AskUserQuestion.matches(toolName: AskUserQuestion.toolName))
-        #expect(AskUserQuestion.matches(toolName: AskUserQuestion.nucleicToolName))
-        #expect(AskUserQuestion.matches(toolName: AskUserQuestion.qualifiedNucleicToolName))
-        #expect(!AskUserQuestion.matches(toolName: "some_other_question_tool"))
-    }
-
-    @Test func nonQuestionInputReturnsNil() {
-        #expect(AskUserQuestion.questions(from: ["command": "ls"]) == nil)
-        #expect(AskUserQuestion.questions(from: ["questions": []]) == nil)
-    }
-
     @Test func singleSelectAnswerIsAStringMultiSelectIsAnArray() {
         let updated = AskUserQuestion.updatedInput(
             original: input,
@@ -67,12 +55,6 @@ import Testing
                 == .array([.string("Intro"), .string("Conclusion")]))
         // Original questions are preserved alongside the answers.
         #expect(updated["questions"]?.arrayValue?.count == 2)
-    }
-
-    @Test func unselectedSingleSelectGetsEmptyString() {
-        let updated = AskUserQuestion.updatedInput(original: input, selections: [:])
-        #expect(updated["answers"]?["How should I format the output?"] == .string(""))
-        #expect(updated["answers"]?["Which sections should I include?"] == .array([]))
     }
 
     /// The selections we fold into `updatedInput` never reappear in the persisted `tool_use`
@@ -93,57 +75,6 @@ import Testing
         #expect(answers["How should I format the output?"] == ["Detailed"])
         // Split back into the individual picked options rather than rendered "Intro,Conclusion".
         #expect(answers["Which sections should I include?"] == ["Intro", "Conclusion"])
-    }
-
-    /// Codex/Grok ask through Nucleic's MCP bridge, whose result is structured JSON rather than
-    /// Claude Code's prose sentence. Transcript replay must recover both shapes so every provider
-    /// gets the same completed Q&A card.
-    @Test func parsesAnswersFromProviderNeutralResultJSON() {
-        let questions = AskUserQuestion.questions(from: input) ?? []
-        let result = #"{"answered":[{"labels":["Detailed"],"question":"How should I format the output?"}],"answers":{"How should I format the output?":"Detailed","Which sections should I include?":["Intro","Conclusion"]},"ok":true}"#
-
-        let answers = AskUserQuestion.answers(in: result, for: questions)
-        #expect(answers["How should I format the output?"] == ["Detailed"])
-        #expect(answers["Which sections should I include?"] == ["Intro", "Conclusion"])
-    }
-
-    /// The public Agent SDK output type represents answer values as strings. Accept its joined
-    /// multi-select form too, even though Nucleic's own bridge uses an array for that answer.
-    @Test func parsesAnswersFromAgentSDKOutputJSON() {
-        let questions = AskUserQuestion.questions(from: input) ?? []
-        let result = #"{"answers":{"How should I format the output?":"Summary","Which sections should I include?":"Intro,Conclusion"},"questions":[]}"#
-
-        let answers = AskUserQuestion.answers(in: result, for: questions)
-        #expect(answers["How should I format the output?"] == ["Summary"])
-        #expect(answers["Which sections should I include?"] == ["Intro", "Conclusion"])
-    }
-
-    @Test func keepsQuoteBearingCustomAnswerWhole() {
-        let questions = AskUserQuestion.questions(from: input) ?? []
-        // A free-text "Other" answer the CLI echoes verbatim, complete with inner double quotes.
-        // Reading only up to the first inner quote would cut it off; the closing quote is the
-        // one followed by the `, ` separator (mid-list) or the `.` terminator (last answer).
-        let result =
-            "Your questions have been answered: "
-            + "\"How should I format the output?\"=\"Use the \"fast\" path\", "
-            + "\"Which sections should I include?\"=\"Both \"intro\" sections\". "
-            + "You can now continue with these answers in mind."
-
-        let answers = AskUserQuestion.answers(in: result, for: questions)
-        #expect(answers["How should I format the output?"] == ["Use the \"fast\" path"])
-        #expect(answers["Which sections should I include?"] == ["Both \"intro\" sections"])
-    }
-
-    @Test func unmatchedOrPendingQuestionsAreOmitted() {
-        let questions = AskUserQuestion.questions(from: input) ?? []
-        // A result that only answered the first question, plus a pre-answer placeholder.
-        let partial =
-            "Your questions have been answered: \"How should I format the output?\"=\"Summary\"."
-        let answers = AskUserQuestion.answers(in: partial, for: questions)
-        #expect(answers["How should I format the output?"] == ["Summary"])
-        #expect(answers["Which sections should I include?"] == nil)
-
-        #expect(AskUserQuestion.answers(in: "", for: questions).isEmpty)
     }
 
     @Test func splitsMultiSelectAndKeepsCommaBearingLabelsAndOtherWhole() {

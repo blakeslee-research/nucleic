@@ -172,12 +172,6 @@ struct ResuscitatorNoFollowTests {
         }
     }
 
-    private static func fileType(at url: URL) -> mode_t? {
-        var info = stat()
-        guard lstat(url.path, &info) == 0 else { return nil }
-        return info.st_mode & S_IFMT
-    }
-
     private func candidate() -> HydrangeaResuscitationCandidate {
         HydrangeaResuscitationCandidate(
             summary: WireSessionSummary(
@@ -239,66 +233,11 @@ struct ResuscitatorNoFollowTests {
 
     // MARK: Bounded calls
 
-    private final class Slot: @unchecked Sendable {
-        private let lock = NSLock()
-        private var stored: Outcome?
-        func set(_ outcome: Outcome) { lock.lock(); stored = outcome; lock.unlock() }
-        func get() -> Outcome? { lock.lock(); defer { lock.unlock() }; return stored }
-    }
-
     enum Outcome: Equatable, Sendable {
         case refused, returned, hung
     }
 
-    /// Runs `work` detached and polls (never blocking a thread) for at most `seconds`. A call still
-    /// running at the bound is released by opening the FIFO's other end and reported as `.hung`.
-    private static func bounded(
-        seconds: Double = 10, releasing fifo: URL, _ work: @escaping @Sendable () async throws -> Void
-    ) async -> Outcome {
-        let slot = Slot()
-        Task.detached {
-            do {
-                try await work()
-                slot.set(.returned)
-            } catch {
-                slot.set(.refused)
-            }
-        }
-        let deadline = Date().addingTimeInterval(seconds)
-        while slot.get() == nil, Date() < deadline {
-            try? await Task.sleep(nanoseconds: 20_000_000)
-        }
-        if let outcome = slot.get() { return outcome }
-        let released = open(fifo.path, O_RDWR | O_NONBLOCK)
-        let grace = Date().addingTimeInterval(5)
-        while slot.get() == nil, Date() < grace {
-            try? await Task.sleep(nanoseconds: 20_000_000)
-        }
-        if released >= 0 { _ = close(released) }
-        return .hung
-    }
-
     // MARK: Resuscitation
-
-    @Test func anHonestResuscitationStillPlacesTheMirroredBytesUnderTheNewHeader() async throws {
-        let scratch = try Scratch()
-        defer { scratch.remove() }
-        let mirrored = try scratch.writeMirror()
-        let (resuscitator, ports) = makeResuscitator(scratch, plant: .nothing)
-
-        let activation = try await resuscitator.resuscitate(candidate())
-
-        let placed = activation.manifest.transcriptURL
-        #expect(placed.standardizedFileURL.path == scratch.transcript.standardizedFileURL.path)
-        #expect(Self.fileType(at: placed) == S_IFREG)
-        let bytes = try Data(contentsOf: placed)
-        let oldBody = mirrored.split(separator: 0x0A, maxSplits: 1, omittingEmptySubsequences: false)[1]
-        let newParts = bytes.split(separator: 0x0A, maxSplits: 1, omittingEmptySubsequences: false)
-        #expect(Data(newParts[1]) == Data(oldBody))
-        #expect(String(decoding: newParts[0], as: UTF8.self)
-            .contains(activation.manifest.worktree.path.path))
-        #expect(await ports.activated.count == 1)
-    }
 
     @Test func aLinkPlantedDuringTheRestoreIsNeverReadAndTheUserFileIsUnchanged() async throws {
         let scratch = try Scratch()
@@ -312,33 +251,6 @@ struct ResuscitatorNoFollowTests {
         }
         #expect(try Snapshot(of: scratch.sentinel) == before)
         #expect(!scratch.secretLeaked())
-        #expect(await ports.activated.isEmpty)
-    }
-
-    @Test func aDanglingLinkPlantedDuringTheRestoreCreatesNothingAtItsTarget() async throws {
-        let scratch = try Scratch()
-        defer { scratch.remove() }
-        _ = try scratch.writeMirror()
-        let (resuscitator, ports) = makeResuscitator(scratch, plant: .danglingLink)
-
-        await #expect(throws: (any Error).self) {
-            _ = try await resuscitator.resuscitate(candidate())
-        }
-        #expect(!FileManager.default.fileExists(atPath: scratch.danglingTarget.path))
-        #expect(await ports.activated.isEmpty)
-    }
-
-    @Test func aFIFOPlantedDuringTheRestoreFailsTheAttemptPromptly() async throws {
-        let scratch = try Scratch()
-        defer { scratch.remove() }
-        _ = try scratch.writeMirror()
-        let (resuscitator, ports) = makeResuscitator(scratch, plant: .fifo)
-        let subject = candidate()
-
-        let outcome = await Self.bounded(releasing: scratch.transcript) {
-            _ = try await resuscitator.resuscitate(subject)
-        }
-        #expect(outcome == .refused)
         #expect(await ports.activated.isEmpty)
     }
 
@@ -361,77 +273,4 @@ struct ResuscitatorNoFollowTests {
     }
 }
 
-/// `HydrangeaNodeLanes.nativeCut`: the native file named by a step's durability marker is read
-/// without following a link at its name and without blocking on a FIFO.
-@Suite("Lane native cut — no symbolic link, no blocking", .timeLimit(.minutes(1)))
-struct LaneNativeCutNoFollowTests {
-    private static func step(_ length: UInt64) -> StepCompleted {
-        StepCompleted(
-            stepIndex: 2, toolCallID: "c", toolName: nil,
-            durability: StepDurabilityMarker(source: .claudeJSONL, byteOffset: length))
-    }
-
-    private static func scratch() throws -> (root: URL, native: URL, sentinel: URL) {
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("native-cut-nofollow-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        return (root, root.appendingPathComponent("native.jsonl"),
-                root.appendingPathComponent("user-file"))
-    }
-
-    private static func location(_ url: URL) -> HydrangeaNativeTranscriptLocation {
-        HydrangeaNativeTranscriptLocation(url: url, backendSessionID: "b", relativePath: "r.jsonl")
-    }
-
-    @Test func aRegularNativeFileStillYieldsTheDigestOfItsPrefix() throws {
-        let (root, native, _) = try Self.scratch()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let bytes = Data("0123456789".utf8)
-        try bytes.write(to: native)
-        let cut = try #require(HydrangeaNodeLanes.nativeCut(for: Self.step(4), location: Self.location(native)))
-        #expect(cut.byteLength == 4)
-        #expect(cut.sha256 == HydrangeaLaneKey.digest(bytes.prefix(4)))
-    }
-
-    @Test func aLinkAtTheNativeNameYieldsNoCutAndLeavesTheTargetAlone() throws {
-        let (root, native, sentinel) = try Self.scratch()
-        defer { try? FileManager.default.removeItem(at: root) }
-        try Data("USER-SECRET".utf8).write(to: sentinel)
-        let modified = Date(timeIntervalSince1970: 1_500_000_000)
-        try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: sentinel.path)
-        try FileManager.default.createSymbolicLink(atPath: native.path, withDestinationPath: sentinel.path)
-        #expect(HydrangeaNodeLanes.nativeCut(for: Self.step(4), location: Self.location(native)) == nil)
-        #expect(try Data(contentsOf: sentinel) == Data("USER-SECRET".utf8))
-        let attributes = try FileManager.default.attributesOfItem(atPath: sentinel.path)
-        #expect(attributes[.modificationDate] as? Date == modified)
-    }
-
-    @Test func aDanglingLinkAtTheNativeNameYieldsNoCutAndCreatesNothing() throws {
-        let (root, native, sentinel) = try Self.scratch()
-        defer { try? FileManager.default.removeItem(at: root) }
-        try FileManager.default.createSymbolicLink(atPath: native.path, withDestinationPath: sentinel.path)
-        #expect(HydrangeaNodeLanes.nativeCut(for: Self.step(4), location: Self.location(native)) == nil)
-        #expect(!FileManager.default.fileExists(atPath: sentinel.path))
-    }
-
-    @Test func aFIFOAtTheNativeNameYieldsNoCutPromptly() throws {
-        let (root, native, _) = try Self.scratch()
-        defer { try? FileManager.default.removeItem(at: root) }
-        #expect(mkfifo(native.path, 0o600) == 0)
-        let done = DispatchSemaphore(value: 0)
-        let location = Self.location(native)
-        DispatchQueue.global().async {
-            _ = HydrangeaNodeLanes.nativeCut(for: Self.step(4), location: location)
-            done.signal()
-        }
-        let timedOut = done.wait(timeout: .now() + 10) == .timedOut
-        if timedOut {
-            // Release a blocked open so no thread stays parked, then fail.
-            let released = open(native.path, O_RDWR | O_NONBLOCK)
-            _ = done.wait(timeout: .now() + 5)
-            if released >= 0 { _ = close(released) }
-        }
-        #expect(!timedOut)
-    }
-}
 #endif

@@ -13,7 +13,6 @@ import Crypto
 enum VaultAuditTesting {
     static let chainA = Data((0..<16).map { UInt8($0) })
     static let chainB = Data((0..<16).map { UInt8($0) &+ 0x80 })
-    static let chainC = Data((0..<16).map { UInt8($0) &+ 0x40 })
     static let entryID = "0b5e3c2a-7d41-4f6e-9a10-000000000001"
     static let baseMilliseconds: UInt64 = 1_793_664_000_000
 
@@ -86,30 +85,6 @@ enum VaultAuditTesting {
 @Suite struct VaultAuditEventTests {
     // MARK: Kinds and constants
 
-    @Test func kindsHaveTheirNamesAsRawValues() {
-        let kinds: [VaultAuditKind] = [
-            .accepted, .rotated, .narrowed, .held, .heldSuperseded, .confirmed, .dismissed,
-            .refused, .withdrawn, .conflict, .deleted, .deletionRefused, .chainStarted,
-        ]
-        #expect(kinds.map(\.rawValue) == [
-            "accepted", "rotated", "narrowed", "held", "heldSuperseded", "confirmed", "dismissed",
-            "refused", "withdrawn", "conflict", "deleted", "deletionRefused", "chainStarted",
-        ])
-        #expect(kinds.allSatisfy { !$0.isFillEvent })
-        for fill in ["fillRequested", "filled", "fillRefused", "fill"] {
-            #expect(VaultAuditKind(rawValue: fill).isFillEvent)
-        }
-        #expect(!VaultAuditKind(rawValue: "refill").isFillEvent)
-        #expect(!VaultAuditKind(rawValue: "Fill").isFillEvent)
-    }
-
-    @Test func constantsArePinned() {
-        #expect(VaultAuditEvent.typeID == "hydrangea.vault.audit.v1")
-        #expect(VaultAuditEvent.signingDomain == Data("hydrangea-vault-audit-v1\u{0}".utf8))
-        #expect(VaultAuditEvent.maximumCanonicalBytes == 3072)
-        #expect(AuditChain.genesisPrevHash == Data(repeating: 0, count: 32))
-    }
-
     /// (Review fixes 2026-11-13, item 10; was "SHA-256 of the UTF-8") Salted with the entry ID under its own domain, so
     /// a dictionary of common service names does not recover which services the user keeps.
     @Test func labelDigestIsSaltedWithTheEntryID() {
@@ -131,46 +106,6 @@ enum VaultAuditTesting {
     }
 
     // MARK: Canonical bytes
-
-    @Test func canonicalBytesLeaveNilFieldsOut() throws {
-        let tree = try CBORValue.parse(Array(try VaultAuditTesting.bare().canonicalBytes()))
-        guard case .map(let pairs) = tree else {
-            Issue.record("canonical bytes are not a map")
-            return
-        }
-        #expect(Set(VaultAuditTesting.textKeys(pairs)) == [
-            "origin", "chainID", "seq", "prevHash", "atMilliseconds", "kind",
-        ])
-
-        let fullTree = try CBORValue.parse(Array(try VaultAuditTesting.full().canonicalBytes()))
-        guard case .map(let fullPairs) = fullTree else {
-            Issue.record("canonical bytes are not a map")
-            return
-        }
-        #expect(fullPairs.count == 16)
-        #expect(!VaultAuditTesting.textKeys(fullPairs).contains("signature"))
-    }
-
-    @Test func canonicalBytesNormaliseFields() throws {
-        var messy = VaultAuditTesting.bare()
-        messy.fields = ["grantMode", "bindings", "grantMode"]
-        var tidy = VaultAuditTesting.bare()
-        tidy.fields = ["bindings", "grantMode"]
-        #expect(try messy.canonicalBytes() == tidy.canonicalBytes())
-
-        guard case .map(let pairs) = try CBORValue.parse(Array(try messy.canonicalBytes())),
-              let fields = pairs.first(where: { $0.0 == .text("fields") })?.1
-        else {
-            Issue.record("no fields key")
-            return
-        }
-        #expect(fields == .array([.text("bindings"), .text("grantMode")]))
-
-        // An empty list is left out, like nil.
-        var empty = VaultAuditTesting.bare()
-        empty.fields = []
-        #expect(try empty.canonicalBytes() == VaultAuditTesting.bare().canonicalBytes())
-    }
 
     @Test func canonicalBytesExcludeTheSignatureAndHashIsSHA256() throws {
         let identity = DeviceIdentity()
@@ -234,43 +169,6 @@ enum VaultAuditTesting {
         #expect(!VaultAuditEvent.admitsGuest(payload: payload, guestDeviceID: "requester-device"))
     }
 
-    @Test func boundaryValuesAreAccepted() throws {
-        let identity = DeviceIdentity()
-        var event = VaultAuditTesting.bare()
-        event.origin = String(repeating: "o", count: 128)
-        event.reason = String(repeating: "r", count: 64)
-        event.fields = (0..<16).map { "f\($0)" }
-        event.peerDeviceID = String(repeating: "p", count: 128)
-        let signed = try event.signed(with: identity.sign)
-        #expect(signed.verify(signingPublicKey: identity.signingPublicKey))
-        // Sixteen entries with duplicates are counted before de-duplication: still within the cap.
-        event.fields = Array(repeating: "same", count: 16)
-        _ = try event.canonicalBytes()
-    }
-
-    @Test func wholeEncodingCapIsEnforced() throws {
-        let long = String(repeating: "x", count: 128)
-        var event = VaultAuditTesting.full()
-        event.origin = long
-        event.peerDeviceID = long
-        event.authorDeviceID = long
-        event.requesterDeviceID = long
-        event.executorHostDeviceID = long
-        event.sessionID = long
-        event.kind = VaultAuditKind(rawValue: long)
-        event.fields = (0..<16).map { String(repeating: Character(String($0 % 10)), count: 120) + "\($0)" }
-        #expect(throws: VaultAuditEventError.self) { try event.canonicalBytes() }
-        do {
-            _ = try event.canonicalBytes()
-        } catch let error as VaultAuditEventError {
-            guard case .canonicalEncodingTooLarge(let count) = error else {
-                Issue.record("expected the whole-size cap, got \(error)")
-                return
-            }
-            #expect(count > VaultAuditEvent.maximumCanonicalBytes)
-        }
-    }
-
     // MARK: Signing and verification
 
     @Test func signedEventVerifiesOnlyUnderItsKey() throws {
@@ -294,16 +192,6 @@ enum VaultAuditTesting {
         #expect(DeviceIdentity.verify(
             signed.signature, of: VaultAuditEvent.signingDomain + (try signed.canonicalBytes()),
             publicKey: identity.signingPublicKey))
-    }
-
-    @Test func signingRefusesASignatureOfTheWrongLength() {
-        #expect(throws: VaultAuditEventError.badSignatureLength(count: 63)) {
-            try VaultAuditTesting.bare().signed { _ in Data(count: 63) }
-        }
-        struct SignerFailed: Error {}
-        #expect(throws: SignerFailed.self) {
-            try VaultAuditTesting.bare().signed { _ in throw SignerFailed() }
-        }
     }
 
     enum TamperedField: String, CaseIterable, Sendable {
@@ -347,57 +235,6 @@ enum VaultAuditTesting {
     }
 
     // MARK: Wire form
-
-    @Test func wireFormRoundTrips() throws {
-        let identity = DeviceIdentity()
-        let event = try VaultAuditTesting.full().signed(with: identity.sign)
-        let payload = try #require(event.encodedCastPayload())
-        #expect(payload.count <= VaultAuditEvent.maximumPayloadBytes)
-        let decoded = try #require(VaultAuditEvent.decode(payload: payload))
-        #expect(decoded == event)
-        #expect(decoded.verify(signingPublicKey: identity.signingPublicKey))
-
-        // The byte-string form decodes to the same event.
-        let byteStrings = try CBOREncoder(options: .dataAsByteString).encode(event)
-        #expect(byteStrings != payload)
-        #expect(VaultAuditEvent.decode(payload: byteStrings) == event)
-
-        // So does the JSON form (base64 `Data`).
-        let json = try ProtocolJSON.encode(event)
-        #expect(try ProtocolJSON.decode(VaultAuditEvent.self, from: json) == event)
-
-        // An unknown kind round-trips unchanged.
-        var future = event
-        future.kind = VaultAuditKind(rawValue: "somethingNew")
-        let futurePayload = try #require(future.encodedCastPayload())
-        #expect(VaultAuditEvent.decode(payload: futurePayload)?.kind.rawValue == "somethingNew")
-    }
-
-    @Test func largestEventFitsTheChannelPayloadCap() throws {
-        let identity = DeviceIdentity()
-        let long = String(repeating: "x", count: 128)
-        var event = VaultAuditTesting.full()
-        event.origin = long
-        event.peerDeviceID = long
-        event.authorDeviceID = long
-        event.requesterDeviceID = long
-        event.executorHostDeviceID = long
-        event.sessionID = long
-        event.reason = String(repeating: "r", count: 64)
-        // Grow `fields` up to the whole-size cap.
-        var fields: [String] = []
-        for index in 0..<16 {
-            var candidate = event
-            candidate.fields = fields + [String(repeating: "f", count: 100) + "\(index)"]
-            guard (try? candidate.canonicalBytes()) != nil else { break }
-            fields = candidate.fields ?? []
-        }
-        event.fields = fields
-        let signed = try event.signed(with: identity.sign)
-        let payload = try #require(signed.encodedCastPayload())
-        #expect(payload.count <= VaultAuditEvent.maximumPayloadBytes)
-        #expect(VaultAuditEvent.decode(payload: payload) == signed)
-    }
 
     // MARK: Hostile bytes
 

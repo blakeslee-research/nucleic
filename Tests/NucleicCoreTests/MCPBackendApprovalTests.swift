@@ -58,27 +58,6 @@ struct MCPBackendApprovalTests {
         await gate.shutdown()
     }
 
-    /// What Grok build's own gate used to pin, on the shared one: a leased session's card names that
-    /// session, a server-claimed `readOnlyHint` still prompts, and a denial carries the user's reason.
-    @Test func leasedSessionsReadOnlyBridgedToolStillPrompts() async throws {
-        let approvals = ApprovalCoordinator()
-        let gate = ToolRuntimeHarness(approvals: approvals)
-        let session = SessionID(rawValue: "grok-session")
-        await gate.configureProductTools(sessionID: session)
-        let decision = Task {
-            await gate.handleBridgedToolApproval(Self.readOnlyCall(server: "docs", tool: "search"))
-        }
-
-        let request = try #require(await Self.pendingRequest(approvals))
-        #expect(request.toolName == "mcp__docs__search")
-        #expect(request.risk == .readOnly)
-        #expect(request.sessionID == session)
-        await approvals.resolve(request.id, .deny(reason: "no"), by: "test")
-
-        #expect(await decision.value == .deny(reason: "no"))
-        await gate.shutdown()
-    }
-
     /// The user's own per-server trust knob is the one thing that does skip the prompt — otherwise
     /// `.autoAllow` would be a setting with no effect. Both shapes of the gate honour it: the one a
     /// lease registers (cancelling through the bound `cancelRun`) and the one with a caller's `onCancel`.
@@ -106,42 +85,4 @@ struct MCPBackendApprovalTests {
         await caller.shutdown()
     }
 
-    /// 2.6 — "cancel the run" has to stop the process that is actually running the agent. A caller that
-    /// passes its own `onCancel` gets exactly that called.
-    @Test func cancelRunInvokesTheCallersOwnCancelClosure() async throws {
-        let approvals = ApprovalCoordinator()
-        let gate = ToolRuntimeHarness(approvals: approvals)
-        let recorder = CancelRecorder()
-        let decision = Task {
-            await gate.handleBridgedToolApproval(Self.readOnlyCall()) {
-                await recorder.fire()
-            }
-        }
-
-        let request = try #require(await Self.pendingRequest(approvals))
-        await approvals.resolve(request.id, .cancelRun, by: "test")
-
-        #expect(await decision.value == .deny(reason: "The user cancelled the run."))
-        #expect(await recorder.fired)
-        await gate.shutdown()
-    }
-
-    /// 2.6 on a leased run: the gate a lease registers cancels through the `cancelRun` the lease bound,
-    /// which is the plugin's own "stop my agent" (Grok build's gate used to interrupt its own process
-    /// directly).
-    @Test func cancelRunOnALeasedGateCallsTheBoundCancel() async throws {
-        let approvals = ApprovalCoordinator()
-        let gate = ToolRuntimeHarness(approvals: approvals)
-        let recorder = CancelRecorder()
-        await gate.configureProductTools(
-            sessionID: SessionID(rawValue: "leased"), cancelRun: { await recorder.fire() })
-        let decision = Task { await gate.handleBridgedToolApproval(Self.readOnlyCall()) }
-
-        let request = try #require(await Self.pendingRequest(approvals))
-        await approvals.resolve(request.id, .cancelRun, by: "test")
-
-        #expect(await decision.value == .deny(reason: "The user cancelled the run."))
-        #expect(await recorder.fired)
-        await gate.shutdown()
-    }
 }

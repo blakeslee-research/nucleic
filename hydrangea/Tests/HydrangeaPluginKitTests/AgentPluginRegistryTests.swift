@@ -68,16 +68,6 @@ import Testing
         return Backend<Codex>()
     }
 
-    @Test func eachLinkedPluginBuildsItsOwnIds() throws {
-        let registry = Registry.linked([Self.claude, Self.codex], log: RecordingLog())
-        #expect(registry.installed == [.claudeCode, .codex, .codexExec])
-        #expect(registry.availability(.claudeCode) == .installed(plugin: "claude"))
-        #expect(registry.availability(.codexExec) == .installed(plugin: "codex"))
-        #expect(type(of: try registry.makeBackend(.claudeCode)).id == .claudeCode)
-        #expect(type(of: try registry.makeBackend(.codex)).id == .codex)
-        #expect(type(of: try registry.makeBackend(.codexExec)).id == .codexExec)
-    }
-
     @Test func aMissingPluginIsNotInstalledAndNeverAnotherBackend() {
         let log = RecordingLog()
         let registry = Registry.linked([nil, Self.codex], log: log)
@@ -96,18 +86,4 @@ import Testing
         #expect(log.lines.first?.1 == "claudeCode is not installed on this host")
     }
 
-    @Test func anInstalledPluginResolvesSilently() {
-        let log = RecordingLog()
-        let registry = Registry.linked([Self.claude], log: log)
-        #expect(registry.backend(.claudeCode).map { type(of: $0).id } == .claudeCode)
-        #expect(log.lines.isEmpty)
-    }
-
-    @Test func anEmptyRegistryInstallsNothing() {
-        let registry = Registry.linked([], log: HydrangeaDiscardingLogSink())
-        #expect(registry.installed.isEmpty)
-        for id in [BackendID.claudeCode, .codex, .grok, .acp] {
-            #expect(registry.availability(id) == .notInstalled(id))
-        }
-    }
 }

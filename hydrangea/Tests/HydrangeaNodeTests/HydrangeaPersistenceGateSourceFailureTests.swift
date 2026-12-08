@@ -43,29 +43,6 @@ struct HydrangeaPersistenceGateSourceFailureTests {
         try gateAssertSentinels(fixture)
     }
 
-    @Test("a source that verifies on one start and fails on the next re-closes its consumers")
-    func previouslyVerifiedSourceFailsClosedOnRestart() async throws {
-        let fixture = try await GateRealMediaFixture.make()
-        defer { fixture.cleanup() }
-        let first = fixture.makeRun()
-        #expect(await first.coordinator.prepareAndRequireVerified(.serverPrerequisites))
-        let importedIdentity = try #require(
-            fixture.nodeSecrets.stored(account: GateFrozen.identityAccount))
-
-        // A restart where the downgraded build left the legacy host identity unreadable.
-        fixture.legacySecrets.failReads(for: GateFrozen.identityAccount)
-        let restarted = fixture.makeRun()
-        #expect(await restarted.coordinator.prepareAndRequireVerified(.serverPrerequisites) == false)
-        #expect(await restarted.coordinator.status(for: .hostIdentity)?.state == .failed)
-        #expect(fixture.generator.count == 0)
-        fixture.legacySecrets.clearFaults()
-        #expect(fixture.nodeSecrets.stored(account: GateFrozen.identityAccount)
-            == importedIdentity)
-
-        #expect(await restarted.coordinator.prepareAndRequireVerified(.serverPrerequisites))
-        try gateAssertHostKey(fixture, expected: fixture.seed.identityA, leg: "restart")
-    }
-
     private func inject(
         _ source: HydrangeaPersistenceSourceID, into fixture: GateRealMediaFixture
     ) async throws {

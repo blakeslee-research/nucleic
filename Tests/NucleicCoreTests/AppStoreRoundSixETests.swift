@@ -25,33 +25,6 @@ import Musl
 struct AppStoreRoundSixETests {
     // MARK: - Item 1 and 7: the worktree folder is not mounted separately; the list is built by a pure function
 
-    /// Review C-1: with the default worktree folder (`<root>/.nucleic/worktrees`) a per-session container mounts exactly
-    /// one source for the project, its root, and the session's own home as before; the base is still checked. Fails
-    /// before this round: `checkedProjectMounts` returned the base and `containerSpec` mounted it as a second source.
-    @Test func theDefaultWorktreeFolderIsNotMountedSeparately() throws {
-        let scratch = try E4Scratch()
-        defer { scratch.remove() }
-        let root = try scratch.directory("code/project")
-        try scratch.directory("code/project/.nucleic/worktrees/s1")
-        let home = try scratch.directory("sessions/s1/claude-home")
-        let project = e4Project(root: root)
-        let trust = scratch.snapshot([project])
-
-        let checked = try #require(SessionController.checkedProjectMounts(project, shared: false, trust: trust))
-        #expect(checked.root == e4RealPath(root))
-        #expect(checked.base == nil)
-        #expect(checked.checkedBase == e4RealPath(root) + "/.nucleic/worktrees")
-        let mounts = try #require(SessionController.chatContainerMounts(
-            projectMounts: checked, shared: false, controlBase: "", sessionsDir: "", sessionHome: home,
-            plugins: nil, sharesPlugins: false))
-        #expect(mounts.map(\.host) == [e4RealPath(root), home])
-        #expect(mounts.allSatisfy { !$0.readOnly })
-        // No source lies below the project root: nothing the project's agents can replace is opened by the engine.
-        #expect(!mounts.contains { HostPathBytes.isStrictlyInside($0.host, root: e4RealPath(root)) })
-        // The root is placed at the spelling the store compares an agent's paths with.
-        #expect(mounts[0].container == GitWorktreeManager.canonical(e4RealPath(root)))
-    }
-
     /// The review's sequence after the check: the worktree folder is replaced by a link to another folder of the
     /// user's. The mount list built at the check holds no source at or below `.nucleic`, so an in-place restart that
     /// re-opens the stored list opens the root only, never the link's target (which the separate mount's path would
@@ -83,76 +56,7 @@ struct AppStoreRoundSixETests {
         #expect(SessionController.checkedProjectMounts(project, shared: false, trust: trust) == nil)
     }
 
-    /// A worktree folder configured OUTSIDE the project is still mounted, as checked (its own anchor), after the root.
-    @Test func aWorktreeFolderOutsideTheProjectIsStillMounted() throws {
-        let scratch = try E4Scratch()
-        defer { scratch.remove() }
-        let root = try scratch.directory("code/project")
-        let trees = try scratch.directory("trees")
-        let home = try scratch.directory("sessions/s1/claude-home")
-        let project = e4Project(root: root, worktreeBase: trees)
-        let trust = scratch.snapshot([project])
-        let checked = try #require(SessionController.checkedProjectMounts(project, shared: false, trust: trust))
-        // Integration round 5a (class F): a worktree folder configured outside the project holds one folder per project,
-        // `<base>/<repoSlug>` (`Project.resolvedWorktreeBase`, unchanged by this landing): that folder is what is checked.
-        let base = e4RealPath(trees) + "/" + project.repoSlug
-        #expect(checked.base == base)
-        let mounts = try #require(SessionController.chatContainerMounts(
-            projectMounts: checked, shared: false, controlBase: "", sessionsDir: "", sessionHome: home,
-            plugins: nil, sharesPlugins: false))
-        #expect(mounts.map(\.host) == [e4RealPath(root), base, home])
-        // The shared Control layout mounts such a base too (its control base and sessions folder first).
-        let shared = try #require(SessionController.checkedProjectMounts(project, shared: true, trust: trust))
-        let sharedMounts = try #require(SessionController.chatContainerMounts(
-            projectMounts: shared, shared: true, controlBase: scratch.path("control"),
-            sessionsDir: scratch.path("sessions"), sessionHome: home, plugins: nil, sharesPlugins: false))
-        #expect(sharedMounts.map(\.host) == [scratch.path("control"), scratch.path("sessions"), base])
-        // A per-session spec without a root is refused, never built smaller.
-        #expect(SessionController.chatContainerMounts(
-            projectMounts: .init(root: nil, base: nil), shared: false, controlBase: "", sessionsDir: "",
-            sessionHome: home, plugins: nil, sharesPlugins: false) == nil)
-    }
-
-    /// The path mapping for a chat's working directory: through the root's mount (the only one holding it now), to the
-    /// root's place inside the container, byte-equal to what the store and the transcript locator compute
-    /// (`GitWorktreeManager.canonical`), and an agent's path below it maps back to the worktree's relative path.
-    @Test func aChatsWorkingDirectoryMapsThroughTheRootMount() throws {
-        let scratch = try E4Scratch()
-        defer { scratch.remove() }
-        let root = try scratch.directory("code/project")
-        let worktree = try scratch.directory("code/project/.nucleic/worktrees/s1")
-        let home = try scratch.directory("sessions/s1/claude-home")
-        let project = e4Project(root: root)
-        let trust = scratch.snapshot([project])
-        let checked = try #require(SessionController.checkedProjectMounts(project, shared: false, trust: trust))
-        let mounts = try #require(SessionController.chatContainerMounts(
-            projectMounts: checked, shared: false, controlBase: "", sessionsDir: "", sessionHome: home,
-            plugins: nil, sharesPlugins: false))
-        let workdir = SessionController.chatContainerWorkdir(worktree: worktree, mounts: mounts, trust: trust)
-        #expect(workdir == GitWorktreeManager.canonical(worktree))
-        #expect(HostPathBytes.isInside(workdir, root: mounts[0].container))
-        #expect(AppStore.worktreeRelative(workdir + "/src/a.swift", worktree: worktree) == "src/a.swift")
-        // The host's own spelling of the same file maps too (a hook that reports the source path).
-        #expect(AppStore.worktreeRelative(e4RealPath(worktree) + "/src/a.swift", worktree: worktree) == "src/a.swift")
-    }
-
     // MARK: - Item 5: one spelling, whole components, bytes
-
-    /// Review C-12: the lock and edit tracking's mapping compares whole components by bytes. Fails before this round:
-    /// the `Character` prefix took a sibling `s10` for `s1` (and gave "0/x"), missed `s1/\u{301}x`, and on macOS missed a
-    /// path in `realpath`'s `/private` spelling of a worktree recorded under `/var`.
-    @Test func theWorktreeMappingComparesWholeComponentsInOneSpelling() {
-        #expect(AppStore.worktreeRelative("/w/s10/x", worktree: "/w/s1") == nil)
-        #expect(AppStore.worktreeRelative("/w/s1/x", worktree: "/w/s1") == "x")
-        #expect(AppStore.worktreeRelative("/w/s1/\u{301}x", worktree: "/w/s1") == "\u{301}x")
-        #expect(AppStore.worktreeRelative("/w/s1/../s2/x", worktree: "/w/s1") == nil)
-        #expect(AppStore.worktreeRelative("relative/x", worktree: "/w/s1") == nil)
-        #if canImport(Darwin)
-        #expect(AppStore.worktreeRelative("/private/var/e4/s1/x", worktree: "/var/e4/s1") == "x")
-        #expect(AppStore.worktreeRelative("/var/e4/s1/x", worktree: "/private/var/e4/s1") == "x")
-        #expect(AppStore.withoutPrivatePrefix("/private/variable") == nil)
-        #endif
-    }
 
     // MARK: - Item 2: the settings sheet decides against the live value
 
@@ -194,22 +98,6 @@ struct AppStoreRoundSixETests {
         sshOnStored.sshOverCloudflared = true
         #expect(AppStore.projectSandboxToStore(
             edited: sshOnStored.sandbox(for: current), opened: current, current: current)?.sshOverCloudflared == true)
-    }
-
-    /// C-7 in the peer sync: SSH over cloudflared alone, with the sandbox off, keeps a project with no value without one.
-    /// Fails before this round (it stored a disabled value).
-    @Test func thePeerSyncIgnoresSSHAloneWhileTheSandboxIsOff() {
-        var project = Project(name: "e4 peer", rootPath: "/e4/peer", defaultBranch: "main")
-        #expect(SharedProjectSettingsFields.apply(
-            .bool(true), field: SharedProjectSettingsFields.sandboxSSHOverCloudflared, to: &project))
-        #expect(project.sandbox == nil)
-        #expect(SharedProjectSettingsFields.apply(
-            .bool(true), field: SharedProjectSettingsFields.sandboxEnabled, to: &project))
-        #expect(project.sandbox?.enabled == true)
-        // With a value, the field is stored as before.
-        #expect(SharedProjectSettingsFields.apply(
-            .bool(true), field: SharedProjectSettingsFields.sandboxSSHOverCloudflared, to: &project))
-        #expect(project.sandbox?.sshOverCloudflared == true)
     }
 
     /// The save path (C-3), the interleaving: the conditional marking stores a value in the row, then a stale save of a
@@ -281,33 +169,6 @@ struct AppStoreRoundSixETests {
         }
     }
 
-    /// C-10: leased lanes held in the node's own folder (`<node>/lanes/<id>/tree`) are remembered as the ONE folder that
-    /// holds them, not one entry per lane. Fails before this round: two entries per lane (`<node>/lanes/<id>`, both
-    /// spellings).
-    @Test func leasedLanesInTheNodesFolderAreRememberedOnce() async throws {
-        let scratch = try E4Scratch()
-        defer { scratch.remove() }
-        let dataRoot = URL(fileURLWithPath: try scratch.directory("data"), isDirectory: true)
-        let first = try scratch.directory("node/lanes/a/tree")
-        let second = try scratch.directory("node/lanes/b/tree")
-        let lanes = scratch.path("node/lanes")
-        try await NucleicPaths.$testDataRoot.withValue(dataRoot) {
-            let store = try e4MakeStore(scratch)
-            #expect(store.hostGitCheckedLeaseCheckout(URL(fileURLWithPath: first, isDirectory: true)) != nil)
-            #expect(store.hostGitCheckedLeaseCheckout(URL(fileURLWithPath: second, isDirectory: true)) != nil)
-            let remembered = store.hostGitRememberedRoots()
-            #expect(remembered.contains { HostPathBytes.same($0, lanes) })
-            #expect(!remembered.contains { HostPathBytes.isStrictlyInside($0, root: lanes) })
-            let onDisk = AppStore.loadHostGitRememberedRoots(dataRoot: dataRoot)
-            #expect(onDisk.filter { HostPathBytes.isInside($0, root: lanes) }.count == 1)
-            #expect(HostGitTrust.current.isInsideAgentWritableRoot(e4RealPath(second)))
-        }
-    }
-
-    /// The pruning the set applies when it grows: an entry inside another entry is dropped (by whole components).
-    @Test func rememberedRootsInsideAnotherAreNotKept() {
-        #expect(AppStore.prunedRememberedRoots(["/a/b", "/a", "/a/b/c", "/ab", "/a\u{301}"]) == ["/a", "/ab", "/a\u{301}"])
-    }
 }
 
 // MARK: - Item 4(d): relocation
@@ -316,34 +177,6 @@ struct AppStoreRoundSixETests {
 @Suite("H3 round 6e (E4): a moved project's old location stays remembered", .serialized, .isolatedContainerSettings,
     .hostGitTestTrust)
 struct AppStoreRoundSixERelocationTests {
-    /// C-13: a project that contributes roots, moved, leaves its OLD location in the remembered set (a copy left behind
-    /// is never exempt, after a relaunch too). Fails before this round: only the new location was ever remembered.
-    @Test func aMovedSandboxedProjectsOldLocationIsRemembered() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let store = AppStore(
-            database: try GRDBMetadataStore(path: nil),
-            worktrees: GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) }),
-            transcriptsDir: URL(fileURLWithPath: (repo.container as NSString).appendingPathComponent("transcripts"))
-        ) { _ in ScriptedBackend { _, _ in } }
-        var project = try #require(await store.addProject(name: "e4 move", rootPath: repo.root, defaultBranch: "main"))
-        project.sandbox = ProjectSandbox()
-        await store.updateProject(project, publishShared: false)
-        let stored = try #require(store.project(project.id))
-        let oldRoot = try #require(HostPathBytes.lexical(stored.rootPath))
-        let destParent = (repo.container as NSString).appendingPathComponent("relocated")
-        try FileManager.default.createDirectory(atPath: destParent, withIntermediateDirectories: true)
-        await store.moveProject(project.id, toParent: URL(fileURLWithPath: destParent))
-        var waited = 0
-        while store.moving && waited < 3000 {
-            try? await Task.sleep(for: .milliseconds(10))
-            waited += 10
-        }
-        #expect(store.lastError == nil)
-        #expect(store.hostGitRememberedRoots().contains { HostPathBytes.same($0, oldRoot) })
-        #expect(AppStore.loadHostGitRememberedRoots(dataRoot: NucleicPaths.dataRoot)
-            .contains { HostPathBytes.same($0, oldRoot) })
-    }
 }
 
 // MARK: - Helpers

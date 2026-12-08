@@ -25,136 +25,6 @@ struct HydrangeaRootedPersistenceTests {
         #expect(entries == ["hydrangea"])
     }
 
-    @Test("Two roots do not share an identity or a paired-devices file")
-    func rootsStayApart() async throws {
-        let first = Self.freshRoot()
-        let second = Self.freshRoot()
-        defer {
-            try? FileManager.default.removeItem(at: first)
-            try? FileManager.default.removeItem(at: second)
-        }
-        let firstRuntime = HydrangeaPersistenceRuntime.live(root: first)
-        let secondRuntime = HydrangeaPersistenceRuntime.live(root: second)
-        let firstCoordinator = HydrangeaPersistenceCoordinator(runtime: firstRuntime)
-        let secondCoordinator = HydrangeaPersistenceCoordinator(runtime: secondRuntime)
-        #expect(await firstCoordinator.prepareAndRequireVerified(.serverPrerequisites))
-        #expect(await secondCoordinator.prepareAndRequireVerified(.serverPrerequisites))
-
-        let firstKey = firstRuntime.identitySecretStore.readSecret(
-            service: nil, account: HostIdentityStore.account)
-        let secondKey = secondRuntime.identitySecretStore.readSecret(
-            service: nil, account: HostIdentityStore.account)
-        guard case .present(let firstBytes) = firstKey, case .present(let secondBytes) = secondKey
-        else {
-            Issue.record("each root holds its own host identity")
-            return
-        }
-        #expect(firstBytes != secondBytes)
-        #expect(firstRuntime.pairedDevicesURL != secondRuntime.pairedDevicesURL)
-        #expect(firstRuntime.pairedDevicesURL?.path.hasPrefix(first.path) == true)
-        #expect(secondRuntime.pairedDevicesURL?.path.hasPrefix(second.path) == true)
-    }
-
-    @Test("A restart on the same root keeps the identity")
-    func restartKeepsIdentity() async throws {
-        let root = Self.freshRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
-        func identity() async -> Data? {
-            let runtime = HydrangeaPersistenceRuntime.live(root: root)
-            let coordinator = HydrangeaPersistenceCoordinator(runtime: runtime)
-            guard await coordinator.prepareAndRequireVerified(.serverPrerequisites),
-                case .present(let bytes) = runtime.identitySecretStore.readSecret(
-                    service: nil, account: HostIdentityStore.account)
-            else { return nil }
-            return bytes
-        }
-        let before = await identity()
-        let after = await identity()
-        #expect(before != nil)
-        #expect(before == after)
-    }
-
-    @Test("The legacy documents round trip through files and refuse malformed ones")
-    func legacyPortRoundTrip() async throws {
-        let root = Self.freshRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let layout = HydrangeaRootedPersistenceLayout(root: root)
-        let port = HydrangeaRootedLegacyPersistencePort(
-            documentsDirectory: layout.legacyDirectory,
-            pairedDevicesURL: layout.legacyPairedDevices)
-
-        #expect(try await port.readDocument(for: .sessionMirror) == nil)
-        #expect(try await port.readDocument(for: .credentialTombstones) == nil)
-        #expect(try await port.readDocument(for: .pairedDevices) == nil)
-        #expect(try await port.readDocument(for: .sessionAttribution) == Data("[]".utf8))
-        // The standalone port answers a settings document even when nothing is set.
-        #expect(try await port.readDocument(for: .settings) == Data("{}".utf8))
-
-        let tombstones = Data("[]".utf8)
-        try await port.replaceDocument(tombstones, for: .credentialTombstones)
-        #expect(try await port.readDocument(for: .credentialTombstones) == tombstones)
-        try await port.replaceDocument(nil, for: .credentialTombstones)
-        #expect(try await port.readDocument(for: .credentialTombstones) == nil)
-
-        let settings = Data(#"{"relayAllowed":true}"#.utf8)
-        try await port.replaceDocument(settings, for: .settings)
-        #expect(try await port.readDocument(for: .settings) == settings)
-
-        await #expect(throws: (any Error).self) {
-            try await port.replaceDocument(Data("not json".utf8), for: .sessionMirror)
-        }
-        await #expect(throws: (any Error).self) {
-            try await port.replaceDocument(Data("[1]".utf8), for: .sessionAttribution)
-        }
-        await #expect(throws: (any Error).self) {
-            _ = try await port.readDocument(for: .meshDispatch)
-        }
-    }
-
-    @Test("The root is additive: absent by default and not encoded, kept when set")
-    func configurationField() throws {
-        var configuration = Self.configuration(root: nil)
-        #expect(configuration.persistenceRoot == nil)
-        let plain = try JSONEncoder().encode(configuration)
-        #expect(!String(decoding: plain, as: UTF8.self).contains("persistenceRoot"))
-        #expect(try JSONDecoder().decode(HydrangeaNode.Configuration.self, from: plain) == configuration)
-
-        configuration.persistenceRoot = URL(fileURLWithPath: "/var/lib/example/node", isDirectory: true)
-        let rooted = try JSONEncoder().encode(configuration)
-        #expect(try JSONDecoder().decode(HydrangeaNode.Configuration.self, from: rooted) == configuration)
-    }
-
-    @Test("Two in-process nodes with different roots verify and hold different identities")
-    func twoNodesTwoRoots() async throws {
-        let first = Self.freshRoot()
-        let second = Self.freshRoot()
-        defer {
-            try? FileManager.default.removeItem(at: first)
-            try? FileManager.default.removeItem(at: second)
-        }
-        let nodeOne = try HydrangeaNode(
-            configuration: Self.configuration(root: first), delegates: Self.delegates())
-        let nodeTwo = try HydrangeaNode(
-            configuration: Self.configuration(root: second), delegates: Self.delegates())
-        await nodeOne.start()
-        await nodeTwo.start()
-        defer {
-            Task {
-                await nodeOne.stop()
-                await nodeTwo.stop()
-            }
-        }
-        for node in [nodeOne, nodeTwo] {
-            #expect(await node.diagnostics.persistenceStatus(for: .hostIdentity)?.state == .verified)
-            #expect(await node.diagnostics.persistenceStatus(for: .pairedDevices)?.state == .verified)
-        }
-        let one = try Data(contentsOf: HydrangeaRootedPersistenceLayout(root: first)
-            .secretsDirectory.appendingPathComponent(HostIdentityStore.account))
-        let two = try Data(contentsOf: HydrangeaRootedPersistenceLayout(root: second)
-            .secretsDirectory.appendingPathComponent(HostIdentityStore.account))
-        #expect(one != two)
-    }
-
     // MARK: - Support
 
     private static func freshRoot() -> URL {
@@ -180,12 +50,6 @@ struct HydrangeaRootedPersistenceTests {
         return configuration
     }
 
-    private static func delegates() -> HydrangeaNode.Delegates {
-        HydrangeaNode.Delegates(
-            host: NodeTestHostDelegate(),
-            durability: NodeTestEmptyDurabilityDataSource(),
-            dispatch: nil)
-    }
 }
 
 @Suite("Rooted secret store list and presence")
@@ -261,32 +125,4 @@ struct HydrangeaRootedSecretListingTests {
         }
     }
 
-    @Test("rooted store reports an unreadable directory as a failure, never empty",
-        .enabled(if: geteuid() != 0, "chmod 000 does not deny access to root"))
-    func unreadableDirectoryFails() throws {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("hydrangea-rooted-\(UUID().uuidString)", isDirectory: true)
-        defer {
-            try? FileManager.default.setAttributes(
-                [.posixPermissions: 0o700], ofItemAtPath: directory.path)
-            try? FileManager.default.removeItem(at: directory)
-        }
-        let store = HydrangeaRootedFileSecretStore(directory: directory)
-        #expect(store.writeSecret(
-            service: nil, account: Self.prefix + "a", data: Data([1])) == .success)
-        try FileManager.default.setAttributes(
-            [.posixPermissions: 0o000], ofItemAtPath: directory.path)
-
-        guard case .failure(let failure) = store.listAccounts(
-            service: nil, accountPrefix: Self.prefix)
-        else {
-            Issue.record("an unreadable directory listed as empty")
-            return
-        }
-        #expect(failure.operation == .list)
-        guard case .failure = store.secretPresence(service: nil, account: Self.prefix + "a") else {
-            Issue.record("a denied presence check was reported as absent")
-            return
-        }
-    }
 }

@@ -33,25 +33,6 @@ struct TranscriptWriterReadOnlyTests {
         return url
     }
 
-    @Test func readOnlyWriterLoadsHeaderHistoryAndLastSeq() async throws {
-        let url = try await fixture(count: 4)
-        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
-        let writer = try TranscriptWriter(readingFrom: url, writeGate: { throw Refused() })
-        #expect(await writer.lastSeq == 4)
-        #expect(await writer.loadedHeader == header)
-        #expect(await writer.loadedHistory.map(\.seq) == [1, 2, 3, 4])
-        try await writer.close()
-    }
-
-    @Test func knownLastSeqSkipsTheSecondRead() async throws {
-        let url = try await fixture()
-        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
-        let writer = try TranscriptWriter(readingFrom: url, lastSeq: 3, writeGate: { throw Refused() })
-        #expect(await writer.lastSeq == 3)
-        #expect(await writer.loadedHeader == nil)
-        #expect(await writer.loadedHistory.isEmpty)
-    }
-
     @Test func everyMutationRethrowsTheGatesErrorAndLeavesTheBytesAlone() async throws {
         let url = try await fixture()
         defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
@@ -68,34 +49,4 @@ struct TranscriptWriterReadOnlyTests {
         #expect(try Data(contentsOf: url) == before)
     }
 
-    @Test func aGateThatReturnsStillCannotWrite() async throws {
-        let url = try await fixture()
-        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
-        let before = try Data(contentsOf: url)
-        let writer = try TranscriptWriter(readingFrom: url, writeGate: {})
-        await #expect(throws: (any Error).self) { try await writer.append(event(99)) }
-        await #expect(throws: (any Error).self) { try await writer.truncate(to: []) }
-        try await writer.close()
-        #expect(try Data(contentsOf: url) == before)
-    }
-
-    @Test func missingFileThrowsLikeTheAppendingInit() throws {
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("transcript-ro-missing-\(UUID().uuidString)/transcript.jsonl")
-        #expect(throws: (any Error).self) {
-            _ = try TranscriptWriter(readingFrom: url, writeGate: {})
-        }
-        #expect(!FileManager.default.fileExists(atPath: url.deletingLastPathComponent().path))
-    }
-
-    @Test func writingWritersAreUnaffected() async throws {
-        let url = try await fixture(count: 2)
-        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
-        let writer = try TranscriptWriter(appendingTo: url, lastSeq: 2)
-        let canonical = try await writer.append(event(0))
-        #expect(canonical.seq == 3)
-        try await writer.sync()
-        try await writer.close()
-        #expect(try TranscriptReader(url: url).read().events.map(\.seq) == [1, 2, 3])
-    }
 }

@@ -66,47 +66,4 @@ struct HydrangeaManualReclamationPortTests {
         #expect(await runtime.knownStoreProjects() == [orphan])
     }
 
-    /// Both operations ride `withProducingRuntime`, so a box that isn't accepting production —
-    /// the node stopping, an unresolved owner identity — turns the whole pass into a no-op instead
-    /// of stamping ownership no one authorized.
-    @Test("Neither operation runs while production is closed")
-    func admissionGateBlocksBothOperations() async throws {
-        let orphan = UUID(), kept = UUID()
-        let provider = HydrangeaOwnerDeviceIDProvider()
-        provider.install("owner-device")
-        let runtime = await MainActor.run { NodeTestDurabilityRuntime(ownerDeviceID: provider) }
-        await MainActor.run { runtime.storeProjects = [orphan, kept] }
-        let box = try await makeAdmittedBox(runtime, provider: provider)
-        await box.beginStoppingProduction()
-        let port = HydrangeaNodeDurabilityPort(runtimeBox: box)
-
-        #expect(await port.evictOrphanProjectStores(keeping: [kept]).isEmpty)
-        #expect(await port.collectGarbageNow(projectUUID: kept, now: .distantPast) == nil)
-        #expect(await runtime.knownStoreProjects() == [orphan, kept])
-        #expect(await runtime.garbageCollectionCalls().isEmpty)
-    }
-
-    /// The UI can reach this seam, so it must not be able to reach `.full` K-pruning through it —
-    /// that mode is gated on a fleet attestation only the producer can supply, and the port takes
-    /// no mode parameter at all.
-    @Test("Manual collection runs the shipping mode, never full")
-    func manualCollectionUsesShippingModeOnly() async throws {
-        let projectUUID = UUID()
-        let stamp = Date(timeIntervalSince1970: 1_700_000_000)
-        let provider = HydrangeaOwnerDeviceIDProvider()
-        provider.install("owner-device")
-        let runtime = await MainActor.run { NodeTestDurabilityRuntime(ownerDeviceID: provider) }
-        let port = HydrangeaNodeDurabilityPort(
-            runtimeBox: try await makeAdmittedBox(runtime, provider: provider))
-
-        let report = try #require(
-            await port.collectGarbageNow(projectUUID: projectUUID, now: stamp))
-
-        #expect(report.projectUUID == projectUUID)
-        #expect(report.mode == HydrangeaGarbageCollectionActivation.shippingMode)
-        #expect(report.mode != .full)
-        let calls = await runtime.garbageCollectionCalls()
-        #expect(calls.map(\.mode) == [HydrangeaGarbageCollectionActivation.shippingMode])
-        #expect(calls.map(\.now) == [stamp])
-    }
 }

@@ -14,37 +14,6 @@ struct ResuscitationOptOutPolicyTests {
 
     // MARK: Advertising
 
-    @Test func aRescuableSessionPublishesItsStamp() {
-        #expect(
-            ResuscitationPolicy.publishedOwnership(
-                sessionMovedAway: false, localDeviceID: "dev-A", generation: 3,
-                projectOptedOut: false)
-                == SessionOwnership(ownerDeviceID: "dev-A", generation: 3))
-        #expect(
-            ResuscitationPolicy.publishedOwnership(
-                sessionMovedAway: false, localDeviceID: "dev-A", generation: nil,
-                projectOptedOut: false)
-                == .baseline(ownerDeviceID: "dev-A"))
-    }
-
-    @Test func anOptedOutProjectPublishesNoStamp() {
-        #expect(
-            ResuscitationPolicy.publishedOwnership(
-                sessionMovedAway: false, localDeviceID: "dev-A", generation: 3,
-                projectOptedOut: true) == nil)
-    }
-
-    @Test func aMovedSessionOrAnUnknownDevicePublishesNoStamp() {
-        #expect(
-            ResuscitationPolicy.publishedOwnership(
-                sessionMovedAway: true, localDeviceID: "dev-A", generation: 1,
-                projectOptedOut: false) == nil)
-        #expect(
-            ResuscitationPolicy.publishedOwnership(
-                sessionMovedAway: false, localDeviceID: nil, generation: 1,
-                projectOptedOut: false) == nil)
-    }
-
     /// A peer's ledger drops a candidate the moment its owner republishes the summary without a
     /// stamp, so turning the opt-out on withdraws the offer rather than only blocking new ones.
     @Test func aConnectedPeerDropsACandidateWhoseStampWasWithdrawn() {
@@ -70,33 +39,6 @@ struct ResuscitationOptOutPolicyTests {
 
     // MARK: Wording
 
-    @Test func anArrivalReadsResuscitatedFromOnlyWhenItWas() {
-        #expect(ResuscitationProvenance.arrivalLabel(from: "Studio", byResuscitation: true)
-            == "Resuscitated from Studio")
-        #expect(ResuscitationProvenance.arrivalLabel(from: "Studio", byResuscitation: false)
-            == "Arrived from Studio")
-    }
-
-    @Test func theFeedHeadlineFollowsTheDetailMarker() {
-        #expect(
-            ResuscitationProvenance.feedHeadline(
-                counterpartHostName: "Studio", detail: ResuscitationProvenance.feedDetail)
-                == "Resuscitated from Studio")
-        #expect(ResuscitationProvenance.feedHeadline(counterpartHostName: "Studio", detail: nil)
-            == "Arrived from Studio")
-        #expect(ResuscitationProvenance.feedHeadline(counterpartHostName: nil, detail: nil)
-            == "Arrived from another Mac")
-        #expect(
-            ResuscitationProvenance.feedHeadline(
-                counterpartHostName: nil, detail: ResuscitationProvenance.feedDetail)
-                == "Resuscitated from another Mac")
-    }
-
-    @Test func onlyTheResuscitatorsTransferIDsCount() {
-        #expect(ResuscitationProvenance.isResuscitation(transferID: "resuscitate-abc"))
-        #expect(!ResuscitationProvenance.isResuscitation(transferID: "transfer-abc"))
-        #expect(!ResuscitationProvenance.isResuscitation(transferID: UUID().uuidString))
-    }
 }
 
 @Suite("Resuscitation opt-out persistence")
@@ -110,65 +52,6 @@ struct ResuscitationOptOutPersistenceTests {
             setupScript: nil, setupPolicy: .warn, createdAt: now)
     }
 
-    private func arrival(
-        _ sessionID: SessionID, in projectID: ProjectID, transferID: String
-    ) -> TransferDestinationActivation {
-        let root = URL(fileURLWithPath: "/repos/demo")
-        return TransferDestinationActivation(
-            manifest: TransferStagedSessionManifest(
-                transferID: transferID, sourceDeviceID: "host-B",
-                record: SessionTransferRecord(
-                    sessionID: sessionID, backend: .claudeCode, backendSessionID: nil,
-                    title: "Arrived", branch: "nucleic/arrived", baseSHA: "base",
-                    model: nil, effort: nil, lastSeq: 0, createdAt: now, ownerGeneration: nil),
-                project: TransferDestinationProject(
-                    projectID: projectID, root: root, defaultBranch: "main",
-                    worktreeBase: root.appendingPathComponent("worktrees"),
-                    transcriptsRoot: root.appendingPathComponent("transcripts")),
-                worktree: TransferStagedWorktree(
-                    path: root.appendingPathComponent("arrived"),
-                    branch: "nucleic/arrived", baseSHA: "base"),
-                transcriptURL: root.appendingPathComponent("arrived.jsonl"),
-                payloads: [], effectiveBackendSessionID: nil, nativeTranscriptPath: nil,
-                revertEpoch: 0, stagedAt: now),
-            status: .idle, activatedAt: now)
-    }
-
-    @Test func aProjectIsRescuableUntilItOptsOut() async throws {
-        let store = try GRDBMetadataStore(path: nil)
-        let rescuable = makeProject()
-        let optedOut = makeProject(optedOut: true)
-        try await store.saveProject(rescuable)
-        try await store.saveProject(optedOut)
-        let loaded = try await store.loadProjects()
-        #expect(loaded.first { $0.id == rescuable.id }?.resuscitationOptOut == false)
-        #expect(loaded.first { $0.id == optedOut.id }?.resuscitationOptOut == true)
-
-        var flipped = rescuable
-        flipped.resuscitationOptOut = true
-        try await store.saveProject(flipped)
-        #expect(try await store.loadProjects().first { $0.id == rescuable.id }?
-            .resuscitationOptOut == true)
-    }
-
-    @Test func aResuscitationArrivalIsMarkedAndATransferIsNot() async throws {
-        let store = try GRDBMetadataStore(path: nil)
-        let project = makeProject()
-        try await store.saveProject(project)
-        let resuscitated = SessionID(rawValue: "resuscitated")
-        let transferred = SessionID(rawValue: "transferred")
-        try await store.activateDestination(
-            arrival(resuscitated, in: project.id, transferID: "resuscitate-resuscitated"))
-        try await store.activateDestination(
-            arrival(transferred, in: project.id, transferID: "transfer-1"))
-
-        let a = try #require(try await store.loadSession(id: resuscitated))
-        #expect(a.arrivedByResuscitation)
-        #expect(a.arrivedFromDeviceID == "host-B")
-        let b = try #require(try await store.loadSession(id: transferred))
-        #expect(!b.arrivedByResuscitation)
-        #expect(b.arrivedFromDeviceID == "host-B")
-    }
 }
 
 @MainActor

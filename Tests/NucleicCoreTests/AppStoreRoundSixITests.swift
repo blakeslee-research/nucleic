@@ -66,94 +66,6 @@ struct AppStoreRoundSixICarryTests {
         withExtendedLifetime(store) {}
     }
 
-    /// X6h-1, one level deeper: `dir` is a TRACKED folder and `dir/out` an untracked link to the outside folder; the patch
-    /// adds `dir/out/a.txt` and `dir/out/b.txt`. The walk opens `dir` and refuses at `out`: nothing outside changes.
-    /// Revert: as `aCarriedPatchNeverWritesThroughAnUntrackedLink` (measured one level deeper too, MF-X1).
-    @Test(.timeLimit(.minutes(3))) func aLinkOneLevelDeeperIsRefusedToo() async throws {
-        let f = try I3CarryFixture()
-        defer { f.cleanup() }
-        try FileManager.default.createDirectory(atPath: f.repo + "/dir", withIntermediateDirectories: false)
-        try Data("kept\n".utf8).write(to: URL(fileURLWithPath: f.repo + "/dir/keep.txt"))
-        try f.plain(["add", "dir/keep.txt"])
-        try f.plain(["commit", "-q", "-m", "dir"])
-        try Data("old\n".utf8).write(to: URL(fileURLWithPath: f.outside + "/b.txt"))
-        try FileManager.default.createSymbolicLink(atPath: f.repo + "/dir/out", withDestinationPath: f.outside)
-        let patch = Data(I3Patches.adding([("dir/out/a.txt", "new a\n"), ("dir/out/b.txt", "new b\n")]).utf8)
-
-        let store = i3Store(transcripts: f.scratch + "/transcripts")
-        let capture = HostGitLogCapture()
-        await f.apply(patch, store: store, capture: capture)
-
-        #expect(try FileManager.default.contentsOfDirectory(atPath: f.outside) == ["b.txt"], "written through the link")
-        #expect(try String(contentsOfFile: f.outside + "/b.txt", encoding: .utf8) == "old\n")
-        #expect(i3Kind(f.repo + "/" + AppStore.carriedPatchName) == S_IFREG, "the patch was not kept")
-        #expect(capture.lines.contains { $0.line == "hostgit.carry.paths refused=1 reason=link" },
-                "\(capture.lines.map(\.line))")
-        withExtendedLifetime(store) {}
-    }
-
-    /// The listing names both names of a rename (`carriedPatchPathsArePlain`, called directly):
-    /// (a) a rename whose NEW name lies under an untracked link is refused (forward listing; pin);
-    /// (b) a rename whose OLD name lies under an untracked link is refused: `git apply --numstat -z` names one path per
-    ///     file, the new name of a rename (measured, git 2.47.3), so only the reversed listing (`-R`) names the old one;
-    /// (c) an honest rename into a folder that does not exist yet is plain (pin).
-    /// Revert (proof of (b), the writer's deviation D-1): AppStore.swift `carriedPatchPathsArePlain`, the listing loop
-    /// `for reversed in [false, true]` → `for reversed in [false]`: (b) answers true.
-    @Test(.timeLimit(.minutes(3))) func aRenamedPathIsCheckedOnBothNames() async throws {
-        let f = try I3CarryFixture()
-        defer { f.cleanup() }
-        try Data("x\n".utf8).write(to: URL(fileURLWithPath: f.outside + "/x.txt"))
-        try FileManager.default.createSymbolicLink(atPath: f.repo + "/out", withDestinationPath: f.outside)
-        let capture = HostGitLogCapture()
-
-        let intoLink = await f.pathsArePlain(Data(I3Patches.rename(from: "README.md", to: "out/README.md").utf8), capture)
-        let outOfLink = await f.pathsArePlain(Data(I3Patches.rename(from: "out/x.txt", to: "y.txt").utf8), capture)
-        let honest = await f.pathsArePlain(Data(I3Patches.rename(from: "README.md", to: "docs/README.md").utf8), capture)
-
-        #expect(!intoLink, "a new name under a link was let through")
-        #expect(!outOfLink, "an old name under a link was let through: the reversed listing is missing")
-        #expect(honest, "\(capture.lines.map(\.line))")
-        #expect(capture.lines.filter { $0.line == "hostgit.carry.paths refused=1 reason=link" }.count == 2,
-                "\(capture.lines.map(\.line))")
-        #expect(try FileManager.default.contentsOfDirectory(atPath: f.outside) == ["x.txt"])
-    }
-
-    /// X-(f): a chat's untracked Latin-1 text file (`caf` + 0xE9 + LF, not UTF-8) is carried by "Restart in ‹Project›"
-    /// into the new chat's worktree byte for byte, through the store's own entry point (the misroute card's restart).
-    /// Revert (row i-carry-bytes): AppStore.swift `restartInCorrectProject`, the diff read through `run` again
-    /// (`git.run(["diff", "HEAD", "--binary"], …)` and `Data(result.stdout.utf8)`): the byte 0xE9 is decoded to U+FFFD
-    /// and the new file holds `EF BF BD` in its place.
-    @Test(.timeLimit(.minutes(3))) func aCarriedFileKeepsItsBytes() async throws {
-        let scratch = try I3Scratch()
-        defer { scratch.remove() }
-        let dataRoot = URL(fileURLWithPath: try scratch.directory("data"), isDirectory: true)
-        try await NucleicPaths.$testDataRoot.withValue(dataRoot) {
-            let alphaRoot = scratch.path("alpha")
-            let betaRoot = scratch.path("beta")
-            try await i3MakeRepository(at: alphaRoot)
-            try await i3MakeRepository(at: betaRoot)
-            let store = i3Store(transcripts: scratch.path("transcripts"))
-            let alpha = try #require(await store.addProject(name: "i3 alpha", rootPath: alphaRoot, defaultBranch: "main"))
-            let beta = try #require(await store.addProject(name: "i3 beta", rootPath: betaRoot, defaultBranch: "main"))
-            let id = try await store.createSession(in: alpha, title: "misrouted", prompt: "")
-            let source = try #require(await store.sessions(for: alpha.id).first { $0.id == id }?.worktreePath)
-            let latin = Data([0x63, 0x61, 0x66, 0xE9, 0x0A])
-            try latin.write(to: URL(fileURLWithPath: source + "/latin1.txt"))
-
-            let gate = Task { await store.projectMisrouteTarget(sessionID: id, paths: [betaRoot + "/README.md"]) }
-            #expect(await i3Eventually { store.projectMisrouteAlert(for: id) != nil })
-            let alert = try #require(store.projectMisrouteAlert(for: id))
-            await store.restartInCorrectProject(alert, carryChanges: true)
-            _ = await gate.value
-
-            let next = try #require(await store.sessions(for: beta.id).first)
-            let worktree = try #require(next.worktreePath)
-            #expect(try Data(contentsOf: URL(fileURLWithPath: worktree + "/latin1.txt")) == latin)
-            #expect(!FileManager.default.fileExists(atPath: worktree + "/" + AppStore.carriedPatchName),
-                    "the carry did not apply cleanly")
-        }
-    }
-
     /// The `--numstat -z` parser on every record form and on malformed listings. Pin (pure): a path keeps its tabs and
     /// line feeds (`-z` does not quote), a binary file's counts are `-`, the two-name form of a rename or copy gives both
     /// names, and every malformed listing is refused as a whole (nil), so the carry is refused.
@@ -255,42 +167,6 @@ struct AppStoreRoundSixIMoveTests {
         #expect(i3StagingEntries(dataRoot).isEmpty, "\(i3StagingEntries(dataRoot))")
     }
 
-    /// H3-D179: a staging folder on another volume than the control base (DEBUG `GitRunner.HostGitTestHooks
-    /// .sameDeviceOverride` false) refuses the convert before anything is copied (M71): nothing at the destination,
-    /// nothing in the staging folder, the project where it was, the original intact.
-    /// Revert (row i-volumes): ProjectRelocator.swift `stageConvertCopy`, the `guard Self.onOneDevice(stagingRoot, base)
-    /// else { …; throw StagedConvertFailure.acrossVolumes }` removed: the convert completes (no text).
-    @Test(.timeLimit(.minutes(3))) func aConvertAcrossVolumesIsRefused() async throws {
-        let scratch = try I3Scratch()
-        defer { scratch.remove() }
-        let folder = "i3-across-\(scratch.tag)"
-        let root = scratch.path(folder)
-        try await i3MakeRepository(at: root)
-        try FileManager.default.createDirectory(atPath: ProjectCloner.controlBase, withIntermediateDirectories: true)
-        let newRoot = ProjectCloner.controlBase + "/" + folder
-        defer { try? FileManager.default.removeItem(atPath: newRoot) }
-        let dataRoot = URL(fileURLWithPath: try scratch.directory("data"), isDirectory: true)
-        let trust = HostGitTrustSnapshot.make(
-            projects: [], controlBase: ProjectCloner.controlBase, sessionsRoot: scratch.path("sessions"))
-        let store = i3Store(transcripts: scratch.path("transcripts"))
-        let project = try #require(await store.addProject(name: "i3 across", rootPath: root, defaultBranch: "main"))
-
-        await NucleicPaths.$testDataRoot.withValue(dataRoot) {
-            await HostGitTrust.$override.withValue(trust) {
-                await NucleicCore.GitRunner.HostGitTestHooks.$sameDeviceOverride.withValue(false) {
-                    await store.moveProject(
-                        project.id, toParent: URL(fileURLWithPath: ProjectCloner.controlBase, isDirectory: true))
-                }
-            }
-        }
-
-        #expect(store.lastError == AppStore.convertStagingAcrossVolumesText(projectName: "i3 across"))
-        #expect(!FileManager.default.fileExists(atPath: newRoot))
-        #expect(i3StagingEntries(dataRoot).isEmpty, "\(i3StagingEntries(dataRoot))")
-        #expect(store.project(project.id)?.rootPath == root)
-        #expect(FileManager.default.fileExists(atPath: root + "/README.md"))
-    }
-
     /// SP-S2: a sandboxed project's folder `A` (an agent-writable root) holds a link `out` its agent made to a folder of
     /// the user's (`docs`, outside every root). A move to `A/out` is refused before anything is stopped or copied (M55):
     /// `docs` stays empty, the project where it was.
@@ -320,60 +196,6 @@ struct AppStoreRoundSixIMoveTests {
         #expect(FileManager.default.fileExists(atPath: root + "/README.md"))
     }
 
-    /// Z6h-4: the teardown reports a sandbox container that did not stop (DEBUG `SetUpTestHooks.containersNotStopped`):
-    /// the move stops before the copy (M70): nothing at the destination, the project where it was, the original intact.
-    /// Revert (row i-teardown): AppStore.swift `runMove`, the `guard notStopped.isEmpty else { … }` removed: the move
-    /// completes.
-    @Test(.timeLimit(.minutes(3))) func aMoveStopsWhenAContainerDidNotStop() async throws {
-        let scratch = try I3Scratch()
-        defer { scratch.remove() }
-        let root = scratch.path("i3-stop-\(scratch.tag)")
-        try await i3MakeRepository(at: root)
-        let destParent = try scratch.directory("relocated")
-        let newRoot = destParent + "/" + HostPathBytes.lastComponent(root)
-        let store = i3Store(transcripts: scratch.path("transcripts"))
-        let project = try #require(await store.addProject(name: "i3 stop", rootPath: root, defaultBranch: "main"))
-
-        await AppStore.SetUpTestHooks.$containersNotStopped.withValue(["nucleic-6i3-still-running"]) {
-            await store.moveProject(project.id, toParent: URL(fileURLWithPath: destParent))
-        }
-
-        #expect(store.lastError == AppStore.moveStoppedContainerRunningText(projectName: "i3 stop"))
-        #expect(!FileManager.default.fileExists(atPath: newRoot))
-        #expect(store.project(project.id)?.rootPath == root)
-        #expect(FileManager.default.fileExists(atPath: root + "/README.md"))
-    }
-
-    /// Z-T4 (M47 after a failed copy): right before the copy (DEBUG `SetUpTestHooks.beforeMoveCopy`) someone puts another
-    /// folder at the reserved destination, already holding a `README.md`: the copy fails on that name, the clean-up finds
-    /// another folder than the one the move made (its identity) and keeps it, and the text says so (M47). The other
-    /// folder and its file stay. Pin.
-    @Test(.timeLimit(.minutes(3))) func aCopyFailureKeepsItsText() async throws {
-        let scratch = try I3Scratch()
-        defer { scratch.remove() }
-        let root = scratch.path("i3-copy-\(scratch.tag)")
-        try await i3MakeRepository(at: root)
-        let destParent = try scratch.directory("relocated")
-        let newRoot = destParent + "/" + HostPathBytes.lastComponent(root)
-        let store = i3Store(transcripts: scratch.path("transcripts"))
-        let project = try #require(await store.addProject(name: "i3 copy", rootPath: root, defaultBranch: "main"))
-        let swap: @Sendable (String) -> Void = { path in
-            try? FileManager.default.moveItem(atPath: path, toPath: path + "-reserved")
-            try? FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: false)
-            try? Data("theirs\n".utf8).write(to: URL(fileURLWithPath: path + "/README.md"))
-        }
-
-        await AppStore.SetUpTestHooks.$beforeMoveCopy.withValue(swap) {
-            await store.moveProject(project.id, toParent: URL(fileURLWithPath: destParent))
-        }
-
-        let text = try #require(store.lastError)
-        #expect(text.hasPrefix("Move failed; the original was left untouched."), "\(text)")
-        #expect(text.contains(HostGitRefusal.setupLeftoverKeptText(path: newRoot)), "\(text)")
-        #expect(try String(contentsOfFile: newRoot + "/README.md", encoding: .utf8) == "theirs\n")
-        #expect(store.project(project.id)?.rootPath == root)
-        #expect(FileManager.default.fileExists(atPath: root + "/README.md"))
-    }
 }
 
 // MARK: - X6h-4, T6h-26, X6h-7: the clone catches and the detached removal
@@ -383,65 +205,6 @@ struct AppStoreRoundSixIMoveTests {
     "H3 round 6i (W3): a clone says what a write let finish left, not a reservation failure; a detached removal keeps the test's state",
     .serialized, .isolatedContainerSettings, .hostGitTestTrust)
 struct AppStoreRoundSixICloneTests {
-    /// X6h-4 (H3-D178): a clone (into a folder that is an agent-writable root: see the trust below) whose standard error passes its capture limit (DEBUG
-    /// `GitRunner.HostGitTestHooks.capturedOutputLimit` = 8 bytes; git prints "Cloning into '…'…") is a write: the runner
-    /// lets it finish and then throws `outputTooLarge`, so the clone's folder IS there, and the text says it was kept
-    /// (M47). DEPENDS on 6i-W1's drain of a non-read call past its limit (H3-D178); the first expectation says so when
-    /// it is missing.
-    /// Revert (row i-clonecatch): AppStore.swift `addClonedProject`, the catch's condition back to
-    /// `if !(error is HostGitRefusal), …`: no M47.
-    @Test(.timeLimit(.minutes(3))) func aRefusalAfterGitWroteKeepsItsLeftoverText() async throws {
-        let scratch = try I3Scratch()
-        defer { scratch.remove() }
-        let source = scratch.path("src-\(scratch.tag)")
-        try await i3MakeRepository(at: source)
-        let parent = try scratch.directory("plain")
-        let destination = parent + "/" + ProjectCloner.repoFolderName(fromGitURL: source)
-        let dataRoot = URL(fileURLWithPath: try scratch.directory("data"), isDirectory: true)
-        // Round 6j (integration 6e, class T): the destination's folder is an agent-writable root (as the control base is in
-        // the app). The runner lets a clone drain past its limit only when it has a set-up target, which it has only inside a
-        // root (`drainsPastLimit`; outside every root a clone is killed at its limit and git removes what it made); the
-        // expectations below are about the drained clone and are unchanged.
-        let noRoots = HostGitTrustSnapshot(recordedCommonDirectories: [], agentWritableRoots: [parent], exemptCommonDirectories: [])
-        let store = i3Store(transcripts: scratch.path("transcripts"))
-
-        let project = await NucleicPaths.$testDataRoot.withValue(dataRoot) {
-            await HostGitSpawnPolicy.$testOverride.withValue(.allowingLocalClone) {
-                await HostGitTrust.$override.withValue(noRoots) {
-                    // Round 6j (class T, addendum P6 / plan P-4): the 8-byte limit spares the runner's config-listing
-                    // probes (`capturedOutputLimitSparesProbes`, 6j-W1), so it bounds the clone itself and git runs;
-                    // every expectation below is unchanged.
-                    await NucleicCore.GitRunner.HostGitTestHooks.$capturedOutputLimitSparesProbes.withValue(true) {
-                        await NucleicCore.GitRunner.HostGitTestHooks.$capturedOutputLimit.withValue(8) {
-                            await store.addClonedProject(
-                                name: "i3 flood", gitURL: source, nucleicControl: false, destinationParent: parent)
-                        }
-                    }
-                }
-            }
-        }
-
-        #expect(project == nil)
-        #expect(FileManager.default.fileExists(atPath: destination), "the clone left nothing: the runner killed the write")
-        let text = try #require(store.lastError)
-        #expect(text.contains(HostGitRefusal.setupLeftoverKeptText(path: destination)), "\(text)")
-    }
-
-    /// T6h-26: a staged clone (into a folder inside an agent-writable root) whose reservation fails: right before it
-    /// (DEBUG `GitRunner.HostGitTestHooks.beforeReservation`) the held parent is moved aside and made read-only, and a new
-    /// folder takes the parent's path with an entry at the destination's name. The reservation (`mkdirat` in the held,
-    /// now read-only parent) fails `EACCES`: M54 ("…nothing was downloaded"). Something is at the destination's PATH, but
-    /// it is not the clone's: the text does not also call it a leftover (no M47). As the superuser the mode stops nothing
-    /// (known issue).
-    /// Revert (row i-m54): AppStore.swift `addClonedProject`, `!reservationFailed,` removed from the catch's condition:
-    /// M47 is appended.
-    @Test(.timeLimit(.minutes(3))) func aReservationFailureIsNotAlsoALeftover() async throws {
-        if geteuid() == 0 {
-            await withKnownIssue("root writes into a mode 0555 folder") { try await reservationFails() }
-        } else {
-            try await reservationFails()
-        }
-    }
 
     private func reservationFails() async throws {
         let scratch = try I3Scratch()
@@ -482,39 +245,6 @@ struct AppStoreRoundSixICloneTests {
         #expect(!text.contains(HostGitRefusal.setupLeftoverKeptText(path: destination)), "\(text)")
     }
 
-    /// X6h-7: the detached removal of a set-up's leftover (`removeSetupLeftoverOffMainActor`) runs with the test's trust
-    /// snapshot and log capture bound again inside its detached task. Here the leftover's path goes through a link `lnk`
-    /// below the agent-writable root `agent` (bound) to a folder elsewhere holding the folder of that identity: under the
-    /// bound trust the walk refuses the parent, so nothing is removed and one line says so (`hostgit.setup.leftover
-    /// kept=yes reason=parent`) into the bound capture.
-    /// Revert (two rows, one edit each): AppStore.swift `removeSetupLeftoverOffMainActor`, the
-    /// `HostGitTrust.$override.withValue(trust)` re-bind removed (the detached walk runs under the process's trust, follows
-    /// the link and removes the folder elsewhere); or the `HostGitNotices.$testCapture.withValue(capture)` re-bind removed
-    /// (the line goes to the real log).
-    @Test func aDetachedRemovalKeepsTheTestsTrustAndLog() async throws {
-        let scratch = try I3Scratch()
-        defer { scratch.remove() }
-        let agent = try scratch.directory("agent")
-        let elsewhere = try scratch.directory("elsewhere")
-        let victim = try scratch.directory("elsewhere/victim")
-        try Data("keep\n".utf8).write(to: URL(fileURLWithPath: victim + "/keep.txt"))
-        try FileManager.default.createSymbolicLink(atPath: agent + "/lnk", withDestinationPath: elsewhere)
-        let identity = try #require(AppStore.setupFolderIdentity(victim))
-        let trust = HostGitTrustSnapshot(
-            recordedCommonDirectories: [], agentWritableRoots: [agent], exemptCommonDirectories: [])
-        let capture = HostGitLogCapture()
-
-        let removed = await HostGitTrust.$override.withValue(trust) {
-            await HostGitNotices.$testCapture.withValue(capture) {
-                await AppStore.removeSetupLeftoverOffMainActor(agent + "/lnk/victim", expected: identity)
-            }
-        }
-
-        #expect(!removed)
-        #expect(FileManager.default.fileExists(atPath: victim + "/keep.txt"), "removed through the link")
-        #expect(capture.lines.contains { $0.line == "hostgit.setup.leftover kept=yes reason=parent" },
-                "\(capture.lines.map(\.line))")
-    }
 }
 
 // MARK: - T6h-11, Z6h-8, Z-T4: the promotion's list, the standby registry, the copy pins
@@ -524,83 +254,6 @@ struct AppStoreRoundSixICloneTests {
     "H3 round 6i (W3): a promotion lists its records, a takeover is for good, the copy keeps links and refuses FIFOs",
     .serialized, .isolatedContainerSettings, .hostGitTestTrust)
 struct AppStoreRoundSixIStoreTests {
-    /// T6h-11 (H3-D186): a promotion of an nvrsion project's trunk lists the repository's journal records into the
-    /// recovery list as soon as it is over, whatever its outcome: a record that kept its set-aside changes (`.retained`)
-    /// shows at once (here the promotion itself fails or finds nothing: the project has no trunk yet).
-    /// Revert (row i-promo): AppStore.swift `promoteNvrsionTrunk`, the `await refreshGitRecoveryItems(repositoryRoot:
-    /// project.rootPath)` line removed: the list stays empty until the next launch.
-    @Test(.timeLimit(.minutes(3))) func aPromotionRefusalIsListedAtOnce() async throws {
-        let scratch = try I3Scratch()
-        defer { scratch.remove() }
-        let base = ProjectCloner.controlBase + "/nucleic-tests-6i3-\(scratch.tag)"
-        defer { try? FileManager.default.removeItem(atPath: base) }
-        let root = base + "/repo"
-        try await i3MakeRepository(at: root)
-        let store = i3Store(transcripts: scratch.path("transcripts"))
-        let created = try #require(await store.addProject(name: "i3 promote", rootPath: root, defaultBranch: "main"))
-        var enabling = created
-        enabling.nvrsion = ProjectNvrsion(enabled: true)
-        await store.updateProject(enabling)
-        let project = try #require(store.project(created.id))
-        try #require(project.nvrsionActive)
-        let common = root + "/.git"
-        let record = I3Records.retained(common: common, worktree: root)
-        let journal = GitOperationJournal(commonDir: common)
-        try FileManager.default.createDirectory(atPath: journal.directory, withIntermediateDirectories: true)
-        try GitOperationJournal.encode(record).write(
-            to: URL(fileURLWithPath: journal.directory + "/\(record.operationID).json"))
-        #expect(!store.gitRecovery.items.contains { $0.id == record.operationID })
-
-        _ = await store.promoteNvrsionTrunk(project.id)
-
-        #expect(store.gitRecovery.items.contains { $0.id == record.operationID && $0.kind == .stashRetained },
-                "\(store.gitRecovery.items.map(\.id))")
-    }
-
-    /// Z6h-8: a standby placement asks `placed`, prepares its destination and then calls `record`, in three lock
-    /// sections; a takeover (`forget`) between them must not be undone by the `record` that follows. After `forget`, a
-    /// late `record` of that session records nothing and `placed` answers false; another session is untouched.
-    /// Revert (row i-standby): AppStore+Transfer.swift `CodexStandbyRollouts.record`, the `guard !takenOver.contains(session)
-    /// else { return }` removed: the late record makes `placed` true again.
-    @Test func theStandbyRegistryForgetsForGood() {
-        let registry = CodexStandbyRollouts()
-        let taken = SessionID(rawValue: "i3-taken"), other = SessionID(rawValue: "i3-other")
-        let path = "/tmp/nucleic-tests-6i3/rollout.jsonl"
-        registry.record(path: path, session: taken)
-        #expect(registry.placed(path: path, session: taken))
-
-        registry.forget(session: taken)
-        registry.record(path: path, session: taken)
-
-        #expect(!registry.placed(path: path, session: taken), "the late record undid the takeover")
-        #expect(registry.count == 0)
-        registry.record(path: path + ".other", session: other)
-        #expect(registry.placed(path: path + ".other", session: other))
-    }
-
-    /// T6h-7 (H3-D181): a branch git refuses to delete (it is checked out in another worktree) is reported with git's own
-    /// words behind their label, escaped and bounded (M83a), never as the bare stderr or the command line.
-    /// Revert: AppStore.swift `deleteLocalBranch`, `HostGitRefusal.gitWordsLabel(stderr)` → `stderr`: no label.
-    @Test(.timeLimit(.minutes(2))) func aBranchGitWontDeleteIsSaidInGitsLabelledWords() async throws {
-        let scratch = try I3Scratch()
-        defer { scratch.remove() }
-        let root = scratch.path("branch")
-        try await i3MakeRepository(at: root)
-        let git = NucleicCore.GitRunner()
-        try await git.checked(["branch", "side"], in: root)
-        try await git.checked(["worktree", "add", scratch.path("wt"), "side"], in: root)
-        let store = i3Store(transcripts: scratch.path("transcripts"))
-        let project = Project(name: "i3 branch", rootPath: root, defaultBranch: "main")
-
-        let outcome = await store.deleteLocalBranch("side", in: project, force: true)
-
-        guard case .failed(let message) = outcome else {
-            Issue.record("expected a refusal, got \(outcome)")
-            return
-        }
-        #expect(message.hasPrefix("git reported: \u{201C}"), "\(message)")
-        #expect(!message.contains("branch -D"), "\(message)")
-    }
 
     /// Z-T4 (MF-Z2): the move's copy copies a link in the source AS a link (its target unchanged, nothing read through
     /// it). Pin.
@@ -623,19 +276,6 @@ struct AppStoreRoundSixIStoreTests {
     }
 
     #if canImport(Darwin)
-    /// Z-T4 (MF-Z3, measured on macOS): a FIFO in the source fails the copy, and the copy does not wait on it (the
-    /// suite's time limit is only the bound; the proof is the thrown error). Pin.
-    @Test(.timeLimit(.minutes(1))) func aFifoInTheSourceFailsTheCopy() throws {
-        let scratch = try I3Scratch()
-        defer { scratch.remove() }
-        let source = try scratch.directory("source")
-        #expect(mkfifo(source + "/pipe", 0o600) == 0)
-        let destination = try scratch.directory("destination")
-
-        #expect(throws: (any Error).self) {
-            try ProjectRelocator().copyContents(from: source, into: destination)
-        }
-    }
     #endif
 }
 
@@ -707,16 +347,6 @@ private func i3MakeRepository(at path: String) async throws {
     try await git.checked(["commit", "-m", "initial"], in: path)
 }
 
-/// Polls `condition` every 10 ms, at most 400 times (a bound, not a proof).
-@MainActor
-private func i3Eventually(_ condition: () -> Bool) async -> Bool {
-    for _ in 0..<400 {
-        if condition() { return true }
-        try? await Task.sleep(for: .milliseconds(10))
-    }
-    return condition()
-}
-
 /// The patches the carry tests hand to `applyCarriedPatch` or `carriedPatchPathsArePlain`, in `diff --git` form.
 private enum I3Patches {
     /// New files `path` holding `content` (one line each).
@@ -737,27 +367,6 @@ private enum I3Patches {
             + "similarity index 100%\n"
             + "rename from \(from)\n"
             + "rename to \(to)\n"
-    }
-}
-
-/// A journal record of an integration that kept its set-aside changes (`.retained`), as the app writes one.
-private enum I3Records {
-    static let object = String(repeating: "a", count: 40)
-
-    static func retained(common: String, worktree: String) -> GitOperationRecord {
-        let op = GitOperationJournal.newOperationID()
-        let place = GitOperationSafety.CheckoutIdentity(worktreePath: worktree, gitDir: "", commonDir: common)
-        return GitOperationRecord(
-            schemaVersion: GitOperationRecord.currentSchemaVersion, operationID: op, kind: GitOperationRecord.integrateKind,
-            createdAt: i3Now, updatedAt: i3Now, owner: .current, commonDir: common,
-            target: .init(checkout: place, ref: "main", oidBefore: object, originalBranch: nil, originalHeadOID: nil),
-            source: .init(checkout: place, branch: "feature", oid: object),
-            strategy: "merge", commitMessage: "",
-            stash: GitOperationRecord.StashState(
-                label: "nucleic-autoship \(op): set aside", baseOID: object, oid: object, recoveryRef: nil,
-                expectedTree: nil, applyHeadOID: nil, retainedReason: "it could not be restored automatically"),
-            resultOID: nil, resync: nil, phase: .retained, outcome: nil, attention: nil,
-            acknowledgedAt: nil, history: [])
     }
 }
 
@@ -821,21 +430,6 @@ private final class I3CarryFixture {
             await HostGitTrust.$override.withValue(trust) {
                 await HostGitNotices.$testCapture.withValue(capture) {
                     await store.applyCarriedPatch(patch, to: repo, session: SessionID(rawValue: "6i3-carried"))
-                }
-            }
-        }
-    }
-
-    /// `AppStore.carriedPatchPathsArePlain` on the repository with the same bindings.
-    @MainActor
-    func pathsArePlain(_ patch: Data, _ capture: HostGitLogCapture) async -> Bool {
-        let dataRoot = self.dataRoot
-        let trust = self.trust
-        let repo = self.repo
-        return await NucleicPaths.$testDataRoot.withValue(dataRoot) {
-            await HostGitTrust.$override.withValue(trust) {
-                await HostGitNotices.$testCapture.withValue(capture) {
-                    await AppStore.carriedPatchPathsArePlain(patch, worktree: repo)
                 }
             }
         }

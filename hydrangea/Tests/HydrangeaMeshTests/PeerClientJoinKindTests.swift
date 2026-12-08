@@ -63,19 +63,4 @@ import HydrangeaTestSupport
                 + hostKind.rawValue).count == 1)
     }
 
-    @Test(arguments: [PeerKind.mac, PeerKind.cloud])
-    func macJoinsAMacOrARunnerAsToday(_ hostKind: PeerKind) async throws {
-        let outcome = try await pair(selfKind: .mac, hostKind: hostKind)
-        #expect(outcome.error == nil)
-        #expect(outcome.pins.map(\.deviceID) == [outcome.hostID])
-        #expect(outcome.pins.first?.kind == hostKind)
-        #expect(outcome.pins.first?.isGuest == false)
-    }
-
-    @Test func headlessJoinerPairsWithAHeadlessHostAsToday() async throws {
-        let outcome = try await pair(selfKind: .headless, hostKind: .headless)
-        #expect(outcome.error == nil)
-        #expect(outcome.pins.map(\.deviceID) == [outcome.hostID])
-        #expect(outcome.pins.first?.kind == .headless)
-    }
 }

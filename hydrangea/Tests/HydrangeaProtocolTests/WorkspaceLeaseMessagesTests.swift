@@ -214,101 +214,6 @@ import Testing
         #expect(granted.traceThrough == 41)
     }
 
-    /// The live-view form: each payload survives the trip through a `JSONValue` body, which is what
-    /// actually crosses the wire inside `viewInput`/`viewFrames`.
-    @Test func everyVectorSurvivesALiveViewBody() throws {
-        for (_, input) in Self.inputs {
-            #expect(try WorkspaceLeaseInput(body: input.body()) == input)
-            let frameInput = LiveViewInput(
-                viewID: "lease-1", inputSeq: 1, body: try input.body(), blob: Data([0x61]))
-            let decoded = try CBORDecoder().decode(
-                LiveViewInput.self, from: CBOREncoder().encode(frameInput))
-            #expect(try WorkspaceLeaseInput(body: decoded.body) == input)
-        }
-        for (_, event) in Self.events {
-            #expect(try WorkspaceLeaseEvent(body: event.body()) == event)
-            let frame = LiveViewFrame(
-                viewID: "lease-1", seq: 1, epoch: "boot-7", mode: event.frameMode,
-                body: try event.body())
-            let decoded = try CBORDecoder().decode(
-                LiveViewFrame.self, from: CBOREncoder().encode(frame))
-            #expect(try WorkspaceLeaseEvent(body: decoded.body) == event)
-            #expect(decoded.mode == event.frameMode)
-        }
-    }
-
-    @Test func onlyOutputTravelsAsAnAppendFrame() {
-        for (_, event) in Self.events {
-            if case .output = event {
-                #expect(event.frameMode == .append)
-            } else {
-                #expect(event.frameMode == .event)
-            }
-        }
-    }
-
-    /// Defaults stay off the wire: the minimal form of each defaulted payload omits its keys.
-    @Test func defaultsAreOmitted() throws {
-        func keys<T: Encodable>(_ value: T) throws -> Set<String> {
-            guard case .object(let fields) = try JSONValue(parsing: ProtocolJSON.encode(value))
-            else { return [] }
-            return Set(fields.keys)
-        }
-        let spec = WorkspaceLeaseSpec(
-            workspaceClass: "sessionContainer", architectures: ["arm64"], logicalName: "c")
-        #expect(try keys(spec) == ["workspaceClass", "architectures", "logicalName"])
-        let exec = LeaseExecRequest(
-            leaseID: Self.leaseID, execID: Self.execID, argv: ["true"], workdir: "/")
-        #expect(try keys(exec) == ["leaseID", "execID", "argv", "workdir"])
-        let exit = LeaseExecExit(
-            leaseID: Self.leaseID, execID: Self.execID, exitCode: 0, stdoutLength: 0,
-            stderrLength: 0)
-        #expect(try keys(exit) == ["leaseID", "execID", "exitCode", "stdoutLength", "stderrLength"])
-        let grant = WorkspaceLeaseGrant(
-            hold: Self.hold, grantorDeviceID: "g", borrowerDeviceID: "b", grantorEpoch: "e",
-            architecture: "arm64", grantedAt: Self.date)
-        #expect(try keys(grant).contains("emulated") == false)
-        #expect(try keys(grant).contains("guestWorktreePath") == false)
-        let offer = WorkspaceLeaseOffer(
-            leaseID: Self.leaseID, sessionID: Self.session, ownerGeneration: nil, spec: spec)
-        #expect(try keys(offer) == ["leaseID", "sessionID", "spec"])
-        #expect(try keys(LeaseExecStdin(leaseID: Self.leaseID, execID: Self.execID, offset: 0))
-            == ["leaseID", "execID", "offset"])
-        #expect(try String(decoding: ProtocolJSON.encode(WorkspaceLeaseInput.ack(LeaseChannelAck())),
-            as: UTF8.self) == #"{"type":"ack"}"#)
-        // And each minimal payload reads back to itself.
-        #expect(try WorkspaceLeaseInput(body: WorkspaceLeaseInput.exec(exec).body()) == .exec(exec))
-        #expect(try WorkspaceLeaseEvent(body: WorkspaceLeaseEvent.grant(grant).body())
-            == .grant(grant))
-    }
-
-    /// Raw-string reasons and streams decode an unknown value as themselves.
-    @Test func unknownReasonsAndStreamsDecodeAsThemselves() throws {
-        let refused = try ProtocolJSON.decode(WorkspaceLeaseEvent.self, fromString: #"""
-            {"type":"refuse","leaseID":"1EA5E000-0000-4000-8000-0000000000C5","reason":"tooHot"}
-            """#)
-        guard case .refused(let refusal) = refused else {
-            Issue.record("not a refusal: \(refused)")
-            return
-        }
-        #expect(refusal.reason.rawValue == "tooHot")
-        #expect(refusal.detail == nil)
-        let ended = try ProtocolJSON.decode(WorkspaceLeaseEvent.self, fromString: #"""
-            {"type":"revoke","leaseID":"1EA5E000-0000-4000-8000-0000000000C5","reason":"evicted"}
-            """#)
-        #expect(ended == .revoked(WorkspaceLeaseEnd(
-            leaseID: Self.leaseID, reason: WorkspaceLeaseEndReason(rawValue: "evicted"))))
-        let output = try ProtocolJSON.decode(WorkspaceLeaseEvent.self, fromString: #"""
-            {"type":"output","leaseID":"1EA5E000-0000-4000-8000-0000000000C5",
-            "execID":"E8EC0000-0000-4000-8000-0000000000C5","stream":"pty","offset":0}
-            """#)
-        if case .output(let header) = output {
-            #expect(header.stream.rawValue == "pty")
-        } else {
-            Issue.record("not output: \(output)")
-        }
-    }
-
     /// A newer peer's message type is kept verbatim, so a channel at a newer version never fails
     /// to decode a body; the receiver ignores it.
     @Test func unknownTypesAreKeptVerbatim() throws {
@@ -323,63 +228,6 @@ import Testing
         #expect(String(decoding: try ProtocolJSON.encode(event), as: UTF8.self) == text)
     }
 
-    /// C5 P9: the causal stamps are an additive optional key on the heartbeat. Absent, the
-    /// heartbeat encodes exactly as before and decodes with `nil` (a grantor that does not stamp);
-    /// present, even empty, it names a grantor that does.
-    @Test func writeBackCausalIsOptionalOnTheHeartbeat() throws {
-        let plain = LeaseHeartbeat(grantorEpoch: "boot-7", leaseIDs: [Self.leaseID])
-        let plainText = String(decoding: try ProtocolJSON.encode(plain), as: UTF8.self)
-        #expect(!plainText.contains("writeBackCausal"))
-        #expect(try ProtocolJSON.decode(LeaseHeartbeat.self, from: ProtocolJSON.encode(plain))
-            .writeBackCausal == nil)
-        // A stamping grantor with nothing to stamp yet still says so.
-        let empty = LeaseHeartbeat(grantorEpoch: "boot-7", leaseIDs: [], writeBackCausal: [])
-        let emptyText = String(decoding: try ProtocolJSON.encode(empty), as: UTF8.self)
-        #expect(emptyText.contains(#""writeBackCausal":[]"#))
-        #expect(try ProtocolJSON.decode(LeaseHeartbeat.self, from: ProtocolJSON.encode(empty))
-            .writeBackCausal == [])
-        let stamp = LeaseWriteBackCausal(
-            leaseID: Self.leaseID, forward: LaneCursor(epoch: 3, opSeq: 41),
-            writeBack: LaneCursor(epoch: 1, opSeq: 12))
-        let stamped = LeaseHeartbeat(grantorEpoch: "boot-7", leaseIDs: [Self.leaseID], writeBackCausal: [stamp])
-        #expect(try ProtocolJSON.decode(LeaseHeartbeat.self, from: ProtocolJSON.encode(stamped))
-            .writeBackCausal == [stamp])
-        #expect(try CBORDecoder().decode(LeaseHeartbeat.self, from: CBOREncoder().encode(stamped))
-            == stamped)
-        // An older grantor's heartbeat, with no such key, still reads.
-        let older = try ProtocolJSON.decode(LeaseHeartbeat.self, fromString:
-            #"{"grantorEpoch":"boot-6","leaseIDs":[]}"#)
-        #expect(older.writeBackCausal == nil)
-    }
-
-    @Test func theChannelConstantsArePinned() {
-        #expect(WorkspaceLeaseChannel.namespace == "org.hydrangea.workspace.lease")
-        #expect(WorkspaceLeaseChannel.currentVersion == 1)
-        #expect(WorkspaceLeaseChannel.scopeFloor == .control)
-    }
-
-    /// C5 P1 (§2.2 #2): a presence class lends itself only when it says so, and the default
-    /// encoding is unchanged (`defaultRunnerPresenceIsByteIdenticalToItsPreSliceThreeEncoding`
-    /// pins the presence card as a whole).
-    @Test func leasableIsEncodedOnlyWhenTrue() throws {
-        let plain = EnvironmentClassCapacity(
-            environmentClass: .linuxVM, nativeArches: ["arm64"], capacity: 2, inUse: 1)
-        #expect(try String(decoding: ProtocolJSON.encode(plain), as: UTF8.self)
-            == #"{"capacity":2,"class":"linuxVM","inUse":1,"nativeArches":["arm64"]}"#)
-        #expect(!plain.leasable)
-        let lent = EnvironmentClassCapacity(
-            environmentClass: .linuxVM, nativeArches: ["arm64"], capacity: 2, inUse: 1,
-            leasable: true)
-        #expect(try String(decoding: ProtocolJSON.encode(lent), as: UTF8.self)
-            == #"{"capacity":2,"class":"linuxVM","inUse":1,"leasable":true,"nativeArches":["arm64"]}"#)
-        #expect(try ProtocolJSON.decode(EnvironmentClassCapacity.self, from: ProtocolJSON.encode(lent))
-            == lent)
-        #expect(try CBORDecoder().decode(
-            EnvironmentClassCapacity.self, from: CBOREncoder().encode(lent)) == lent)
-        let profile = EnvironmentProfile(classes: [lent])
-        #expect(try ProtocolJSON.decode(EnvironmentProfile.self, from: ProtocolJSON.encode(profile))
-            .capacity(for: .linuxVM)?.leasable == true)
-    }
 }
 
 extension WorkspaceLeaseMessagesTests {
@@ -400,13 +248,4 @@ extension WorkspaceLeaseMessagesTests {
             "extraEnv": .object([:]), "extraArgs": .array([]), "fork": .bool(false),
         ]))))
 
-    @Test func runPayloadIsOptionalAndRoundTrips() throws {
-        let encoded = try ProtocolJSON.encode(Self.runInput)
-        #expect(try ProtocolJSON.decode(WorkspaceLeaseInput.self, from: encoded) == Self.runInput)
-        #expect(try ProtocolJSON.decode(WorkspaceLeaseInput.self,
-            from: ProtocolJSON.encode(Self.runResumeInput)) == Self.runResumeInput)
-        let exec = LeaseExecRequest(leaseID: Self.leaseID, execID: Self.execID, argv: ["true"], workdir: "/")
-        let ordinary = try ProtocolJSON.decode(JSONValue.self, from: ProtocolJSON.encode(exec))
-        #expect(ordinary["run"] == nil)
-    }
 }

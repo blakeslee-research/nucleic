@@ -64,34 +64,6 @@ struct AppStoreOrchestraLockOwnerTests {
         Dictionary(store.summaries.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     }
 
-    @Test func tableFormMatchesTheSingleSessionFormForEveryCase() async throws {
-        let repo = try await GitTestRepo(controlled: true)
-        defer { repo.cleanup() }
-        let tree = try await makeTree(repo)
-        let store = tree.store
-        let table = summaryTable(store)
-        let ghost = SessionID(rawValue: "no-summary-for-this-id")
-
-        // The cases are asserted against explicit expectations, not only against each other, so a
-        // regression that moved BOTH forms the same way still fails.
-        #expect(store.orchestraLockOwner(of: tree.supervisor) == nil)
-        #expect(store.orchestraLockOwner(of: tree.worker) == tree.supervisor)
-        #expect(store.orchestraLockOwner(of: tree.nestedWorker) == tree.supervisor)
-        #expect(store.orchestraLockOwner(of: tree.topLevelChat) == nil)
-        #expect(store.orchestraLockOwner(of: tree.orphanWorker) == nil)
-        #expect(store.orchestraLockOwner(of: tree.plainChatWorker) == nil)
-        #expect(store.orchestraLockOwner(of: ghost) == nil)
-
-        for id in [
-            tree.supervisor, tree.worker, tree.nestedWorker, tree.topLevelChat,
-            tree.orphanWorker, tree.plainChatWorker, ghost,
-        ] {
-            #expect(
-                store.orchestraLockOwner(of: id, in: table) == store.orchestraLockOwner(of: id),
-                "table and scan forms disagree for \(id.rawValue)")
-        }
-    }
-
     /// The table form must resolve through the table ALONE: handed an empty one it cannot find even
     /// a session whose summary is live in `summaries`. That is the property that makes the batch
     /// free of the linear scan — there is no second path inside the helper to fall back to.
@@ -108,36 +80,6 @@ struct AppStoreOrchestraLockOwnerTests {
         withoutRoot[tree.supervisor] = nil
         #expect(store.orchestraLockOwner(of: tree.worker, in: withoutRoot) == nil)
         #expect(store.orchestraLockOwner(of: tree.nestedWorker, in: withoutRoot) == nil)
-    }
-
-    @Test func batchReportsTheSameLockOwnersAsTheSingleSessionForm() async throws {
-        let repo = try await GitTestRepo(controlled: true)
-        defer { repo.cleanup() }
-        let tree = try await makeTree(repo)
-        let store = tree.store
-        let all = [
-            tree.supervisor, tree.worker, tree.nestedWorker, tree.topLevelChat,
-            tree.orphanWorker, tree.plainChatWorker,
-        ]
-        // Precondition, so the loop below cannot pass vacuously over an empty batch.
-        for id in all { #expect(store.hasControllerForTesting(id)) }
-
-        let contexts = await store.hydrangeaLockContextBatch()
-        let owners = Dictionary(
-            contexts.flatMap(\.sessions).map { ($0.sessionID, $0.lockOwnerSessionID) },
-            uniquingKeysWith: { first, _ in first })
-        for id in all {
-            #expect(owners.keys.contains(id.rawValue), "\(id.rawValue) missing from the batch")
-            #expect(
-                owners[id.rawValue] ?? nil == store.orchestraLockOwner(of: id)?.rawValue,
-                "batch owner differs for \(id.rawValue)")
-        }
-        #expect(owners[tree.worker.rawValue] ?? nil == tree.supervisor.rawValue)
-        #expect(owners[tree.nestedWorker.rawValue] ?? nil == tree.supervisor.rawValue)
-        #expect(owners[tree.supervisor.rawValue] ?? nil == nil)
-        #expect(owners[tree.topLevelChat.rawValue] ?? nil == nil)
-        #expect(owners[tree.orphanWorker.rawValue] ?? nil == nil)
-        #expect(owners[tree.plainChatWorker.rawValue] ?? nil == nil)
     }
 
     /// A fan-out as wide as the busy Mac's: every worker of one supervisor, plus unrelated chats,

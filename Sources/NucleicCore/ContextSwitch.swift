@@ -80,7 +80,7 @@ public struct ContextSwitchOffer: Identifiable, Sendable, Equatable {
 /// and account changes impossible to bypass by accepting a stale card.
 public struct ContextSwitchRoutingContext: Sendable, Equatable {
     public var connected: Set<BackendID>
-    public var pinned: BackendID?
+    public var pinned: Set<BackendID>
     public var degraded: Set<BackendID>
     public var limits: IntelligenceRouter.Limits
     public var codexPro: Bool
@@ -88,7 +88,7 @@ public struct ContextSwitchRoutingContext: Sendable, Equatable {
     public var fallbackEffort: String
 
     public init(
-        connected: Set<BackendID>, pinned: BackendID? = nil,
+        connected: Set<BackendID>, pinned: Set<BackendID> = [],
         degraded: Set<BackendID> = [], limits: IntelligenceRouter.Limits = .init(),
         codexPro: Bool = false, fallbackModel: String, fallbackEffort: String
     ) {

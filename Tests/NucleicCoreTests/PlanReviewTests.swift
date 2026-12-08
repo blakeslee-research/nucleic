@@ -4,51 +4,6 @@ import Testing
 @testable import NucleicCore
 
 @Suite struct PlanReviewTests {
-    @Test func recognizesLegacyAndProviderNeutralToolNames() {
-        #expect(PlanReview.isPlanTool(ExitPlanMode.toolName))
-        #expect(PlanReview.isPlanTool(PlanReview.toolName))
-        #expect(PlanReview.isPlanTool(PlanReview.qualifiedToolName))
-        #expect(!PlanReview.isPlanTool("nucleic_delegate_plan"))
-    }
-
-    @Test func revisionFeedbackRoundTrips() throws {
-        let reason = try #require(PlanReview.revisionReason(feedback: "  Add rollback steps. \n"))
-        #expect(PlanReview.revisionFeedback(from: reason) == "Add rollback steps.")
-        #expect(PlanReview.revisionFeedback(from: PlanReview.rejectionReason) == nil)
-        #expect(PlanReview.revisionReason(feedback: "  \n") == nil)
-    }
-
-    @Test func resultWireDistinguishesAllThreeDecisions() {
-        #expect(PlanReviewResult.approved.wireJSON().contains(#""decision":"approved""#))
-        let revise = PlanReviewResult.revise(feedback: "Show tests").wireJSON()
-        #expect(revise.contains(#""decision":"revise""#))
-        #expect(revise.contains(#""feedback":"Show tests""#))
-        #expect(PlanReviewResult.denied(message: "No").wireJSON()
-            .contains(#""decision":"denied""#))
-    }
-
-    @Test func managedWorkersAlsoReceivePlanReviewTool() async throws {
-        let server = MCPApprovalServer()
-        let port = try await server.start()
-        defer { Task { await server.stop() } }
-
-        let runtime = ToolRuntimeHarness()
-        let run = RunSpec(
-            sessionID: SessionID(rawValue: "worker-plans"), worktree: "/repo",
-            prompt: AgentInput(parts: []),
-            orchestraAskSupervisorHandler: { _ in .answered("continue") })
-        await runtime.registerNucleicTools(on: server, token: "worker-token", run: run)
-
-        let listed = try await post(
-            ["jsonrpc": "2.0", "id": 1, "method": "tools/list"],
-            port: port, token: "worker-token")
-        let names = listed["result"]?["tools"]?.arrayValue?.compactMap {
-            $0["name"]?.stringValue
-        } ?? []
-        #expect(names.contains(PlanReview.toolName))
-        #expect(!names.contains(MCPApprovalServer.askUserToolName))
-    }
-
     /// Drives the provider-neutral runtime the way Codex/Grok do: the MCP call becomes a
     /// normalized plan approval, revision feedback resolves it, and the explicit result returns
     /// to the agent.

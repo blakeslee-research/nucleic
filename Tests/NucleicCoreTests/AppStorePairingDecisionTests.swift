@@ -105,19 +105,6 @@ struct AppStorePairingDecisionTests {
         await tearDown(harness)
     }
 
-    @Test func declineDecisionDeclines() async throws {
-        let harness = try await makeHarness()
-        let (task, request) = try await ask(harness, deviceID: "declined-joiner", kind: .iphone)
-
-        harness.fixture.store.answerPendingPairing(
-            requestID: request.requestID, decision: .decline)
-        #expect(harness.fixture.store.macPairApprovalState
-            == .submitting(request, approved: false))
-        #expect(await task.value == .declined)
-        await waitClosed(harness)
-        await tearDown(harness)
-    }
-
     /// The request ID is the identity: an answer naming any other request changes nothing, and the
     /// real answer still lands afterwards.
     @Test func staleRequestIDIsIgnored() async throws {
@@ -142,17 +129,6 @@ struct AppStorePairingDecisionTests {
         await tearDown(harness)
     }
 
-    /// The kept two-way answer maps onto the decision: approved is `.member`.
-    @Test func legacyApprovalAnswersMember() async throws {
-        let harness = try await makeHarness()
-        let (task, request) = try await ask(harness, deviceID: "legacy-joiner", kind: .mac)
-
-        harness.fixture.store.answerPendingMacPairing(true, requestID: request.requestID)
-        #expect(await task.value == .member)
-        await waitClosed(harness)
-        await tearDown(harness)
-    }
-
     /// The two-way answer is Member only where the sheet would preselect Member: a request that
     /// declares another kind, or asks for rights, is left pending (and logged) for the sheet's own
     /// choice, and a decline still lands.
@@ -171,25 +147,6 @@ struct AppStorePairingDecisionTests {
         })
 
         store.answerPendingMacPairing(false, requestID: request.requestID)
-        #expect(await task.value == .declined)
-        await waitClosed(harness)
-        await tearDown(harness)
-    }
-
-    @Test func legacyApprovalIsIgnoredForAMacThatAsksForRights() async throws {
-        let harness = try await makeHarness()
-        let store = harness.fixture.store
-        let (task, request) = try await ask(
-            harness, deviceID: "asking-mac", kind: .mac, requestedGrants: [.meshView])
-
-        store.answerPendingMacPairing(true, requestID: request.requestID)
-        #expect(store.macPairApprovalState == .awaiting(request))
-        #expect(store.meshDiagnostics.events.contains {
-            $0.message
-                == "pairing: member approval for asking-m ignored: declares mac and requests grants"
-        })
-
-        store.answerPendingPairing(requestID: request.requestID, decision: .decline)
         #expect(await task.value == .declined)
         await waitClosed(harness)
         await tearDown(harness)

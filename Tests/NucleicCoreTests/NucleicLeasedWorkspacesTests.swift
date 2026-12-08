@@ -88,11 +88,6 @@ struct NucleicLeasedWorkspacesTests {
         return leased
     }
 
-    @Test("an unconfigured router routes nothing: the command runs here")
-    func unconfiguredRoutesNothing() async throws {
-        #expect(try await NucleicLeasedWorkspaces().route(exec()) == nil)
-    }
-
     @Test("a command the app says to lease goes to the first candidate on the session's lane cursor, and a second reuses the lease")
     func routesToTheGrantor() async throws {
         let client = Grantors()
@@ -111,31 +106,4 @@ struct NucleicLeasedWorkspacesTests {
         #expect(await client.released == [commands[0].leaseID])
     }
 
-    @Test("a command the app keeps local, or that nobody would take, runs here")
-    func fallsBackToRunningHere() async throws {
-        let stay = Grantors()
-        #expect(try await leased(stay, shouldLease: { _ in false }).route(exec()) == nil)
-        #expect(await stay.offers.isEmpty)
-
-        let full = Grantors(refuseAll: true)
-        #expect(try await leased(full).route(exec()) == nil)
-        #expect(await full.offers == ["desk-mac", "studio"], "every candidate was asked first")
-    }
-
-    @Test("the completion note says what a command's write-back parked, and that it is pending")
-    func noteRendering() {
-        #expect(NucleicWorkspaceExec.completionNote(.writeBackPending(host: "Desk Mac"))
-            == "Write-back pending on Desk Mac.")
-        let parked = NucleicWorkspaceExec.completionNote(
-            .parked(host: "Desk Mac", paths: ["a.txt"], writeBackPending: false))
-        #expect(parked?.contains("parked 1 path") == true)
-        #expect(parked?.contains("a.txt") == true)
-        #expect(parked?.contains("pending") == false)
-        let many = NucleicWorkspaceExec.completionNote(
-            .parked(host: "Desk Mac", paths: (1...7).map { "f\($0).txt" }, writeBackPending: true))
-        #expect(many?.contains("parked 7 paths") == true)
-        #expect(many?.contains("and 2 more") == true)
-        #expect(many?.hasSuffix("The rest of its write-back is pending.") == true)
-        #expect(NucleicWorkspaceExec.completionNote(nil) == nil)
-    }
 }

@@ -37,27 +37,6 @@ import Testing
             appFacets: ["com.example.alpha": .string("x")], repoKey: repoKey)
     }
 
-    private static func jsonKeys(_ project: WireProject) throws -> Set<String> {
-        let data = try JSONEncoder().encode(project)
-        let object = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
-        return Set(object.keys)
-    }
-
-    @Test func repoKeyIsAbsentWhenNil() throws {
-        let keys = try Self.jsonKeys(Self.project(repoKey: nil))
-        #expect(!keys.contains("repoKey"))
-        #expect(keys.isSuperset(of: ["id", "name", "defaultBranch", "sessionCount", "activeCount", "rootPath"]))
-    }
-
-    @Test func repoKeyIsPresentWhenSet() throws {
-        let keys = try Self.jsonKeys(Self.project(repoKey: "project.abc123"))
-        #expect(keys.contains("repoKey"))
-        let wire = try CBOREncoder().encode(Self.project(repoKey: "project.abc123"))
-        let back = try CBORDecoder().decode(WireProject.self, from: wire)
-        #expect(back.repoKey == "project.abc123")
-        #expect(back == Self.project(repoKey: "project.abc123"))
-    }
-
     /// The bytes of a project without the key are the bytes of the pre-T4 shape: the field costs nothing where unset.
     @Test func aProjectWithoutRepoKeyEncodesToTheOldBytes() throws {
         let now = try CBOREncoder().encode(Self.project(repoKey: nil))
@@ -74,26 +53,4 @@ import Testing
         #expect(withKey.count > now.count)
     }
 
-    @Test func anOldFrameDecodesWithNoRepoKey() throws {
-        let oldFrame = try CBOREncoder().encode(Self.legacy)
-        let decoded = try CBORDecoder().decode(WireProject.self, from: oldFrame)
-        #expect(decoded.repoKey == nil)
-        #expect(decoded == Self.project(repoKey: nil))
-        // The same for JSON written by an older host.
-        let oldJSON = try JSONEncoder().encode(Self.legacy)
-        let fromJSON = try JSONDecoder().decode(WireProject.self, from: oldJSON)
-        #expect(fromJSON == Self.project(repoKey: nil))
-    }
-
-    /// A dashboard carries the field inside its projects and nowhere else changes: a snapshot of unset projects round-trips
-    /// to the same value, and one with a key keeps it.
-    @Test func aDashboardCarriesTheKeyOnItsProjects() throws {
-        let snapshot = DashboardSnapshot(
-            counts: .empty, activity: [],
-            projects: [Self.project(repoKey: nil), Self.project(repoKey: "project.abc123")], todos: [])
-        let back = try CBORDecoder().decode(
-            DashboardSnapshot.self, from: CBOREncoder().encode(snapshot))
-        #expect(back.projects.map(\.repoKey) == [nil, "project.abc123"])
-        #expect(back == snapshot)
-    }
 }

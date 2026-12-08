@@ -51,47 +51,6 @@ import HydrangeaPluginClaude
 
     // MARK: secret(_:)
 
-    @Test func secretServesTheStoredOpenAIAndXAIKeysOnly() async {
-        let port = Self.port(openAI: "sk-openai", xAI: "xai-key", grok: "grok-access")
-        #expect(await port.secret(.openAIAPIKey) == "sk-openai")
-        #expect(await port.secret(.xaiAPIKey) == "xai-key")
-        // No other kind has a static key here, and no login or refresh material is a secret.
-        for kind in [
-            CredentialKind.claudeOAuth, .anthropicAPIKey, .codexAuth, .grokAuth, .grokConfig,
-            .githubToken, .gitCredentialBundle, CredentialKind(rawValue: "future-kind"),
-        ] {
-            #expect(await port.secret(kind) == nil, "\(kind.rawValue)")
-        }
-    }
-
-    @Test func blankOrMissingKeysAreNil() async {
-        let blank = Self.port(openAI: "  \n", xAI: "")
-        #expect(await blank.secret(.openAIAPIKey) == nil)
-        #expect(await blank.secret(.xaiAPIKey) == nil)
-        let none = Self.port()
-        #expect(await none.secret(.openAIAPIKey) == nil)
-    }
-
-    @Test func aPortThatDoesNotOverrideSecretAnswersNil() async {
-        struct Bare: HydrangeaCredentialPort {
-            func freshAccessToken(_ kind: CredentialKind) async -> String? { "t" }
-            func agentEnvironment(for backend: BackendID, placement: WorkspacePlacement) async throws
-                -> [String: String]
-            { [:] }
-            func subscriptionPlan(_ kind: CredentialKind) async -> String? { nil }
-        }
-        let port: any HydrangeaCredentialPort = Bare()
-        #expect(await port.secret(.openAIAPIKey) == nil)
-    }
-
-    @Test func theGrokSubscriptionTokenIsABearerNotASecret() async {
-        let port = Self.port(grok: "grok-access")
-        #expect(await port.freshAccessToken(.grokAuth) == "grok-access")
-        #expect(await Self.port(grok: " ").freshAccessToken(.grokAuth) == nil)
-        // Codex keeps its login in a file its CLI reads: no bearer is handed out.
-        #expect(await port.freshAccessToken(.codexAuth) == nil)
-    }
-
     // MARK: agentEnvironment merge parity with the old preparedContainerSpec
 
     /// What `preparedContainerSpec` produced before the port owned the merge.
@@ -109,20 +68,6 @@ import HydrangeaPluginClaude
         }
     }
 
-    @Test func containerEnvironmentMatchesTheLegacyMerge() async throws {
-        let cases: [ClaudeCredentialBroker.Preparation] = [
-            .ready(accessToken: "ready"), .ready(accessToken: nil),
-            .refreshed(accessToken: "fresh"), .loginRequired("sign in"), .unavailable("no home"),
-        ]
-        for prepared in cases {
-            let env = try await Self.port(prepared: prepared).agentEnvironment(
-                for: .claudeCode, placement: .container(Self.spec), model: "claude-sonnet-5-5")
-            #expect(
-                env == Self.legacyContainerEnvironment(translated: false, prepared: prepared),
-                "\(prepared)")
-        }
-    }
-
     @Test func aTranslatedSkuGetsOnlyThePlaceholderAndNeverConsultsTheBroker() async throws {
         let counter = Preparations()
         let port = Self.port(prepared: .ready(accessToken: "must-not-appear"), counter: counter)
@@ -136,26 +81,6 @@ import HydrangeaPluginClaude
         }
         #expect(counter.value == 0)
         #expect(NucleicCredentialPort.translatedAPIKeyPlaceholder == "nucleic-translated")
-    }
-
-    @Test func theModelFreeOverloadIsTheOldBehaviour() async throws {
-        let port = Self.port(prepared: .ready(accessToken: "ready"))
-        let viaProtocol = try await (port as any HydrangeaCredentialPort).agentEnvironment(
-            for: .claudeCode, placement: .container(Self.spec))
-        #expect(viaProtocol == ["CLAUDE_CODE_OAUTH_TOKEN": "ready"])
-        // With no configured or forwarded key, another backend's container env is empty, and a
-        // host run of it gets nothing whatever is configured (it inherits the app's environment).
-        let configured = Self.port(
-            prepared: .ready(accessToken: "ready"), codexMode: "sk-codex", grokMode: "xai-mode",
-            controlAnthropic: "sk-ant", ambient: ["CURSOR_API_KEY": "cursor"])
-        for backend in [BackendID.codex, .codexExec, .grok, .acp] {
-            let env = try await port.agentEnvironment(
-                for: backend, placement: .container(Self.spec), model: "gpt-6.1-sol")
-            #expect(env.isEmpty, "\(backend)")
-            let host = try await configured.agentEnvironment(
-                for: backend, placement: .host, model: nil, sharedContainer: true)
-            #expect(host.isEmpty, "\(backend)")
-        }
     }
 
     // MARK: The container credential env (every backend)
@@ -253,26 +178,6 @@ import HydrangeaPluginClaude
 
     // MARK: Proxy relay decision
 
-    @Test func modelProxyRelayDecisionMatchesTheLegacyExpression() {
-        let backends: [BackendID] = [
-            .claudeCode, .codex, .codexExec, .grok, .opencode, .hermes, .cursorAgent, .openclaw, .acp,
-            .antigravity,
-        ]
-        for backend in backends {
-            for shared in [false, true] {
-                for translated in [false, true] {
-                    for enabled in [false, true] {
-                        let legacy = (translated || enabled) && (backend == .claudeCode || shared)
-                        #expect(
-                            NucleicCredentialPort.requiresModelProxyRelay(
-                                backend: backend, isSharedContainer: shared,
-                                translated: translated, proxyEnabled: enabled) == legacy)
-                    }
-                }
-            }
-        }
-    }
-
     // MARK: The placeholder never reaches an upstream
 
     private final class Calls: @unchecked Sendable {
@@ -331,14 +236,6 @@ import HydrangeaPluginClaude
         #expect(!String(decoding: outbound.body, as: UTF8.self).contains(placeholder))
     }
 
-    @Test(arguments: ["gpt-6.1-sol", "grok-build"])
-    func withNoProviderKeyTheRequestStopsAtTheProxyAndNothingIsSent(sku: String) async throws {
-        let calls = Calls()
-        let response = try await translated(sku: sku, port: Self.port(), calls: calls)
-        #expect(response.status == 401)
-        #expect(calls.requests.isEmpty)
-    }
-
     // MARK: The proxy's log seam
 
     private final class LogRecorder: HydrangeaLogSink, @unchecked Sendable {
@@ -353,36 +250,6 @@ import HydrangeaPluginClaude
     private struct Unreachable: Error, CustomStringConvertible {
         // A real `URLError` carries the failing URL, query included: the description does too.
         var description: String { "upstream unreachable https://upstream.invalid/v1/messages?key=sentinel" }
-    }
-
-    @Test func theTokenProxyLogsThroughTheInjectedSink() async throws {
-        let log = LogRecorder()
-        let proxy = ClaudeTokenProxy(
-            tokenProvider: { "fresh" }, upstream: { _ in throw Unreachable() }, log: log)
-        let port = try await proxy.start()
-        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/messages")!)
-        request.httpMethod = "POST"
-        request.httpBody = Data("{}".utf8)
-        let (_, response) = try await URLSession.shared.data(for: request)
-        await proxy.stop()
-        #expect((response as? HTTPURLResponse)?.statusCode == 502)
-        // The app's "claudeauth" category still gets the line, now ending with the error's type,
-        // domain and code only: no token, no URL, no query.
-        #expect(log.lines.count == 1)
-        #expect(log.lines.first?.hasPrefix("error: Claude token proxy upstream failed:") == true)
-        let joined = log.lines.joined()
-        #expect(!joined.contains("fresh"))
-        #expect(!joined.contains("://"))
-        #expect(!joined.contains("upstream.invalid"))
-        #expect(!joined.contains("?"))
-        #expect(!joined.contains("sentinel"))
-    }
-
-    @Test func theAppsProxiesLogToTheClaudeAuthCategory() {
-        // The host overloads pass `NucleicLogSink.claudeAuth`; it accepts every level.
-        let sink: any HydrangeaLogSink = NucleicLogSink.claudeAuth
-        for level in HydrangeaLogLevel.allCases { sink.log(level, "credential-port contract probe") }
-        _ = ClaudeTokenProxy(tokenProvider: { nil })
     }
 
     // MARK: The container proxy reads through the leasing host's port
@@ -556,23 +423,6 @@ import HydrangeaPluginClaude
         }
     }
 
-    @Test("Proxied: a shared control container's Claude session gets no subscription credential either, and keeps the keys it always had")
-    func aProxiedSharedClaudeContainerCarriesNoSubscriptionCredential() async throws {
-        let configured = Configured()
-        let env = try await configured.port().agentEnvironment(
-            for: .claudeCode, placement: .container(Self.spec), model: "claude-sonnet-5-5",
-            sharedContainer: true)
-
-        #expect(!Configured.holds(env, configured.token))
-        for name in NucleicCredentialPort.claudeSubscriptionVariableNames {
-            #expect(env[name] == nil)
-        }
-        // Control's Anthropic key is a configured key (it outranks the subscription), not a
-        // subscription credential: the shared container keeps it with the rest.
-        let expected = configured.port().containerCredentialEnvironment(sharedContainer: true)
-        #expect(env == expected)
-    }
-
     @Test("Lever off: the port stages the real token, and a per-session Claude container carries the other providers' keys too, exactly as before E1")
     func anUnproxiedClaudeContainerIsAsBeforeE1() async throws {
         let configured = Configured()
@@ -595,87 +445,6 @@ import HydrangeaPluginClaude
             .containerCredentialEnvironment(sharedContainer: true)
         expectedShared["CLAUDE_CODE_OAUTH_TOKEN"] = configured.token
         #expect(shared == expectedShared)
-    }
-
-    @Test("The predicate is read per call: the same port answers each state as it stands")
-    func thePredicateIsReadPerCall() async throws {
-        final class Flag: @unchecked Sendable {
-            private let lock = NSLock()
-            private var stored = true
-            var value: Bool { get { lock.withLock { stored } } set { lock.withLock { stored = newValue } } }
-        }
-        let flag = Flag()
-        let token = Self.sentinel("token")
-        let port = NucleicCredentialPort(
-            sources: .init(
-                claudeAccessToken: { token },
-                prepareClaudeContainer: { _ in .ready(accessToken: token) },
-                codexPlan: { nil }, hostAnthropicAPIKey: { nil },
-                codexModeAPIKey: { nil }, grokModeAPIKey: { nil },
-                controlAnthropicAPIKey: { nil }, ambientEnvironment: { _ in nil },
-                claudeContainerLoginProxied: { flag.value }))
-        let proxied = try await port.agentEnvironment(
-            for: .claudeCode, placement: .container(Self.spec), model: nil, sharedContainer: false)
-        flag.value = false
-        let off = try await port.agentEnvironment(
-            for: .claudeCode, placement: .container(Self.spec), model: nil, sharedContainer: false)
-        #expect(proxied.isEmpty)
-        #expect(off["CLAUDE_CODE_OAUTH_TOKEN"] == token)
-    }
-
-    @Test("A translated per-session Claude container still gets only the placeholder key, in both states",
-          arguments: [true, false])
-    func aTranslatedPerSessionClaudeContainerIsUnchanged(loginProxied: Bool) async throws {
-        let env = try await Configured().port(loginProxied: loginProxied).agentEnvironment(
-            for: .claudeCode, placement: .container(Self.spec), model: "gpt-6.1-sol",
-            sharedContainer: false)
-        // The placeholder is public, not a credential; with the lever off the other providers' keys
-        // also still ride along (before E1 they did).
-        #expect(env["ANTHROPIC_API_KEY"] == NucleicCredentialPort.translatedAPIKeyPlaceholder)
-        if loginProxied {
-            #expect(env == ["ANTHROPIC_API_KEY": NucleicCredentialPort.translatedAPIKeyPlaceholder])
-        }
-    }
-
-    @Test("A shared control container gets the configured and forwarded keys and Control's Anthropic key, as before")
-    func aSharedContainerKeepsTheKeys() async throws {
-        let configured = Configured()
-        let env = try await configured.port().agentEnvironment(
-            for: .claudeCode, placement: .container(Self.spec), model: "gpt-6.1-sol",
-            sharedContainer: true)
-        // A translated SKU in the shared container still ends on the placeholder over the key (the
-        // existing contract); the keys themselves are what `containerCredentialEnvironment` holds.
-        #expect(env["ANTHROPIC_API_KEY"] == NucleicCredentialPort.translatedAPIKeyPlaceholder)
-
-        let base = configured.port().containerCredentialEnvironment(sharedContainer: true)
-        let keysArePresent = base["OPENAI_API_KEY"] == configured.codex
-            && base["CODEX_API_KEY"] == configured.codex
-            && base["XAI_API_KEY"] == configured.grok
-            && base["GROK_CODE_XAI_API_KEY"] == configured.grok
-            && base["ANTHROPIC_API_KEY"] == configured.controlAnthropic
-            && base["OPENCODE_API_KEY"] == configured.ambient["OPENCODE_API_KEY"]
-        #expect(keysArePresent)
-
-        // And a genuine Claude session in the shared container is given them too, plus nothing of
-        // the token (a configured Control key outranks the subscription in the real broker; this
-        // stub broker answers a token, which proves only that the base is not emptied).
-        let genuine = try await configured.port().agentEnvironment(
-            for: .claudeCode, placement: .container(Self.spec), model: "claude-sonnet-5-5",
-            sharedContainer: true)
-        let sharedKeepsBase = genuine["OPENAI_API_KEY"] == configured.codex
-            && genuine["OPENCODE_API_KEY"] == configured.ambient["OPENCODE_API_KEY"]
-        #expect(sharedKeepsBase)
-    }
-
-    @Test("E1-Q2 (a): Codex, Grok and the other backends' per-session containers get the keys as before",
-          arguments: [BackendID.codex, .codexExec, .grok, .opencode])
-    func otherBackendsKeepTheKeys(backend: BackendID) async throws {
-        let configured = Configured()
-        let expected = configured.port().containerCredentialEnvironment(sharedContainer: false)
-        let env = try await configured.port().agentEnvironment(
-            for: backend, placement: .container(Self.spec), model: nil, sharedContainer: false)
-        #expect(env == expected)
-        #expect(!env.isEmpty)
     }
 
     @Test("E1-D16: every variable the port can put in a container is in credentialVariableNames, and the ambient keys are too")

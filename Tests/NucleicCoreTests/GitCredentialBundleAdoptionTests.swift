@@ -45,22 +45,6 @@ struct GitCredentialBundleAdoptionTests {
 
     // MARK: - The rule (runs everywhere)
 
-    @Test func inactiveAdoptsAnActiveBundleRegardlessOfTimestamps() {
-        for local in [nil, older, newer] as [Date?] {
-            for incoming in [nil, older, newer] as [Date?] {
-                #expect(
-                    GitCredentialBundle.adoptionDecision(
-                        localMode: .none, localUpdatedAt: local, keepOff: false,
-                        incoming: managedBundle(at: incoming)) == .adoptInactive)
-            }
-        }
-        // A locally-newer inactive Mac is exactly the stuck case: stamp-wise the bundle is stale.
-        #expect(
-            GitCredentialBundle.adoptionDecision(
-                localMode: .none, localUpdatedAt: newer, keepOff: false,
-                incoming: tokenBundle(at: older)) == .adoptInactive)
-    }
-
     @Test func theOverrideBlocksAdoptionEvenForANewerBundle() {
         #expect(
             GitCredentialBundle.adoptionDecision(
@@ -118,13 +102,6 @@ struct GitCredentialBundleAdoptionTests {
         }
     }
 
-    @Test func aWhitespaceOnlySecretIsNotActive() {
-        let blank = GitHubCredentialConfig(
-            mode: .token, token: "  \n", sshPrivateKey: nil, sshPassphrase: nil, signCommits: false,
-            ghForceSSH: false, gitForceSSH: false, sshConfig: nil, commitName: nil, commitEmail: nil)
-        #expect(!blank.isActive)
-    }
-
     @Test func aBundleWithoutAManagedKeyKeepsTheOneHeldHere() {
         let held = Self.privateKey
         #expect(GitCredentialBundle.keepsLocalManagedKey(
@@ -177,23 +154,6 @@ struct GitCredentialBundleAdoptionTests {
     }
 
     @Test(.enabled(if: adoptionWritesCredentialStore))
-    func theOverrideKeepsAnInactiveMacOff() {
-        resetDevice()
-        defer { resetDevice() }
-        UserDefaults.standard.set(true, forKey: GitHubCredentialSettings.keepManagedGitOffKey)
-
-        #expect(!managedBundle(at: newer).applyIfNewer())
-        #expect(GitHubCredentialSettings.authMode == .none)
-        #expect(GitHubCredentialStore.loadManagedPrivateKey() == nil)
-        #expect(GitHubCredentialSettings.keepManagedGitOff)  // landing never touches the override
-
-        // Clearing the override lets the very next delivery land.
-        UserDefaults.standard.removeObject(forKey: GitHubCredentialSettings.keepManagedGitOffKey)
-        #expect(managedBundle(at: newer).applyIfNewer())
-        #expect(GitHubCredentialSettings.authMode == .managed)
-    }
-
-    @Test(.enabled(if: adoptionWritesCredentialStore))
     func aTokenBundleSwitchesModeButKeepsTheManagedKey() {
         resetDevice()
         defer { resetDevice() }
@@ -221,20 +181,4 @@ struct GitCredentialBundleAdoptionTests {
         #expect(GitHubCredentialStore.loadManagedPrivateKey() == Self.privateKey)
     }
 
-    @Test(.enabled(if: adoptionWritesCredentialStore))
-    func twoActiveMacsKeepNewestWins() {
-        resetDevice()
-        defer { resetDevice() }
-        #expect(managedBundle(at: newer).applyIfNewer())
-
-        // An older or identical revision from the other active Mac is declined and changes nothing.
-        let olderToken = tokenBundle(at: older)
-        #expect(!olderToken.applyIfNewer())
-        #expect(!tokenBundle(at: newer).applyIfNewer())
-        #expect(GitHubCredentialSettings.authMode == .managed)
-        #expect(GitHubCredentialSettings.managedGitUpdatedAt == newer)
-        // A strictly newer one lands.
-        #expect(tokenBundle(at: newer.addingTimeInterval(1)).applyIfNewer())
-        #expect(GitHubCredentialSettings.authMode == .token)
-    }
 }

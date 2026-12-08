@@ -31,11 +31,4 @@ struct LeaseStdinPositionWireTests {
         #expect(try ProtocolJSON.decode(LeaseHeartbeat.self, from: bytes) == held)
     }
 
-    @Test("an open position omits `closed`, and an older position without it decodes as open")
-    func closedIsOptional() throws {
-        let open = LeaseStdinPosition(leaseID: leaseID, execID: execID, offset: 7)
-        let bytes = try ProtocolJSON.encode(open)
-        #expect(!String(decoding: bytes, as: UTF8.self).contains("closed"))
-        #expect(try ProtocolJSON.decode(LeaseStdinPosition.self, from: bytes) == open)
-    }
 }

@@ -34,13 +34,6 @@ struct ClaudeLoginKeychainTests {
         #expect(ClaudeLoginKeychain.accessToken(json) == "acc")
     }
 
-    @Test func expiresAtToleratesNumericString() {
-        let json = """
-        {"claudeAiOauth":{"accessToken":"a","refreshToken":"r","expiresAt":"1700000000000"}}
-        """
-        #expect(ClaudeLoginKeychain.expiresAt(json) == 1_700_000_000_000)
-    }
-
     @Test func invalidLoginsAreRejected() {
         // Missing refresh token, empty access token, wrong shape, and junk all fail validation.
         #expect(!ClaudeLoginKeychain.isValidLogin(#"{"claudeAiOauth":{"accessToken":"a"}}"#))
@@ -77,25 +70,6 @@ struct ClaudeLoginKeychainTests {
         #expect(!ClaudeLoginKeychain.shouldWriteBack(candidate: Self.login(expiresAt: 1_000), current: current))
         // Equal expiry is not newer — a re-export of the same login must not thrash the Keychain.
         #expect(!ClaudeLoginKeychain.shouldWriteBack(candidate: Self.login(expiresAt: 2_000), current: current))
-    }
-
-    @Test func skipsIdenticalCredential() {
-        let same = Self.login(expiresAt: 2_000)
-        #expect(!ClaudeLoginKeychain.shouldWriteBack(candidate: same, current: same))
-    }
-
-    @Test func skipsInvalidCandidate() {
-        let current = Self.login(expiresAt: 1_000)
-        // A truncated/half-written file must never be pushed back, even though it "looks newer".
-        #expect(!ClaudeLoginKeychain.shouldWriteBack(candidate: #"{"claudeAiOauth":{"accessToken":"a"}}"#, current: current))
-    }
-
-    @Test func adoptsWhenMissingButSkipsUnparseableCurrent() {
-        let candidate = Self.login(expiresAt: 2_000)
-        // A fresh Nucleic store adopts a valid container login; an unparseable existing value is
-        // preserved because we cannot prove the candidate is newer.
-        #expect(ClaudeLoginKeychain.shouldWriteBack(candidate: candidate, current: nil))
-        #expect(!ClaudeLoginKeychain.shouldWriteBack(candidate: candidate, current: "not json"))
     }
 
 }

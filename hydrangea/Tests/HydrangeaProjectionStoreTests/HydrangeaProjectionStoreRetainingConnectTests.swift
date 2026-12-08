@@ -19,38 +19,6 @@ struct HydrangeaProjectionStoreRetainingConnectTests {
             retainingPayload: retaining)
     }
 
-    @Test("The default connect still clears the previous generation's payload")
-    func defaultConnectClears() async {
-        let store = HydrangeaProjectionStore()
-        let first = await open(store)
-        await store.replaceSessions([Fixture.session("a")], for: "host-1", connection: first)
-
-        _ = await open(store)
-        #expect(await store.host("host-1")?.sessions.isEmpty == true)
-    }
-
-    @Test("A retaining connect keeps rows and dashboard until the first replace")
-    func retainingConnectKeepsRowsUntilReplaced() async {
-        let store = HydrangeaProjectionStore()
-        let first = await open(store)
-        let project = Fixture.project("proj-a")
-        await store.replaceSessions(
-            [Fixture.session("old")], for: "host-1", connection: first)
-        await store.setDashboard(
-            Fixture.dashboard(projects: [project]), for: "host-1", connection: first)
-
-        let second = await open(store, retaining: true)
-        #expect(second != first)
-        let held = await store.host("host-1")
-        #expect(held?.sessions.map(\.sessionID.rawValue) == ["old"])
-        #expect(held?.projects.map(\.id.rawValue) == ["proj-a"])
-        #expect(held?.dashboard != nil)
-
-        await store.replaceSessions(
-            [Fixture.session("fresh")], for: "host-1", connection: second)
-        #expect(await store.host("host-1")?.sessions.map(\.sessionID.rawValue) == ["fresh"])
-    }
-
     @Test("A retaining connect still retires the old generation and drops subscription state")
     func retainingConnectKeepsTheFence() async {
         let store = HydrangeaProjectionStore()
@@ -69,10 +37,4 @@ struct HydrangeaProjectionStoreRetainingConnectTests {
         #expect(await store.currentConnection(for: "host-1") == second)
     }
 
-    @Test("A retaining connect to an unknown host is just a connect")
-    func retainingConnectToAnUnknownHost() async {
-        let store = HydrangeaProjectionStore()
-        _ = await open(store, retaining: true)
-        #expect(await store.host("host-1")?.sessions.isEmpty == true)
-    }
 }

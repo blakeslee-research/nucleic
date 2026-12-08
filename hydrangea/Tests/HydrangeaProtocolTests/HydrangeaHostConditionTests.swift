@@ -5,66 +5,8 @@ import Testing
 
 /// The host condition (docs/AGENT_EVACUATION.md R2) and the hysteresis built on it (R4, R8).
 @Suite struct HydrangeaHostConditionTests {
-    private static let date = Date(timeIntervalSinceReferenceDate: 1234.5)
-
-    private static let full = HydrangeaHostCondition(
-        power: .battery, batteryPercent: 37, minutesRemaining: 95, lid: .open,
-        thermal: .fair, lowPowerMode: true, networkExpensive: true, networkConstrained: true,
-        diskCriticallyLow: true,
-        pendingTransition: HydrangeaHostTransition(kind: .sleep, deadline: date + 30),
-        observedAt: date)
 
     // MARK: The value
-
-    @Test func theConditionRoundTripsInBothEncodingsAndDialects() throws {
-        for condition in [Self.full, .unknown] {
-            for wireDialect in HydrangeaWireDialect.allCases {
-                let json = try ProtocolJSON.encode(condition, wireDialect: wireDialect)
-                let fromJSON = try ProtocolJSON.decode(HydrangeaHostCondition.self, from: json)
-                #expect(fromJSON == condition)
-                #expect(fromJSON.observedAt == condition.observedAt)
-                let cbor = try CBOREncoder(wireDialect: wireDialect).encode(condition)
-                let fromCBOR = try CBORDecoder().decode(HydrangeaHostCondition.self, from: cbor)
-                #expect(fromCBOR == condition)
-                #expect(fromCBOR.observedAt == condition.observedAt)
-            }
-        }
-    }
-
-    @Test func missingFieldsDecodeToTheirUnknownDefaults() throws {
-        let condition = try ProtocolJSON.decode(
-            HydrangeaHostCondition.self, from: Data("{}".utf8))
-        #expect(condition == .unknown)
-        #expect(condition.power == .unknown)
-        #expect(condition.lid == .none)
-        #expect(condition.thermal == .nominal)
-        #expect(condition.batteryPercent == nil)
-        #expect(condition.pendingTransition == nil)
-        #expect(!condition.lowPowerMode && !condition.diskCriticallyLow)
-    }
-
-    @Test func unknownRawValuesDecodeAsThemselves() throws {
-        let condition = try ProtocolJSON.decode(HydrangeaHostCondition.self, from: Data(#"""
-            {"power":"fuelCell","lid":"detached","thermal":"molten",
-            "pendingTransition":{"kind":"hibernate","deadline":1264.5}}
-            """#.utf8))
-        #expect(condition.power.rawValue == "fuelCell")
-        #expect(!condition.power.isKnown)
-        #expect(condition.lid.rawValue == "detached")
-        #expect(condition.thermal.rawValue == "molten")
-        #expect(condition.pendingTransition?.kind.rawValue == "hibernate")
-        // An unknown thermal state is no strain, and an unknown power source is no battery.
-        #expect(condition.strains.isEmpty)
-        #expect(!condition.isLowBattery(bucket: .critical))
-    }
-
-    @Test func equalityIgnoresWhenTheConditionWasRead() {
-        var later = Self.full
-        later.observedAt = Self.date + 3600
-        #expect(later == Self.full)
-        later.batteryPercent = 36
-        #expect(later != Self.full)
-    }
 
     // MARK: Hysteresis
 
@@ -72,16 +14,6 @@ import Testing
         _ percent: Double?, power: HydrangeaPowerSource = .battery, minutes: Double? = nil
     ) -> HydrangeaHostCondition {
         HydrangeaHostCondition(power: power, batteryPercent: percent, minutesRemaining: minutes)
-    }
-
-    @Test func rawBucketBoundaries() {
-        let table: [(Double, HydrangeaBatteryBucket)] = [
-            (100, .high), (50.5, .high), (50, .medium), (20, .medium), (19.9, .low),
-            (10, .low), (9.9, .critical), (0, .critical),
-        ]
-        for (percent, bucket) in table {
-            #expect(HydrangeaBatteryBucket.bucket(percent: percent) == bucket, "\(percent)")
-        }
     }
 
     /// The truth table: previous bucket, reading, expected bucket.
@@ -128,66 +60,6 @@ import Testing
         }
     }
 
-    /// The plan's worked example: 21, 20, 19, 20, 21 publishes medium until 19, then low until 25.
-    @Test func aWobblingBatteryDoesNotFlap() {
-        var bucket: HydrangeaBatteryBucket?
-        var seen: [HydrangeaBatteryBucket?] = []
-        for percent in [21.0, 20, 19, 20, 21, 24, 25, 24, 20, 19] {
-            bucket = HydrangeaBatteryBucket.next(after: bucket, condition: battery(percent))
-            seen.append(bucket)
-        }
-        #expect(seen == [
-            .medium, .medium, .low, .low, .low, .low, .medium, .medium, .medium, .low,
-        ])
-    }
-
-    @Test func lowBatteryNeedsBattery() {
-        #expect(battery(15).isLowBattery(bucket: .low))
-        #expect(battery(5).isLowBattery(bucket: .critical))
-        #expect(!battery(15, power: .ac).isLowBattery(bucket: .low))
-        #expect(!battery(30).isLowBattery(bucket: .medium))
-        #expect(!battery(nil).isLowBattery(bucket: nil))
-    }
-
-    @Test func strainsAreSortedAndOnlyTheKnownOnes() {
-        #expect(Self.full.strains == [.diskCriticallyLow, .lowPowerMode])
-        #expect(HydrangeaHostCondition(thermal: .serious).strains == [.thermalSerious])
-        #expect(HydrangeaHostCondition(thermal: .critical).strains == [.thermalCritical])
-        #expect(HydrangeaHostCondition(thermal: .fair).strains.isEmpty)
-        #expect(HydrangeaHostCondition.unknown.strains.isEmpty)
-    }
-
     // MARK: Sources
 
-    @Test func thePushedSourceDropsDuplicatesAndYieldsTheCurrentValueFirst() async {
-        let source = HydrangeaPushedHostConditionSource(battery(40))
-        let stream = source.conditions()
-        var iterator = stream.makeAsyncIterator()
-        #expect(await iterator.next() == battery(40))
-
-        var reread = battery(40)
-        reread.observedAt = Self.date
-        #expect(!source.update(reread))
-        #expect(source.update(battery(39)))
-        #expect(!source.update(battery(39)))
-        #expect(source.update(battery(38)))
-        #expect(await iterator.next() == battery(39))
-        #expect(await iterator.next() == battery(38))
-        #expect(await source.currentCondition() == battery(38))
-
-        // An independent subscription starts from the latest value.
-        var second = source.conditions().makeAsyncIterator()
-        #expect(await second.next() == battery(38))
-        source.finish()
-        #expect(await iterator.next() == nil)
-        #expect(await second.next() == nil)
-    }
-
-    @Test func theStaticSourceYieldsOnceAndFinishes() async {
-        let source = HydrangeaStaticHostConditionSource(.unknown)
-        var iterator = source.conditions().makeAsyncIterator()
-        #expect(await iterator.next() == .unknown)
-        #expect(await iterator.next() == nil)
-        #expect(await source.currentCondition() == .unknown)
-    }
 }

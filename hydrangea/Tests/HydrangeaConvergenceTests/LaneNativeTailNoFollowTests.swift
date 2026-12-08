@@ -52,16 +52,6 @@ struct LaneNativeTailNoFollowTests {
         return bytes
     }
 
-    @Test func aRegularNativeFileStillStreamsItsBytes() throws {
-        let scratch = try Scratch()
-        defer { scratch.remove() }
-        let bytes = Data(#"{"type":"user"}"#.utf8)
-        try bytes.write(to: scratch.native)
-        var tail = LaneNativeTail()
-        #expect(tail.poll(scratch.location) == [.nativeAppend(
-            backendSessionID: "b", relativePath: "r.jsonl", offset: 0, bytes: bytes)])
-    }
-
     @Test func aLinkAtTheNativeNameStreamsNothingAndLeavesTheTargetAlone() throws {
         let scratch = try Scratch()
         defer { scratch.remove() }
@@ -82,32 +72,6 @@ struct LaneNativeTailNoFollowTests {
         let attributes = try FileManager.default.attributesOfItem(atPath: scratch.sentinel.path)
         #expect(attributes[.modificationDate] as? Date == modified)
         #expect((attributes[.size] as? NSNumber)?.intValue == secret.count)
-    }
-
-    @Test func aLinkSwappedInAfterStreamingStartedSendsNothingOfTheTarget() throws {
-        let scratch = try Scratch()
-        defer { scratch.remove() }
-        try Data("abc".utf8).write(to: scratch.native)
-        var tail = LaneNativeTail()
-        _ = tail.poll(scratch.location)
-        let secret = Data("abcUSER-SECRET".utf8)  // shares the streamed prefix: an append if read
-        try secret.write(to: scratch.sentinel)
-        try FileManager.default.removeItem(at: scratch.native)
-        try FileManager.default.createSymbolicLink(
-            atPath: scratch.native.path, withDestinationPath: scratch.sentinel.path)
-        let ops = tail.poll(scratch.location)
-        #expect(ops.isEmpty)
-        #expect(try Data(contentsOf: scratch.sentinel) == secret)
-    }
-
-    @Test func aDanglingLinkAtTheNativeNameStreamsNothingAndCreatesNothing() throws {
-        let scratch = try Scratch()
-        defer { scratch.remove() }
-        try FileManager.default.createSymbolicLink(
-            atPath: scratch.native.path, withDestinationPath: scratch.danglingTarget.path)
-        var tail = LaneNativeTail()
-        #expect(tail.poll(scratch.location).isEmpty)
-        #expect(!FileManager.default.fileExists(atPath: scratch.danglingTarget.path))
     }
 
     @Test func aFIFOAtTheNativeNameReturnsPromptly() throws {

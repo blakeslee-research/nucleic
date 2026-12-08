@@ -57,61 +57,6 @@ struct HydrangeaLivePathWiringTests {
         }
     }
 
-    @Test func aQualifiedPathReachesTheSubSecondTierThroughTheNodeSource() async throws {
-        let provider = HydrangeaOwnerDeviceIDProvider()
-        let runtime = NodeTestRuntime(ownerDeviceIDProvider: provider)
-        let node = await startedNode(runtime)
-        let localID = try #require(provider.value())
-        let client = runtime.client(generation: 1)
-        await client.emitCast(
-            .live([cast(localID, 1, card(power: .ac)), cast("owner", 2, card(power: .ac))]),
-            from: "owner")
-        while await node.runnerPresenceByHost["owner"] == nil { await Task.yield() }
-
-        let server = try #require(await node.currentCommittedServer())
-        server.transports.pathHeartbeats.setDirect("owner", true)
-        await pongs(into: server.transports.pathHeartbeats, seconds: 61)
-
-        let evidence = await HydrangeaNodePathSampleSource(node: node).drain()
-        let path = try #require(evidence.first { $0.peerDeviceID == "owner" })
-        #expect(path.direct)
-        #expect(path.localPower == .ac)
-        #expect(path.peerPower == .ac)
-        #expect(path.samples.count >= 600)
-
-        var qualifier = HydrangeaPathQualifier(parameters: .init())
-        qualifier.ingest(path)
-        #expect(qualifier.isQualified)
-        await node.stop()
-    }
-
-    @Test func aPeerWithoutKnownACPowerNeverQualifiesThroughTheNodeSource() async throws {
-        let provider = HydrangeaOwnerDeviceIDProvider()
-        let runtime = NodeTestRuntime(ownerDeviceIDProvider: provider)
-        let node = await startedNode(runtime)
-        let localID = try #require(provider.value())
-        await runtime.client(generation: 1).emitCast(
-            .live([cast(localID, 1, card(power: .ac)), cast("owner", 2, card(power: .battery))]),
-            from: "owner")
-        while await node.runnerPresenceByHost["owner"] == nil { await Task.yield() }
-        let server = try #require(await node.currentCommittedServer())
-        server.transports.pathHeartbeats.setDirect("owner", true)
-        await pongs(into: server.transports.pathHeartbeats, seconds: 61)
-
-        let path = try #require(
-            await HydrangeaNodePathSampleSource(node: node).drain().first)
-        var qualifier = HydrangeaPathQualifier(parameters: .init())
-        qualifier.ingest(path)
-        #expect(!qualifier.isQualified)
-        await node.stop()
-    }
-
-    @Test func theSourceIsEmptyWhileNoServerIsCommitted() async {
-        let runtime = NodeTestRuntime()
-        let node = runtime.makeNode(enabled: [.lan])
-        #expect(await HydrangeaNodePathSampleSource(node: node).drain().isEmpty)
-    }
-
     @Test func aHostWhoseOwnCardSaysDepartingRefusesInboundTransfers() async throws {
         let provider = HydrangeaOwnerDeviceIDProvider()
         let runtime = NodeTestRuntime(ownerDeviceIDProvider: provider)

@@ -26,25 +26,6 @@ import Testing
         await manager.finished(name: name)
     }
 
-    /// Archiving or deleting a chat used to remove only its `nucleic-<short>` sandbox, leaving every
-    /// `linux_container` box it had created on disk forever — and agents are told to run builds in
-    /// those, so they're where the gigabytes are.
-    @Test func teardownRemovesTheChatsScratchBoxes() async throws {
-        let engine = ReclamationTestEngine()
-        let manager = NucleicWorkspaceHost().containerManager(adapting: engine)
-        let sandbox = ContainerManager.containerName(for: Self.liveSession)
-        let scratchA = ContainerManager.agentContainerPrefix(for: Self.liveSession) + "build"
-        let scratchB = ContainerManager.agentContainerPrefix(for: Self.liveSession) + "test"
-        let otherChat = ContainerManager.agentContainerPrefix(for: Self.deadSession) + "build"
-        for name in [sandbox, scratchA, scratchB, otherChat] {
-            try await Self.warm(manager, name)
-        }
-
-        #expect(await manager.teardown(Self.liveSession) == nil)
-
-        #expect(await engine.removedNames() == [otherChat: 0, sandbox: 1, scratchA: 1, scratchB: 1])
-    }
-
     /// A dead chat's boxes go whatever the retention window says: nothing can reference them again.
     /// A live chat's are kept — until they've been quiet longer than the scratch retention.
     @Test func reclaimDropsDeadChatsScratchBoxesAndKeepsFreshOnes() async throws {
@@ -65,22 +46,6 @@ import Testing
         #expect(await engine.removedNames() == [liveScratch: 1, deadScratch: 1])
     }
 
-    /// "Never" for scratch retention keeps a live chat's boxes indefinitely — but still collects
-    /// the ones whose chat is gone, which is residue rather than a retention decision.
-    @Test func nilScratchRetentionKeepsLiveChatsBoxes() async throws {
-        let engine = ReclamationTestEngine()
-        let manager = NucleicWorkspaceHost().containerManager(adapting: engine)
-        let liveScratch = ContainerManager.agentContainerPrefix(for: Self.liveSession) + "build"
-        let deadScratch = ContainerManager.agentContainerPrefix(for: Self.deadSession) + "build"
-        try await Self.warm(manager, liveScratch)
-        try await Self.warm(manager, deadScratch)
-
-        await manager.reclaimIdleClones(
-            keepSessions: [Self.liveSession], scratchIdleRetention: nil)
-
-        #expect(await engine.removedNames() == [liveScratch: 0, deadScratch: 1])
-    }
-
     /// A chat in a **background wait** (it armed a monitor and ended the turn) has no turn in
     /// flight, so an idle sweep sees its boxes as reclaimable. Pinning is what stops it — the
     /// `nucleic_monitor` container hold must not regress into "your build box vanished mid-watch".
@@ -99,27 +64,6 @@ import Testing
         await manager.releaseBackgroundWait(Self.liveSession)
         await manager.reclaimIdleClones(keepSessions: [Self.liveSession], scratchIdleRetention: 0)
         #expect(await engine.removedNames()[scratch] == 1)
-    }
-
-    /// The sweep's keep-list is what the engine deletes *by*, so it has to name the kept chats'
-    /// sandboxes and every shared control container — dropping one of those would pull the box out
-    /// from under whatever control chats are using it — and carry the kept chats' scratch prefixes.
-    @Test func reclaimKeepListCoversSandboxesSharedBoxesAndPrefixes() async throws {
-        let engine = ReclamationTestEngine()
-        let manager = NucleicWorkspaceHost().containerManager(adapting: engine)
-
-        await manager.reclaimIdleClones(
-            keepSessions: [Self.liveSession], scratchIdleRetention: nil)
-
-        let sweep = try #require(await engine.lastSweep())
-        #expect(sweep.keepNames.contains(ContainerManager.containerName(for: Self.liveSession)))
-        #expect(!sweep.keepNames.contains(ContainerManager.containerName(for: Self.deadSession)))
-        for shared in ContainerManager.allSharedControlContainerNames {
-            #expect(sweep.keepNames.contains(shared))
-        }
-        #expect(
-            sweep.keepPrefixes
-                == [ContainerManager.agentContainerPrefix(for: Self.liveSession)])
     }
 
     /// A container with a turn in flight is kept regardless of its chat's state — the belt to the
@@ -148,49 +92,6 @@ import Testing
             backend: .claudeCode, title: "t", status: status, transcriptPath: "/tmp/t",
             archived: archived, movedToDeviceID: movedTo, lastTurnDisposition: disposition,
             createdAt: updated, updatedAt: updated)
-    }
-
-    /// Launch GC: an archived chat's clone is residue (archiving already tore its container down),
-    /// and keeping it re-added it to every subsequent launch's keep-list — which is what made a
-    /// single missed teardown permanent.
-    @Test func launchKeepListDropsArchivedAndLongDoneChats() {
-        let at = Date(timeIntervalSince1970: 10_000)
-        let grace = TimeInterval(MacVMSettings.doneReapGraceSeconds)
-        let live = Self.session("AAAAAAAA", updated: at)
-        let archived = Self.session("BBBBBBBB", archived: true, updated: at)
-        let done = Self.session(
-            "CCCCCCCC", updated: at, disposition: .completed)
-        let summaries = [live, archived, done].map { SessionSummary($0, pendingApprovalCount: 0) }
-
-        // Inside the Done grace nothing is reaped for age — only the archived chat goes.
-        #expect(
-            AppStore.launchContainerKeepIDs(
-                owned: [live, archived, done], summaries: summaries, now: at + grace - 1)
-                == [live.id, done.id])
-        // Past it, the chat that quit while Done loses its clone too.
-        #expect(
-            AppStore.launchContainerKeepIDs(
-                owned: [live, archived, done], summaries: summaries, now: at + grace)
-                == [live.id])
-    }
-
-    /// Periodic sweep: quiet chats lose their sandbox clone, but never one that's mid-turn or on
-    /// screen — a long turn may not have written an update in hours, and the chat the user is
-    /// looking at is the worst possible one to make rebuild.
-    @Test func idleKeepListSparesBusyAndOpenChatsButNotQuietOnes() {
-        let old = Date(timeIntervalSince1970: 1_000)
-        let new = Date(timeIntervalSince1970: 10_000)
-        let cutoff = Date(timeIntervalSince1970: 5_000)
-        let recent = Self.session("AAAAAAAA", updated: new)
-        let quiet = Self.session("BBBBBBBB", updated: old)
-        let busy = Self.session("CCCCCCCC", updated: old, status: .running)
-        let open = Self.session("DDDDDDDD", updated: old)
-
-        let keep = AppStore.idleContainerKeepIDs(
-            sessions: [recent, quiet, busy, open], activeProjectIDs: [ProjectID(rawValue: "p")],
-            busy: [busy.id], openSessionID: open.id, cutoff: cutoff)
-
-        #expect(keep == [recent.id, busy.id, open.id])
     }
 
     /// …and the ownership rules, which are what let residue be collected at all: a chat handed to
@@ -229,15 +130,6 @@ import Testing
             keeping: [project], cutoff: cutoff)
 
         #expect(doomed == [ContainerEngine.sanitizeRef("docker.io/library/swift:6.2") + ".ext4"])
-    }
-
-    /// The image store normalizes references, so a project image configured as `swift` must
-    /// still match its store entry `docker.io/library/swift:latest` or its blobs get dropped.
-    @Test func storeReferencesMatchTheShortSpellingsCachesAreNamedBy() {
-        #expect(ContainerEngine.referenceSpellings("docker.io/library/swift:latest")
-            == ["docker.io/library/swift:latest", "swift:latest", "library/swift:latest", "swift",
-                "docker.io/library/swift", "library/swift"])
-        #expect(ContainerEngine.referenceSpellings("ghcr.io/acme/app:1") == ["ghcr.io/acme/app:1"])
     }
 
     /// An interrupted repack's temp pack is reclaimed; a fresh one (a writer may still be

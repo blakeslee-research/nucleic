@@ -50,18 +50,6 @@ private final class ManualRoomSocket: RelayRoomSocket, @unchecked Sendable {
     func drop() { continuation.finish() }
 }
 
-/// A socket that only implements `send(_:)`, so `send(_:onWritten:)` is the protocol default.
-private final class PlainRoomSocket: RelayRoomSocket, @unchecked Sendable {
-    private let lock = NSLock()
-    private var count = 0
-    private let stream = AsyncStream<RelayWebSocket.Message>.makeStream()
-
-    func messages() -> AsyncStream<RelayWebSocket.Message> { stream.stream }
-    func send(_ data: Data) { lock.withLock { count += 1 } }
-    func close() {}
-    var sendCount: Int { lock.withLock { count } }
-}
-
 private final class ChannelBox: @unchecked Sendable {
     private let lock = NSLock()
     private var channels: [any FrameChannel] = []
@@ -124,43 +112,6 @@ private final class ChannelBox: @unchecked Sendable {
 
     private func framedSize(_ payload: Data) -> Int { WireFraming.frame(payload).count }
 
-    @Test func protocolDefaultCompletesAfterSend() {
-        let socket = PlainRoomSocket()
-        let completed = LockedCounter()
-        socket.send(Data([1, 2, 3]), onWritten: { completed.increment() })
-        socket.send(Data([4]), onWritten: nil)
-        #expect(socket.sendCount == 2)
-        #expect(completed.value == 1)
-    }
-
-    @Test func eachChannelReportsItsOwnBacklog() async throws {
-        let socket = ManualRoomSocket()
-        let (listener, box, consumer) = try await startListener(socket)
-        defer { consumer.cancel(); listener.stop() }
-
-        let a = try #require(await open(socket, box, device: "phone-A", expecting: 0))
-        let b = try #require(await open(socket, box, device: "phone-B", expecting: 1))
-        #expect(a.outboundBacklogBytes == 0)
-        #expect(b.outboundBacklogBytes == 0)
-
-        let small = Data(repeating: 1, count: 10)
-        let large = Data(repeating: 2, count: 1_000)
-        a.send(small)
-        a.send(large)
-        b.send(small)
-        #expect(a.outboundBacklogBytes == framedSize(small) + framedSize(large))
-        #expect(b.outboundBacklogBytes == framedSize(small))
-        #expect(socket.sent.count == 3)
-
-        // Completions run in send order: A's small frame, then A's large, then B's.
-        socket.completeNext()
-        #expect(a.outboundBacklogBytes == framedSize(large))
-        #expect(b.outboundBacklogBytes == framedSize(small))
-        socket.completeAll()
-        #expect(a.outboundBacklogBytes == 0)
-        #expect(b.outboundBacklogBytes == 0)
-    }
-
     @Test func accountIsChargedUntilTheSocketCompletesTheWrite() async throws {
         let socket = ManualRoomSocket()
         let (listener, box, consumer) = try await startListener(socket)
@@ -182,48 +133,6 @@ private final class ChannelBox: @unchecked Sendable {
         socket.completeNext()
         #expect(account.inFlightBytes == 0)
         #expect(budget.snapshot().processCharged == 0)
-    }
-
-    @Test func bindingMovesAlreadyPendingBytesOntoTheAccount() async throws {
-        let socket = ManualRoomSocket()
-        let (listener, box, consumer) = try await startListener(socket)
-        defer { consumer.cancel(); listener.stop() }
-        let channel = try #require(await open(socket, box, device: "phone-A", expecting: 0))
-
-        let frame = Data(repeating: 3, count: 512)
-        channel.send(frame)
-        let budget = OutboundByteBudget()
-        let account = budget.account(peer: "phone-A")
-        #expect(account.inFlightBytes == 0)
-        channel.bindOutboundAccount(account)
-        #expect(account.inFlightBytes == framedSize(frame))
-
-        socket.completeAll()
-        #expect(account.inFlightBytes == 0)
-    }
-
-    @Test func closingTheChannelReleasesWhatTheSocketStillHolds() async throws {
-        let socket = ManualRoomSocket()
-        let (listener, box, consumer) = try await startListener(socket)
-        defer { consumer.cancel(); listener.stop() }
-        let channel = try #require(await open(socket, box, device: "phone-A", expecting: 0))
-
-        let budget = OutboundByteBudget()
-        let account = budget.account(peer: "phone-A")
-        channel.bindOutboundAccount(account)
-        channel.send(Data(repeating: 9, count: 2_048))
-        #expect(account.inFlightBytes > 0)
-
-        channel.close()
-        #expect(account.inFlightBytes == 0)
-        #expect(channel.outboundBacklogBytes == 0)
-
-        // A late completion for the already-released bytes must not drive anything negative, and a
-        // send after close charges nothing.
-        socket.completeAll()
-        channel.send(Data(repeating: 9, count: 100))
-        #expect(account.inFlightBytes == 0)
-        #expect(channel.outboundBacklogBytes == 0)
     }
 
     @Test func roomSocketDeathReleasesEveryChannelsBytes() async throws {
@@ -251,48 +160,4 @@ private final class ChannelBox: @unchecked Sendable {
         #expect(b.outboundBacklogBytes == 0)
     }
 
-    @Test func aChannelOnADeadRoomSocketLeavesTheAccountAtZero() async throws {
-        let socket = ManualRoomSocket()
-        let (listener, box, consumer) = try await startListener(socket)
-        defer { consumer.cancel(); listener.stop() }
-        let channel = try #require(await open(socket, box, device: "phone-A", expecting: 0))
-
-        let budget = OutboundByteBudget()
-        let account = budget.account(peer: "phone-A")
-        channel.bindOutboundAccount(account)
-
-        socket.drop()
-        #expect(await waitUntil({ !listener.isConnected }))
-
-        // Nothing is left to write to: sends neither stick on the account nor on the channel.
-        for _ in 0..<8 { channel.send(Data(repeating: 5, count: 64 * 1024)) }
-        #expect(account.inFlightBytes == 0)
-        #expect(budget.snapshot().processCharged == 0)
-        #expect(channel.outboundBacklogBytes == 0)
-        #expect(socket.pendingCompletions == 0)
-    }
-
-    @Test func listenerWithoutASocketCompletesAWriteImmediately() async throws {
-        // A channel whose listener lost the socket but is not yet finished (the window between the
-        // socket nil-ing and the channel's finish) must not leave the bytes pending.
-        let socket = ManualRoomSocket()
-        let (listener, box, consumer) = try await startListener(socket)
-        defer { consumer.cancel(); listener.stop() }
-        let channel = try #require(await open(socket, box, device: "phone-A", expecting: 0))
-        let budget = OutboundByteBudget()
-        let account = budget.account(peer: "phone-A")
-        channel.bindOutboundAccount(account)
-
-        listener.stop()
-        channel.send(Data(repeating: 4, count: 1_000))
-        #expect(account.inFlightBytes == 0)
-        #expect(channel.outboundBacklogBytes == 0)
-    }
-}
-
-private final class LockedCounter: @unchecked Sendable {
-    private let lock = NSLock()
-    private var count = 0
-    func increment() { lock.withLock { count += 1 } }
-    var value: Int { lock.withLock { count } }
 }

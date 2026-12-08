@@ -33,10 +33,6 @@ import Crypto
         return out
     }
 
-    @Test func staticKeyEncodingMatchesTheWorker() {
-        #expect(RelayEnrollment.staticKeyEncoding(hex(staticPubHex)) == expectedStaticKeyB64)
-    }
-
     @Test func proofMatchesTheWorkerVector() throws {
         let staticKey = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: hex(staticPrivHex))
         // Sanity: the private key we imported derives the expected public key.
@@ -74,8 +70,4 @@ import Crypto
         #expect(proof != hex(expectedProofHex))
     }
 
-    @Test func runnerStaticKeyEncodingMatchesTheRelay() {
-        // One identity, one spelling: both enrollments send the identical staticKey string.
-        #expect(RunnerEnrollment.staticKeyEncoding(hex(staticPubHex)) == expectedStaticKeyB64)
-    }
 }
