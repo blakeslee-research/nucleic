@@ -554,12 +554,9 @@ enum ModelCatalog {
         IntelligenceLevel(rawValue: UserDefaults.standard.integer(forKey: defaultIntelligenceLevelKey))
             ?? .fallback
     }
-    /// The pinned routing provider, or nil for "any connected".
-    static var storedIntelligencePinnedProvider: BackendID? {
-        guard let raw = UserDefaults.standard.string(forKey: intelligencePinnedProviderKey),
-            !raw.isEmpty
-        else { return nil }
-        return BackendID(rawValue: raw)
+    /// The providers routing may use (empty = "any connected"); see `IntelligenceProviderSelection`.
+    static var storedIntelligencePinnedProviders: Set<BackendID> {
+        IntelligenceProviderSelection.parse(UserDefaults.standard.string(forKey: intelligencePinnedProviderKey))
     }
     static var storedDefaultAuto: Bool {
         UserDefaults.standard.bool(forKey: defaultAutoKey)

@@ -3215,7 +3215,7 @@ private struct AgentsSettingsTab: View {
     @AppStorage(ModelCatalog.projectMisrouteEnabledKey) private var projectMisrouteEnabled = true
     @AppStorage(ModelCatalog.defaultIntelligenceLevelKey) private var defaultIntelligenceLevel =
         IntelligenceLevel.fallback.rawValue
-    @AppStorage(ModelCatalog.intelligencePinnedProviderKey) private var intelligencePinnedProvider = ""
+    @AppStorage(ModelCatalog.intelligencePinnedProviderKey) private var intelligencePinnedProviders = ""
     @AppStorage(CloudPurposeClassifierMode.storageKey)
     private var cloudClassifier = CloudPurposeClassifierMode.off.rawValue
     @AppStorage(StatusIndicatorVisibility.storageKey) private var statusVisibilityRaw = StatusIndicatorVisibility.everywhere.rawValue
@@ -3278,6 +3278,26 @@ private struct AgentsSettingsTab: View {
 
     /// Providers Nucleic can sign in for via its mediated OAuth — Claude, Codex, and Grok. Others
     /// own their own auth, so no in-app button is offered for them.
+    /// The providers routing may use as the checkboxes show them: the stored selection, with an
+    /// empty one ("Any connected") shown as every box checked.
+    private var allowedProviders: Set<BackendID> {
+        let stored = IntelligenceProviderSelection.parse(intelligencePinnedProviders)
+        return stored.isEmpty ? Set(IntelligenceProviderSelection.selectable) : stored
+    }
+
+    /// One provider's checkbox. Unchecking removes it from the allowed set (never the last one);
+    /// checking every box stores the empty "Any connected" form.
+    private func providerAllowedBinding(_ backend: BackendID) -> Binding<Bool> {
+        Binding(
+            get: { allowedProviders.contains(backend) },
+            set: { allowed in
+                var selection = allowedProviders
+                if allowed { selection.insert(backend) } else { selection.remove(backend) }
+                guard !selection.isEmpty else { return }
+                intelligencePinnedProviders = IntelligenceProviderSelection.format(selection)
+            })
+    }
+
     private static func canLogIn(_ backend: BackendID) -> Bool {
         switch backend {
         case .claudeCode, .codex, .codexExec, .grok, .antigravity: return true
@@ -3347,15 +3367,26 @@ private struct AgentsSettingsTab: View {
                             Text(level.displayName).tag(level.rawValue)
                         }
                     }
-                    Picker("Providers", selection: $intelligencePinnedProvider) {
-                        Text("Any connected").tag("")
-                        Text("Claude only").tag(BackendID.claudeCode.rawValue)
-                        Text("OpenAI only").tag(BackendID.codex.rawValue)
-                        Text("Google only").tag(BackendID.antigravity.rawValue)
+                    LabeledContent("Providers") {
+                        HStack(spacing: 12) {
+                            ForEach(IntelligenceProviderSelection.selectable, id: \.self) { backend in
+                                Toggle(
+                                    IntelligenceProviderSelection.displayName(backend),
+                                    isOn: providerAllowedBinding(backend))
+                                    .toggleStyle(.checkbox)
+                                    // The last allowed provider can't be unchecked: routing needs
+                                    // somewhere to go.
+                                    .disabled(allowedProviders == [backend])
+                            }
+                        }
                     }
-                    .help("Restrict routing to one provider's models — e.g. to keep every "
-                        + "chat on the subscription you prefer. \"Any connected\" picks the "
-                        + "best lane across every provider you're signed in to.")
+                    .help("Which providers' models routing may use — e.g. Claude and Google but "
+                        + "not OpenAI. With every box checked (\"Any connected\") routing picks "
+                        + "the best lane across every provider you're signed in to. If every "
+                        + "checked provider is at its usage limit, routing temporarily uses "
+                        + "another one rather than failing.")
+                    Text("Routing uses: \(IntelligenceProviderSelection.summary(IntelligenceProviderSelection.parse(intelligencePinnedProviders))).")
+                        .settingsCaption()
                     Picker("Classify with a cloud model", selection: $cloudClassifier) {
                         ForEach(CloudPurposeClassifierMode.allCases) { mode in
                             Text(mode.label).tag(mode.rawValue)
@@ -3591,7 +3622,7 @@ private struct AgentsSettingsTab: View {
         .onChange(of: contextSwitchEnabled) { _, _ in pushDefaults() }
         .onChange(of: projectMisrouteEnabled) { _, _ in pushDefaults() }
         .onChange(of: defaultIntelligenceLevel) { _, _ in pushDefaults() }
-        .onChange(of: intelligencePinnedProvider) { _, _ in pushDefaults() }
+        .onChange(of: intelligencePinnedProviders) { _, _ in pushDefaults() }
         .onChange(of: gpt6SolOneMillionContext) { _, _ in pushDefaults() }
         .onChange(of: claudeOneMillionContext) { _, _ in pushDefaults() }
     }
@@ -3696,9 +3727,7 @@ private struct AgentsSettingsTab: View {
         store.intelligenceRoutingEnabled = intelligenceSliderEnabled
         store.contextSwitchEnabled = contextSwitchEnabled
         store.projectMisrouteEnabled = projectMisrouteEnabled
-        store.intelligencePinnedProvider =
-            intelligencePinnedProvider.isEmpty
-                ? nil : BackendID(rawValue: intelligencePinnedProvider)
+        store.intelligencePinnedProviders = IntelligenceProviderSelection.parse(intelligencePinnedProviders)
         store.defaultAuto = defaultAuto
         // Context badges/windows are part of the phone-facing catalog. Refresh it immediately so
         // a paired composer and its usage meter agree with the newly selected launch policy.

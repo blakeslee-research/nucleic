@@ -978,8 +978,10 @@ public enum IntelligenceRouter {
     /// Pick the (model, effort) for `purpose` at `level`.
     ///
     /// - `connected`: backends the user can actually run (`ProviderAvailability`).
-    /// - `pinned`: the preferred Settings provider. It remains strict while usable, but
-    ///   is temporarily bypassed when quota blocks every candidate on that provider.
+    /// - `pinned`: the providers the user allows in Settings (empty = any connected provider).
+    ///   The restriction is strict while any allowed provider has something to run, and is
+    ///   temporarily bypassed only when quota (or an exclusion) blocks every candidate on all
+    ///   of them.
     /// - `backendLock`: in-session routing. The fixed backend cannot be bypassed, but a
     ///   model-family limit may choose the nearest model on that same backend.
     /// - `degraded`: active provider incidents are demoted, never eliminated.
@@ -991,7 +993,7 @@ public enum IntelligenceRouter {
         purpose: PromptPurpose,
         level: IntelligenceLevel,
         connected: Set<BackendID>,
-        pinned: BackendID? = nil,
+        pinned: Set<BackendID> = [],
         backendLock: BackendID? = nil,
         degraded: Set<BackendID> = [],
         limits: Limits = Limits(),
@@ -1019,32 +1021,33 @@ public enum IntelligenceRouter {
         func isExcluded(_ sku: String) -> Bool { excluding?.models.contains(sku) ?? false }
 
         // Whether the pin holds is a whole-route decision (it depends on there being *no*
-        // usable candidate on the pinned lane anywhere), so it is settled before walking the
+        // usable candidate on any allowed lane anywhere), so it is settled before walking the
         // tiers; the per-tier filter below just applies the verdict.
-        let pinnedLane = pinned.map(lane)
-        // Candidates that clear every hard filter — what "the pinned lane still has something to
+        let pinnedLanes = Set(pinned.map(lane))
+        let isPinned = !pinnedLanes.isEmpty
+        func onPinnedLane(_ candidate: Candidate) -> Bool {
+            candidateLane(candidate).map(pinnedLanes.contains) ?? false
+        }
+        // Candidates that clear every hard filter — what "an allowed lane still has something to
         // run" has to mean. With no exclusion this is exactly the quota-eligible set, so a
         // caller that passes none sees the behaviour unchanged.
         let unconstrained = ranked.filter {
             structurallyEligible($0) && !limits.contains(model: $0.sku) && !isExcluded($0.sku)
         }
-        let pinHasNothingLeft =
-            !unconstrained.contains { candidateLane($0) == pinnedLane }
+        let pinHasNothingLeft = !unconstrained.contains(where: onPinnedLane)
         func pinIs(_ blocked: (Candidate) -> Bool) -> Bool {
-            ranked.contains {
-                structurallyEligible($0) && candidateLane($0) == pinnedLane && blocked($0)
-            }
+            ranked.contains { structurallyEligible($0) && onPinnedLane($0) && blocked($0) }
         }
-        // A pin expresses preference, not a request to launch against a provider known to be
+        // A pin expresses preference, not a request to launch against providers known to be
         // rejecting work — nor a lever for forcing a reserved model back into play. Restore it
-        // automatically once the lane has something to run again.
+        // automatically once an allowed lane has something to run again.
         let pinBypassedForLimit =
-            pinnedLane != nil && pinIs { limits.contains(model: $0.sku) } && lockedLane == nil
+            isPinned && pinIs { limits.contains(model: $0.sku) } && lockedLane == nil
             && pinHasNothingLeft
         let pinBypassedForExclusion =
-            pinnedLane != nil && !pinBypassedForLimit && pinIs { isExcluded($0.sku) }
+            isPinned && !pinBypassedForLimit && pinIs { isExcluded($0.sku) }
             && lockedLane == nil && pinHasNothingLeft
-        let honorsPin = pinnedLane != nil && !pinBypassedForLimit && !pinBypassedForExclusion
+        let honorsPin = isPinned && !pinBypassedForLimit && !pinBypassedForExclusion
         let degradedLanes = Set(degraded.map(lane))
 
         // Walk the tiers (requested cell, then the fallback chain) and stop at the first one
@@ -1056,7 +1059,7 @@ public enum IntelligenceRouter {
                     structurallyEligible($0) && !limits.contains(model: $0.sku)
                         && !(honoringExclusion && isExcluded($0.sku))
                 }
-                if honorsPin { usable = usable.filter { candidateLane($0) == pinnedLane } }
+                if honorsPin { usable = usable.filter(onPinnedLane) }
                 // Fallback lanes only run when nothing else in the cell can. Applied before the
                 // incident demotion so an incident on a primary lane never promotes one either.
                 let primary = usable.filter { !isFallbackLane(candidateLane($0)) }
@@ -1163,7 +1166,7 @@ public enum IntelligenceRouter {
             reason += " (within \(gap) competence pts of \(preferred.sku) — \(why))"
         }
         if isFallbackLane(candidateLane(pick)), !preferredWasLimited, !pinBypassedForLimit,
-            !(honorsPin && isFallbackLane(pinnedLane)), !isFallbackLane(lockedLane)
+            !(honorsPin && pinnedLanes.allSatisfy { isFallbackLane($0) }), !isFallbackLane(lockedLane)
         {
             reason += " (fallback lane — no Anthropic, OpenAI or Google model is available for this route)"
         }
@@ -1181,7 +1184,7 @@ public enum IntelligenceRouter {
         secondary: PromptPurpose,
         level: IntelligenceLevel,
         connected: Set<BackendID>,
-        pinned: BackendID? = nil,
+        pinned: Set<BackendID> = [],
         backendLock: BackendID? = nil,
         degraded: Set<BackendID> = [],
         limits: Limits = Limits(),

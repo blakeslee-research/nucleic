@@ -135,10 +135,10 @@ import Testing
 
     @Test func aGooglePinHoldsAndYieldsOnlyToItsQuota() {
         let pinned = IntelligenceRouter.route(
-            purpose: .debugging, level: .deep, connected: allLanes, pinned: .antigravity, fallback: fallback)
+            purpose: .debugging, level: .deep, connected: allLanes, pinned: [.antigravity], fallback: fallback)
         #expect(pinned.model == "gemini-4-neon")
         let exhausted = IntelligenceRouter.route(
-            purpose: .debugging, level: .deep, connected: allLanes, pinned: .antigravity,
+            purpose: .debugging, level: .deep, connected: allLanes, pinned: [.antigravity],
             limits: .init(providers: [.antigravity]), fallback: fallback)
         #expect(BackendID.forModel(exhausted.model) != .antigravity)
         #expect(exhausted.reason.contains("pinned provider is at its usage limit"))

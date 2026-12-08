@@ -1075,9 +1075,9 @@ struct NewChatComposer: View {
             + "\(purposeService != nil)"
     }
 
-    /// The Settings provider pin, resolved ("" = any connected).
-    private var pinnedProvider: BackendID? {
-        pinnedProviderRaw.isEmpty ? nil : BackendID(rawValue: pinnedProviderRaw)
+    /// The Settings provider selection, resolved (empty = any connected).
+    private var pinnedProviders: Set<BackendID> {
+        IntelligenceProviderSelection.parse(pinnedProviderRaw)
     }
 
     /// Backends whose provider currently reports an unresolved status incident — the router
@@ -1112,7 +1112,7 @@ struct NewChatComposer: View {
             purpose: purposeService?.verdict?.purpose ?? .general,
             level: level,
             connected: store.connectedProviders,
-            pinned: pinnedProvider,
+            pinned: pinnedProviders,
             degraded: degradedProviders,
             limits: store.intelligenceRoutingLimits,
             codexPro: store.isCodexPro,
@@ -1403,7 +1403,7 @@ struct NewChatComposer: View {
         else { return nil }
         return NewChatAutomaticSelectionRequest(
             prompt: routingPrompt, level: intelligenceLevel,
-            connected: store.connectedProviders, pinned: pinnedProvider,
+            connected: store.connectedProviders, pinned: pinnedProviders,
             degraded: degradedProviders, limits: store.intelligenceRoutingLimits,
             codexPro: store.isCodexPro, fallbackModel: defaultModel,
             fallbackEffort: defaultEffort)
@@ -1972,7 +1972,7 @@ struct NewChatAutomaticSelectionRequest: Sendable, Equatable {
     var prompt: String
     var level: IntelligenceLevel
     var connected: Set<BackendID>
-    var pinned: BackendID?
+    var pinned: Set<BackendID>
     var degraded: Set<BackendID>
     var limits: IntelligenceRouter.Limits
     var codexPro: Bool

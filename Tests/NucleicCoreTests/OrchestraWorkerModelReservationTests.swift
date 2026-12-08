@@ -165,10 +165,10 @@ struct OrchestraWorkerModelReservationTests {
         let project = try await addProject(store, repo)
         let conductor = try await supervisor(store, project)
         store.defaultOrchestraWorkerModel = OrchestrationMode.intelligentWorkerModel
-        store.setConnectedProvidersForTesting([.claudeCode, .codex])
+        store.setConnectedProvidersForTesting([.claudeCode, .codex, .antigravity])
 
-        func backends(pinned: BackendID?) throws -> Set<BackendID> {
-            store.intelligencePinnedProvider = pinned
+        func backends(pinned: Set<BackendID>) throws -> Set<BackendID> {
+            store.intelligencePinnedProviders = pinned
             var seen = Set<BackendID>()
             for purpose in PromptPurpose.allCases {
                 for level in IntelligenceLevel.allCases {
@@ -184,10 +184,13 @@ struct OrchestraWorkerModelReservationTests {
             return seen
         }
 
-        // Unpinned, the grid genuinely spans both providers — otherwise the pinned checks prove nothing.
-        #expect(try backends(pinned: nil) == [.claudeCode, .codex])
-        #expect(try backends(pinned: .claudeCode) == [.claudeCode])
-        #expect(try backends(pinned: .codex) == [.codex])
+        // Unrestricted, the grid genuinely spans all three providers — otherwise the restricted
+        // checks prove nothing.
+        #expect(try backends(pinned: []) == [.claudeCode, .codex, .antigravity])
+        #expect(try backends(pinned: [.claudeCode]) == [.claudeCode])
+        #expect(try backends(pinned: [.codex]) == [.codex])
+        // Any combination: Claude and Google, never OpenAI.
+        #expect(try backends(pinned: [.claudeCode, .antigravity]) == [.claudeCode, .antigravity])
     }
 
     // MARK: - Scoped to Orchestra

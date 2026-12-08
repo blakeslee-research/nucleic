@@ -306,7 +306,7 @@ struct NucleicApp: App {
                 // paired phone's rail routes under the identical policy (SYNC §5.2 — see
                 // RemoteIntelligence).
                 store.intelligenceRoutingEnabled = ModelCatalog.storedIntelligenceSliderEnabled
-                store.intelligencePinnedProvider = ModelCatalog.storedIntelligencePinnedProvider
+                store.intelligencePinnedProviders = ModelCatalog.storedIntelligencePinnedProviders
                 store.contextSwitchEnabled = ModelCatalog.storedContextSwitchEnabled
                 store.projectMisrouteEnabled = ModelCatalog.storedProjectMisrouteEnabled
                 store.defaultAuto = ModelCatalog.storedDefaultAuto

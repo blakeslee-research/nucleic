@@ -398,7 +398,7 @@ import Testing
                 #expect(grokOnly.reason.contains("fallback lane"))
 
                 let pinned = IntelligenceRouter.route(
-                    purpose: purpose, level: level, connected: all, pinned: .grok,
+                    purpose: purpose, level: level, connected: all, pinned: [.grok],
                     fallback: fallback)
                 #expect(pinned.model == "grok-4.7")
                 #expect(!pinned.reason.contains("no Anthropic, OpenAI or Google model is available"))
@@ -629,21 +629,21 @@ import Testing
         for level in [IntelligenceLevel.light, .balanced, .deep, .max] {
             let route = IntelligenceRouter.route(
                 purpose: .adversarialReview, level: level, connected: [.codex],
-                pinned: nil, fallback: fallback)
+                pinned: [], fallback: fallback)
             #expect(
                 route.model == "gpt-6-astra",
                 "adversarialReview/\(level) should stay on the analytical specialist")
         }
         let top = IntelligenceRouter.route(
             purpose: .adversarialReview, level: .max, connected: [.codex],
-            pinned: nil, fallback: fallback)
+            pinned: [], fallback: fallback)
         #expect(top.effort == "max")
 
         // And it never leaks `ultra`, on any cell it is routed into, Pro plan or not.
         for purpose in allPurposes {
             for level in allLevels {
                 for connected in connectedCombos {
-                    for pinned in [nil] + routedLanes.map(Optional.init) {
+                    for pinned in [Set<BackendID>()] + routedLanes.map { Set([$0]) } {
                         let route = IntelligenceRouter.route(
                             purpose: purpose, level: level, connected: connected,
                             pinned: pinned, codexPro: true, fallback: fallback)
@@ -663,11 +663,11 @@ import Testing
             for level in allLevels {
                 let claude = IntelligenceRouter.route(
                     purpose: purpose, level: level, connected: [.claudeCode, .codex],
-                    pinned: .claudeCode, fallback: fallback)
+                    pinned: [.claudeCode], fallback: fallback)
                 #expect(BackendID.forModel(claude.model) == .claudeCode)
                 let codex = IntelligenceRouter.route(
                     purpose: purpose, level: level, connected: [.claudeCode, .codex],
-                    pinned: .codex, fallback: fallback)
+                    pinned: [.codex], fallback: fallback)
                 #expect(BackendID.forModel(codex.model) == .codex)
             }
         }
@@ -881,7 +881,7 @@ import Testing
         // blocked. The exhausted window costs this account a level, not its lane.
         let pinned = IntelligenceRouter.route(
             purpose: .planning, level: .max,
-            connected: [.claudeCode, .codex], pinned: .claudeCode, limits: limits,
+            connected: [.claudeCode, .codex], pinned: [.claudeCode], limits: limits,
             fallback: fallback)
         #expect(pinned.model == "claude-opus-5-5")
         #expect(pinned.effort == "high")
@@ -1171,7 +1171,7 @@ import Testing
     @Test func quotaTemporarilyOverridesProviderPin() {
         let resolution = IntelligenceRouter.route(
             purpose: .planning, level: .balanced,
-            connected: [.claudeCode, .codex], pinned: .claudeCode,
+            connected: [.claudeCode, .codex], pinned: [.claudeCode],
             limits: .init(providers: [.claudeCode]), fallback: fallback)
         #expect(BackendID.forModel(resolution.model) == .codex)
         #expect(resolution.reason.contains("pinned provider"))
@@ -1180,7 +1180,7 @@ import Testing
     @Test func modelFamilyLimitUsesNearestSamePurposeMatch() {
         let resolution = IntelligenceRouter.route(
             purpose: .planning, level: .balanced,
-            connected: [.claudeCode], pinned: .claudeCode,
+            connected: [.claudeCode], pinned: [.claudeCode],
             limits: .init(models: ["claude-opus-5-5"]), fallback: fallback)
         #expect(resolution.model == "claude-sonnet-5-5")
         #expect(resolution.isAvailable)
@@ -1384,7 +1384,7 @@ import Testing
     @Test func pinnedLaneYieldsWhenEverythingOnItIsExcluded() {
         let resolution = IntelligenceRouter.route(
             purpose: .adversarialReview, level: .deep, connected: [.claudeCode, .codex],
-            pinned: .claudeCode,
+            pinned: [.claudeCode],
             excluding: IntelligenceRouter.Exclusion(
                 model: "claude-opus-5-5", reason: "reserved for the supervisor"),
             fallback: fallback)
@@ -1399,7 +1399,7 @@ import Testing
     @Test func pinnedLaneSurvivesAnExclusionItCanRouteAround() {
         let resolution = IntelligenceRouter.route(
             purpose: .planning, level: .max, connected: [.claudeCode, .codex],
-            pinned: .claudeCode, excluding: reserved, fallback: fallback)
+            pinned: [.claudeCode], excluding: reserved, fallback: fallback)
 
         #expect(BackendID.forModel(resolution.model) == .claudeCode)
         #expect(resolution.model != "claude-fable-5-2")
