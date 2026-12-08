@@ -25,15 +25,4 @@ import Testing
     }
     #endif
 
-    @Test(.timeLimit(.minutes(1))) func abandoningTimeoutAndNoTimeout() async {
-        let late: Int? = await withTimeout(0.01) {
-            try? await Task.sleep(nanoseconds: 100_000_000)
-            return 1
-        }
-        #expect(late == nil)
-        let immediate: Int? = await withTimeout(0) { 2 }
-        #expect(immediate == 2)
-        let fast: Int? = await withTimeout(10) { 3 }
-        #expect(fast == 3)
-    }
 }

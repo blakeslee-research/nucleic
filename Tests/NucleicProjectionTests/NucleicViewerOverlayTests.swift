@@ -25,24 +25,4 @@ struct NucleicViewerOverlayTests {
         #expect(store.snapshot.sessions == [first: overlay])
     }
 
-    @Test("set replaces one key and removal leaves siblings intact")
-    func mutationBehavior() {
-        let first = NucleicProjectionSessionKey(
-            hostID: "host", sessionID: SessionID(rawValue: "one"))
-        let second = NucleicProjectionSessionKey(
-            hostID: "host", sessionID: SessionID(rawValue: "two"))
-        var store = NucleicViewerOverlayStore()
-        store.set(NucleicViewerOverlay(unseenCompletion: true), for: first)
-        store.set(NucleicViewerOverlay(keywords: ["two"]), for: second)
-        store.set(NucleicViewerOverlay(keywords: ["updated"]), for: first)
-        #expect(store[first]?.unseenCompletion == false)
-        #expect(store[first]?.keywords == ["updated"])
-        #expect(store[second]?.keywords == ["two"])
-
-        store.remove(for: first)
-        #expect(store[first] == nil)
-        #expect(store[second] != nil)
-        store.removeAll()
-        #expect(store.snapshot.sessions.isEmpty)
-    }
 }

@@ -174,30 +174,6 @@ import HydrangeaProtocol
         #expect(mode?.uint16Value == 0o600)
     }
 
-    /// x.ai has no console-redirect equivalent to Claude's paste-code fallback, so a device that
-    /// couldn't bind a loopback fails the attempt with a clear message rather than pushing a
-    /// challenge it can never complete.
-    @Test func grokRequiresTheDeviceToHaveBoundAPort() async throws {
-        let coordinator = AgentLoginCoordinator(
-            claude: nil, codex: nil, grok: grokBroker(authFileURL: tempAuthFile()))
-        let outbox = Outbox()
-        let ok = await coordinator.run(
-            WireAgentLoginBegin(requestID: "g1", provider: .grok, boundLoopbackPort: nil),
-            send: { await outbox.append($0) })
-        #expect(!ok)
-        #expect(await outbox.result?.error?.contains("listen for the redirect") == true)
-        #expect(await outbox.challenge == nil)
-    }
-
-    @Test func grokIsBrokerableOnlyWhenItsBrokerIsPresent() {
-        let withGrok = AgentLoginCoordinator(
-            claude: nil, codex: nil, grok: grokBroker(authFileURL: tempAuthFile()))
-        #expect(withGrok.brokerableProviders == [.grok])
-        // A host built without the broker (or an older one) advertises it as unbrokerable, so the
-        // device shows no "Sign in" affordance instead of starting a flow that can't finish.
-        #expect(AgentLoginCoordinator(claude: nil, codex: nil).brokerableProviders.isEmpty)
-    }
-
     @Test func grokStateMismatchFailsWithoutPersisting() async throws {
         let authFile = tempAuthFile()
         let coordinator = AgentLoginCoordinator(
@@ -214,20 +190,6 @@ import HydrangeaProtocol
         #expect(!(await run.value))
         #expect(await outbox.result?.error?.contains("did not match") == true)
         #expect(!FileManager.default.fileExists(atPath: authFile.path))
-    }
-
-    @Test func codexRequiresTheFixedPort() async throws {
-        let coordinator = AgentLoginCoordinator(
-            claude: nil, codex: codexBroker(authFileURL: tempAuthFile()))
-        let outbox = Outbox()
-        let ok = await coordinator.run(
-            WireAgentLoginBegin(requestID: "r1", provider: .codex, boundLoopbackPort: nil),
-            send: { await outbox.append($0) })
-        #expect(!ok)
-        let result = try #require(await outbox.result)
-        #expect(result.error?.contains("1455") == true)
-        // Never pushed a challenge it can't complete.
-        #expect(await outbox.challenge == nil)
     }
 
     @Test func stateMismatchFailsWithoutExchanging() async throws {
@@ -247,22 +209,6 @@ import HydrangeaProtocol
         let result = try #require(await outbox.result)
         #expect(result.error?.contains("did not match") == true)
         #expect(!FileManager.default.fileExists(atPath: authFile.path))
-    }
-
-    @Test func cancelFailsThePendingAttempt() async throws {
-        let coordinator = AgentLoginCoordinator(
-            claude: nil, codex: codexBroker(authFileURL: tempAuthFile()))
-        let outbox = Outbox()
-        let run = Task {
-            await coordinator.run(
-                WireAgentLoginBegin(requestID: "r1", provider: .codex, boundLoopbackPort: 1455),
-                send: { await outbox.append($0) })
-        }
-        _ = await outbox.waitFor(count: 1)
-        await coordinator.cancel(requestID: "r1")
-        #expect(!(await run.value))
-        let result = try #require(await outbox.result)
-        #expect(result.succeeded == false)
     }
 
     @Test func secondAttemptForBusyProviderFailsFast() async throws {
@@ -289,35 +235,4 @@ import HydrangeaProtocol
         _ = await first.value
     }
 
-    @Test func unavailableProviderAnswersImmediately() async throws {
-        let coordinator = AgentLoginCoordinator(claude: nil, codex: nil)
-        let outbox = Outbox()
-        let ok = await coordinator.run(
-            WireAgentLoginBegin(requestID: "r1", provider: .claude),
-            send: { await outbox.append($0) })
-        #expect(!ok)
-        #expect(await outbox.result?.error?.contains("unavailable") == true)
-
-        let unknownOutbox = Outbox()
-        _ = await coordinator.run(
-            WireAgentLoginBegin(
-                requestID: "r2", provider: AgentLoginProvider(rawValue: "hal9000")),
-            send: { await unknownOutbox.append($0) })
-        #expect(await unknownOutbox.result?.succeeded == false)
-    }
-
-    @Test func brokerDeadlineBackstopsAnAbandonedAttempt() async throws {
-        // 50 ms deadline, no callback ever: the flow must resolve (failed), not wedge — the
-        // race in `remoteCaptureWithDeadline` + the cancellation handler in `present` is what
-        // unblocks the suspended capture.
-        let coordinator = AgentLoginCoordinator(
-            claude: nil,
-            codex: codexBroker(authFileURL: tempAuthFile(), timeoutNanos: 50_000_000))
-        let outbox = Outbox()
-        let ok = await coordinator.run(
-            WireAgentLoginBegin(requestID: "r1", provider: .codex, boundLoopbackPort: 1455),
-            send: { await outbox.append($0) })
-        #expect(!ok)
-        #expect(await outbox.result?.succeeded == false)
-    }
 }

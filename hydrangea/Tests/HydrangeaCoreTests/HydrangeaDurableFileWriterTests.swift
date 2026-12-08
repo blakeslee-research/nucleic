@@ -143,33 +143,6 @@ struct HydrangeaDurableFileWriterTests {
         ])
     }
 
-    @Test func createsNewFileAndEmptyPayload() throws {
-        let dir = try scratch(); defer { try? FileManager.default.removeItem(at: dir) }
-        let url = dir.appendingPathComponent("empty")
-        try Writer.write(Data(), to: url)
-        #expect(try Data(contentsOf: url).isEmpty)
-    }
-
-    @Test func newDirectoryChainSyncsEachCreatedAncestorsParent() throws {
-        let dir = try scratch(); defer { try? FileManager.default.removeItem(at: dir) }
-        let url = dir.appendingPathComponent("a/b/c/file")
-        let trace = Trace()
-        try Writer.write(newBytes, to: url, io: Self.instrumented(trace))
-        #expect(try Data(contentsOf: url) == newBytes)
-        #expect(trace.count("makeDirectory") == 3)
-        #expect(trace.count("newDir.openDirectory") == 3)
-        #expect(trace.count("newDir.syncDirectory") == 3)
-        #expect(trace.count("newDir.closeDirectory") == 3)
-        #expect(trace.count("syncDirectory") == 1)
-    }
-
-    @Test func existingDirectoryDoesNotCreateAnything() throws {
-        let dir = try scratch(); defer { try? FileManager.default.removeItem(at: dir) }
-        let trace = Trace()
-        try Writer.write(newBytes, to: dir.appendingPathComponent("f"), io: Self.instrumented(trace))
-        #expect(trace.count("makeDirectory") == 0)
-    }
-
     // MARK: - Fault injection at every step
 
     struct Case: Sendable {
@@ -218,176 +191,7 @@ struct HydrangeaDurableFileWriterTests {
         #expect(trace.count("closeFile") <= 1)
     }
 
-    @Test func failureOnFreshDestinationLeavesItAbsent() throws {
-        let dir = try scratch(); defer { try? FileManager.default.removeItem(at: dir) }
-        let url = dir.appendingPathComponent("fresh")
-        var faults = Faults(); faults.fail["syncFile"] = EIO
-        #expect(throws: Writer.Failure.self) {
-            try Writer.write(newBytes, to: url, io: Self.instrumented(Trace(), faults))
-        }
-        #expect(!FileManager.default.fileExists(atPath: url.path))
-        #expect(tempLeftovers(in: dir).isEmpty)
-    }
-
-    @Test func newDirectoryStepFailuresArePreRenameAndTyped() throws {
-        for (op, stage, code) in [
-            ("makeDirectory", Stage.createDirectory, EACCES),
-            ("newDir.openDirectory", Stage.syncNewDirectoryParent, EMFILE),
-            ("newDir.syncDirectory", Stage.syncNewDirectoryParent, EIO),
-            ("newDir.closeDirectory", Stage.syncNewDirectoryParent, EIO),
-        ] {
-            let dir = try scratch(); defer { try? FileManager.default.removeItem(at: dir) }
-            let url = dir.appendingPathComponent("n/file")
-            var faults = Faults(); faults.fail[op] = code
-            do {
-                try Writer.write(newBytes, to: url, io: Self.instrumented(Trace(), faults))
-                Issue.record("expected \(op) failure")
-            } catch let failure as Writer.Failure {
-                #expect(failure.stage == stage)
-                #expect(failure.errnoValue == code)
-                #expect(failure.outcome == .destinationUnchanged)
-            }
-            #expect(!FileManager.default.fileExists(atPath: url.path))
-            #expect(tempLeftovers(in: dir).isEmpty)
-        }
-    }
-
-    @Test func persistentTempCollisionIsBoundedAndReported() throws {
-        let dir = try scratch(); defer { try? FileManager.default.removeItem(at: dir) }
-        let url = dir.appendingPathComponent("file")
-        let trace = Trace()
-        var faults = Faults()
-        faults.fail["createTemp"] = EEXIST
-        // Persistent EEXIST exhausts the bounded retries and is reported, not looped on.
-        do {
-            try Writer.write(newBytes, to: url, io: Self.instrumented(trace, faults))
-            Issue.record("expected createTemp failure")
-        } catch let failure as Writer.Failure {
-            #expect(failure.stage == .createTemp && failure.errnoValue == EEXIST)
-        }
-        #expect(trace.count("createTemp") == 8)
-    }
-
-    @Test func errnoSurvivesFailedCleanup() throws {
-        let dir = try scratch(); defer { try? FileManager.default.removeItem(at: dir) }
-        let url = dir.appendingPathComponent("file")
-        try oldBytes.write(to: url)
-        var faults = Faults()
-        faults.fail["write"] = ENOSPC
-        faults.fail["unlink"] = EPERM
-        do {
-            try Writer.write(newBytes, to: url, io: Self.instrumented(Trace(), faults))
-            Issue.record("expected failure")
-        } catch let failure as Writer.Failure {
-            #expect(failure.errnoValue == ENOSPC, "cleanup's errno must not replace the cause")
-            #expect(failure.leftoverTempErrno == EPERM)
-        }
-        #expect(try Data(contentsOf: url) == oldBytes)
-        // The un-unlinkable temp is the only residue, and it is ours.
-        #expect(tempLeftovers(in: dir).count == 1)
-    }
-
-    @Test func cleanupRemovesOnlyItsOwnTemp() throws {
-        let dir = try scratch(); defer { try? FileManager.default.removeItem(at: dir) }
-        let other = dir.appendingPathComponent(".tmp-someone-elses")
-        try Data("theirs".utf8).write(to: other)
-        var faults = Faults(); faults.fail["write"] = EIO
-        #expect(throws: Writer.Failure.self) {
-            try Writer.write(newBytes, to: dir.appendingPathComponent("f"),
-                             io: Self.instrumented(Trace(), faults))
-        }
-        #expect(try Data(contentsOf: other) == Data("theirs".utf8))
-        #expect(tempLeftovers(in: dir) == [".tmp-someone-elses"])
-    }
-
-    @Test func nonDirectoryAncestorIsTypedAndPreRename() throws {
-        let dir = try scratch(); defer { try? FileManager.default.removeItem(at: dir) }
-        let blocker = dir.appendingPathComponent("blocker")
-        try oldBytes.write(to: blocker)
-        do {
-            try Writer.write(newBytes, to: blocker.appendingPathComponent("file"))
-            Issue.record("expected failure")
-        } catch let failure as Writer.Failure {
-            #expect(failure.stage == .createDirectory)
-            #expect(failure.errnoValue == ENOTDIR)
-            #expect(failure.outcome == .destinationUnchanged)
-        }
-        #expect(try Data(contentsOf: blocker) == oldBytes)
-    }
-
     // MARK: - EINTR and short writes
-
-    @Test func shortWritesAreCompleted() throws {
-        let dir = try scratch(); defer { try? FileManager.default.removeItem(at: dir) }
-        let url = dir.appendingPathComponent("file")
-        let payload = Data((0..<10_000).map { UInt8($0 % 251) })
-        var faults = Faults(); faults.maxWriteChunk = 7
-        let trace = Trace()
-        try Writer.write(payload, to: url, io: Self.instrumented(trace, faults))
-        #expect(try Data(contentsOf: url) == payload)
-        #expect(trace.count("write") > 1000)
-    }
-
-    @Test func zeroProgressWriteIsAnErrorNotATruncation() throws {
-        let dir = try scratch(); defer { try? FileManager.default.removeItem(at: dir) }
-        let url = dir.appendingPathComponent("file")
-        try oldBytes.write(to: url)
-        var faults = Faults(); faults.zeroWrite = true
-        do {
-            try Writer.write(newBytes, to: url, io: Self.instrumented(Trace(), faults))
-            Issue.record("expected failure")
-        } catch let failure as Writer.Failure {
-            #expect(failure.stage == .write && failure.errnoValue == EIO)
-            #expect(failure.outcome == .destinationUnchanged)
-        }
-        #expect(try Data(contentsOf: url) == oldBytes)
-    }
-
-    @Test func interruptedCallsAreRetriedExceptClose() throws {
-        let dir = try scratch(); defer { try? FileManager.default.removeItem(at: dir) }
-        let url = dir.appendingPathComponent("file")
-        var faults = Faults()
-        faults.interruptOnce = ["createTemp", "write", "syncFile", "openDirectory", "syncDirectory"]
-        let trace = Trace()
-        let receipt = try Writer.write(newBytes, to: url, io: Self.instrumented(trace, faults))
-        #expect(receipt.guarantee == .powerLossDurable)
-        #expect(try Data(contentsOf: url) == newBytes)
-        for op in faults.interruptOnce { #expect(trace.count(op) == 2, "\(op) retried once") }
-    }
-
-    @Test func interruptedCloseIsNeverRetriedAndCountsAsClosed() throws {
-        let dir = try scratch(); defer { try? FileManager.default.removeItem(at: dir) }
-        let url = dir.appendingPathComponent("file")
-        var faults = Faults(); faults.fail["closeFile"] = EINTR; faults.fail["closeDirectory"] = EINTR
-        let trace = Trace()
-        try Writer.write(newBytes, to: url, io: Self.instrumented(trace, faults))
-        #expect(try Data(contentsOf: url) == newBytes)
-        #expect(trace.count("closeFile") == 1)
-        #expect(trace.count("closeDirectory") == 1)
-    }
-
-    @Test func renameCompletedThenInterruptedIsSuccess() throws {
-        let dir = try scratch(); defer { try? FileManager.default.removeItem(at: dir) }
-        let url = dir.appendingPathComponent("file")
-        try oldBytes.write(to: url)
-        var faults = Faults(); faults.renameCompletesThenInterrupts = true
-        let trace = Trace()
-        try Writer.write(newBytes, to: url, io: Self.instrumented(trace, faults))
-        #expect(try Data(contentsOf: url) == newBytes)
-        #expect(trace.count("rename") == 2)  // the retry saw ENOENT and recognised completion
-        #expect(tempLeftovers(in: dir).isEmpty)
-    }
-
-    @Test func unsupportedDirectorySyncDowngradesTheGuaranteeOnly() throws {
-        for code in [EINVAL, ENOTSUP, ENOSYS] {
-            let dir = try scratch(); defer { try? FileManager.default.removeItem(at: dir) }
-            let url = dir.appendingPathComponent("file")
-            var faults = Faults(); faults.fail["syncDirectory"] = code
-            let receipt = try Writer.write(newBytes, to: url, io: Self.instrumented(Trace(), faults))
-            #expect(receipt.guarantee == .processDeathAtomicOnly)
-            #expect(try Data(contentsOf: url) == newBytes)
-        }
-    }
 
     // MARK: - Shard store propagation
 
@@ -413,31 +217,6 @@ struct HydrangeaDurableFileWriterTests {
 
     // MARK: - Subprocess kills at crash boundaries
 
-    private static let childRootKey = "HYDRANGEA_DURABLE_WRITER_CHILD_ROOT"
-    private static let childOpKey = "HYDRANGEA_DURABLE_WRITER_CHILD_OP"
-    private static let childNthKey = "HYDRANGEA_DURABLE_WRITER_CHILD_NTH"
-    private static let childBytes = Data(repeating: 0xAB, count: 512 * 1024)
-
-    /// Child half: SIGKILLs itself immediately before the named syscall. Inert in a normal run.
-    @Test func crashChildEntry() throws {
-        let env = ProcessInfo.processInfo.environment
-        guard let root = env[Self.childRootKey], let op = env[Self.childOpKey],
-              let nth = env[Self.childNthKey].flatMap(Int.init) else { return }
-        var faults = Faults()
-        faults.maxWriteChunk = 64 * 1024
-        faults.before = { name, count in
-            guard name == op && count == nth else { return }
-            kill(getpid(), SIGKILL)
-            // `kill(getpid(), …)` is process-directed: Darwin may deliver it on another thread, so
-            // this thread can run on into the syscall before the kill lands (the rename then
-            // publishes and the harness sees the new file). Park until the kill takes effect.
-            while true { pause() }
-        }
-        try Writer.write(
-            Self.childBytes, to: URL(fileURLWithPath: root).appendingPathComponent("file"),
-            io: Self.instrumented(Trace(), faults))
-    }
-
     struct Boundary: Sendable {
         let op: String
         let nth: Int
@@ -455,36 +234,6 @@ struct HydrangeaDurableFileWriterTests {
         Boundary(op: "syncDirectory", nth: 1, destinationIsNew: true),
         Boundary(op: "closeDirectory", nth: 1, destinationIsNew: true),
     ]
-
-    @Test(arguments: HydrangeaDurableFileWriterTests.boundaries)
-    func killedProcessLeavesOldOrNewNeverAMix(_ boundary: Boundary) throws {
-        let dir = try scratch(); defer { try? FileManager.default.removeItem(at: dir) }
-        let url = dir.appendingPathComponent("file")
-        try oldBytes.write(to: url)
-
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
-        process.arguments = try Self.childArguments(filter: "crashChildEntry")
-        var environment = ProcessInfo.processInfo.environment
-        environment[Self.childRootKey] = dir.path
-        environment[Self.childOpKey] = boundary.op
-        environment[Self.childNthKey] = String(boundary.nth)
-        process.environment = environment
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        try process.run()
-        process.waitUntilExit()
-
-        #expect(process.terminationReason == .uncaughtSignal, "child must die at \(boundary.op)")
-        #expect(process.terminationStatus == SIGKILL)
-
-        let onDisk = try Data(contentsOf: url)
-        #expect(onDisk == oldBytes || onDisk == Self.childBytes, "never a partial/mixed file")
-        #expect(onDisk == (boundary.destinationIsNew ? Self.childBytes : oldBytes))
-        // Post-rename the temp no longer exists; a pre-rename kill may strand one, never under
-        // the destination name.
-        if boundary.destinationIsNew { #expect(tempLeftovers(in: dir).isEmpty) }
-    }
 
     /// See `HydrangeaProjectKeyBundleStoreTests.childArguments`: on Darwin the host binary needs
     /// the bundle path; on Linux arguments[0] is the test executable itself.

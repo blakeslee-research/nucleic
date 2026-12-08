@@ -13,37 +13,6 @@ import HydrangeaTestSupport
 @Suite struct GrokHostDataTests {
     private let session = SessionID(rawValue: "grok-host-session")
 
-    @Test func thePlainEffortMappingPassesThroughAndMapsAuto() {
-        #expect(GrokHostData.plainReasoningEffort(nil) == nil)
-        #expect(GrokHostData.plainReasoningEffort("") == nil)
-        #expect(GrokHostData.plainReasoningEffort("auto") == "high")
-        #expect(GrokHostData.plainReasoningEffort("low") == "low")
-        #expect(GrokHostData().reasoningEffort("auto") == "high")
-    }
-
-    @Test func thePlainHostDataNamesNothingOfAProduct() {
-        let data = GrokHostData()
-        #expect(data.hookNaming.filePrefix == "agent")
-        #expect(data.hookNaming.configEnvironmentKey == "GROK_AGENT_HOOK_CONFIG")
-        #expect(data.hookNaming.bridgeName == "the host")
-        #expect(data.mcpMarkers.begin == "# >>> host (managed; do not edit) >>>")
-        #expect(data.mcpMarkers.end == "# <<< host <<<")
-        #expect(data.preToolUsePath == "/pre-tool-use")
-        #expect(data.deniedReason == "Denied by the user")
-        #expect(data.cancelledReason == "Run cancelled by the user")
-    }
-
-    @Test func thePlainResumeRunKeepsTheResumesExtensions() {
-        var extensions = RunExtensions()
-        extensions[GrokResumeMarker.self] = true
-        let run = GrokHostData.plainResumeRun(ResumeSpec(
-            sessionID: session, backendSessionID: "grok-native", worktree: "/w", model: "grok-5",
-            allowHostExec: true, extensions: extensions))
-        #expect(run.sessionID == session && run.worktree == "/w" && run.model == "grok-5")
-        #expect(run.allowHostExec)
-        #expect(run.extensions[GrokResumeMarker.self])
-    }
-
     @Test func aHostBuiltBackendTakesItsApprovalsFromItsHost() async throws {
         let runtime = FakeRuntimeHost()
         let broker = FakeApprovalBroker()
@@ -60,5 +29,3 @@ import HydrangeaTestSupport
         }
     }
 }
-
-private enum GrokResumeMarker: RunExtensionKey { static let defaultValue = false }

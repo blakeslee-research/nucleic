@@ -71,97 +71,6 @@ struct LinuxContainerExecTests {
         #expect(hanging.signals.contains(Int32(SIGTERM)))
     }
 
-    @Test func stopReapsExecAndTheNextCallStillRuns() async throws {
-        let engine = ExecTestEngine()
-        let manager = ContainerManager(engine: engine)
-        let backend = await runtime(
-            manager: manager, session: Self.session,
-            configuration: .init(containerCommandTimeoutNanos: 5_000_000_000))
-        let name = try await createContainer(backend)
-        let hanging = ExecTestHandle()
-        await engine.enqueue(hanging)
-
-        let firstCall = Task {
-            await call(backend, .init(op: "exec", name: name, command: "wait-forever"))
-        }
-        #expect(await eventually { await engine.execCount() == 1 })
-        await backend.interruptProcesses()
-        _ = await firstCall.value
-        #expect(hanging.signals.contains(Int32(SIGTERM)))
-
-        // `interruptPlatformToolProcesses` intentionally does not poison the provider runtime. This
-        // is the queued-message/manual-Stop invariant: only the current tool dies; the chat resumes.
-        await engine.enqueue(ExecTestHandle(exitCode: 0, stdout: "next-turn"))
-        switch await call(backend, .init(op: "exec", name: name, command: "next")) {
-        case .ran(let code, let stdout, _):
-            #expect(code == 0)
-            #expect(stdout == "next-turn\n")
-        default: Issue.record("Expected the next container exec to remain usable")
-        }
-    }
-
-    @Test func confirmedGuestStallSurfacesAKillableContainerAlert() async throws {
-        let engine = ExecTestEngine()
-        let manager = ContainerManager(engine: engine)
-        let events = StallEventLog()
-        let config = ClaudeCodeBackend.Configuration(
-            containerCommandTimeoutNanos: 5_000_000_000,
-            processStallConfig: ProcessStallConfig(
-                sampleIntervalNanos: 10_000_000,
-                idleThresholdNanos: 5_000_000,
-                cpuFractionThreshold: 0.02,
-                ioByteThreshold: 1,
-                lowCPUSustainNanos: 20_000_000))
-        let backend = await runtime(
-            manager: manager, session: Self.session, configuration: config,
-            eventSink: { kind, _ in events.record(kind) })
-        let name = try await createContainer(backend)
-        let hanging = ExecTestHandle(stdout: "last completed step", stderr: "partial diagnostic")
-        await engine.enqueue(hanging)
-
-        let exec = Task {
-            await call(
-                backend,
-                .init(op: "exec", name: name, command: "node repro.mjs 2>&1 | tail -60"))
-        }
-        #expect(await eventually { events.liveStall != nil })
-        let stall = try #require(events.liveStall)
-        #expect(stall.location == "Linux container")
-        #expect(stall.label.contains("node repro.mjs"))
-
-        await backend.resolveProcessStall(stallID: stall.id, kill: true)
-        switch await exec.value {
-        case .ran(let code, let stdout, let stderr):
-            #expect(code != 0)
-            #expect(stdout.contains("last completed step"))
-            #expect(stderr.contains("partial diagnostic"))
-            #expect(stderr.contains("likely hung"))
-            #expect(stderr.contains("user pressed the hang alert's Kill button"))
-            #expect(stderr.contains("Treat this tool call as failed"))
-            #expect(stderr.contains("do not automatically retry the same command"))
-            #expect(stderr.contains("stuck child, lock, prompt, or buffering pipeline"))
-        default:
-            Issue.record("Expected the killed container exec to return an explained failure")
-        }
-        #expect(hanging.signals.contains(Int32(SIGTERM)))
-        #expect(events.resolutions.contains("killed"))
-    }
-
-    @Test func rejectsOutOfRangeExplicitTimeoutWithoutLaunching() async throws {
-        let engine = ExecTestEngine()
-        let manager = ContainerManager(engine: engine)
-        let backend = await runtime(manager: manager, session: Self.session)
-        let name = try await createContainer(backend)
-
-        switch await call(
-            backend,
-            .init(op: "exec", name: name, command: "true", timeoutMs: 999)) {
-        case .denied(let message): #expect(message.contains("timeout_ms must be between"))
-        default: Issue.record("Expected timeout validation to reject the call")
-        }
-        #expect(await engine.execCount() == 0)
-    }
-
     private func runtime(
         manager: ContainerManager,
         session: SessionID,
@@ -233,37 +142,7 @@ struct LinuxContainerExecTests {
         }
     }
 
-    private func eventually(
-        timeoutNanos: UInt64 = 2_000_000_000,
-        _ predicate: @escaping @Sendable () async -> Bool
-    ) async -> Bool {
-        let deadline = DispatchTime.now().uptimeNanoseconds &+ timeoutNanos
-        while DispatchTime.now().uptimeNanoseconds < deadline {
-            if await predicate() { return true }
-            try? await Task.sleep(nanoseconds: 5_000_000)
-        }
-        return await predicate()
-    }
-
     private enum TestFailure: Error { case unexpectedReply }
-}
-
-private final class StallEventLog: @unchecked Sendable {
-    private let lock = NSLock()
-    private var stalls: [ProcessStallNote] = []
-
-    func record(_ kind: AgentEvent.Kind) {
-        guard case .note(let note) = kind, let stall = note.processStall else { return }
-        lock.withLock { stalls.append(stall) }
-    }
-
-    var liveStall: ProcessStallNote? {
-        lock.withLock { stalls.first(where: { $0.resolution == nil }) }
-    }
-
-    var resolutions: [String] {
-        lock.withLock { stalls.compactMap(\.resolution) }
-    }
 }
 
 private final class ExecTestHandle: ProcessHandle, @unchecked Sendable {

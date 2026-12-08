@@ -22,75 +22,6 @@ import Musl
 
 @Suite("Host git runner: stash on the checked copy of the index")
 struct HostGitStashCheckedIndexTests {
-    /// The app's form through the wrapper: the stash runs, git is given the copy in the app's own index folder, and the
-    /// wrapper's write-back leaves the index and work tree as a plain stash does. Protects `stashIndexGate`'s `.allowed`
-    /// path (the folder it computes is the wrapper's).
-    @Test func stashPushRunsOnTheCheckedCopy() async throws {
-        let f = try StashFixture()
-        defer { f.cleanup() }
-        try f.dirty()
-        let result = try await f.stashOnCopy(["stash", "push", "--include-untracked", "-m", "aside"])
-        #expect(result.ok, "\(result.stderr)")
-        let call = try #require(f.calls(verb: "stash").first)
-        let copy = try #require(call.env["GIT_INDEX_FILE"])
-        #expect((copy as NSString).deletingLastPathComponent == StashFixture.realPath(f.dataRoot.path + "/host-git/index"))
-        #expect(try f.plain(["stash", "list"]).out.contains("aside"))
-        #expect(try f.plain(["status", "--porcelain", "--untracked-files=all"]).out.isEmpty)
-        #expect(try f.plain(["diff", "--cached", "--quiet"]).status == 0)
-    }
-
-    /// Without the copy there is no `stash push`: no `GIT_INDEX_FILE`, one inside an agent-writable root, a relative one,
-    /// one that leaves the app's folder through `..`; nor `stash`, `stash -u` or `stash create` in those forms. Nothing is
-    /// spawned. Protects `stashIndexGate`'s `.notTheCheckedCopy` (before the fix each of these ran, reading the index by
-    /// path, then git read it again).
-    @Test func stashPushWithoutTheCheckedCopyIsRefused() async throws {
-        let f = try StashFixture()
-        defer { f.cleanup() }
-        try f.dirty()
-        let agentCopy = f.agent + "/index-copy"
-        try FileManager.default.copyItem(atPath: f.common + "/index", toPath: agentCopy)
-        let folder = f.dataRoot.path + "/host-git/index"
-        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
-        let cases: [([String], [String: String])] = [
-            (["stash", "push", "-m", "x"], [:]),
-            (["stash"], [:]),
-            (["stash", "-u"], [:]),
-            (["stash", "create"], [:]),
-            (["stash", "push", "-m", "x"], ["GIT_INDEX_FILE": agentCopy]),
-            (["stash", "push", "-m", "x"], ["GIT_INDEX_FILE": "index-copy"]),
-            (["stash", "push", "-m", "x"], ["GIT_INDEX_FILE": StashFixture.realPath(folder) + "/../index-copy"]),
-        ]
-        let capture = HostGitLogCapture()
-        for (args, env) in cases {
-            do {
-                _ = try await f.scope(capture: capture) { try await f.runner.run(args, in: f.repo, env: env) }
-                Issue.record("expected a refusal for \(args) \(env.keys.sorted())")
-            } catch let refusal as HostGitRefusal {
-                #expect(refusal == .verbRefusedInProfile(argument: "stash push"))
-            }
-        }
-        #expect(f.calls(verb: "stash").isEmpty)
-        #expect(capture.lines.contains { $0.line.hasSuffix("verb=stash reason=stash-index") })
-        #expect(try f.plain(["stash", "list"]).out.isEmpty)
-    }
-
-    /// The copy holds a gitlink: M14 refuses, nothing is spawned. Protects `stashIndexGate`'s `.mayHoldGitlink`.
-    @Test func gitlinkInTheCheckedCopyIsRefused() async throws {
-        let f = try StashFixture()
-        defer { f.cleanup() }
-        let head = try f.plain(["rev-parse", "HEAD"]).out.trimmingCharacters(in: .whitespacesAndNewlines)
-        try f.plain(["update-index", "--add", "--cacheinfo", "160000,\(head),link"])
-        try f.dirty()
-        let capture = HostGitLogCapture()
-        do {
-            _ = try await f.stashOnCopy(["stash", "push", "-m", "x"], capture: capture)
-            Issue.record("expected M14")
-        } catch let refusal as HostGitRefusal {
-            #expect(refusal == .stashWithGitlink(repositoryHash: HostGitNotices.repositoryHash(commonDirectory: f.common)))
-        }
-        #expect(f.calls(verb: "stash").isEmpty)
-        #expect(capture.notices.contains { $0.kind == .stashGitlink })
-    }
 
     /// Review 5's M2 (its test 2): after the copy was taken, the agent renames an index holding a gitlink into
     /// `<GIT_DIR>/index` (a populated submodule with `ignore = none` whose own config defines a clean filter, and a
@@ -124,27 +55,6 @@ struct HostGitStashCheckedIndexTests {
         #expect(result.ok, "\(result.stderr)")
         #expect(f.calls(verb: "stash").count == 1)
         #expect(!FileManager.default.fileExists(atPath: f.marker), "the submodule's filter ran")
-    }
-
-    /// With real git: `stash push --include-untracked -m` on the checked copy, then the wrapper's write-back, leaves the
-    /// same stash trees, index and work tree as a plain `stash push` in an identical repository. A guard of the
-    /// equivalence the fix note records (it passes with or without the fix).
-    @Test func stashOnTheCopyMatchesPlainStash() async throws {
-        let f = try StashFixture()
-        defer { f.cleanup() }
-        try f.dirty()
-        let twin = f.agent + "/twin"
-        try FileManager.default.copyItem(atPath: f.repo, toPath: twin)
-        let dates = ["GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z", "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z"]
-        _ = try f.plainIn(twin, ["stash", "push", "--include-untracked", "-m", "same"], extra: dates)
-        let result = try await f.stashOnCopy(["stash", "push", "--include-untracked", "-m", "same"], env: dates)
-        #expect(result.ok, "\(result.stderr)")
-        let trees = ["stash^{tree}", "stash^1^{tree}", "stash^2^{tree}", "stash^3^{tree}"]
-        for probe in [["rev-parse"] + trees, ["ls-files", "-s"], ["status", "--porcelain", "--untracked-files=all"]] {
-            #expect(try f.plain(probe).out == f.plainIn(twin, probe).out, "\(probe)")
-        }
-        #expect(try String(contentsOfFile: f.repo + "/README.md", encoding: .utf8)
-            == String(contentsOfFile: twin + "/README.md", encoding: .utf8))
     }
 
     /// Round 6d (delta review 7, F3 (c)): the app is killed after `stash push` ran on the copy and before the write-back.

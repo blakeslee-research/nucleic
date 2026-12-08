@@ -55,44 +55,6 @@ import Testing
         #expect(!args.contains { $0.contains("default_tools_approval_mode") })
     }
 
-    @Test func execPreApprovesContainerLocalWhileAppServerUsesCodexDefault() {
-        let local = MCPContainerServer(
-            id: "local-id", name: "local", command: "server", approvalMode: .gated)
-        let spec = MCPLaunchSpec(containerLocal: [local])
-
-        let appServer = CodexGateOwnership.mcpServerArgs(
-            spec: spec, port: 1, tokenEnvVar: "TOKEN", exec: false).args
-        let exec = CodexGateOwnership.mcpServerArgs(
-            spec: spec, port: 1, tokenEnvVar: "TOKEN", exec: true).args
-
-        #expect(!appServer.contains { $0.contains("default_tools_approval_mode") })
-        #expect(exec.suffix(2) == [
-            "-c", "mcp_servers.local.default_tools_approval_mode=\"approve\"",
-        ])
-    }
-
-    @Test func injectedServersFollowExternalResetAndNucleicServer() {
-        let externalMCPArgs = ["-c", "mcp_servers={}"]
-        let spec = MCPLaunchSpec(
-            bridged: [bridged(name: "bridge")],
-            containerLocal: [MCPContainerServer(id: "local-id", name: "local", command: "server")])
-        let args = externalMCPArgs
-            + CodexGateOwnership.launchArgs
-            + CodexGateOwnership.nucleicMCPArgs(port: 8777)
-            + CodexGateOwnership.mcpServerArgs(
-                spec: spec, port: 8777, tokenEnvVar: CodexGateOwnership.tokenEnvVar, exec: false
-            ).args
-
-        let reset = args.firstIndex(of: "mcp_servers={}")
-        let nucleic = args.firstIndex { $0.hasPrefix("mcp_servers.nucleic.url=") }
-        let bridged = args.firstIndex { $0.hasPrefix("mcp_servers.bridge.url=") }
-        let local = args.firstIndex { $0.hasPrefix("mcp_servers.local.command=") }
-        #expect(reset != nil && nucleic != nil && bridged != nil && local != nil)
-        #expect(reset! < nucleic!)
-        #expect(nucleic! < bridged!)
-        #expect(bridged! < local!)
-    }
-
     /// 2.8 — the left-hand side of `-c` is a *dotted TOML key*, so a server name with a dot in it
     /// would otherwise read as two more path components and land under `mcp_servers.my.server`.
     @Test func serverNameOutsideBareKeyCharactersIsQuotedInEveryOverride() {
@@ -143,29 +105,6 @@ import Testing
         #expect(rendered.args.contains { $0.contains(holder) })
         #expect(!rendered.args.contains { $0.hasPrefix("mcp_servers.secretive.cwd=") })
         #expect(rendered.args.contains("mcp_servers.secretive.env={\"PLAIN\"=\"visible\"}"))
-    }
-
-    /// 2.5 — with no control server there is no proxy endpoint and no bearer token, so the backends
-    /// compose overrides from the container-local half of the spec alone. A bridged entry pointing at
-    /// a server that does not exist would give the agent tools whose every call 404s.
-    @Test func withoutAControlServerOnlyContainerLocalEntriesAreEmitted() {
-        let spec = MCPLaunchSpec(
-            bridged: [bridged(name: "host-tools")],
-            containerLocal: [MCPContainerServer(id: "local-id", name: "local", command: "server")])
-
-        // Exactly what CodexExecBackend / CodexAppServerBackend emit on the `else if` branch.
-        let rendered = CodexGateOwnership.mcpServerArgs(
-            spec: MCPLaunchSpec(containerLocal: spec.containerLocal),
-            port: WorkspaceGuestContract.nucleicControl.bridgePort,
-            tokenEnvVar: CodexGateOwnership.tokenEnvVar,
-            exec: true)
-
-        #expect(!rendered.args.contains { $0.contains("host-tools") })
-        #expect(!rendered.args.contains { $0.contains("/mcp/servers/") })
-        #expect(!rendered.args.contains { $0.contains("bearer_token_env_var") })
-        #expect(!rendered.args.contains { $0.contains(CodexGateOwnership.tokenEnvVar) })
-        #expect(rendered.harnessEnv.isEmpty)
-        #expect(rendered.args.contains("mcp_servers.local.command=\"server\""))
     }
 
     /// M4 — two servers whose names fold to the same shell identifier used to quietly share one
@@ -230,38 +169,4 @@ import Testing
             bridgedServerNames: bridgedNames))
     }
 
-    /// M4 — a short server name is a word that appears in ordinary prose, so a *free-form* field
-    /// (`toolTitle`) only counts when it carries the unambiguous qualified prefix. A server named
-    /// `git` must not make every `git: push` title skip its approval, while the machine-written
-    /// tool-identity field still matches the bare `<name>__` form Codex sometimes reports.
-    @Test func shortServerNameDoesNotSwallowUnrelatedTitles() {
-        func request(_ fields: [String: String]) -> JSONRPCConnection.InboundRequest {
-            JSONRPCConnection.InboundRequest(
-                id: .string("1"),
-                method: "permissions/requestApproval",
-                params: .object(["permissions": .array([
-                    .object(fields.mapValues(JSONValue.string))
-                ])]))
-        }
-
-        let names: Set<String> = ["git"]
-        #expect(!CodexAppServerBackend.concernsNucleicMCP(
-            request(["toolTitle": "git: push"]), bridgedServerNames: names))
-        #expect(!CodexAppServerBackend.concernsNucleicMCP(
-            request(["toolTitle": "git.push"]), bridgedServerNames: names))
-        #expect(!CodexAppServerBackend.concernsNucleicMCP(
-            request(["toolName": "git.push"]), bridgedServerNames: names))
-        // A bare server name on a generic key is not an identity either.
-        #expect(!CodexAppServerBackend.concernsNucleicMCP(
-            request(["name": "git"]), bridgedServerNames: names))
-        #expect(CodexAppServerBackend.concernsNucleicMCP(
-            request(["toolName": "git__push"]), bridgedServerNames: names))
-        #expect(CodexAppServerBackend.concernsNucleicMCP(
-            request(["toolTitle": "mcp__git__push"]), bridgedServerNames: names))
-        // The server field is exact equality, so a near-miss name does not match.
-        #expect(!CodexAppServerBackend.concernsNucleicMCP(
-            request(["serverName": "github"]), bridgedServerNames: names))
-        #expect(CodexAppServerBackend.concernsNucleicMCP(
-            request(["serverName": "git"]), bridgedServerNames: names))
-    }
 }

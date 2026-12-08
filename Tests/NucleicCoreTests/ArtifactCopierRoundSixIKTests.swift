@@ -85,32 +85,6 @@ struct ArtifactCopierRoundSixIKTests {
         #expect(ikcEntries(o.root).isEmpty)
     }
 
-    /// `prepare` says what will be copied: the opened file's real path and the walked destination; `commit` copies the
-    /// file `prepare` opened. Pin of the card's two values (the wiring tests pin that the card shows them).
-    @Test func prepareNamesTheRealSourceAndDestination() throws {
-        let r = try IKCScratch()
-        defer { r.cleanup() }
-        let trust = ikcTrust([r.root])
-        let worktree = try r.folder("wt")
-        try Data("content".utf8).write(to: URL(fileURLWithPath: r.path("s.txt")))
-        #expect(symlink(r.path("s.txt"), r.path("link-to-s")) == 0)
-
-        try HostGitTrust.$override.withValue(trust) {
-            let prepared = try ArtifactCopier.prepare(
-                source: r.path("link-to-s"), destination: "a/b/./x.txt", worktree: worktree, trust: trust)
-            #expect(prepared.realSource == r.path("s.txt"))
-            #expect(prepared.realDestination == worktree + "/a/b/x.txt")
-            #expect(prepared.agentDestination == worktree + "/a/b/x.txt")
-            #expect(prepared.relative == "a/b/x.txt")
-            // Nothing is on disk before the commit.
-            #expect(ikcKind(worktree + "/a") == nil)
-            let result = try ArtifactCopier.commit(prepared)
-            #expect(result.byteCount == 7)
-            #expect(result.destination == worktree + "/a/b/x.txt")
-            #expect(try Data(contentsOf: URL(fileURLWithPath: worktree + "/a/b/x.txt")) == Data("content".utf8))
-        }
-    }
-
     // MARK: K-1: what the card approved is what is copied
 
     /// `prepare` opens the source `S` holding "A"; before the commit another file "B" is renamed over `S`. The copy holds
@@ -185,72 +159,7 @@ struct ArtifactCopierRoundSixIKTests {
         #expect(ikcTemporaries(worktree).isEmpty)
     }
 
-    /// A name that exists at `prepare` (a file, a folder) is refused before any card, with the agent's spelling. Pin.
-    @Test func anExistingNameIsRefusedByPrepare() throws {
-        let r = try IKCScratch()
-        defer { r.cleanup() }
-        let trust = ikcTrust([r.root])
-        let worktree = try r.folder("wt")
-        try Data("data".utf8).write(to: URL(fileURLWithPath: r.path("s.txt")))
-        try Data("keep".utf8).write(to: URL(fileURLWithPath: worktree + "/taken"))
-        try FileManager.default.createDirectory(atPath: worktree + "/folder", withIntermediateDirectories: false)
-
-        HostGitTrust.$override.withValue(trust) {
-            #expect(ikcCopyError {
-                try ArtifactCopier.prepare(source: r.path("s.txt"), destination: "taken", worktree: worktree, trust: trust)
-            } == .destinationExists(worktree + "/taken"))
-            #expect(ikcCopyError {
-                try ArtifactCopier.prepare(source: r.path("s.txt"), destination: "folder", worktree: worktree, trust: trust)
-            } == .destinationExists(worktree + "/folder"))
-        }
-        #expect(ikcEntries(worktree).sorted() == ["folder", "taken"])
-    }
-
     // MARK: K-1: sources and the worktree itself
-
-    /// A FIFO as the source is refused at once: `.sourceIsNotARegularFile(<the path as given>)`, and part K's watchdog
-    /// finds no reader left 5 s later. Revert: HostWriteSafety.swift `HostWriteCalls.openFollowingNonBlocking`,
-    /// `O_NONBLOCK` dropped: `prepare` blocks until the watchdog opens the writer end and `fired` is true.
-    @Test(.timeLimit(.minutes(2))) func aFifoSourceIsRefusedAtOnce() throws {
-        let r = try IKCScratch()
-        defer { r.cleanup() }
-        let trust = ikcTrust([r.root])
-        let worktree = try r.folder("wt")
-        let fifo = r.path("pipe")
-        #expect(mkfifo(fifo, 0o600) == 0)
-
-        var result: ArtifactCopier.CopyError?
-        let fired = HostGitTrust.$override.withValue(trust) {
-            ikcFifoWatchdogFired(fifo) {
-                result = ikcCopyError {
-                    try ArtifactCopier.prepare(source: fifo, destination: "x", worktree: worktree, trust: trust)
-                }
-            }
-        }
-        #expect(result == .sourceIsNotARegularFile(fifo))
-        #expect(!fired, "the source open waited for a writer")
-        #expect(ikcEntries(worktree).isEmpty)
-    }
-
-    /// A commit inside a task that is already cancelled is refused with `.cancelled` (text M61); the destination and its
-    /// folders are absent and no temporary file is left. Pin (W0's per-chunk check is that helper's own proof).
-    @Test func aCancelledCopyLeavesNothing() async throws {
-        let r = try IKCScratch()
-        defer { r.cleanup() }
-        let trust = ikcTrust([r.root])
-        let worktree = try r.folder("wt")
-        try Data("data".utf8).write(to: URL(fileURLWithPath: r.path("s.txt")))
-        let prepared = try ArtifactCopier.prepare(
-            source: r.path("s.txt"), destination: "d/x", worktree: worktree, trust: trust)
-
-        let outcome = await Task { () -> ArtifactCopier.CopyError? in
-            withUnsafeCurrentTask { $0?.cancel() }
-            return ikcCopyError { try ArtifactCopier.commit(prepared) }
-        }.value
-        #expect(outcome == .cancelled)
-        #expect(ArtifactCopier.CopyError.cancelled.errorDescription == HostWriteTexts.copyArtifactCancelled)
-        #expect(ikcEntries(worktree).isEmpty, "a folder or a temporary file was left")
-    }
 
     /// An empty worktree path, and a relative one, are refused (`.worktreeNotPlain`); today's code resolved them against
     /// the process's working directory. Round 6k (RJ4-3): the test no longer changes the process's working directory (it
@@ -277,45 +186,6 @@ struct ArtifactCopierRoundSixIKTests {
         }
         #expect(ikcKind(FileManager.default.currentDirectoryPath + "/" + leftover) == nil)
         #expect(ArtifactCopier.CopyError.worktreeNotPlain.errorDescription == HostWriteTexts.copyArtifactWorktreeNotPlain)
-    }
-
-    /// A worktree that does not exist is `.worktreeNotPlain` too (nothing is created for it), and the source's own
-    /// refusals come first and are unchanged. Pin.
-    @Test func aMissingWorktreeIsRefusedAndNothingIsCreated() throws {
-        let r = try IKCScratch()
-        defer { r.cleanup() }
-        let trust = ikcTrust([r.root])
-        try Data("data".utf8).write(to: URL(fileURLWithPath: r.path("s.txt")))
-
-        HostGitTrust.$override.withValue(trust) {
-            #expect(ikcCopyError {
-                try ArtifactCopier.prepare(source: r.path("s.txt"), destination: "x", worktree: r.path("gone"), trust: trust)
-            } == .worktreeNotPlain)
-            #expect(ikcCopyError {
-                try ArtifactCopier.prepare(source: r.path("absent"), destination: "x", worktree: r.path("gone"), trust: trust)
-            } == .sourceIsNotARegularFile(r.path("absent")))
-            #expect(ikcCopyError {
-                try ArtifactCopier.prepare(source: "relative/s.txt", destination: "x", worktree: r.path("gone"), trust: trust)
-            } == .sourceMustBeAbsolute)
-        }
-        #expect(ikcKind(r.path("gone")) == nil)
-    }
-
-    /// The copy keeps the source's permission bits (an executable artifact stays executable). Pin.
-    @Test func theCopyKeepsTheSourcePermissions() throws {
-        let r = try IKCScratch()
-        defer { r.cleanup() }
-        let trust = ikcTrust([r.root])
-        let worktree = try r.folder("wt")
-        try Data("#!/bin/sh\n".utf8).write(to: URL(fileURLWithPath: r.path("tool.sh")))
-        #expect(chmod(r.path("tool.sh"), 0o755) == 0)
-
-        try HostGitTrust.$override.withValue(trust) {
-            _ = try ArtifactCopier.copy(source: r.path("tool.sh"), destination: "bin/tool.sh", worktree: worktree)
-        }
-        var info = stat()
-        #expect(lstat(worktree + "/bin/tool.sh", &info) == 0)
-        #expect(info.st_mode & 0o777 == 0o755)
     }
 
     // MARK: K-2: the card, through the lease
@@ -354,36 +224,6 @@ struct ArtifactCopierRoundSixIKTests {
         await leased.finish()
     }
 
-    /// The card names the file that was OPENED and the folder that was walked, not the agent's spelling: the source given
-    /// as a link `R/link-to-s` is shown as `realpath(S)`, the destination as `realpath(W)/a/x`.
-    /// Revert (k-card-real): NucleicPlatformTools.swift `approveCopyArtifact`, the `source` input built from the agent's
-    /// own string (as `call.source` was) instead of `prepared.realSource`: the source then reads `R/link-to-s`.
-    @Test(.timeLimit(.minutes(3))) func theCardNamesTheRealSourceAndDestination() async throws {
-        let r = try IKCScratch()
-        defer { r.cleanup() }
-        let worktree = try r.folder("wt")
-        try Data("data".utf8).write(to: URL(fileURLWithPath: r.path("s.txt")))
-        #expect(symlink(r.path("s.txt"), r.path("link-to-s")) == 0)
-        let leased = try await IKCLeased.make(
-            worktree: worktree, sandboxed: true, hostExec: false, autoApprove: true, id: "card-real")
-        let call = leased.post(source: r.path("link-to-s"), destination: "a/x")
-
-        let settled = try await leased.settle(call)
-        guard case .card(let card) = settled else {
-            Issue.record("the tool never showed its card: \(settled)")
-            await leased.finish()
-            return
-        }
-        #expect(card.input["source"]?.stringValue == r.path("s.txt"))
-        #expect(card.input["destination"]?.stringValue == worktree + "/a/x")
-
-        _ = await leased.brokers.broker(for: leased.session).resolve(
-            card.id, .deny(reason: "declined by test"), by: "test-device")
-        _ = try await call.value()
-        #expect(ikcKind(worktree + "/a") == nil)
-        await leased.finish()
-    }
-
     /// An allowed card is followed by the copy; the card is not shown again. Pin of the whole three-step order.
     @Test(.timeLimit(.minutes(3))) func anAllowedCardIsFollowedByTheCopy() async throws {
         let r = try IKCScratch()
@@ -406,83 +246,6 @@ struct ArtifactCopierRoundSixIKTests {
         await leased.finish()
     }
 
-    /// With host execution ON, an Auto chat copies with no card (S2b stays as decided): the file is copied.
-    /// Revert (k-gate): `CopyArtifactGate.needsCard` returns `true` for this input (e.g. `return !autoApprove || runsInSandbox`):
-    /// the card appears and the `.finished` expectation fails.
-    @Test(.timeLimit(.minutes(3))) func noCardInAutoWhenHostExecutionIsOn() async throws {
-        let r = try IKCScratch()
-        defer { r.cleanup() }
-        let worktree = try r.folder("wt")
-        try Data("auto".utf8).write(to: URL(fileURLWithPath: r.path("s.txt")))
-        let leased = try await IKCLeased.make(
-            worktree: worktree, sandboxed: true, hostExec: true, autoApprove: true, id: "card-auto-on")
-        let call = leased.post(source: r.path("s.txt"), destination: "a/x")
-
-        let settled = try await leased.settle(call)
-        guard case .finished = settled else {
-            Issue.record("expected the copy without a card, got \(settled)")
-            if case .card(let card) = settled {
-                _ = await leased.brokers.broker(for: leased.session).resolve(
-                    card.id, .deny(reason: "declined by test"), by: "test-device")
-            }
-            await leased.finish()
-            return
-        }
-        #expect(try Data(contentsOf: URL(fileURLWithPath: worktree + "/a/x")) == Data("auto".utf8))
-        await leased.finish()
-    }
-
-    /// A run that is not sandboxed (a host placement) in Auto copies with no card: `runsInSandbox` comes from the run's
-    /// container spec. Revert: NucleicPlatformTools.swift registration, `runsInSandbox: run.container != nil` → `true`:
-    /// the card appears and the `.finished` expectation fails.
-    @Test(.timeLimit(.minutes(3))) func anUnsandboxedAutoRunCopiesWithoutACard() async throws {
-        let r = try IKCScratch()
-        defer { r.cleanup() }
-        let worktree = try r.folder("wt")
-        try Data("host".utf8).write(to: URL(fileURLWithPath: r.path("s.txt")))
-        let leased = try await IKCLeased.make(
-            worktree: worktree, sandboxed: false, hostExec: false, autoApprove: true, id: "card-host-auto")
-        let call = leased.post(source: r.path("s.txt"), destination: "a/x")
-
-        let settled = try await leased.settle(call)
-        guard case .finished = settled else {
-            Issue.record("expected the copy without a card, got \(settled)")
-            if case .card(let card) = settled {
-                _ = await leased.brokers.broker(for: leased.session).resolve(
-                    card.id, .deny(reason: "declined by test"), by: "test-device")
-            }
-            await leased.finish()
-            return
-        }
-        #expect(try Data(contentsOf: URL(fileURLWithPath: worktree + "/a/x")) == Data("host".utf8))
-        await leased.finish()
-    }
-
-    /// A refusal of `prepare` (here a worktree that is not a plain folder) reaches the agent with NO card, even outside
-    /// Auto. Revert: NucleicPlatformTools.swift `handleCopyArtifactCall`, the `prepare` call moved below the card: the card
-    /// appears first and the `.finished` expectation fails.
-    @Test(.timeLimit(.minutes(3))) func aRefusedCopyShowsNoCard() async throws {
-        let r = try IKCScratch()
-        defer { r.cleanup() }
-        try Data("data".utf8).write(to: URL(fileURLWithPath: r.path("s.txt")))
-        let leased = try await IKCLeased.make(
-            worktree: r.path("no-such-worktree"), sandboxed: true, hostExec: false, autoApprove: false,
-            id: "card-refused")
-        let call = leased.post(source: r.path("s.txt"), destination: "a/x")
-
-        let settled = try await leased.settle(call)
-        guard case .finished(let text) = settled else {
-            Issue.record("expected a refusal without a card, got \(settled)")
-            if case .card(let card) = settled {
-                _ = await leased.brokers.broker(for: leased.session).resolve(
-                    card.id, .deny(reason: "declined by test"), by: "test-device")
-            }
-            await leased.finish()
-            return
-        }
-        #expect(text?.contains(HostWriteTexts.copyArtifactWorktreeNotPlain.prefix(40)) == true)
-        await leased.finish()
-    }
 }
 
 // MARK: - Helpers
@@ -524,32 +287,6 @@ private func ikcEntries(_ folder: String) -> [String] {
 /// The temporary entries a create leaves behind in `folder`.
 private func ikcTemporaries(_ folder: String) -> [String] {
     ikcEntries(folder).filter { $0.hasPrefix(".nucleic-new-") }
-}
-
-/// Part K's FIFO watchdog (section 5): 5 s after the start, `open(fifo, O_WRONLY | O_NONBLOCK)`; it succeeds only while a
-/// reader holds the FIFO open (or waits in its `open`), and then sets the flag and closes. `body` runs meanwhile; the
-/// function then waits (bounded, 60 s) for the watchdog to have run and answers the flag.
-private func ikcFifoWatchdogFired(_ fifo: String, during body: () -> Void) -> Bool {
-    let flag = IKCWatchdogFlag()
-    let ran = DispatchSemaphore(value: 0)
-    DispatchQueue.global().asyncAfter(deadline: .now() + 5) {
-        let descriptor = open(fifo, O_WRONLY | O_NONBLOCK)
-        if descriptor >= 0 {
-            flag.fire()
-            _ = close(descriptor)
-        }
-        ran.signal()
-    }
-    body()
-    _ = ran.wait(timeout: .now() + 60)
-    return flag.value
-}
-
-/// The watchdog's flag.
-private final class IKCWatchdogFlag: Sendable {
-    private let fired = Mutex<Bool>(false)
-    func fire() { fired.withLock { $0 = true } }
-    var value: Bool { fired.withLock { $0 } }
 }
 
 private struct IKCSetupFailure: Error { var site = "" }

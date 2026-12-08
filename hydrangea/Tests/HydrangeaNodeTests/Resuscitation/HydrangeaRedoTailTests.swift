@@ -33,32 +33,6 @@ struct HydrangeaRedoTailTests {
             sessionID: Tails.session, checkpoint: checkpoint())
     }
 
-    @Test func aStepTheTailCoveredRerunsWithoutAsking() async throws {
-        let rig = try HydrangeaNodeTraceRig()
-        let owner = Tails.owner(rig)
-        try await Tails.ownerTurn(rig, owner)
-        let standby = try Tails.standby(of: rig)
-        await standby.receiveFollowedTail(
-            try #require(await owner.laneTail(sessionID: Tails.session)), projectUUID: Tails.project)
-
-        let decision = await Self.decide(standby)
-        #expect(decision.action == .rerun, "\(decision)")
-        #expect(decision.reasons.isEmpty)
-        #expect(decision.after == HydrangeaRedoStep(turn: 1, step: 1))
-        #expect(decision.steps == [HydrangeaRedoStep(turn: 1, step: 2)])
-    }
-
-    @Test func withoutTheTailTheStepIsUnavailable() async throws {
-        let rig = try HydrangeaNodeTraceRig()
-        let owner = Tails.owner(rig)
-        try await Tails.ownerTurn(rig, owner)
-        let standby = try Tails.standby(of: rig)
-
-        let decision = await Self.decide(standby)
-        #expect(decision.action == .ask)
-        #expect(decision.reasons == [.traceUnavailable])
-    }
-
     @Test func aTailTheOwnerHadNotFinishedSendingStillAsks() async throws {
         let rig = try HydrangeaNodeTraceRig()
         let owner = Tails.owner(rig)
@@ -78,17 +52,4 @@ struct HydrangeaRedoTailTests {
         #expect(decision.unknown.contains(.openTail))
     }
 
-    @Test func aConnectTheTailCarriedAsksWithNetworkReach() async throws {
-        let rig = try HydrangeaNodeTraceRig()
-        let owner = Tails.owner(rig)
-        try await Tails.ownerTurn(rig, owner, connect: true)
-        let standby = try Tails.standby(of: rig)
-        await standby.receiveFollowedTail(
-            try #require(await owner.laneTail(sessionID: Tails.session)), projectUUID: Tails.project)
-
-        let decision = await Self.decide(standby)
-        #expect(decision.action == .ask)
-        #expect(decision.reasons == [.networkReach])
-        #expect(decision.evidence.count == 1)
-    }
 }

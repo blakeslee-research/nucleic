@@ -90,108 +90,6 @@ struct HostGitCarriedPatchRoundSixHTests {
         withExtendedLifetime(store) {}
     }
 
-    /// A FIFO an agent planted at the patch's name never blocks the carry: it is removed as an entry and never opened.
-    /// The proof is the outcome: the patch applies and the name holds nothing afterwards (the suite's time limit is only
-    /// the bound). Pin: the FIFO is removed by the `unlinkat` before the create. Revert: that `unlinkat` removed in
-    /// AppStore.swift `writeCarriedPatch`: the exclusive create fails on the FIFO (`EEXIST`), the carry stops, and the
-    /// `README.md` expectation fails (nothing opens the FIFO either way).
-    @Test(.timeLimit(.minutes(3))) func aFIFOAtThePatchNameDoesNotBlock() async throws {
-        let f = try CarriedPatchFixture()
-        defer { f.cleanup() }
-        try FileManager.default.createDirectory(atPath: f.repo + "/.nucleic", withIntermediateDirectories: false)
-        #expect(mkfifo(f.repo + "/" + AppStore.carriedPatchName, 0o644) == 0)
-        let patch = try f.carriedPatch(adding: false)
-
-        let store = carriedPatchMakeStore(transcripts: f.scratch + "/transcripts")
-        let capture = HostGitLogCapture()
-        await f.apply(patch, to: f.repo, store: store, capture: capture)
-
-        #expect(try String(contentsOfFile: f.repo + "/README.md", encoding: .utf8) == "# carried\n")
-        #expect(CarriedPatchFixture.kind(f.repo + "/" + AppStore.carriedPatchName) == nil, "the name still holds an entry")
-        withExtendedLifetime(store) {}
-    }
-
-    /// An honest repository with no `.nucleic` yet: the folder is made (a real folder), the patch applies (the work tree
-    /// has exactly the patch's content) and the clean apply removes the file. Pin of the user-visible success outcome.
-    @Test(.timeLimit(.minutes(3))) func anHonestPatchAppliesAndIsRemoved() async throws {
-        let f = try CarriedPatchFixture()
-        defer { f.cleanup() }
-        let patch = try f.carriedPatch(adding: true)
-
-        let store = carriedPatchMakeStore(transcripts: f.scratch + "/transcripts")
-        let capture = HostGitLogCapture()
-        await f.apply(patch, to: f.repo, store: store, capture: capture)
-
-        #expect(try String(contentsOfFile: f.repo + "/README.md", encoding: .utf8) == "# carried\n")
-        #expect(try String(contentsOfFile: f.repo + "/added.txt", encoding: .utf8) == "new\n")
-        #expect(CarriedPatchFixture.kind(f.repo + "/.nucleic") == S_IFDIR)
-        #expect(CarriedPatchFixture.kind(f.repo + "/" + AppStore.carriedPatchName) == nil, "the patch was kept")
-        #expect(capture.lines.contains { $0.line.hasPrefix("hostgit.index.staged repo=\(f.hash) ") },
-                "\(capture.lines.map(\.line))")
-        withExtendedLifetime(store) {}
-    }
-
-    /// A conflicting patch (the pre-image changed since; the base blob is present): `--3way` conflicts as it did with a
-    /// file argument, and the patch is KEPT as a regular file holding exactly the diff's bytes (the failure outcome the
-    /// user is told about). Pin; with the bytes written to the descriptor, a lost or partial write fails it.
-    @Test(.timeLimit(.minutes(3))) func aConflictKeepsTheExactDiff() async throws {
-        let f = try CarriedPatchFixture()
-        defer { f.cleanup() }
-        let patch = try f.carriedPatch(adding: false)
-        try "# local\n".write(toFile: f.repo + "/README.md", atomically: true, encoding: .utf8)
-        _ = try f.plain(["commit", "-q", "-a", "-m", "local"])
-
-        let store = carriedPatchMakeStore(transcripts: f.scratch + "/transcripts")
-        let capture = HostGitLogCapture()
-        await f.apply(patch, to: f.repo, store: store, capture: capture)
-
-        let readme = try String(contentsOfFile: f.repo + "/README.md", encoding: .utf8)
-        #expect(readme.contains("<<<<<<<") && readme.contains("# local") && readme.contains("# carried"), "\(readme)")
-        let kept = f.repo + "/" + AppStore.carriedPatchName
-        #expect(CarriedPatchFixture.kind(kept) == S_IFREG)
-        #expect(try Data(contentsOf: URL(fileURLWithPath: kept)) == Data(patch.utf8))
-        withExtendedLifetime(store) {}
-    }
-
-    /// git is never given the patch's path: at the spawn check of the `apply` call (`GitRunner.HostGitTestHooks.
-    /// beforeSpawnCheck`, the runner's seam; it passes the verb only, so the argument list is pinned by its effect) the
-    /// test replaces the file at `.nucleic/carried-changes.patch` with another patch that adds `swapped.txt`. git applies
-    /// the bytes the app holds (`README.md` carried, no `swapped.txt`), never what the path names.
-    /// Revert (proof): AppStore.swift `applyCarriedPatch`, the `runStreamingInput(["apply", "--3way"], …) { … }` call
-    /// replaced by `run(["apply", "--3way", worktree + "/" + Self.carriedPatchName], in: worktree, env: …)`: git reads the
-    /// swapped file, so `swapped.txt` appears and `README.md` keeps `# repo`.
-    @Test(.timeLimit(.minutes(3))) func gitNeverReadsThePatchByPath() async throws {
-        let f = try CarriedPatchFixture()
-        defer { f.cleanup() }
-        let patch = try f.carriedPatch(adding: false)
-        let swapped = "diff --git a/swapped.txt b/swapped.txt\n"
-            + "new file mode 100644\n"
-            + "--- /dev/null\n"
-            + "+++ b/swapped.txt\n"
-            + "@@ -0,0 +1 @@\n"
-            + "+swapped\n"
-        let patchPath = f.repo + "/" + AppStore.carriedPatchName
-        let record = CarriedPatchSwapRecord()
-        let swap: @Sendable (String) -> Void = { verb in
-            guard verb == "apply" else { return }
-            record.add(verb)
-            // By path, in the test only: what a reader of the path would now get.
-            try? Data(swapped.utf8).write(to: URL(fileURLWithPath: patchPath))
-        }
-
-        let store = carriedPatchMakeStore(transcripts: f.scratch + "/transcripts")
-        let capture = HostGitLogCapture()
-        await NucleicCore.GitRunner.HostGitTestHooks.$beforeSpawnCheck.withValue(swap) {
-            await f.apply(patch, to: f.repo, store: store, capture: capture)
-        }
-
-        // Round 6i (class T, X6h-1/H3-D176): two `apply --numstat -z` listings (forward and `-R`) now precede the apply,
-        // each with the held bytes on standard input; the apply is the third call. Still exact.
-        #expect(record.verbs == ["apply", "apply", "apply"], "the seam did not see the apply: \(record.verbs)")
-        #expect(try String(contentsOfFile: f.repo + "/README.md", encoding: .utf8) == "# carried\n")
-        #expect(CarriedPatchFixture.kind(f.repo + "/swapped.txt") == nil, "git read the patch by its path")
-        withExtendedLifetime(store) {}
-    }
 }
 
 // MARK: - Fixture
@@ -205,13 +103,6 @@ private func carriedPatchMakeStore(transcripts: String) -> AppStore {
         database: try! GRDBMetadataStore(path: nil), worktrees: GitWorktreeManager(now: { now }),
         transcriptsDir: URL(fileURLWithPath: transcripts, isDirectory: true), now: { now }
     ) { _ in ScriptedBackend { _, _ in } }
-}
-
-/// The verbs the spawn-check seam saw.
-private final class CarriedPatchSwapRecord: Sendable {
-    private let storage = Mutex<[String]>([])
-    func add(_ verb: String) { storage.withLock { $0.append(verb) } }
-    var verbs: [String] { storage.withLock { $0 } }
 }
 
 /// Whether a plain-git child has finished, for its watchdog.

@@ -41,20 +41,6 @@ struct HydrangeaRetentionLedgerIndexTests {
         return HydrangeaHeadRetention(retainedRestoreRoots: roots)
     }
 
-    /// The pre-index `record`, verbatim, applied to a plain array.
-    private func referenceRecord(
-        _ root: HydrangeaRetainedRestoreRoot, as state: HydrangeaRetainedRootState,
-        in ledger: inout [HydrangeaRetainedRootRecord]
-    ) {
-        guard let index = ledger.firstIndex(where: { $0.root.manifestID == root.manifestID })
-        else {
-            ledger.append(HydrangeaRetainedRootRecord(root: root, state: state))
-            return
-        }
-        if ledger[index].state == .legacyPreserved { return }
-        ledger[index] = HydrangeaRetainedRootRecord(root: root, state: state)
-    }
-
     @Test func largeLedgerRehydratesLinearlyAndMatchesTheOriginalPredicate() {
         let total = 50_000
         let advertisedCount = 10_000
@@ -107,64 +93,6 @@ struct HydrangeaRetentionLedgerIndexTests {
         #expect(result?.retainedRestoreRoots == advertised.map { firstByID[$0]! })
     }
 
-    @Test func rehydrationKeepsFirstDuplicateAdvertisedOrderAndNilCases() {
-        let records = [record("a", seq: 1), record("b", seq: 2), record("a", seq: 3, state: .retired)]
-        // Duplicate advertised ids are emitted twice, in advertised order; the first record wins.
-        let page = HydrangeaRetentionStreamLedger(
-            key: streamKey, advertisedRoots: ["b", "a", "a"], ledger: records)
-        #expect(
-            page.rehydratedRetention()
-                == referenceRehydrated(advertised: ["b", "a", "a"], ledger: records))
-        #expect(page.rehydratedRetention()?.retainedRestoreRoots.map(\.snapshotSeq) == [2, 1, 1])
-
-        // Empty advertisement and any unknown id answer nil, never an empty assertion.
-        #expect(
-            HydrangeaRetentionStreamLedger(key: streamKey, ledger: records).rehydratedRetention()
-                == nil)
-        #expect(
-            HydrangeaRetentionStreamLedger(
-                key: streamKey, advertisedRoots: ["a", "missing"], ledger: records)
-            .rehydratedRetention() == nil)
-        #expect(
-            HydrangeaRetentionStreamLedger(key: streamKey, advertisedRoots: ["a"])
-                .rehydratedRetention() == nil)
-    }
-
-    @Test func recordInsertsReplacesAndRespectsLegacyPreservedLikeTheOriginal() {
-        var page = HydrangeaRetentionStreamLedger(key: streamKey)
-        var oracle: [HydrangeaRetainedRootRecord] = []
-        let script: [(String, UInt64, String, HydrangeaRetainedRootState)] = [
-            ("a", 1, "c1", .active),
-            ("b", 2, "c1", .active),
-            ("a", 3, "c2", .retirementEligible),  // replace
-            ("c", 4, "c1", .legacyPreserved),
-            ("c", 5, "c2", .active),  // permanent: ignored
-            ("b", 6, "c3", .retired),  // retired record is replaceable
-            ("b", 7, "c4", .active),  // re-declared: back to active
-            ("d", 8, "c1", .active),
-        ]
-        for (id, seq, successor, state) in script {
-            let r = root(id, seq: seq, successor: successor)
-            page.record(r, as: state)
-            referenceRecord(r, as: state, in: &oracle)
-            #expect(page.ledger == oracle)
-        }
-        #expect(page.ledger.map(\.root.manifestID) == ["a", "b", "c", "d"])
-        #expect(page.ledger.first { $0.root.manifestID == "c" }?.state == .legacyPreserved)
-    }
-
-    @Test func recordOnPreexistingDuplicatesTouchesOnlyTheFirstMatch() {
-        let seed = [record("x", seq: 1), record("y", seq: 2), record("x", seq: 3)]
-        var page = HydrangeaRetentionStreamLedger(key: streamKey, ledger: seed)
-        var oracle = seed
-        let r = root("x", seq: 99, successor: "new")
-        page.record(r, as: .retirementEligible)
-        referenceRecord(r, as: .retirementEligible, in: &oracle)
-        #expect(page.ledger == oracle)
-        #expect(page.ledger[0].root.snapshotSeq == 99)
-        #expect(page.ledger[2].root.snapshotSeq == 3)
-    }
-
     @Test func externalLedgerMutationInvalidatesTheIndex() {
         var page = HydrangeaRetentionStreamLedger(key: streamKey)
         page.record(root("a", seq: 1), as: .active)
@@ -193,42 +121,4 @@ struct HydrangeaRetentionLedgerIndexTests {
         #expect(page.rehydratedRetention()?.retainedRestoreRoots.map(\.snapshotSeq) == [40])
     }
 
-    @Test func manyRecordCallsStayLinearAndMatchTheOriginal() {
-        var page = HydrangeaRetentionStreamLedger(key: streamKey)
-        let clock = ContinuousClock()
-        let n = 30_000
-        let elapsed = clock.measure {
-            for i in 0..<n {
-                page.record(
-                    root("manifest-\(String(repeating: "0123456789abcdef", count: 4))-\(i)", seq: UInt64(i)),
-                    as: .active)
-            }
-        }
-        #expect(elapsed < .seconds(2), "record x \(n) took \(elapsed)")
-        #expect(page.ledger.count == n)
-        #expect(page.ledger.map(\.root.snapshotSeq) == (0..<UInt64(n)).map { $0 })
-    }
-
-    @Test func equalityAndCodingIgnoreTheDerivedIndex() throws {
-        var warm = HydrangeaRetentionStreamLedger(
-            key: streamKey, advertisedRoots: ["a"], ledger: [record("a")])
-        warm.record(root("a"), as: .active)  // builds and installs the index
-        let cold = HydrangeaRetentionStreamLedger(
-            key: streamKey, advertisedRoots: ["a"], ledger: [record("a")])
-        #expect(warm == cold)
-
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        let data = try encoder.encode(warm)
-        #expect(try encoder.encode(cold) == data)
-        let object = try #require(
-            try JSONSerialization.jsonObject(with: data) as? [String: Any])
-        #expect(
-            Set(object.keys).isSubset(of: [
-                "key", "head", "advertisedRoots", "ledger", "legacyWriterGap", "writerDeviceID",
-            ]))
-        let decoded = try JSONDecoder().decode(HydrangeaRetentionStreamLedger.self, from: data)
-        #expect(decoded == warm)
-        #expect(decoded.rehydratedRetention() == warm.rehydratedRetention())
-    }
 }

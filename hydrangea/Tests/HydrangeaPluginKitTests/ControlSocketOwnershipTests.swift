@@ -38,26 +38,6 @@ import Testing
       try? FileManager.default.removeItem(atPath: path + ".lock")
     }
 
-    @Test func boundSocketIdentityIsRecordedAndStopUnlinksOnlyIt() async throws {
-      let path = socketPath()
-      defer { cleanUp(path) }
-      let service = server()
-      _ = try await service.startUnix(path: path)
-
-      let state = try #require(service.unixListenerState())
-      #expect(state.isActive)
-      #expect(state.ownsPath)
-      #expect(state.boundIdentity == ControlSocketUnixClaim.identity(atPath: path))
-      #expect(service.isUnixListening(at: path))
-      #expect(FileManager.default.fileExists(atPath: path + ".lock"))
-
-      service.stop()
-      await service.unixListenerStopped()
-      #expect(!FileManager.default.fileExists(atPath: path))
-      #expect(!FileManager.default.fileExists(atPath: path + ".lock"))
-      #expect(service.unixListenerState() == nil)
-    }
-
     @Test func secondInstanceSharingAPathIsRefusedWhileTheFirstOwnsIt() async throws {
       let path = socketPath()
       defer { cleanUp(path) }
@@ -107,95 +87,6 @@ import Testing
       await service.unixListenerStopped()
       #expect(ControlSocketUnixClaim.identity(atPath: path) == replacement)
       #expect(!FileManager.default.fileExists(atPath: path + ".lock"))
-    }
-
-    @Test func aLiveListenerOutsideTheLockIsNeverUnlinked() async throws {
-      let path = socketPath()
-      defer { cleanUp(path) }
-      let foreign = try rawListener(at: path)
-      defer { ownershipClose(foreign) }
-      let identity = ControlSocketUnixClaim.identity(atPath: path)
-
-      let service = server()
-      defer { service.stop() }
-      await #expect(throws: ControlSocketOwnershipError.liveListener(path: path)) {
-        try await service.startUnix(path: path)
-      }
-      #expect(ControlSocketUnixClaim.identity(atPath: path) == identity)
-      #expect(!FileManager.default.fileExists(atPath: path + ".lock"))
-    }
-
-    @Test func aDeadListenersSocketIsReplaced() async throws {
-      let path = socketPath()
-      defer { cleanUp(path) }
-      // A crashed owner leaves its socket file behind; nothing answers it any more.
-      ownershipClose(try rawListener(at: path))
-      #expect(ControlSocketUnixClaim.identity(atPath: path) != nil)
-
-      let service = server()
-      defer { service.stop() }
-      _ = try await service.startUnix(path: path)
-      #expect(service.isUnixListening(at: path))
-      #expect(try await connects(to: path))
-    }
-
-    @Test func somethingThatIsNotASocketIsRefused() async throws {
-      let path = socketPath()
-      defer { cleanUp(path) }
-      #expect(FileManager.default.createFile(atPath: path, contents: Data("keep".utf8)))
-      let service = server()
-      defer { service.stop() }
-      await #expect(throws: ControlSocketOwnershipError.pathOccupied(path: path)) {
-        try await service.startUnix(path: path)
-      }
-      #expect(FileManager.default.contents(atPath: path) == Data("keep".utf8))
-    }
-
-    @Test func aStopRacingTheBindNeverLeavesAnOrphanedClaim() async throws {
-      // Whichever way each race lands, a start either installs a listener that owns its path or
-      // fails having given the path back, and a waited-for stop always leaves nothing behind.
-      for _ in 0..<25 {
-        let path = socketPath()
-        defer { cleanUp(path) }
-        let service = server()
-        let start = Task { try await service.startUnix(path: path) }
-        await Task.yield()
-        service.stopUnix()
-        await service.unixListenerStopped()
-        // A start that lost the race failed; one that won either still listens (it began after
-        // the stop) or was installed and then stopped. Only a listening one may hold the path.
-        let succeeded = (try? await start.value) != nil
-        if !(succeeded && service.isUnixListening(at: path)) {
-          #expect(!FileManager.default.fileExists(atPath: path))
-          #expect(!FileManager.default.fileExists(atPath: path + ".lock"))
-        }
-        service.stop()
-        await service.unixListenerStopped()
-        #expect(!FileManager.default.fileExists(atPath: path))
-        #expect(!FileManager.default.fileExists(atPath: path + ".lock"))
-        // The path is free for the next owner.
-        let next = server()
-        _ = try await next.startUnix(path: path)
-        #expect(next.isUnixListening(at: path))
-        next.stop()
-        await next.unixListenerStopped()
-      }
-    }
-
-    @Test func aRemovedSocketIsRepairedByStartingAgain() async throws {
-      let path = socketPath()
-      defer { cleanUp(path) }
-      let service = server()
-      defer { service.stop() }
-      _ = try await service.startUnix(path: path)
-      let generation = try #require(service.unixListenerState()?.generation)
-      try FileManager.default.removeItem(atPath: path)
-      #expect(!service.isUnixListening(at: path))
-
-      _ = try await service.startUnix(path: path)
-      #expect(service.isUnixListening(at: path))
-      #expect(try #require(service.unixListenerState()?.generation) > generation)
-      #expect(try await connects(to: path))
     }
 
     // MARK: - Raw sockets

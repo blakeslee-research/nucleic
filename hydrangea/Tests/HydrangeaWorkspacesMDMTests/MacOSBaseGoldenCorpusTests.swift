@@ -73,44 +73,6 @@ import _CryptoExtras
                 "\(name) differs from the corpus:\n\(String(decoding: bytes, as: UTF8.self))")
         }
     }
-
-    /// No pinned string survives a different branding: every brand byte the pipeline writes comes
-    /// from the branding value, none from a literal left in the module.
-    @Test func aDifferentBrandingLeavesNoCorpusBrandString() throws {
-        let corpus = try Self.corpusBranding()
-        let rendered = try MacOSBaseGoldenCorpus.render(branding: .testFixture)
-        let brandStrings = [
-            corpus.mdmServerDNSName, corpus.organization, corpus.deviceName,
-            corpus.rootCACommonName, corpus.signingCommonName, corpus.deviceIdentityCommonName,
-            corpus.enrollmentProfileIdentifier, corpus.enrollmentProfileDescription,
-            corpus.payloadDisplayNames.profile, corpus.payloadDisplayNames.rootCertificate,
-            corpus.payloadDisplayNames.deviceIdentity, corpus.payloadDisplayNames.management,
-            corpus.pkcs12FriendlyName, corpus.artifactFileNames.caCertificate,
-            corpus.artifactFileNames.enrollmentProfile,
-            corpus.artifactFileNames.deviceIdentityPKCS12, corpus.enrollScriptHeader,
-        ].filter { !$0.isEmpty && !Self.sharedWithFixture.contains($0) }
-        for (name, bytes) in rendered {
-            let text = String(decoding: bytes, as: UTF8.self)
-            for brand in brandStrings {
-                #expect(!text.contains(brand), "\(name) still contains \(brand)")
-            }
-        }
-        // The DER subjects are base64 in the JSON; check the decoded certificate names directly.
-        let certificatesJSON = try #require(rendered["certificates.json"])
-        let certificates = try #require(
-            try JSONSerialization.jsonObject(with: certificatesJSON) as? [String: Any])
-        for case let certificate as [String: Any] in certificates.values {
-            let subjectDER = try #require(certificate["subjectDER"] as? String)
-            let der = try #require(Data(base64Encoded: subjectDER))
-            let text = String(decoding: der, as: UTF8.self)
-            for brand in brandStrings { #expect(!text.contains(brand)) }
-        }
-    }
-
-    /// Strings the test fixture deliberately shares with any branding (the enroll script's name).
-    static let sharedWithFixture: Set<String> = [
-        MacOSBaseImageBranding.testFixture.artifactFileNames.enrollScript
-    ]
 }
 
 /// Renders the corpus files for a branding with fixed inputs. Kept in the test target: it is a

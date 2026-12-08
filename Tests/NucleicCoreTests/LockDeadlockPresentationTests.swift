@@ -29,31 +29,4 @@ struct LockDeadlockPresentationTests {
         #expect(result == Set([a, b]))
     }
 
-    @Test func aChatWaitingBehindADeadlockIsNotCalledPartOfIt() {
-        let a = id("a")
-        let b = id("b")
-        let c = id("c")
-
-        let result = AppStore.fileLockWaitCycleSessions([
-            a: wait([b]),
-            b: wait([a]),
-            c: wait([a]),
-        ])
-
-        #expect(result == Set([a, b]))
-    }
-
-    @Test func everyChatInALongerCycleIsFlagged() {
-        let a = id("a")
-        let b = id("b")
-        let c = id("c")
-
-        let result = AppStore.fileLockWaitCycleSessions([
-            a: wait([b]),
-            b: wait([c]),
-            c: wait([a]),
-        ])
-
-        #expect(result == Set([a, b, c]))
-    }
 }

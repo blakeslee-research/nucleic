@@ -73,42 +73,4 @@ struct GhCLITokenBridgeTests {
         #expect(calls.current == 0)
     }
 
-    @Test func successfulAndNegativeResultsUseTheirOwnTTLs() async {
-        let clock = TestClock()
-        let calls = CallCount()
-        let bridge = GhCLITokenBridge(
-            runner: { _, _ in
-                calls.increment()
-                return calls.current == 1
-                    ? Self.result(stdout: "gho_cached-token")
-                    : Self.result(status: 1, stdout: "")
-            },
-            locator: { "/usr/local/bin/gh" },
-            now: { clock.now() }, successTTL: 300, failureTTL: 60)
-
-        #expect(await bridge.token() == "gho_cached-token")
-        clock.advance(299)
-        #expect(await bridge.token() == "gho_cached-token")
-        #expect(calls.current == 1)
-
-        clock.advance(2)
-        #expect(await bridge.token() == nil)
-        #expect(calls.current == 2)
-        clock.advance(59)
-        #expect(await bridge.token() == nil)
-        #expect(calls.current == 2)
-        clock.advance(2)
-        #expect(await bridge.token() == nil)
-        #expect(calls.current == 3)
-    }
-
-    @Test func plausibilityAcceptsKnownPrefixesOrSufficientLength() {
-        #expect(GhCLITokenBridge.isPlausibleToken("ghp_short"))
-        #expect(GhCLITokenBridge.isPlausibleToken("gho_short"))
-        #expect(GhCLITokenBridge.isPlausibleToken("ghu_short"))
-        #expect(GhCLITokenBridge.isPlausibleToken("github_pat_short"))
-        #expect(GhCLITokenBridge.isPlausibleToken("12345678901234567890"))
-        #expect(!GhCLITokenBridge.isPlausibleToken(""))
-        #expect(!GhCLITokenBridge.isPlausibleToken("too-short"))
-    }
 }

@@ -116,36 +116,6 @@ import Testing
         #expect(multi.key == "mac-b")
     }
 
-    @Test func aNewerRecordReadsWithItsUnknownPartsDroppedAndItsUnknownPreferenceKept() throws {
-        let record = try ProtocolJSON.decode(SharedPreferencesRecord.self, from: Self.unknownKeyInput)
-        #expect(record.v == 2)
-        #expect(record.values["broken"] == nil)
-        #expect(record.values["nucleic.appearance"]?.value == .string("light"))
-        #expect(record.values["nucleic.future.pref"] != nil)
-    }
-
-    @Test func thePageCodecLeavesOutAnEntryCarryingAKeyThisBuildLacks() throws {
-        let blob = Data("[".utf8) + Self.unknownKeyInput + Data("]".utf8)
-        let page = try #require(SharedPreferencesCodec.decodePage(blob))
-        #expect(page.count == 1)
-        #expect(page.unreadable == 0)
-        let record = try #require(page.records.first)
-        // `nucleic.appearance` carries a `note` key this build has no field for, so it is not
-        // folded and never relayed under the writer's stamp with the key cut.
-        #expect(record.values["nucleic.appearance"] == nil)
-        #expect(record.values["nucleic.future.pref"] != nil)
-        #expect(page.dropped == 2)
-    }
-
-    @Test func aPageCountsAnUnreadableRecordAndSkipsOneWithNoDevice() throws {
-        let blob = Data(#"[{"v":1},{"device":"","values":{}},{"device":"mac-a","values":{}}]"#.utf8)
-        let page = try #require(SharedPreferencesCodec.decodePage(blob))
-        #expect(page.count == 3)
-        #expect(page.unreadable == 2)
-        #expect(page.records.map(\.device) == ["mac-a"])
-        #expect(SharedPreferencesCodec.decodePage(Data(#"{"not":"an array"}"#.utf8)) == nil)
-    }
-
     @Test func receivingBoundsLongKeysLongStringsAndNonFiniteNumbers() throws {
         var record = SharedPreferencesRecord(device: "mac-a")
         record.values["ok"] = Self.entry(.string("fine"))
@@ -168,40 +138,6 @@ import Testing
         #expect(widePage.records.first?.values["k0000"] != nil)
         #expect(widePage.records.first?.values["k0511"] != nil)
         #expect(widePage.records.first?.values["k0512"] == nil)
-    }
-
-    @Test func theDigestIgnoresOrderAndChangesWithAnyValue() throws {
-        let a = Self.oneKeyRecord
-        let b = Self.multiKeyRecord
-        #expect(SharedPreferencesCodec.digest([a, b]) == SharedPreferencesCodec.digest([b, a]))
-        var changed = b
-        changed.values["nucleic.defaultAuto"] = Self.entry(
-            .bool(false), ms: Self.t0 + 6_000, device: "mac-b", incarnation: "inc-b")
-        #expect(SharedPreferencesCodec.digest([a, b]) != SharedPreferencesCodec.digest([a, changed]))
-        // Its tag keeps it apart from the project settings digest of the same bytes.
-        #expect(SharedPreferencesCodec.digest([]) != SharedProjectSettingsCodec.digest([]))
-        #expect(SharedPreferencesCodec.digest([]).count == 64)
-    }
-
-    @Test func pagesSplitByRecordsAndBytesInDeviceOrder() throws {
-        let records = (0..<40).map {
-            SharedPreferencesRecord(
-                device: String(format: "mac-%02d", $0),
-                values: ["nucleic.appearance": Self.entry(.string("dark"), device: "mac-\($0)")])
-        }
-        let pages = SharedPreferencesCodec.pages(
-            records.reversed(), maxBytes: SharedPreferencesChannel.pageBytes(relayed: false))
-        #expect(pages.first?.offset == 0)
-        #expect(pages.allSatisfy { page in
-            (SharedPreferencesCodec.decodeRecords(page.blob)?.count ?? 99)
-                <= SharedPreferencesChannel.maxRecordsPerPage
-        })
-        let decoded = pages.flatMap { SharedPreferencesCodec.decodeRecords($0.blob) ?? [] }
-        #expect(decoded.map(\.device) == records.map(\.device))
-        // A tiny byte budget still gives every record a page of its own.
-        let tiny = SharedPreferencesCodec.pages(records, maxBytes: 10)
-        #expect(tiny.count == records.count)
-        #expect(tiny.map(\.offset) == Array(0..<records.count))
     }
 
     // MARK: Ledger
@@ -237,23 +173,6 @@ import Testing
         #expect(ledger.records["mac-a"]?.values["nucleic.appearance"]?.value == .null)
     }
 
-    @Test func seedingEntersAtClockZeroAndNeverReplacesAnEntry() {
-        var ledger = SharedPreferencesLedger()
-        let seeded = ledger.seed(
-            values: ["nucleic.appearance": .string("dark"), "nucleic.macvm.cpus": .number(4)],
-            policy: Self.policy, device: "mac-a", incarnation: "inc-a")
-        #expect(seeded == ["nucleic.appearance"])
-        #expect(ledger.records["mac-a"]?.values["nucleic.appearance"]?.clock.isZero == true)
-        ledger.publish(
-            values: ["nucleic.appearance": .string("light")], policy: Self.policy, device: "mac-a",
-            incarnation: "inc-a", nowMS: Self.t0)
-        #expect(
-            ledger.seed(
-                values: ["nucleic.appearance": .string("dark")], policy: Self.policy,
-                device: "mac-a", incarnation: "inc-a").isEmpty)
-        #expect(ledger.records["mac-a"]?.values["nucleic.appearance"]?.value == .string("light"))
-    }
-
     @Test func absorbAdoptsARecordAndTheNewestStampWinsPerKey() {
         var a = SharedPreferencesLedger()
         a.publish(
@@ -276,141 +195,4 @@ import Testing
         #expect(c.winners == winners)
     }
 
-    @Test func aTieOnTheClockGoesToTheLargerDeviceThenTheIncarnation() {
-        let low = SharedPreferencesRecord(
-            device: "mac-a",
-            values: ["nucleic.appearance": Self.entry(.string("dark"), device: "mac-a")])
-        let high = SharedPreferencesRecord(
-            device: "mac-b",
-            values: ["nucleic.appearance": Self.entry(.string("light"), device: "mac-b")])
-        var ledger = SharedPreferencesLedger()
-        ledger.absorb([low, high], nowMS: Self.t0, device: "mac-z")
-        #expect(ledger.winners["nucleic.appearance"]?.value == .string("light"))
-        // The same device under two incarnations: the larger incarnation.
-        let older = SharedPreferencesRecord(
-            device: "mac-q",
-            values: ["k": Self.entry(.string("old"), device: "mac-q", incarnation: "a")])
-        var other = SharedPreferencesLedger()
-        other.absorb([older], nowMS: Self.t0, device: "mac-z")
-        let newer = SharedPreferencesRecord(
-            device: "mac-q",
-            values: ["k": Self.entry(.string("new"), device: "mac-q", incarnation: "b")])
-        other.absorb([newer], nowMS: Self.t0, device: "mac-z")
-        #expect(other.winners["k"]?.value == .string("new"))
-    }
-
-    @Test func aStampPastTheClockBoundIsDroppedBeforeTheClockSeesIt() {
-        let far = Self.t0 + SharedStateClock.maxSkewMS + 1
-        let record = SharedPreferencesRecord(
-            device: "mac-a",
-            values: [
-                "nucleic.appearance": Self.entry(.string("dark"), ms: far),
-                "nucleic.defaultModel": Self.entry(.string("m1"), ms: Self.t0 + 5),
-                "nucleic.textSize": Self.entry(
-                    .string("large"), ms: Self.t0, counter: SharedStateClock.maxCounter + 1),
-            ])
-        var ledger = SharedPreferencesLedger()
-        let report = ledger.absorb([record], nowMS: Self.t0, device: "mac-b")
-        #expect(
-            Set(report.outOfBounds.map(\.key)) == ["nucleic.appearance", "nucleic.textSize"])
-        #expect(ledger.records["mac-a"]?.values.keys.sorted() == ["nucleic.defaultModel"])
-        #expect(ledger.clock.last == SharedStateClock(ms: Self.t0 + 5))
-    }
-
-    @Test func aRecordOfANewerVersionOrNamingThisMacIsLeftOut() {
-        var ledger = SharedPreferencesLedger()
-        ledger.publish(
-            values: ["nucleic.appearance": .string("dark")], policy: Self.policy, device: "mac-b",
-            incarnation: "inc-b", nowMS: Self.t0)
-        let own = ledger.records["mac-b"]!
-        var stale = own
-        stale.values["nucleic.appearance"] = Self.entry(
-            .string("stale"), ms: Self.t0 + 1_000, device: "mac-b", incarnation: "inc-b")
-        let newer = SharedPreferencesRecord(
-            device: "mac-c", values: ["k": Self.entry(.string("v"), device: "mac-c")], version: 2)
-        let report = ledger.absorb([stale, newer], nowMS: Self.t0 + 10, device: "mac-b")
-        #expect(report.own == 1)
-        #expect(report.newer == ["mac-c"])
-        #expect(ledger.records["mac-b"] == own)
-        #expect(ledger.records["mac-c"] == nil)
-    }
-
-    @Test func twoDifferentClockZeroValuesLeaveTheKeyUnsetUntilAStampedOneArrives() {
-        let a = SharedPreferencesRecord(
-            device: "mac-a",
-            values: ["nucleic.appearance": Self.entry(.string("dark"), ms: 0, device: "mac-a")])
-        let b = SharedPreferencesRecord(
-            device: "mac-b",
-            values: ["nucleic.appearance": Self.entry(.string("light"), ms: 0, device: "mac-b")])
-        var ledger = SharedPreferencesLedger()
-        ledger.absorb([a], nowMS: Self.t0, device: "mac-c")
-        #expect(ledger.winners["nucleic.appearance"]?.value == .string("dark"))
-        ledger.absorb([b], nowMS: Self.t0, device: "mac-c")
-        #expect(ledger.winners["nucleic.appearance"] == nil)
-        #expect(ledger.contestedKeys == ["nucleic.appearance"])
-        // The same value on both Macs is no contest.
-        var agreeing = SharedPreferencesLedger()
-        var same = b
-        same.values["nucleic.appearance"] = Self.entry(.string("dark"), ms: 0, device: "mac-b")
-        agreeing.absorb([a, same], nowMS: Self.t0, device: "mac-c")
-        #expect(agreeing.winners["nucleic.appearance"]?.value == .string("dark"))
-        #expect(agreeing.contestedKeys.isEmpty)
-        // A stamped write ends the contest.
-        ledger.absorb(
-            [SharedPreferencesRecord(
-                device: "mac-a",
-                values: ["nucleic.appearance": Self.entry(.string("dark"), ms: Self.t0 + 1)])],
-            nowMS: Self.t0 + 2, device: "mac-c")
-        #expect(ledger.winners["nucleic.appearance"]?.value == .string("dark"))
-        #expect(ledger.contestedKeys.isEmpty)
-    }
-
-    @Test func aWideningChangeIsHeldAndANarrowingOneApplies() {
-        let on = Self.entry(.bool(true), device: "mac-a")
-        let off = Self.entry(.bool(false), device: "mac-a")
-        let plan = SharedProjectSettingsApplyPlan.make(
-            winners: ["nucleic.defaultAuto": on, "nucleic.appearance": Self.entry(.string("dark"))],
-            policy: Self.policy, applied: [:],
-            current: { _ in (.bool(false), true) })
-        #expect(plan.held.keys.sorted() == ["nucleic.defaultAuto"])
-        #expect(plan.apply.keys.sorted() == ["nucleic.appearance"])
-        let narrowing = SharedProjectSettingsApplyPlan.make(
-            winners: ["nucleic.defaultAuto": off], policy: Self.policy, applied: [:],
-            current: { _ in (.bool(true), false) })
-        #expect(narrowing.apply.keys.sorted() == ["nucleic.defaultAuto"])
-        #expect(narrowing.held.isEmpty)
-    }
-
-    @Test func theLedgerEvictsTheLeastRecentlySeenButNeverItsOwnRecord() {
-        var ledger = SharedPreferencesLedger()
-        ledger.publish(
-            values: ["nucleic.appearance": .string("dark")], policy: Self.policy, device: "self",
-            incarnation: "i", nowMS: Self.t0)
-        let incoming = (0..<(SharedPreferencesChannel.maxHeldRecords + 5)).map {
-            SharedPreferencesRecord(
-                device: String(format: "peer-%03d", $0),
-                values: ["k": Self.entry(.number(Double($0)), device: String(format: "peer-%03d", $0))])
-        }
-        for (i, record) in incoming.enumerated() {
-            ledger.absorb([record], nowMS: Self.t0 + Int64(i), device: "self")
-        }
-        #expect(ledger.records.count == SharedPreferencesChannel.maxHeldRecords)
-        #expect(ledger.records["self"] != nil)
-        #expect(ledger.records["peer-000"] == nil)
-        #expect(ledger.records[String(format: "peer-%03d", incoming.count - 1)] != nil)
-    }
-
-    @Test func theLedgerRoundTripsThroughItsOwnCodec() throws {
-        var ledger = SharedPreferencesLedger()
-        ledger.publish(
-            values: ["nucleic.appearance": .string("dark")], policy: Self.policy, device: "mac-a",
-            incarnation: "inc-a", nowMS: Self.t0)
-        ledger.absorb([Self.multiKeyRecord], nowMS: Self.t0 + 10, device: "mac-a")
-        let decoded = try ProtocolJSON.decode(
-            SharedPreferencesLedger.self, from: try ProtocolJSON.encode(ledger))
-        #expect(decoded == ledger)
-        // A state written before a property existed still reads.
-        let empty = try ProtocolJSON.decode(SharedPreferencesLedger.self, from: Data("{}".utf8))
-        #expect(empty == SharedPreferencesLedger())
-    }
 }

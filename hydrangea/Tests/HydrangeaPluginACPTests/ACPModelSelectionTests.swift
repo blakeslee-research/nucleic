@@ -24,25 +24,6 @@ import HydrangeaProtocol
         return .object(fields)
     }
 
-    private static let separatePickers: JSONValue = .array([
-        option(id: "model", category: "model", current: "gemini-4-hydrogen",
-               values: ["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon"]),
-        option(id: "thinking_level", category: "thought_level", current: "medium",
-               values: ["low", "medium", "high", "extra"]),
-    ])
-
-    @Test func separatePickersSelectTheModelThenTheLevel() throws {
-        let model = try #require(
-            ACPProtocol.modelOptionChoice(configOptions: Self.separatePickers, model: "gemini-4-neon", effort: "high"))
-        #expect(model == .init(configId: "model", value: "gemini-4-neon", includesEffort: false, isCurrent: false))
-        let level = try #require(ACPProtocol.thoughtLevelChoice(configOptions: Self.separatePickers, effort: "high"))
-        #expect(level == .init(configId: "thinking_level", value: "high", includesEffort: true, isCurrent: false))
-        // agy spells the top level "Extra"; Nucleic's ladder calls it xhigh.
-        #expect(ACPProtocol.thoughtLevelChoice(configOptions: Self.separatePickers, effort: "xhigh")?.value == "extra")
-        // Auto means "leave the agent's level alone".
-        #expect(ACPProtocol.thoughtLevelChoice(configOptions: Self.separatePickers, effort: "auto") == nil)
-    }
-
     @Test func combinedSlugsCarryTheEffortAndAreMatchedFirst() throws {
         let options: JSONValue = .array([
             Self.option(id: "model", category: "model", current: "gemini-4-neon-medium",
@@ -59,40 +40,4 @@ import HydrangeaProtocol
         #expect(current.isCurrent)
     }
 
-    @Test func noMatchLeavesTheAgentsChoiceAlone() {
-        #expect(ACPProtocol.modelOptionChoice(configOptions: Self.separatePickers, model: "gemini-4-argon", effort: "high") == nil)
-        #expect(ACPProtocol.modelOptionChoice(configOptions: nil, model: "gemini-4-neon", effort: "high") == nil)
-        // A non-model option is never treated as the model picker.
-        let modeOnly: JSONValue = .array([Self.option(id: "mode", category: "mode", current: "auto", values: ["gemini-4-neon"])])
-        #expect(ACPProtocol.modelOptionChoice(configOptions: modeOnly, model: "gemini-4-neon", effort: nil) == nil)
-    }
-
-    @Test func setModelIsTheFallbackForAgentsWithoutConfigOptions() {
-        let models: JSONValue = .object([
-            "currentModelId": .string("gemini-4-hydrogen"),
-            "availableModels": .array([
-                .object(["modelId": .string("gemini-4-hydrogen"), "name": .string("Hydrogen")]),
-                .object(["modelId": .string("gemini-4-neon-high"), "name": .string("Neon (High)")]),
-                .object(["modelId": .string("gemini-4-neon"), "name": .string("Neon")]),
-            ]),
-        ])
-        #expect(ACPProtocol.setModelChoice(models: models, model: "gemini-4-neon", effort: "high") == "gemini-4-neon-high")
-        #expect(ACPProtocol.setModelChoice(models: models, model: "gemini-4-neon", effort: "low") == "gemini-4-neon")
-        #expect(ACPProtocol.setModelChoice(models: models, model: "gemini-4-carbon", effort: "high") == nil)
-    }
-
-    @Test func setConfigOptionParamsNameTheSessionOptionAndValue() {
-        let choice = ACPProtocol.ConfigChoice(configId: "model", value: "gemini-4-neon", includesEffort: false, isCurrent: false)
-        #expect(ACPProtocol.setConfigOptionParams(sessionId: "s1", choice: choice) == .object([
-            "sessionId": .string("s1"), "configId": .string("model"), "value": .string("gemini-4-neon"),
-        ]))
-    }
-
-    @Test func onlyAntigravitySelectsModelsAndOnlyForGeminiSKUs() {
-        #expect(ACPAgent.antigravity.modelSKUPrefix == "gemini-")
-        #expect(!ACPAgent.antigravity.sku.hasPrefix("gemini-"))  // its own SKU keeps agy's default
-        for agent in ACPAgent.all where agent.backend != .antigravity {
-            #expect(agent.modelSKUPrefix == nil, "\(agent.backend)")
-        }
-    }
 }

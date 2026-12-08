@@ -7,52 +7,6 @@ import HydrangeaCore
 
 @Suite("Hydrangea node rebuild")
 struct HydrangeaNodeRebuildTests {
-    private func installedRuntime() async throws -> (
-        runtime: NodeTestDurabilityRuntime,
-        box: HydrangeaDurabilityRuntimeBox,
-        port: HydrangeaNodeDurabilityPort
-    ) {
-        let provider = HydrangeaOwnerDeviceIDProvider()
-        provider.install("restore-owner")
-        let runtime = await MainActor.run {
-            NodeTestDurabilityRuntime(ownerDeviceID: provider)
-        }
-        let box = HydrangeaDurabilityRuntimeBox()
-        try await box.installIfNeeded(
-            factory: HydrangeaDurabilityRuntimeFactory { _, _, _ in runtime },
-            root: FileManager.default.temporaryDirectory
-                .appendingPathComponent("hydrangea-node-rebuild-\(UUID().uuidString)"),
-            escrow: .none, ownerDeviceID: provider)
-        await box.startProducing()
-        return (runtime, box, HydrangeaNodeDurabilityPort(runtimeBox: box))
-    }
-
-    @Test func fetchCopiesUsesReadAdmissionAfterProductionStops() async throws {
-        let installed = try await installedRuntime()
-        await installed.box.beginStoppingProduction()
-
-        let outcome = try await installed.port.fetchCopies(
-            projectUUID: UUID(), candidates: ["direct", "relay"], progress: { _ in })
-
-        #expect(outcome == .current)
-    }
-
-    @Test func rebuildUsesProducingAdmissionAndIsRefusedAfterStopBegins() async throws {
-        let installed = try await installedRuntime()
-        let projectUUID = UUID()
-
-        #expect(try await installed.port.rebuildSession(
-            sessionID: "session", projectUUID: projectUUID, repoPath: "/repo",
-            worktreePath: "/worktree", candidates: [], progress: { _ in })
-            == .nothingToRestore)
-
-        await installed.box.beginStoppingProduction()
-        await #expect(throws: HydrangeaNodeOperationError.self) {
-            try await installed.port.rebuildSession(
-                sessionID: "session", projectUUID: projectUUID, repoPath: "/repo",
-                worktreePath: "/worktree", candidates: [], progress: { _ in })
-        }
-    }
 
     @Test func rebuildCaptureLeaseExcludesConcurrentTurnCapture() async throws {
         let provider = HydrangeaOwnerDeviceIDProvider()

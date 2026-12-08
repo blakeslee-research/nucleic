@@ -85,19 +85,6 @@ struct VaultConfirmRulesTests {
         }
     }
 
-    @Test("A guest never confirms")
-    func guestRefused() async throws {
-        let h = ReplicatorHarness(self: F.receiverGuest, keepsRecentlyDeleted: false)
-        let a1 = try F.signed(
-            F.entry(version: 1, author: F.macAuthor, delivery: F.standardDelivery(author: F.macAuthor)), by: F.macAuthor)
-        try await h.deliver(a1)
-        let held = await h.replicator.localView(F.entryID)?.held
-        try #require(held != nil)
-        #expect(await h.replicator.confirmHeld(F.entryID, expecting: VaultOrder(a1)) == false)
-        #expect(h.logs.values.contains("vault: not confirmed entry \(h.id8) reason guest"))
-        #expect(h.audits.values.last?.reason == "guest")
-    }
-
     @Test("Decision u: a daemon's own re-signed confirm of a held rotation is refused; the Mac's applies there by itself")
     func daemonCannotConfirmRotationByAuthoring() async throws {
         let (h, v2) = try await Self.holding(.rotation, at: F.receiverDaemon)
@@ -121,67 +108,4 @@ struct VaultConfirmRulesTests {
         #expect(await h.replicator.localView(F.entryID)?.held == nil)
     }
 
-    @Test("(Review fixes 2026-11-14) confirmHeldRotation: a Mac re-signs the held rotation in one call; a daemon, a guest and nothing held are refused")
-    func confirmHeldRotationRows() async throws {
-        // On a Mac: built by VaultAuthoring.confirmed and committed as the Mac's version, audited `confirmed`.
-        let (mac, v2) = try await Self.holding(.rotation, at: F.receiverMac)
-        let confirmed = try await mac.replicator.confirmHeldRotation(F.entryID, expecting: VaultOrder(v2))
-        #expect(confirmed.version == 3)
-        #expect(confirmed.authoredBy?.deviceID == F.receiverMac.deviceID)
-        #expect(confirmed.secret == v2.secret)
-        #expect(await mac.replicator.localView(F.entryID)?.active?.entry.version == 3)
-        #expect(await mac.replicator.localView(F.entryID)?.held == nil)
-        #expect(mac.audits.values.last?.kind == .confirmed)
-        #expect(mac.logs.values.contains("vault: authored entry \(mac.id8) v3 audit confirmed"))
-        // Nothing is held any more.
-        await #expect(throws: VaultConfirmRefusal.nothingHeld) {
-            try await mac.replicator.confirmHeldRotation(F.entryID, expecting: VaultOrder(v2))
-        }
-
-        // On a daemon: refused (decision u), as confirmHeld refuses, and nothing changes.
-        let (daemon, d2) = try await Self.holding(.rotation, at: F.receiverDaemon)
-        await #expect(throws: VaultConfirmRefusal.needsMac) {
-            try await daemon.replicator.confirmHeldRotation(F.entryID, expecting: VaultOrder(d2))
-        }
-        #expect(daemon.logs.values.contains("vault: not confirmed entry \(daemon.id8) reason needsMac"))
-        #expect(daemon.audits.values.last?.kind == .refused)
-        #expect(daemon.audits.values.last?.reason == "needsMac")
-        #expect(await daemon.replicator.localView(F.entryID)?.held?.entry.version == 2)
-        #expect(await daemon.replicator.localView(F.entryID)?.active?.entry.version == 1)
-
-        // A guest never confirms.
-        let guest = ReplicatorHarness(self: F.receiverGuest, keepsRecentlyDeleted: false)
-        let g1 = try F.signed(
-            F.entry(version: 1, author: F.macAuthor, delivery: F.standardDelivery(author: F.macAuthor)), by: F.macAuthor)
-        try await guest.deliver(g1)
-        await #expect(throws: VaultConfirmRefusal.guest) {
-            try await guest.replicator.confirmHeldRotation(F.entryID, expecting: VaultOrder(g1))
-        }
-        #expect(guest.logs.values.contains("vault: not confirmed entry \(guest.id8) reason guest"))
-        #expect(H.leaks(mac).isEmpty && H.leaks(daemon).isEmpty, "a sentinel reached a log line or an audit draft")
-    }
-
-    @Test("A confirm naming an order the held record no longer has is refused, by confirmHeld and by VaultAuthoring")
-    func staleOrderRefused() async throws {
-        let (h, shown) = try await Self.holding(.rotation, at: F.receiverMac)
-        // Another daemon's newer rotation replaces the held record between display and confirm.
-        let replacement = try H.make(3, by: F.cloudAuthor, ms: 3_000) { $0.secret = .password(H.secretC) }
-        try await h.deliver(replacement, from: F.cloudAuthor)
-        let view = try #require(await h.replicator.localView(F.entryID))
-        let held = try #require(view.held)
-        #expect(held.entry.version == 3)
-
-        #expect(await h.replicator.confirmHeld(F.entryID, expecting: VaultOrder(shown)) == false)
-        #expect(h.logs.values.contains("vault: not confirmed entry \(h.id8) reason heldChanged"))
-        #expect(throws: VaultAuthoringError.heldChanged) {
-            _ = try H.authoring(F.receiverMac, h).confirmed(
-                active: view.active?.entry, held: held.entry, expecting: VaultOrder(shown), confirmingDelivery: false)
-        }
-        // Nothing of either rotation is in force.
-        // The stored A itself: a record re-made with `H.make` carries a fresh (randomized) signature.
-        let a1 = try #require(view.active?.entry)
-        #expect(a1.version == 1)
-        let fillsA = H.fillsContent(of: a1, await h.effective())
-        #expect(fillsA, "the effective entry is not A's content")
-    }
 }

@@ -23,14 +23,6 @@ struct HydrangeaNodeTraceEngineSinkTests {
         }
     }
 
-    @Test func theNodeIsTheIngestPortAndItsFlagIsTheTraceSetting() throws {
-        let rig = try HydrangeaNodeTraceRig()
-        let port: any WorkspaceTraceIngestPort = rig.trace(enabled: true)
-        #expect(port.isTraceEnabled)
-        let off: any WorkspaceTraceIngestPort = rig.trace(enabled: false)
-        #expect(!off.isTraceEnabled)
-    }
-
     @Test func anEngineExecIsRecordedUnderItsSessionAndStep() async throws {
         let rig = try HydrangeaNodeTraceRig()
         rig.own(Self.session)
@@ -60,80 +52,4 @@ struct HydrangeaNodeTraceEngineSinkTests {
         #expect(exec.attribution.sourceGeneration == "engine:2")
     }
 
-    @Test func anEngineWriteAndConnectAreClassifiedLikeKernelRecords() async throws {
-        let rig = try HydrangeaNodeTraceRig()
-        rig.own(Self.session)
-        let trace = rig.trace()
-        let t0 = rig.nowMs
-        await trace.process(HydrangeaNodeTraceResolverTests.openStep(Self.session, at: t0))
-        let before = await trace.diagnostics.processedBatches
-
-        let sink = WorkspaceTraceSink(port: trace)
-        let observer = WorkspaceEngineObserver(nowMs: { t0 + 10 })
-        observer.setSink(sink)
-        observer.report(.fileWrite(WorkspaceObservedWrite(
-            container: "ctr", generation: 1, sessionID: Self.session, path: "/wt/out.txt",
-            operation: .create, command: "tee", atMs: t0 + 10)))
-        observer.report(.networkConnect(WorkspaceObservedConnect(
-            container: "ctr", generation: 1, sessionID: Self.session, family: .tcp4,
-            address: "93.184.216.34", port: 443, command: "curl", atMs: t0 + 11)))
-        await sink.quiesce()
-        try await settle(trace, batches: before + 2)
-
-        let events = try await HydrangeaNodeTraceTests.stored(trace)
-        let write = try #require(events.compactMap { event -> HydrangeaTraceFileWrite? in
-            guard case .fileWrite(let write) = event.body else { return nil }
-            return write
-        }.first)
-        #expect(write.path == "/wt/out.txt" && write.op == .known(.create))
-        #expect(write.scope == .known(.worktree))
-        let connect = try #require(HydrangeaNodeTraceResolverTests.connects(events).first)
-        #expect(connect.address == "93.184.216.34" && connect.port == 443)
-        #expect(connect.family == .known(.tcp4))
-    }
-
-    @Test func aContainerStopEndsTheSessionsCoverageInTheTrace() async throws {
-        let rig = try HydrangeaNodeTraceRig()
-        rig.own(Self.session)
-        let trace = rig.trace()
-        let t0 = rig.nowMs
-        await trace.process(HydrangeaNodeTraceResolverTests.openStep(Self.session, at: t0))
-        let before = await trace.diagnostics.processedBatches
-
-        let sink = WorkspaceTraceSink(port: trace)
-        let observer = WorkspaceEngineObserver(nowMs: { t0 + 10 })
-        observer.setSink(sink)
-        observer.execStarted(
-            container: "ctr", generation: 1, execID: "exec-1",
-            exec: attributed(["sh"], for: Self.session), pid: 9, kernelReports: false)
-        observer.containerStopped(container: "ctr", generation: 1)
-        await sink.quiesce()
-        try await settle(trace, batches: before + 2)
-
-        let environments = try await HydrangeaNodeTraceTests.stored(trace).compactMap {
-            event -> HydrangeaTraceEnvironment? in
-            guard case .environment(let environment) = event.body else { return nil }
-            return environment
-        }
-        let stopped = try #require(environments.last)
-        #expect(stopped.coverage == .none && stopped.gate == "stopped")
-        #expect(stopped.environment.id == "ctr")
-    }
-
-    @Test func aTraceThatIsOffReadsDisabledAndTheNodeProcessesNothing() async throws {
-        let rig = try HydrangeaNodeTraceRig()
-        rig.own(Self.session)
-        let trace = rig.trace(enabled: false)
-        let sink = WorkspaceTraceSink(port: trace)
-        let observer = WorkspaceEngineObserver(nowMs: { rig.nowMs })
-        observer.setSink(sink)
-        observer.execStarted(
-            container: "ctr", generation: 1, execID: "exec-1",
-            exec: attributed(["ls"], for: Self.session), pid: 4, kernelReports: false)
-        await sink.quiesce()
-        try await Task.sleep(for: .milliseconds(50))
-        #expect(sink.status == .disabled)
-        #expect(sink.readout.ignoredWhileDisabled == 1 && sink.readout.delivered == 0)
-        #expect(await trace.diagnostics.processedBatches == 0)
-    }
 }

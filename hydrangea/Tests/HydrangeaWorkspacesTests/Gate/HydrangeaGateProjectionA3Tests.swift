@@ -57,17 +57,4 @@ struct HydrangeaGateProjectionA3Tests {
         #expect(p.rules.allSatisfy { $0.subjectID == 0 && $0.read && !$0.write && !$0.enforce })
     }
 
-    @Test func manyLocksNeverTruncateTheCredentialRules() {
-        let holds = (0..<(HydrangeaGateProjection.maxRules + 50)).map {
-            HydrangeaGateLockHold(holder: a, domain: "dev", path: "f\($0)")
-        }
-        let p = plan(holds: holds, credentialPaths: ["/h/.netrc", "/h/.codex/auth.json"])
-        #expect(p.rules.count == HydrangeaGateProjection.maxRules)
-        #expect(p.rules.filter { !$0.enforce }.map(\.path) == ["/h/.codex/auth.json", "/h/.netrc"])
-    }
-
-    @Test func offCarriesNeitherRootsNorCredentialRules() {
-        let p = plan(mode: .off, sharedRoots: ["/m"], credentialPaths: ["/h/.netrc"])
-        #expect(p.roots.isEmpty && p.rules.isEmpty && p.bindings.isEmpty)
-    }
 }

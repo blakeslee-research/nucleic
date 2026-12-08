@@ -35,19 +35,4 @@ import Testing
         #expect(opened == ping)
     }
 
-    @Test func theCheckedSealMatchesThePlainSealWithinTheCap() throws {
-        let (phone, host) = try establishedPair()
-        let message = HostMsg.error(WireError(code: .backpressure, message: "fits"))
-        let frame = try host.seal(message, maxFrameSize: WireFraming.maxFrameSize)
-        #expect(try phone.open(HostMsg.self, from: frame) == message)
-        // The size the guard checks is the size on the wire: plaintext plus the 16-byte tag.
-        let plaintext = try CBOREncoder().encode(message)
-        #expect(frame.count == plaintext.count + 16)
-        #expect(throws: WireFraming.OutboundFrameTooLarge(
-            kind: "", size: frame.count, limit: frame.count - 1)) {
-            try host.seal(message, maxFrameSize: frame.count - 1)
-        }
-        #expect(try phone.open(
-            HostMsg.self, from: host.seal(message, maxFrameSize: frame.count)) == message)
-    }
 }

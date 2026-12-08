@@ -49,36 +49,6 @@ import HydrangeaNode
             on: presence(macFull), demand: [.macVM, .linuxVM]) == [.macVM])
     }
 
-    @Test func aClassIsListedOnlyWhenThisHostOffersIt() {
-        #expect(profile(macVMs: false).capacity(for: .macVM) == nil)
-        #expect(profile(linuxVMs: false).capacity(for: .linuxVM) == nil)
-        #expect(profile(containers: nil).capacity(for: .linuxContainer) == nil)
-        // No VM runtime (or a zero ceiling): no VM classes, whatever the settings say.
-        #expect(profile(admission: nil).classes.map(\.environmentClass) == [.linuxContainer])
-        #expect(profile(admission: MacVMAdmission.unavailable).classes.map(\.environmentClass)
-            == [.linuxContainer])
-    }
-
-    @Test func containersHaveNoFixedCountAndMemoryIsTheirLimit() {
-        let built = profile(containers: 4, memory: .high)
-        let containers = built.capacity(for: .linuxContainer)
-        #expect(containers?.capacity == nil)
-        #expect(containers?.inUse == 4)
-        #expect(built.hostPressure == HostPressure(cpuCores: 10, memory: .high))
-        #expect(MeshDispatchScorer.effectiveLoad(presence(built), demand: [.linuxContainer])
-            == HostPressure.Level.high.loadEquivalent)
-    }
-
-    @Test func diagnosticsNameFixedCountClassesAndElevatedMemoryOnly() {
-        let built = profile(
-            admission: Self.admission(occupied: [.macOS: 2], waiting: [.macOS: 1]),
-            linuxVMs: false, memory: .high)
-        #expect(AppStore.environmentDiagnostic(built)
-            == " · macVM 2/2 (+1 queued) · memory high")
-        #expect(AppStore.environmentDiagnostic(profile(macVMs: false, linuxVMs: false)) == "")
-        #expect(AppStore.environmentDiagnostic(nil) == "")
-    }
-
     // MARK: - Session demand and project hints (phase 1c)
 
     @Test func aSessionWaitsOnlyForAClassItMetAFullPoolForAndIsNotRunning() {

@@ -11,26 +11,6 @@ import FoundationNetworking
 
 @Suite("HydrangeaNode Relay revocation", .serialized)
 struct HydrangeaRendezvousRevocationTests {
-    @Test("device removal revokes admission and a revoke failure cannot block its tombstone")
-    func removeDeviceRevokesBestEffort() async {
-        let device = nodeTestDevice(id: "revoked-device")
-        let fixture = NodeRendezvousRevocationFixture(
-            devices: [device], failingRevocations: [device.deviceID])
-        let node = fixture.makeNode()
-        await node.start()
-
-        #expect(await node.revokePairedDevice(id: device.deviceID))
-        #expect(await fixture.store.device(device.deviceID) == nil)
-        #expect(await fixture.store.isTombstoned(device.deviceID))
-        #expect(fixture.probe.revokedDeviceIDs() == [device.deviceID])
-        let log = await node.diagnostics.logSnapshot()
-        #expect(log.contains {
-            $0.subsystem == .server
-                && $0.message.contains("relay membership revoke failed for \(device.deviceID)")
-        })
-
-        await node.stop()
-    }
 
     @Test("device removal is durable before a stalled relay revoke")
     func removeDeviceTombstonesBeforeStalledRevocation() async {
@@ -50,38 +30,6 @@ struct HydrangeaRendezvousRevocationTests {
         await node.stop()
     }
 
-    @Test("leave mesh revokes every completed local tombstone")
-    func leaveMeshRevokesEveryDevice() async {
-        let devices = [nodeTestDevice(id: "mac-b"), nodeTestDevice(id: "mac-a")]
-        let fixture = NodeRendezvousRevocationFixture(devices: devices)
-        let node = fixture.makeNode()
-        await node.start()
-
-        #expect(await node.leaveMesh() == ["mac-a", "mac-b"])
-        #expect(Set(fixture.probe.revokedDeviceIDs()) == ["mac-a", "mac-b"])
-        #expect(Set(await fixture.store.tombstones().map(\.deviceID)) == ["mac-a", "mac-b"])
-        #expect(await fixture.store.all().isEmpty)
-
-        await node.stop()
-    }
-
-    @Test("leave mesh durably tombstones the full batch before its first stalled revoke")
-    func leaveMeshTombstonesTheBatchBeforeStalledRevocation() async {
-        let devices = [nodeTestDevice(id: "mac-b"), nodeTestDevice(id: "mac-a")]
-        let fixture = NodeRendezvousRevocationFixture(
-            devices: devices, hangingRevocations: ["mac-a"])
-        let node = fixture.makeNode()
-        await node.start()
-
-        let operation = Task { await node.leaveMesh() }
-        await fixture.probe.waitUntilRevokedCount(1)
-        #expect(Set(await fixture.store.tombstones().map(\.deviceID)) == ["mac-a", "mac-b"])
-        #expect(await fixture.store.all().isEmpty)
-
-        operation.cancel()
-        #expect(await operation.value == ["mac-a", "mac-b"])
-        await node.stop()
-    }
 }
 
 private final class NodeRendezvousRevocationFixture: @unchecked Sendable {

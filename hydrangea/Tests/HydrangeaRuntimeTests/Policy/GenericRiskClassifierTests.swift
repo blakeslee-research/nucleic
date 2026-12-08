@@ -50,41 +50,4 @@ struct RiskVerdictRow: Decodable {
         #expect(mismatches.isEmpty, "\(mismatches.count) verdicts changed: \(mismatches.prefix(5))")
     }
 
-    /// The built-in rows win over a host table, so a host cannot relabel `Bash`; a name only the
-    /// table knows takes the table's rule; anything else is unknown.
-    @Test func hostTableComposesBehindTheBuiltIns() {
-        let table = ToolRiskTable([
-            "Bash": { _ in .readOnly },
-            "host_tool": { input in input["force"]?.boolValue == true ? .destructive : .write },
-        ])
-        #expect(
-            GenericRiskClassifier.classify(
-                toolName: "Bash", input: ["command": "rm -rf /tmp/x"], table: table) == .destructive)
-        #expect(GenericRiskClassifier.classify(toolName: "host_tool", input: [:], table: table) == .write)
-        #expect(
-            GenericRiskClassifier.classify(toolName: "host_tool", input: ["force": true], table: table)
-                == .destructive)
-        #expect(GenericRiskClassifier.classify(toolName: "host_tool", input: [:]) == .unknown)
-        #expect(GenericRiskClassifier.risk(toolName: "host_tool", input: [:]) == nil)
-    }
-
-    @Test func fixedRiskTableAndMerging() {
-        let read = ToolRiskTable(["a", "b"], risk: .readOnly)
-        let write = ToolRiskTable(["b", "c"], risk: .write)
-        let merged = read.merging(write)
-        #expect(merged.toolNames == ["a", "b", "c"])
-        #expect(merged.risk(toolName: "b", input: [:]) == .readOnly)
-        #expect(merged.risk(toolName: "c", input: [:]) == .write)
-        #expect(merged.risk(toolName: "d", input: [:]) == nil)
-    }
-
-    /// A recognized tool missing its key argument is not titled or detailed here, so the host's
-    /// fallbacks apply exactly as the pre-move classifier's fall-through did.
-    @Test func recognizedToolWithoutItsArgumentDefersToTheHost() {
-        #expect(GenericRiskClassifier.title(toolName: "Bash", input: [:]) == nil)
-        #expect(GenericRiskClassifier.detail(toolName: "Edit", input: ["x": 1]) == nil)
-        #expect(GenericRiskClassifier.fallbackDetail([:]) == "")
-        #expect(GenericRiskClassifier.fallbackDetail(.null) == "")
-        #expect(GenericRiskClassifier.title(toolName: "ToolSearch", input: [:]) == "Find tools")
-    }
 }

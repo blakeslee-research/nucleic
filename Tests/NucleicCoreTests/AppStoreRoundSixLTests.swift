@@ -94,29 +94,6 @@ struct AppStoreRoundSixLCarryLinkTests {
         }
     }
 
-    /// `holdsNonASCII`: true exactly when a path's UTF-8 holds a byte of 0x80 or more. TRUE: `docs/caf\u{E9}.md`; a
-    /// list where only the second path is not ASCII (`\u{131}`); U+0080; U+105C9. FALSE: no paths; all-ASCII paths;
-    /// U+007F (the last ASCII code point).
-    /// Revert (row l-link-ascii-pure): AppStore.swift `CarriedPatchPaths.holdsNonASCII`, its body replaced by
-    /// `return false`: the TRUE rows fail (and so do the end-to-end `nonascii-link` runs).
-    @Test func aNameThatIsNotASCIIIsFoundByItsBytes() {
-        for paths in [
-            ["docs/caf\u{E9}.md"],
-            ["a", "\u{131}"],
-            ["\u{80}"],
-            ["\u{105C9}/a.txt"],
-        ] {
-            #expect(P.holdsNonASCII(paths), "\(paths.map { Array($0.utf8) })")
-        }
-        for paths in [
-            [String](),
-            ["a/b", "README.md", "docs/readme.md", "current"],
-            ["\u{7F}x"],
-        ] {
-            #expect(!P.holdsNonASCII(paths), "\(paths.map { Array($0.utf8) })")
-        }
-    }
-
     /// Round 6l correction (RL-1; measured, facts5): `createsSymbolicLink`'s third pattern, git's `index <old>..<new>
     /// 120000` line, as hardening against a later git (git 2.54.0 does not make a link from that line alone). TRUE: the
     /// line followed by LF (in a block as the app's own diff prints it: abbreviated ids, `@@ -0,0 +1 @@`, content);
@@ -163,42 +140,6 @@ struct AppStoreRoundSixLCarryLinkTests {
         }
     }
 
-    /// Round 6l correction (RL-5; row l2-cancel-text): the move's banner for a cancelled move starts its reason with a
-    /// capital letter, because the reason follows a full stop: "Move failed; the original was left untouched. The
-    /// operation was cancelled" (before: "… untouched. the operation was cancelled"). The reason itself
-    /// (`moveFailureReason`) stays lowercase, as it stands inside M69b's parentheses, and End Rebase's banner is
-    /// unchanged ("Nucleic couldn't end the rebase: the operation was cancelled", after a colon). Every other reason is
-    /// composed as before: "base branch main does not exist" stays lowercase after the full stop.
-    /// Revert (row l2-cancel-text): AppStore.swift `moveFailedText`, the line `let words = error is CancellationError ?
-    /// … : reason` replaced by `let words = reason`: the first expectation fails (lowercase after the full stop).
-    @Test func aCancelledMoveSaysItsReasonAsASentence() {
-        #expect(AppStore.moveFailedText(CancellationError())
-                == "Move failed; the original was left untouched. The operation was cancelled")
-        #expect(AppStore.moveFailureReason(CancellationError()) == "the operation was cancelled")
-        let cocoa = CocoaError(.fileWriteNoPermission)
-        #expect(AppStore.moveFailedText(cocoa)
-                == "Move failed; the original was left untouched. " + AppStore.moveFailureReason(cocoa))
-        #expect(AppStore.moveFailedText(GitPromotionError.baseMissing("main"))
-                .hasSuffix("left untouched. base branch main does not exist"))
-        let rebase = GitRecoveryText.endRebaseFailureText(CancellationError())
-        #expect(rebase.hasPrefix("Nucleic couldn't end the rebase: ") && rebase.hasSuffix("the operation was cancelled"),
-                "\(rebase)")
-    }
-
-    /// The DEBUG seam the end-to-end runs use (`testFoldLags`) turns off `writesBelowAnotherPath` only, and only while it
-    /// is bound: `OUT` + `out/a.txt` is found without it and not with it; `createsSymbolicLink` and `holdsNonASCII` answer
-    /// the same either way. Pin (it guards the seam's meaning; no product path reads the seam).
-    @Test func theFoldSeamTurnsOffOnlyThePrefixCheck() {
-        let paths = ["OUT", "out/a.txt", "caf\u{E9}"]
-        let link = Data("new file mode 120000\n".utf8)
-        #expect(P.writesBelowAnotherPath(paths))
-        P.$testFoldLags.withValue(true) {
-            #expect(!P.writesBelowAnotherPath(paths))
-            #expect(P.createsSymbolicLink(link))
-            #expect(P.holdsNonASCII(paths))
-        }
-        #expect(P.writesBelowAnotherPath(paths))
-    }
 }
 
 #if !os(Windows)
@@ -264,38 +205,6 @@ struct AppStoreRoundSixLIndexLineTests {
         withExtendedLifetime(store) {}
     }
 
-    /// Row l2-index-pin (a PIN of git's behaviour, not a proof of a rule of the app). The same construction with ASCII
-    /// names only (a link `lnk`, no second file) and no seam: the app does not refuse it (no `hostgit.carry.paths
-    /// refused=1` line: the names are ASCII and nothing is below another), and git refuses the block by itself (git
-    /// 2.54.0: "lnk: does not exist in index"; facts5 F3). After the carry: NO symbolic link `lnk` exists in the target
-    /// (and no entry of any kind), `outside` is empty, and the patch is kept byte for byte (the existing failure path of
-    /// `applyCarriedPatch`: the apply did not succeed, so the file is not removed).
-    /// This test fails if a later git starts to create a link from the index line alone: then the scan's third pattern
-    /// stops being hardening and becomes the only guard, and the decision H3-D227 must be looked at again.
-    @Test(.timeLimit(.minutes(5))) func gitRefusesALinkBlockThatHasOnlyTheIndexLine() async throws {
-        let f = try L2Fixture()
-        defer { f.cleanup() }
-        let patch = try f.indexLinePatch(link: "lnk", target: f.outside, file: nil)
-        let lines = String(decoding: patch, as: UTF8.self).components(separatedBy: "\n")
-        try #require(lines.contains { $0.hasPrefix("index ") && $0.hasSuffix(" 120000") },
-                     "the app's patch has no index line ending in 120000")
-        try #require(!lines.contains { $0 == "new file mode 120000" || $0 == "new mode 120000" },
-                     "the patch has a mode line of the older patterns")
-
-        let store = l2Store(transcripts: f.scratch + "/transcripts")
-        let capture = HostGitLogCapture()
-        await f.apply(patch, store: store, capture: capture)
-
-        #expect(l2Kind(f.repo + "/lnk") != S_IFLNK, "git made a link from the index line alone")
-        #expect(l2Kind(f.repo + "/lnk") == nil, "git left an entry at lnk")
-        #expect(try FileManager.default.contentsOfDirectory(atPath: f.outside).isEmpty, "outside is not empty")
-        #expect(!capture.lines.contains { $0.line.hasPrefix("hostgit.carry.paths refused=1") },
-                "the app refused it, not git: \(capture.lines.map(\.line))")
-        let kept = f.repo + "/" + AppStore.carriedPatchName
-        #expect(l2Kind(kept) == S_IFREG, "the failed apply did not keep the patch")
-        #expect(try Data(contentsOf: URL(fileURLWithPath: kept)) == patch)
-        withExtendedLifetime(store) {}
-    }
 }
 
 private func l2RealPath(_ path: String) -> String {

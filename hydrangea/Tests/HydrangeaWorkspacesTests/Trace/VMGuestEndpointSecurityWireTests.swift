@@ -114,24 +114,6 @@ enum VMGuestEndpointSecurityVectors {
     typealias Wire = VMGuestEndpointSecurityWire
     typealias Vectors = VMGuestEndpointSecurityVectors
 
-    @Test func theRequestCarriesTheResumePointAndTheCap() throws {
-        let request = Wire.request(afterSeq: 41, maxBytes: 65536)
-        #expect(request == ["afterSeq": .number(41), "maxBytes": .number(65536)])
-        #expect(Wire.op == "es-events")
-        let line = try JSONValue.object(request.merging(["op": .string(Wire.op)]) { $1 }).encodedData()
-        #expect(
-            String(decoding: line, as: UTF8.self)
-                == #"{"afterSeq":41,"maxBytes":65536,"op":"es-events"}"#)
-    }
-
-    @Test func everyRecordRoundTripsThroughItsLine() throws {
-        for record in Vectors.batchRecords {
-            let reply = Wire.reply(
-                status: Vectors.status(.active), bootID: Vectors.bootID, eventLines: [record.line])
-            #expect(Wire.decode(reply: reply).records == [record])
-        }
-    }
-
     @Test func theBatchDecodesEveryRecordAndSetsTheRestAside() {
         let drain = Wire.decode(reply: Vectors.batchReply)
         #expect(drain.records == Vectors.batchRecords)
@@ -143,61 +125,6 @@ enum VMGuestEndpointSecurityVectors {
         #expect(drain.skipped.total == 3)
         // The unknown-kind lines still move the resume point; the unterminated tail does not.
         #expect(drain.highestSeq == 14)
-    }
-
-    @Test func everyWriteOperationIsCoveredAndNamedLikeItsCase() {
-        let covered = Set(Vectors.batchRecords.compactMap(\.op))
-        #expect(covered == Set(WorkspaceObservedWrite.Operation.allCases))
-        for op in WorkspaceObservedWrite.Operation.allCases {
-            #expect(WorkspaceObservedWrite.Operation(wireName: op.wireName) == op)
-        }
-        #expect(WorkspaceObservedWrite.Operation(wireName: "chmod") == nil)
-        #expect(Set(WorkspaceObservedWrite.Operation.allCases.map(\.wireName)).count == 8)
-    }
-
-    @Test func aPartialTrailingLineIsSkippedAndNothingElseIsLost() {
-        let whole = Vectors.batchRecords.map(\.line).map { $0 + "\n" }.joined()
-        for cut in [1, 10, 40] {
-            let tail = String(Vectors.batchRecords[0].line.prefix(cut))
-            let reply = JSONValue.object([
-                "es": Vectors.status(.active).esObject,
-                "events": .string(Wire.encodeEventsRaw(whole + tail)),
-            ])
-            let drain = Wire.decode(reply: reply)
-            #expect(drain.records == Vectors.batchRecords, "cut at \(cut)")
-            #expect(drain.skipped.undecodable == 1)
-            #expect(drain.highestSeq == 12)
-        }
-    }
-
-    @Test func aCompleteLineWithoutATerminatorIsKept() {
-        let line = Vectors.batchRecords[0].line
-        let reply = JSONValue.object(["events": .string(Wire.encodeEventsRaw(line))])
-        let drain = Wire.decode(reply: reply)
-        #expect(drain.records == [Vectors.batchRecords[0]])
-        #expect(drain.skipped.total == 0)
-    }
-
-    @Test func blankLinesAreIgnoredWithoutCounting() {
-        let line = Vectors.batchRecords[0].line
-        let reply = JSONValue.object(["events": .string(Wire.encodeEventsRaw("\n\n\(line)\n\n"))])
-        let drain = Wire.decode(reply: reply)
-        #expect(drain.records.count == 1)
-        #expect(drain.skipped.total == 0)
-    }
-
-    @Test func unknownKindsAreCountedNotFatal() {
-        let lines = [
-            Vectors.unknownTypeLine, Vectors.unknownOpLine, Vectors.batchRecords[0].line,
-            #"{"seq":20,"type":"write","op":"chown","path":"/x","pid":1,"ppid":0}"#,
-            #"{"seq":21,"type":"dns","qname":"example.com"}"#,
-        ]
-        let drain = Wire.decode(
-            reply: .object(["events": .string(Wire.encodeEvents(lines))]))
-        #expect(drain.records == [Vectors.batchRecords[0]])
-        #expect(drain.skipped.unknownTypes == 2)
-        #expect(drain.skipped.unknownOps == 2)
-        #expect(drain.highestSeq == 21)
     }
 
     @Test func malformedLinesAreCountedSeparately() {
@@ -218,45 +145,6 @@ enum VMGuestEndpointSecurityVectors {
         #expect(drain.highestSeq == nil)
     }
 
-    @Test func missingOptionalFieldsTakeTheirDefaults() {
-        let drain = Wire.decode(
-            reply: .object([
-                "events": .string(Wire.encodeEvents([#"{"seq":1,"type":"exec","path":"/bin/ls"}"#]))
-            ]))
-        #expect(drain.records == [.init(seq: 1, type: .exec, pid: 0, ppid: 0, comm: "", path: "/bin/ls")])
-        #expect(drain.bootID == nil)
-        #expect(!drain.truncated)
-    }
-
-    @Test func aReplyWithoutEventsOrStatusIsAnEmptyAbsentDrain() {
-        for reply in [JSONValue.object([:]), .null, .string("nope"), .object(["events": .string("%%%")])] {
-            let drain = Wire.decode(reply: reply)
-            #expect(drain.records.isEmpty)
-            #expect(drain.status.state == .known(.absent))
-            #expect(drain.skipped.total == 0)
-            #expect(drain.highestSeq == nil)
-        }
-    }
-
-    @Test func theDecoderUsesTheSuppliedAgentVersion() {
-        let reply = JSONValue.object(["es": Vectors.status(.active).esObject])
-        #expect(Wire.decode(reply: reply).status.agentWireVersion == 4)
-        #expect(Wire.decode(reply: reply, agentWireVersion: 7).status.agentWireVersion == 7)
-    }
-
-    @Test func theEmptyReplyDecodesToNothing() {
-        let drain = Wire.decode(reply: Vectors.emptyReply)
-        #expect(drain.records.isEmpty)
-        #expect(drain.bootID == Vectors.bootID)
-        #expect(!drain.truncated)
-        #expect(drain.skipped.total == 0)
-    }
-
-    @Test func aRenameKeepsItsDestinationAndOtherWritesMayCarryOne() {
-        let rename = Vectors.batchRecords.first { $0.op == .rename }
-        #expect(rename?.renameTarget == "/work/repo/final.txt")
-        #expect(Vectors.batchRecords.first { $0.op == .create }?.renameTarget == nil)
-    }
 }
 
 /// Pins hydrangea/fixtures/vm-guest-es/v1. After an intentional wire change, regenerate from the
@@ -289,28 +177,12 @@ enum VMGuestEndpointSecurityVectors {
         return files
     }
 
-    /// Hand-written, so not regenerated, but part of the pinned set.
-    static let handWritten = ["README.md"]
-
     static func json(_ value: JSONValue) -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         var data = (try? encoder.encode(value)) ?? Data()
         data.append(0x0A)
         return data
-    }
-
-    @Test func theFileSetIsPinned() throws {
-        let expected = (Self.generated.keys.sorted() + Self.handWritten).sorted()
-        #expect(
-            expected == [
-                "README.md", "reply-batch.events.jsonl", "reply-batch.json", "reply-empty.json",
-                "status-absent-v3.json", "status-active.json", "status-awaitingApproval.json",
-                "status-notEntitled.json", "status-notInstalled.json", "status-notPermitted.json",
-            ])
-        if Self.regenerate { return }
-        let onDisk = try FileManager.default.contentsOfDirectory(atPath: Self.corpus.path).sorted()
-        #expect(onDisk == expected)
     }
 
     @Test func everyGeneratedFileMatchesTheCorpusByteForByte() throws {

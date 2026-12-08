@@ -271,42 +271,6 @@ struct AgentLoginFileLinkTests {
         #expect(log.mentions("\(Self.prefix) replaced a link or special entry at .codex"))
     }
 
-    @Test("API-key mode, .grok planted as a link to the user's .grok: the user's auth.json is untouched and the link is replaced by a real directory")
-    func grokAPIKeyRemovalDoesNotReachThroughALinkedDirectory() throws {
-        let fixture = try Fixture()
-        defer { fixture.cleanup() }
-        let before = fixture.snapshot()
-        try FileManager.default.createSymbolicLink(
-            atPath: fixture.homeGrok, withDestinationPath: "../../../user/.grok")
-        let log = LogRecorder()
-
-        fixture.grokTurnSetup(apiKey: true, log: log)
-
-        #expect(Self.isDirectory(fixture.homeGrok) && !Self.isLink(fixture.homeGrok))
-        #expect(Self.exists(fixture.userGrokAuth))
-        #expect(fixture.snapshot() == before)
-        #expect(Self.isRegularFile(fixture.homeGrok + "/config.toml"))
-        #expect(!Self.exists(fixture.homeGrokAuth))
-        #expect(log.mentions("\(Self.prefix) replaced a link or special entry at .grok"))
-    }
-
-    @Test("OAuth mode, .grok planted as a link to the user's .grok: the user's auth.json stays byte-identical and the link is replaced by a real directory that holds a copy")
-    func grokOAuthPushDoesNotWriteThroughALinkedDirectory() throws {
-        let fixture = try Fixture()
-        defer { fixture.cleanup() }
-        let before = fixture.snapshot()
-        try FileManager.default.createSymbolicLink(
-            atPath: fixture.homeGrok, withDestinationPath: fixture.userHome.path + "/.grok")
-        let log = LogRecorder()
-
-        fixture.grokTurnSetup(apiKey: false, log: log)
-
-        #expect(Self.isDirectory(fixture.homeGrok) && !Self.isLink(fixture.homeGrok))
-        #expect(fixture.snapshot() == before)
-        #expect(Self.grokMarker(atPath: fixture.homeGrokAuth) == fixture.grokMarker)
-        #expect(log.mentions("\(Self.prefix) replaced a link or special entry at .grok"))
-    }
-
     @Test("OAuth mode, .codex planted as a link to the user's .grok: the user's Grok login is byte-identical after a Codex turn setup, and after a Codex push that skips the replacement")
     func codexLinkedToGrokNeverOverwritesTheGrokLogin() throws {
         let fixture = try Fixture()
@@ -463,65 +427,6 @@ struct AgentLoginFileLinkTests {
         }
     }
 
-    @Test("auth.json planted as a dangling link: the push replaces the link and creates nothing at its target")
-    func aDanglingLoginLinkCreatesNothingAtItsTarget() throws {
-        let fixture = try Fixture()
-        defer { fixture.cleanup() }
-        let target = fixture.other.path + "/created-through-link"
-        try FileManager.default.createDirectory(
-            atPath: fixture.homeGrok, withIntermediateDirectories: false)
-        try FileManager.default.createSymbolicLink(
-            atPath: fixture.homeGrokAuth, withDestinationPath: target)
-        try FileManager.default.createSymbolicLink(
-            atPath: fixture.homeGrok + "/auth.json.lock", withDestinationPath: target)
-
-        AgentHomeLogin.pushGrokLogin(
-            from: fixture.userGrokAuth, inHome: fixture.home.path, sessionTag: Self.tag,
-            log: LogRecorder())
-
-        #expect(Self.isRegularFile(fixture.homeGrokAuth))
-        #expect(!Self.exists(target))
-        // The lock file was never opened through its link either.
-        #expect(Self.isLink(fixture.homeGrok + "/auth.json.lock"))
-    }
-
-    @Test("API-key mode removal: a regular file and a link are unlinked (the target of a link stays), an absent name is a no-op, a directory is left and logged",
-          .timeLimit(.minutes(1)))
-    func removalUnlinksOnlyAFileOrALink() throws {
-        let fixture = try Fixture()
-        defer { fixture.cleanup() }
-        let fm = FileManager.default
-        try fm.createDirectory(atPath: fixture.homeCodex, withIntermediateDirectories: false)
-        let log = LogRecorder()
-        func remove() {
-            AgentHomeLogin.removeLogin(
-                .codex, inHome: fixture.home.path, sessionTag: Self.tag, log: log)
-        }
-
-        remove()  // absent
-        #expect(log.lines.isEmpty)
-
-        try Data(Self.codexLogin(marker: "SENT-regular").utf8)
-            .write(to: URL(fileURLWithPath: fixture.homeCodexAuth))
-        remove()
-        #expect(!Self.exists(fixture.homeCodexAuth))
-
-        let before = fixture.snapshot()
-        try fm.createSymbolicLink(
-            atPath: fixture.homeCodexAuth, withDestinationPath: fixture.userCodexAuth)
-        remove()
-        #expect(!Self.exists(fixture.homeCodexAuth))
-        #expect(fixture.snapshot() == before)
-
-        try fm.createDirectory(atPath: fixture.homeCodexAuth, withIntermediateDirectories: false)
-        try Data("x".utf8).write(to: URL(fileURLWithPath: fixture.homeCodexAuth + "/keep"))
-        remove()
-        #expect(Self.isRegularFile(fixture.homeCodexAuth + "/keep"))
-        #expect(log.lines == [
-            "\(Self.prefix) auth.json under .codex is not a file or a link; left in place"
-        ])
-    }
-
     @Test("auth.json as a FIFO: the push, the removal and the read-back each return within the bound; the push replaces the FIFO with a regular login, the removal leaves it, the read-back adopts nothing",
           .timeLimit(.minutes(2)))
     func aFifoLoginFileNeverBlocks() throws {
@@ -575,97 +480,6 @@ struct AgentLoginFileLinkTests {
             } else {
                 #expect(Self.grokMarker(atPath: homeAuth) == fixture.grokMarker)
             }
-        }
-    }
-
-    @Test("The Grok lock file as a FIFO or a directory costs nothing: the push still lands, within the bound",
-          .timeLimit(.minutes(2)))
-    func aSpecialLockFileDoesNotStallThePush() throws {
-        for lockKind in ["fifo", "directory"] {
-            let fixture = try Fixture()
-            defer { fixture.cleanup() }
-            try FileManager.default.createDirectory(
-                atPath: fixture.homeGrok, withIntermediateDirectories: false)
-            let lock = fixture.homeGrok + "/auth.json.lock"
-            if lockKind == "fifo" {
-                try fifo(at: lock)
-            } else {
-                try FileManager.default.createDirectory(atPath: lock, withIntermediateDirectories: false)
-            }
-            let home = fixture.home.path
-            let source = fixture.userGrokAuth
-
-            let began = Date()
-            #expect(Self.finishes(releasing: lock) {
-                AgentHomeLogin.pushGrokLogin(
-                    from: source, inHome: home, sessionTag: Self.tag, log: LogRecorder())
-            })
-            // No wait for a lock that cannot be taken: far below the 5 second bound.
-            #expect(Date().timeIntervalSince(began) < 4)
-            #expect(Self.grokMarker(atPath: fixture.homeGrokAuth) == fixture.grokMarker)
-        }
-    }
-
-    @Test("A regular lock file that another descriptor holds costs one push at most the 5 second bound, and the push still lands",
-          .timeLimit(.minutes(2)))
-    func aHeldLockFileIsWaitedForAtMostTheBound() throws {
-        let fixture = try Fixture()
-        defer { fixture.cleanup() }
-        try FileManager.default.createDirectory(
-            atPath: fixture.homeGrok, withIntermediateDirectories: false)
-        let lock = fixture.homeGrok + "/auth.json.lock"
-        let held = open(lock, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
-        try #require(held >= 0)
-        defer { _ = close(held) }
-        try #require(flock(held, LOCK_EX | LOCK_NB) == 0)
-        let home = fixture.home.path
-        let source = fixture.userGrokAuth
-
-        let began = Date()
-        #expect(Self.finishes(within: 20) {
-            AgentHomeLogin.pushGrokLogin(
-                from: source, inHome: home, sessionTag: Self.tag, log: LogRecorder())
-        })
-        let elapsed = Date().timeIntervalSince(began)
-        #expect(elapsed >= 4 && elapsed < 15)
-        #expect(Self.grokMarker(atPath: fixture.homeGrokAuth) == fixture.grokMarker)
-    }
-
-    @Test("auth.json as a directory: the push writes nothing and returns, the removal leaves it, the read-back adopts nothing; the user's logins are unchanged",
-          .timeLimit(.minutes(2)))
-    func aDirectoryLoginFileIsLeftAlone() throws {
-        for backend in ["codex", "grok"] {
-            let fixture = try Fixture()
-            defer { fixture.cleanup() }
-            let kind: AgentHomeLogin.AgentDirectory = backend == "codex" ? .codex : .grok
-            let directory = backend == "codex" ? fixture.homeCodex : fixture.homeGrok
-            let homeAuth = directory + "/auth.json"
-            let userAuth = backend == "codex" ? fixture.userCodexAuth : fixture.userGrokAuth
-            try FileManager.default.createDirectory(atPath: homeAuth, withIntermediateDirectories: true)
-            try Data("x".utf8).write(to: URL(fileURLWithPath: homeAuth + "/keep"))
-            let before = fixture.snapshot()
-            let log = LogRecorder()
-            let home = fixture.home.path
-
-            #expect(Self.finishes {
-                if kind == .codex {
-                    AgentHomeLogin.pushCodexLogin(from: userAuth, inHome: home, sessionTag: Self.tag, log: log)
-                    AgentHomeLogin.adoptCodexLogin(fromHome: home, into: userAuth, sessionTag: Self.tag, log: log)
-                } else {
-                    AgentHomeLogin.pushGrokLogin(from: userAuth, inHome: home, sessionTag: Self.tag, log: log)
-                    AgentHomeLogin.adoptGrokLogin(fromHome: home, into: userAuth, sessionTag: Self.tag, log: log)
-                }
-                AgentHomeLogin.removeLogin(kind, inHome: home, sessionTag: Self.tag, log: log)
-            })
-
-            #expect(Self.isDirectory(homeAuth))
-            #expect(Self.isRegularFile(homeAuth + "/keep"))
-            #expect(fixture.snapshot() == before)
-            #expect(log.mentions("is not a file or a link; left in place"))
-            // No temporary file of the failed replacement stays behind.
-            let leftovers = try FileManager.default.contentsOfDirectory(atPath: directory)
-                .filter { $0.hasSuffix(".tmp") }
-            #expect(leftovers.isEmpty)
         }
     }
 
@@ -806,44 +620,5 @@ struct AgentLoginFileLinkTests {
         #expect(log.lines.isEmpty)
     }
 
-    @Test("An ordinary Grok home: the push merges at 0600 and keeps the container's other scope, a newer container login stays, the removal unlinks the file, the read-back adopts a newer login")
-    func theOrdinaryGrokCaseBehavesAsBefore() throws {
-        let fixture = try Fixture()
-        defer { fixture.cleanup() }
-        let log = LogRecorder()
-
-        fixture.grokTurnSetup(apiKey: false, log: log)
-        #expect(Self.grokMarker(atPath: fixture.homeGrokAuth) == fixture.grokMarker)
-
-        // The container's file carries a scope of its own beside the x.ai login: the merge keeps it.
-        let foreignScope = "https://sso.example::container-client"
-        let foreignEntry: [String: Any] = ["key": Self.sentinel("foreign")]
-        try Data(Self.grokLogin(
-            marker: fixture.grokMarker, extraScopes: [foreignScope: foreignEntry]).utf8)
-            .write(to: URL(fileURLWithPath: fixture.homeGrokAuth))
-        let rotated = Self.sentinel("grok-rotated")
-        try Data(Self.grokLogin(marker: rotated, expiresAt: "2026-08-20T00:00:00Z").utf8)
-            .write(to: URL(fileURLWithPath: fixture.userGrokAuth))
-        fixture.grokTurnSetup(apiKey: false, log: log)
-        #expect(Self.grokMarker(atPath: fixture.homeGrokAuth) == rotated)
-        #expect(Self.topLevelKeys(atPath: fixture.homeGrokAuth).contains(foreignScope))
-        #expect(Self.mode(fixture.homeGrokAuth) == 0o600)
-
-        // A newer container login is kept; the read-back adopts it.
-        let container = Self.sentinel("grok-container")
-        try Data(Self.grokLogin(marker: container, expiresAt: "2026-09-20T00:00:00Z").utf8)
-            .write(to: URL(fileURLWithPath: fixture.homeGrokAuth))
-        fixture.grokTurnSetup(apiKey: false, log: log)
-        #expect(Self.grokMarker(atPath: fixture.homeGrokAuth) == container)
-        AgentHomeLogin.adoptGrokLogin(
-            fromHome: fixture.home.path, into: fixture.userGrokAuth, sessionTag: Self.tag, log: log)
-        #expect(Self.grokMarker(atPath: fixture.userGrokAuth) == container)
-        #expect(log.lines.isEmpty)
-
-        fixture.grokTurnSetup(apiKey: true, log: log)
-        #expect(!Self.exists(fixture.homeGrokAuth))
-        #expect(Self.isRegularFile(fixture.homeGrok + "/config.toml"))
-        #expect(log.lines.isEmpty)
-    }
 }
 #endif

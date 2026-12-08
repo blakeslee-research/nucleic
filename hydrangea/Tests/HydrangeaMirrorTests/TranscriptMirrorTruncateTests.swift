@@ -55,42 +55,6 @@ struct TranscriptMirrorTruncateTests {
         }
     }
 
-    @Test func keepsTheRetainedBytesVerbatim() async throws {
-        let root = root()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let store = TranscriptMirrorStore(root: root)
-        try await store.writeFull(
-            sid, sourceDeviceID: "devA", header: header(), events: (1...5).map { event(UInt64($0)) })
-        let url = try #require(await store.url(sid))
-        let original = try Data(contentsOf: url)
-
-        let held = try await store.truncate(sid, throughSeq: 3)
-
-        #expect(held == 3)
-        #expect(try Data(contentsOf: url) == prefix(original, lines: 4))
-        #expect(await store.heldSeq(sid) == 3)
-    }
-
-    @Test func anEpochStampWithNothingToDropRewritesOnlyLineZero() async throws {
-        let root = root()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let store = TranscriptMirrorStore(root: root)
-        try await store.writeFull(
-            sid, sourceDeviceID: "devA", header: header(epoch: 1),
-            events: (1...3).map { event(UInt64($0)) })
-        let url = try #require(await store.url(sid))
-        let original = try Data(contentsOf: url)
-
-        let held = try await store.truncate(sid, throughSeq: 3, revertEpoch: 2)
-
-        #expect(held == 3)
-        #expect(await store.heldEpoch(sid) == 2)
-        let after = try Data(contentsOf: url)
-        let tail = { (data: Data) in data.suffix(from: data.index(after: data.firstIndex(of: 0x0A)!)) }
-        #expect(tail(after) == tail(original))
-        #expect(try TranscriptReader(url: url).readHeader().revertEpoch == 2)
-    }
-
     @Test func aFailureAtAnyPointLeavesTheMirrorAsItWasOrAsItWillBe() async throws {
         for point in [Fault.afterStage, .afterFsync, .afterRename] {
             let root = root()

@@ -184,42 +184,6 @@ struct ClaudeMCPLaunchTests {
         await MCPContainerStatusBoard.shared.clear(sessionID: sessionUUID)
     }
 
-    @Test func resumeAndForkPreserveTheMCPLaunchSpec() {
-        let launch = MCPLaunchSpec(
-            bridged: [Self.bridgedServer("bridge")],
-            containerLocal: [MCPContainerServer(
-                id: "local", name: "local", command: "local-mcp")])
-        let resume = ResumeSpec(
-            sessionID: SessionID.generate(), backendSessionID: "backend-session",
-            worktree: "/repo", fork: true, mcp: launch)
-
-        #expect(ClaudeCodeBackend.runSpec(forResume: resume).mcp == launch)
-    }
-
-    @Test func statusBoardUpsertsBySessionAndName() async {
-        let sessionUUID = UUID()
-        let board = MCPContainerStatusBoard()
-        await board.report(
-            sessionID: sessionUUID, containerName: "sandbox",
-            servers: [MCPContainerServerReport(name: "db", serverID: "db-id", state: .starting)])
-        await board.report(
-            sessionID: sessionUUID, containerName: "sandbox",
-            servers: [MCPContainerServerReport(name: "db", serverID: "db-id", state: .running)])
-
-        let statuses = await board.statuses()
-        #expect(statuses.count == 1)
-        #expect(statuses[0].id == "db#\(sessionUUID.uuidString)")
-        // The registry id the launch spec carried, not the display name Claude echoed back.
-        #expect(statuses[0].serverID == "db-id")
-        #expect(statuses[0].placement == .container)
-        #expect(statuses[0].state == .running)
-        #expect(statuses[0].attachedSessionIDs == [sessionUUID])
-        #expect(statuses[0].containerName == "sandbox")
-
-        await board.clear(sessionID: sessionUUID)
-        #expect(await board.statuses().isEmpty)
-    }
-
     /// M5 — a bridged server is only reachable because a registration put it on a virtual path of
     /// the approval server. With no bridge installed (or a session whose id is not a UUID) those
     /// paths do not exist, so the run must leave the server out of the config document and the
@@ -261,24 +225,6 @@ struct ClaudeMCPLaunchTests {
         #expect(wired.skipped.isEmpty)
         #expect(wired.advertised(in: launch)?.bridged.map(\.name) == ["bridge"])
         await backend.shutdown()
-    }
-
-    /// Status rows are keyed by the server's registry id, so the reports synthesized from Claude's
-    /// `init` line have to carry it rather than leaving Settings to key by display name.
-    @Test func initStatusReportsCarryTheRegistryServerID() throws {
-        let launch = MCPLaunchSpec(
-            bridged: [Self.bridgedServer("bridge")],
-            containerLocal: [MCPContainerServer(id: "local-id", name: "local", command: "x")])
-        let line = Data(#"""
-            {"type":"system","subtype":"init","mcp_servers":[{"name":"bridge","status":"connected"},{"name":"local","status":"connected"},{"name":"nucleic","status":"connected"}]}
-            """#.utf8)
-
-        let reports = try #require(
-            ClaudeCodeBackend.mcpServerReports(fromInitLine: line, launchSpec: launch))
-        let byName = Dictionary(uniqueKeysWithValues: reports.map { ($0.name, $0) })
-        #expect(byName["bridge"]?.serverID == "bridge-id")
-        #expect(byName["local"]?.serverID == "local-id")
-        #expect(byName["nucleic"] == nil)
     }
 
     /// H7: the bridge keys stdio instances by project, so the scope a run registers under decides

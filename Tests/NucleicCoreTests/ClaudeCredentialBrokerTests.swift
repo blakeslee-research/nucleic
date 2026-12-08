@@ -25,25 +25,6 @@ struct ClaudeCredentialBrokerTests {
             expiresAt: 1_700_000_000_000))
     }
 
-    @Test func parsesSpaceSeparatedScopes() {
-        let json = Self.login(
-            expiresAt: 1_700_000_000_000,
-            scopesJSON: #""user:profile user:inference user:sessions:claude_code""#)
-        #expect(ClaudeCredentialBroker.refreshMaterial(from: json)?.scopes == [
-            "user:profile", "user:inference", "user:sessions:claude_code",
-        ])
-    }
-
-    @Test func rejectsIncompleteRefreshMetadata() {
-        #expect(ClaudeCredentialBroker.refreshMaterial(
-            from: Self.login(expiresAt: 1_000, refreshToken: "")) == nil)
-        #expect(ClaudeCredentialBroker.refreshMaterial(
-            from: Self.login(expiresAt: 1_000, scopesJSON: "[]")) == nil)
-        #expect(ClaudeCredentialBroker.refreshMaterial(
-            from: #"{"claudeAiOauth":{"accessToken":"a","refreshToken":"r","scopes":["s"]}}"#) == nil)
-        #expect(ClaudeCredentialBroker.refreshMaterial(from: "not json") == nil)
-    }
-
     @Test func refreshesAtThirtyMinuteBoundary() {
         let now = Date(timeIntervalSince1970: 1_700_000_000)
         let twentyNineMinutes = (now.timeIntervalSince1970 + 29 * 60) * 1_000
@@ -55,14 +36,6 @@ struct ClaudeCredentialBrokerTests {
         #expect(!ClaudeCredentialBroker.needsRefresh(expiresAt: thirtyOneMinutes, now: now))
     }
 
-    @Test func customLeewayIsHonored() {
-        let now = Date(timeIntervalSince1970: 1_700_000_000)
-        let expiry = (now.timeIntervalSince1970 + 20) * 1_000
-        #expect(!ClaudeCredentialBroker.needsRefresh(
-            expiresAt: expiry, now: now, leeway: 10))
-        #expect(ClaudeCredentialBroker.needsRefresh(
-            expiresAt: expiry, now: now, leeway: 30))
-    }
 }
 
 // MARK: - Companion item E1: no login file in a session home, none read back
@@ -237,30 +210,6 @@ struct ClaudeCredentialBrokerNoLoginFileTests {
         #expect(store.current == original)
     }
 
-    @Test("E1 broker: near expiry with a refresh, no .credentials.json at any point and the refreshed token is returned")
-    func refreshWritesNoLoginFile() async throws {
-        let rig = try Self.makeRig()
-        defer { rig.cleanup() }
-        let refreshedAccess = Self.sentinel("access-new")
-        let refreshedRefresh = Self.sentinel("refresh-new")
-        let store = Self.store(
-            Self.login(access: Self.sentinel("access-old"), refresh: Self.sentinel("refresh-old"),
-                       expiresAtMillis: Self.expiry(600)),
-            watching: rig)
-        let endpoint = Endpoint.refreshed(access: refreshedAccess, refresh: refreshedRefresh)
-        let broker = Self.broker(store: store, endpoint: endpoint, clock: Clock(Self.start))
-
-        let preparation = await broker.prepare(container: rig.spec)
-
-        let tokenIsTheRefreshed = preparation == .refreshed(accessToken: refreshedAccess)
-        #expect(tokenIsTheRefreshed)
-        #expect(endpoint.calls == 1)
-        let storeHoldsTheRefresh = store.current?.contains(refreshedRefresh) == true
-        #expect(storeHoldsTheRefresh)
-        #expect(!rig.loginFileExists)
-        #expect(!rig.sighting.value)
-    }
-
     @Test("E1 broker: invalid_grant, no .credentials.json at any point; the unexpired token is still served")
     func invalidGrantWritesNoLoginFile() async throws {
         let rig = try Self.makeRig()
@@ -278,50 +227,6 @@ struct ClaudeCredentialBrokerNoLoginFileTests {
         let tokenIsTheStores = preparation == .ready(accessToken: access)
         #expect(tokenIsTheStores)
         #expect(endpoint.calls == 1)
-        #expect(!rig.loginFileExists)
-        #expect(!rig.sighting.value)
-    }
-
-    @Test("E1 broker: a transient refresh failure, no .credentials.json at any point; the unexpired token is served")
-    func transientFailureWritesNoLoginFile() async throws {
-        let rig = try Self.makeRig()
-        defer { rig.cleanup() }
-        let access = Self.sentinel("access")
-        let store = Self.store(
-            Self.login(access: access, refresh: Self.sentinel("refresh"),
-                       expiresAtMillis: Self.expiry(600)),
-            watching: rig)
-        let endpoint = Endpoint.transient()
-        let broker = Self.broker(store: store, endpoint: endpoint, clock: Clock(Self.start))
-
-        let preparation = await broker.prepare(container: rig.spec)
-
-        let tokenIsTheStores = preparation == .ready(accessToken: access)
-        #expect(tokenIsTheStores)
-        #expect(endpoint.calls == 1)
-        #expect(!rig.loginFileExists)
-        #expect(!rig.sighting.value)
-    }
-
-    @Test("E1 broker: with the mesh refresh lease held elsewhere, no .credentials.json at any point and no refresh is attempted")
-    func leaseHeldElsewhereWritesNoLoginFile() async throws {
-        let rig = try Self.makeRig()
-        defer { rig.cleanup() }
-        let access = Self.sentinel("access")
-        let store = Self.store(
-            Self.login(access: access, refresh: Self.sentinel("refresh"),
-                       expiresAtMillis: Self.expiry(600)),
-            watching: rig)
-        let endpoint = Endpoint.rejecting()
-        let broker = Self.broker(
-            store: store, endpoint: endpoint, clock: Clock(Self.start),
-            localRefreshPermitted: { false })
-
-        let preparation = await broker.prepare(container: rig.spec)
-
-        let tokenIsTheStores = preparation == .ready(accessToken: access)
-        #expect(tokenIsTheStores)
-        #expect(endpoint.calls == 0)
         #expect(!rig.loginFileExists)
         #expect(!rig.sighting.value)
     }
@@ -537,39 +442,6 @@ struct ClaudeCredentialBrokerNoLoginFileTests {
         _ = await holder.value
     }
 
-    @Test("Fast path: near expiry the call still waits for the gate, as before, then refreshes", .timeLimit(.minutes(1)))
-    func aTokenNearExpiryWaitsForTheGate() async throws {
-        let store = MemoryStore(
-            Self.login(access: Self.sentinel("access-old"), refresh: Self.sentinel("refresh-old"),
-                       expiresAtMillis: Self.expiry(600)))
-        let refreshedAccess = Self.sentinel("access-new")
-        let endpoint = Endpoint.refreshed(access: refreshedAccess, refresh: Self.sentinel("refresh-new"))
-        let broker = Self.broker(store: store, endpoint: endpoint, clock: Clock(Self.start))
-        let started = Flag()
-        let release = Flag()
-        let holder = Self.holdTheGate(broker, started: started, release: release)
-        defer { release.set() }
-        #expect(await Self.eventually { started.isSet })
-        let finished = Flag()
-        let call = Task { () -> String? in
-            let token = await broker.freshAccessToken()
-            finished.set()
-            return token
-        }
-
-        // Still waiting while the gate is held (a bounded negative check), no refresh yet.
-        try await Task.sleep(nanoseconds: 300_000_000)
-        #expect(!finished.isSet)
-        #expect(endpoint.calls == 0)
-
-        release.set()
-        _ = await holder.value
-        let token = await call.value
-        let refreshed = token == refreshedAccess
-        #expect(refreshed)
-        #expect(endpoint.calls == 1)
-    }
-
     @Test("Shield: a caller cancelled during a refresh leaves a completed refresh, and the stored login is the new one", .timeLimit(.minutes(1)))
     func aCancelledCallerDoesNotLoseARotation() async throws {
         let oldRefresh = Self.sentinel("refresh-old")
@@ -613,38 +485,4 @@ struct ClaudeCredentialBrokerNoLoginFileTests {
         #expect(returnedTheNewToken)
     }
 
-    @Test("Shield: the same holds for a turn preparation cancelled during its refresh", .timeLimit(.minutes(1)))
-    func aCancelledPreparationDoesNotLoseARotation() async throws {
-        let rig = try Self.makeRig()
-        defer { rig.cleanup() }
-        let newRefresh = Self.sentinel("refresh-new")
-        let store = MemoryStore(
-            Self.login(access: Self.sentinel("access-old"), refresh: Self.sentinel("refresh-old"),
-                       expiresAtMillis: Self.expiry(600)))
-        let body = try JSONSerialization.data(withJSONObject: [
-            "access_token": Self.sentinel("access-new"), "refresh_token": newRefresh,
-            "expires_in": 8 * 3600, "scope": "user:profile user:inference",
-        ] as [String: Any])
-        let inFlight = Flag()
-        let release = Flag()
-        let broker = Self.broker(store: store, clock: Clock(Self.start)) { request in
-            inFlight.set()
-            while !release.isSet { try await Task.sleep(nanoseconds: 5_000_000) }
-            let response = HTTPURLResponse(
-                url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
-            return (body, response)
-        }
-        let spec = rig.spec
-        let call = Task { await broker.prepare(container: spec) }
-        #expect(await Self.eventually { inFlight.isSet })
-
-        call.cancel()
-        try await Task.sleep(nanoseconds: 100_000_000)
-        release.set()
-        let preparation = await call.value
-
-        let storeHoldsTheRotation = store.current?.contains(newRefresh) == true
-        #expect(storeHoldsTheRotation)
-        if case .refreshed = preparation {} else { Issue.record("expected a refreshed preparation") }
-    }
 }

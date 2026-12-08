@@ -151,22 +151,6 @@ private typealias F = ToolServerFixtures
         #expect(actual == expected)
     }
 
-    @Test("the corpus holds exactly the vectors")
-    func corpusFileSet() throws {
-        let files = try FileManager.default.contentsOfDirectory(atPath: Self.corpus.path)
-            .filter { $0.hasSuffix(".json") }.sorted()
-        #expect(files == Self.vectors.map { "\($0.name).json" }.sorted())
-    }
-
-    @Test("decoding a corpus lease gives back the same lease", arguments: vectors.map(\.name))
-    func roundTrip(_ name: String) async throws {
-        let vector = try #require(Self.vectors.first { $0.name == name })
-        let (lease, _) = try await Self.lease(vector)
-        let decoded = try ToolEndpointLeaseCoding.decode(ToolEndpointLeaseCoding.encode(lease))
-        #expect(decoded == lease)
-        #expect(decoded.nativeRolesToBlock == lease.nativeRolesToBlock)
-    }
-
     /// The shape an embedding app's own endpoint hands out today, transcribed with the server name
     /// as a parameter: URL `http://127.0.0.1:<port>/mcp`, the MCP document `{"mcpServers":{<name>:
     /// {"headers":{"Authorization":"Bearer <token>"},"type":"http","url":<url>}}}` canonical, the

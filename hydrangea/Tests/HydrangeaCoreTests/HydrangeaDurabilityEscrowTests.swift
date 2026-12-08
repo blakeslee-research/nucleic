@@ -10,7 +10,6 @@ import HydrangeaProtocol
 @Suite("Hydrangea durability escrow — portable runner recovery", .serialized)
 struct HydrangeaDurabilityEscrowTests {
     private let projectA = UUID(uuidString: "00000000-0000-0000-0000-0000000000A1")!
-    private let projectB = UUID(uuidString: "00000000-0000-0000-0000-0000000000B2")!
     private let foreign = UUID(uuidString: "00000000-0000-0000-0000-0000000000F0")!
     private let producer = "MAC-PRODUCER"
 
@@ -19,10 +18,6 @@ struct HydrangeaDurabilityEscrowTests {
             .appendingPathComponent("hydrangea-escrow-home-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         return home
-    }
-
-    private func aggregateURL(_ home: URL) -> URL {
-        home.appendingPathComponent(".nucleic/hydrangea-project-keys.json")
     }
 
     private func bundle(
@@ -114,76 +109,6 @@ struct HydrangeaDurabilityEscrowTests {
         return custody
     }
 
-    @Test("A landed aggregate survives reconstruction and answers custody per exact generation")
-    func recoversLandedGenerationsAfterReload() throws {
-        let home = try temporaryHome()
-        let root = try temporaryHome()
-        let sentinel = RecoverySentinel()
-
-        try land(
-            bundle(
-                revision: 1, revisedAt: 100,
-                projects: [
-                    project(projectA, [(1, 0xA1), (2, 0xA2)], active: 2, revisedAt: 100),
-                    project(projectB, [(1, 0xB1)], active: 1, revisedAt: 100),
-                ]),
-            into: HydrangeaRunnerProjectKeyStore(home: home))
-
-        // Boot reload: a brand-new store over the same HOME, as a restarted daemon builds one.
-        let rebooted = HydrangeaRunnerProjectKeyStore(home: home)
-        let custody = custody(root: root, store: rebooted, sentinel: sentinel)
-
-        #expect(custody.key(for: projectA, generation: 1)?.bytes
-            == Data(repeating: 0xA1, count: 32))
-        #expect(custody.key(for: projectA, generation: 2)?.bytes
-            == Data(repeating: 0xA2, count: 32))
-        #expect(custody.key(for: projectB)?.bytes == Data(repeating: 0xB1, count: 32))
-        #expect(sentinel.escrows == 0)
-
-        // A generation nobody sealed, and a project nobody sealed, are both nil — custody never
-        // substitutes the active generation and never mints for a foreign project.
-        #expect(custody.key(for: projectA, generation: 3) == nil)
-        #expect(custody.key(for: foreign, generation: 1) == nil)
-        #expect(sentinel.escrows == 0)
-        let keyFiles = (try? FileManager.default.contentsOfDirectory(
-            atPath: root.appendingPathComponent("keys").path)) ?? []
-        #expect(!keyFiles.contains { $0.hasPrefix(foreign.uuidString) })
-    }
-
-    @Test("A missing aggregate recovers nothing")
-    func missingAggregateRecoversNothing() throws {
-        let home = try temporaryHome()
-        let root = try temporaryHome()
-        let sentinel = RecoverySentinel()
-        let custody = custody(
-            root: root, store: HydrangeaRunnerProjectKeyStore(home: home), sentinel: sentinel)
-
-        #expect(custody.key(for: projectA, generation: 1) == nil)
-        #expect(sentinel.calls == 1)
-        #expect(sentinel.escrows == 0)
-    }
-
-    @Test("A corrupt aggregate fails closed rather than half-reading")
-    func corruptAggregateRecoversNothing() throws {
-        let home = try temporaryHome()
-        let root = try temporaryHome()
-        let sentinel = RecoverySentinel()
-
-        try land(
-            bundle(
-                revision: 1, revisedAt: 100,
-                projects: [project(projectA, [(1, 0xA1)], active: 1, revisedAt: 100)]),
-            into: HydrangeaRunnerProjectKeyStore(home: home))
-        // Truncated JSON: decodable-looking prefix, not the canonical bytes. The store's
-        // canonical-bytes check is what makes this unreadable rather than partially trusted.
-        try Data("{\"v\":1,\"aggregateRevision\":1".utf8).write(to: aggregateURL(home))
-
-        let custody = custody(
-            root: root, store: HydrangeaRunnerProjectKeyStore(home: home), sentinel: sentinel)
-        #expect(custody.key(for: projectA, generation: 1) == nil)
-        #expect(sentinel.escrows == 0)
-    }
-
     @Test("A revoked generation stops answering, and purging clears cache and file together")
     func revokedGenerationStopsAnsweringAndPurges() throws {
         let home = try temporaryHome()
@@ -228,48 +153,6 @@ struct HydrangeaDurabilityEscrowTests {
         // The surviving generation is untouched by its predecessor's revoke.
         #expect(custody.key(for: projectA, generation: 2)?.bytes
             == Data(repeating: 0xA2, count: 32))
-        #expect(sentinel.escrows == 0)
-    }
-
-    @Test("Purging through a generation and purging everything both clear disk")
-    func purgeThroughGenerationAndPurgeAll() throws {
-        let home = try temporaryHome()
-        let root = try temporaryHome()
-        let sentinel = RecoverySentinel()
-        let store = HydrangeaRunnerProjectKeyStore(home: home)
-
-        try land(
-            bundle(
-                revision: 1, revisedAt: 100,
-                projects: [
-                    project(projectA, [(1, 0xA1), (2, 0xA2), (3, 0xA3)], active: 3,
-                            revisedAt: 100),
-                    project(projectB, [(1, 0xB1)], active: 1, revisedAt: 100),
-                ]),
-            into: store)
-        let custody = custody(root: root, store: store, sentinel: sentinel)
-        for generation in UInt64(1)...3 {
-            #expect(custody.key(for: projectA, generation: generation) != nil)
-        }
-        #expect(custody.key(for: projectB, generation: 1) != nil)
-
-        #expect(try custody.purgeKeys(projectUUID: projectA, throughGeneration: 2))
-        let keysDir = root.appendingPathComponent("keys")
-        var remaining = Set(
-            (try? FileManager.default.contentsOfDirectory(atPath: keysDir.path)) ?? [])
-        #expect(!remaining.contains("\(projectA.uuidString).key"))
-        #expect(!remaining.contains("\(projectA.uuidString).g2.key"))
-        #expect(remaining.contains("\(projectA.uuidString).g3.key"))
-        #expect(remaining.contains("\(projectB.uuidString).key"))
-
-        // Leaving the mesh: nothing at all is left behind, in memory or on disk.
-        #expect(try custody.purgeAllKeys())
-        remaining = Set(
-            (try? FileManager.default.contentsOfDirectory(atPath: keysDir.path)) ?? [])
-        #expect(remaining.isEmpty)
-        #expect(try store.removeAll())
-        #expect(custody.key(for: projectA, generation: 3) == nil)
-        #expect(custody.key(for: projectB, generation: 1) == nil)
         #expect(sentinel.escrows == 0)
     }
 

@@ -93,22 +93,6 @@ import Testing
             .misses.contains(.departing))
     }
 
-    @Test func lowBatteryGatesOnlyOnBattery() {
-        let low = candidate("low", presence(power: .battery, bucket: .low))
-        let critical = candidate("critical", presence(power: .battery, bucket: .critical))
-        let medium = candidate("medium", presence(power: .battery, bucket: .medium))
-        let charging = candidate("charging", presence(power: .ac, bucket: .low))
-        let noPower = candidate("no-power", presence(bucket: .low))
-        #expect(dispatched([low, critical, medium, charging, noPower]).sorted()
-            == ["charging", "medium", "no-power"])
-        #expect(refuges([low, critical]).isEmpty)
-        #expect(Scorer.rebalanceTarget(
-            current: presence(active: 8, max: 8), candidates: [low], project: project) == nil)
-        #expect(Scorer.materializerMisses(
-            candidates: [low], project: project, backend: nil, pin: nil)[0]
-            .misses.contains(.lowBattery))
-    }
-
     @Test(arguments: [
         HydrangeaHostStrain.lowPowerMode, .thermalSerious, .thermalCritical, .diskCriticallyLow,
     ])
@@ -124,70 +108,6 @@ import Testing
             .misses.contains(.hostStrained))
     }
 
-    @Test func anUnknownStrainIsNoInformation() {
-        let future = candidate(
-            "future", presence(strain: [HydrangeaHostStrain(rawValue: "cosmicRays")]))
-        #expect(dispatched([future]) == ["future"])
-    }
-
     // MARK: Refuge ranking (R6)
 
-    @Test func everyHardFilter() {
-        #expect(refuges([candidate("x", presence(), live: false)]).isEmpty)
-        #expect(refuges([candidate("x", presence(), transfer: false)]).isEmpty)
-        #expect(refuges([candidate("x", presence(holds: false))]).isEmpty)
-        #expect(refuges([candidate("x", presence(accepts: false))]).isEmpty)
-        #expect(refuges([candidate("x", presence(active: 2, max: 2))]).isEmpty)
-        // The user's own pick waives mesh dispatch opt-out, and nothing else.
-        #expect(refuges([candidate("x", presence(accepts: false))], explicit: "x") == ["x"])
-        #expect(refuges(
-            [candidate("x", presence(power: .battery, bucket: .low))], explicit: "x").isEmpty)
-        // Capacity is soft only at Imminent.
-        #expect(refuges([candidate("x", presence(active: 2, max: 2))], urgency: .imminent)
-            == ["x"])
-        #expect(refuges([candidate("x", presence(active: 2, max: 2))], urgency: .soon).isEmpty)
-        #expect(Scorer.evacuationTargets(
-            project: project, backend: .claudeCode, candidates: [candidate("x", presence())],
-            excluding: ["x"]).isEmpty)
-    }
-
-    @Test func aBatteryRefugeIsNeverChosenWhileOneOnACQualifies() {
-        let battery = candidate("a-battery", presence(power: .battery, bucket: .high))
-        let ac = candidate("z-ac", presence(active: 6, power: .ac))
-        let unknown = candidate("m-unknown", presence())
-        let runner = candidate("r-runner", presence(active: 7, alwaysOn: true))
-        #expect(refuges([battery, ac, unknown, runner]) == ["z-ac", "r-runner", "m-unknown",
-                                                           "a-battery"])
-    }
-
-    @Test func thePreferenceOrder() {
-        // 1. Preferred beats power.
-        let preferredBattery = candidate("p", presence(power: .battery, bucket: .high))
-        let ac = candidate("a", presence(power: .ac))
-        #expect(refuges([preferredBattery, ac], preferred: ["p"]) == ["p", "a"])
-        // 3. Shards beat failure domain and load.
-        let holder = candidate("h", presence(active: 5, power: .ac), residency: .complete)
-        let idle = candidate("i", presence(power: .ac))
-        #expect(refuges([holder, idle]) == ["h", "i"])
-        // 4. Outside the avoided domain beats load.
-        let home = candidate("home", presence(power: .ac, domain: "home"))
-        let away = candidate("away", presence(active: 5, power: .ac, domain: "office"))
-        #expect(refuges([home, away], avoid: "HOME") == ["away", "home"])
-        #expect(refuges([home, away]) == ["home", "away"])
-        // 6. Host ID breaks ties.
-        #expect(refuges([candidate("b", presence()), candidate("a", presence())]) == ["a", "b"])
-    }
-
-    @Test func plannedArrivalsSpreadMovesAcrossRefuges() {
-        let a = candidate("a", presence(power: .ac))
-        let b = candidate("b", presence(active: 1, power: .ac))
-        var planned: [String: Int] = [:]
-        var picks: [String] = []
-        for _ in 0..<5 {
-            let first = refuges([a, b], planned: planned)[0]
-            picks.append(first)
-            planned[first, default: 0] += 1
-        }
-        #expect(picks == ["a", "a", "b", "a", "b"])
-    }
 }

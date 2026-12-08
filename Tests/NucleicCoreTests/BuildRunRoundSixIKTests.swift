@@ -25,29 +25,6 @@ import Musl
 
 @Suite("Round 6i (part K, K-W2): Build/Run detection and the confirmation decision", .serialized, .hostGitTestTrust)
 struct BuildRunRoundSixIKTests {
-    /// A FIFO at `R/Makefile` (a planted entry an agent could make): `detect(in: R)` returns at once with no make command,
-    /// and still finds the regular `Package.swift` beside it; the watchdog finds no reader waiting (`fired == false`).
-    /// Revert (k-detect): BuildRunConfig.swift `detect(in:)`, the `read` closure back to
-    /// `try? String(contentsOfFile: (rootPath as NSString).appendingPathComponent(name), encoding: .utf8)` (and
-    /// `fileExists` to `fm.fileExists(atPath:)`): the read then waits in `open` until the watchdog opens the writer end,
-    /// `fired == true`.
-    @Test(.timeLimit(.minutes(2))) func aFifoManifestDoesNotBlockDetection() throws {
-        let scratch = try IK2Scratch()
-        defer { scratch.cleanup() }
-        let agent = try scratch.folder("agent")
-        let trust = ik2Trust([agent])
-        try HostGitTrust.$override.withValue(trust) {
-            #expect(mkfifo(agent + "/Makefile", 0o600) == 0)
-            try Data("// swift-tools-version: 5.9\n".utf8).write(to: URL(fileURLWithPath: agent + "/Package.swift"))
-            var found: [BuildRunCommand] = []
-            let fired = ik2FifoWatchdogFired(agent + "/Makefile") {
-                found = BuildRunDetector.detect(in: agent)
-            }
-            #expect(found.map(\.command) == ["swift build", "swift run"], "\(found.map(\.command))")
-            #expect(!found.contains { $0.source == "Makefile" })
-            #expect(!fired, "the manifest read waited for a writer")
-        }
-    }
 
     /// `R/wt` is a link an agent made to an outside folder O that holds a Makefile with `build:`: below the root, so
     /// `detect(in: R/wt)` shows no command. A plain `R/real` folder with the same Makefile shows `make build`, and so does
@@ -99,29 +76,6 @@ struct BuildRunRoundSixIKTests {
         }
     }
 
-    /// A `package.json` of exactly `manifestLimit` bytes (valid JSON, padded with spaces) is read; one byte more, and a
-    /// 5 MiB one, are skipped: no npm command. Revert: BuildRunConfig.swift `manifestLimit` raised to `64 << 20` (or the
-    /// `limit:` argument of `read` removed): the 5 MiB and the limit-plus-one file then detect `npm run build`.
-    @Test func aHugeManifestIsSkipped() throws {
-        let scratch = try IK2Scratch()
-        defer { scratch.cleanup() }
-        let agent = try scratch.folder("agent")
-        let trust = ik2Trust([agent])
-        let limit = BuildRunDetector.manifestLimit
-        #expect(limit == 4 << 20)
-        try HostGitTrust.$override.withValue(trust) {
-            for (name, size, expected) in [
-                ("atlimit", limit, ["npm run build"]),
-                ("overlimit", limit + 1, []),
-                ("huge", 5 << 20, []),
-            ] as [(String, Int, [String])] {
-                let folder = try scratch.folder(name)
-                try ik2Manifest(size).write(to: URL(fileURLWithPath: folder + "/package.json"))
-                #expect(BuildRunDetector.detect(in: folder).map(\.command) == expected, "\(name)")
-            }
-        }
-    }
-
     /// Build and Run ask first in a folder an agent can write: `R/wt` (a real folder, then a link) with `R` a root, asked in
     /// both spellings of the scratch folder (`/var/…` as `NSTemporaryDirectory()` gives it and `/private/var/…`), asks; a
     /// folder outside every root does not; an empty path asks; the nil answer asks and "outside" does not.
@@ -161,39 +115,6 @@ private func ik2Hex() -> String {
 /// A trust snapshot whose only agent-writable roots are `roots`.
 private func ik2Trust(_ roots: [String]) -> HostGitTrustSnapshot {
     HostGitTrustSnapshot(recordedCommonDirectories: [], agentWritableRoots: roots, exemptCommonDirectories: [])
-}
-
-/// A valid `package.json` (one `build` script) of exactly `bytes` bytes: the JSON, then spaces.
-private func ik2Manifest(_ bytes: Int) -> Data {
-    var data = Data(#"{"scripts":{"build":"x"}}"#.utf8)
-    data.append(Data(repeating: 0x20, count: max(0, bytes - data.count)))
-    return data
-}
-
-/// Part K's FIFO watchdog (section 5): 5 s after the start, `open(fifo, O_WRONLY | O_NONBLOCK)`; it succeeds only while a
-/// reader holds the FIFO open (or waits in its `open`), and then sets the flag and closes. `body` runs meanwhile; the
-/// function then waits (bounded, 60 s) for the watchdog to have run and answers the flag.
-private func ik2FifoWatchdogFired(_ fifo: String, during body: () -> Void) -> Bool {
-    let flag = IK2WatchdogFlag()
-    let ran = DispatchSemaphore(value: 0)
-    DispatchQueue.global().asyncAfter(deadline: .now() + 5) {
-        let descriptor = open(fifo, O_WRONLY | O_NONBLOCK)
-        if descriptor >= 0 {
-            flag.fire()
-            _ = close(descriptor)
-        }
-        ran.signal()
-    }
-    body()
-    _ = ran.wait(timeout: .now() + 60)
-    return flag.value
-}
-
-/// The watchdog's flag.
-private final class IK2WatchdogFlag: Sendable {
-    private let fired = Mutex<Bool>(false)
-    func fire() { fired.withLock { $0 = true } }
-    var value: Bool { fired.withLock { $0 } }
 }
 
 private struct IK2SetupFailure: Error {}

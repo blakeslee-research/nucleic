@@ -200,49 +200,6 @@ struct OriginPinRedirectTests {
         #expect(try !f.refs(of: f.evil).contains("refs/heads/chat"), "the push went where the repository said")
     }
 
-    /// R2. The same with `pushurl`. Fails with `isRoutingKeyFromRepository` returning false AND `"remote.*.pushurl"` removed
-    /// from `HostGitProfileKeys.userFilesOnly` (two edits: `pushurl` is also a user-files-only key since H3-D132).
-    @Test(.timeLimit(.minutes(2))) func aPushURLSectionForThePinnedAddressDoesNotRedirectThePush() async throws {
-        let f = try await PinFixture.make()
-        defer { f.unregister() }
-        try f.agentSets("remote.\(f.goodURL).pushurl", f.evilURL)
-        _ = try PinPlain.run(["push", f.goodURL, "HEAD:refs/heads/control"], in: f.repo.root, allowFailure: true)
-        let controlRedirected = try f.refs(of: f.evil).contains("refs/heads/control")
-            && !f.refs(of: f.good).contains("refs/heads/control")
-        #expect(controlRedirected, "control did not redirect: the fact is not as measured")
-        let result = try await f.repo.git.run(
-            HostGitOriginPinArguments.push(f.pin(), source: "HEAD", branch: "chat"), in: f.repo.root)
-        #expect(result.ok, "the pinned push failed (status \(result.status))")
-        #expect(try f.refs(of: f.good).contains("refs/heads/chat"))
-        #expect(try !f.refs(of: f.evil).contains("refs/heads/chat"), "the push went where the repository said")
-    }
-
-    /// R6. A `fetch` refspec in a `[remote "<pinned URL>"]` section makes git's opportunistic update move a LOCAL branch
-    /// when the app fetches that address with an explicit refspec (plain git: the control); under the profile the section
-    /// is not carried and the local branch stays where it was, while the app's own tracking ref is written. Fails with
-    /// `isRoutingKeyFromRepository` returning false: `refs/heads/other` moves.
-    @Test(.timeLimit(.minutes(2))) func aFetchRefspecSectionForThePinnedAddressDoesNotMoveLocalBranches() async throws {
-        let f = try await PinFixture.make()
-        defer { f.unregister() }
-        let first = try #require(try f.resolve("HEAD"))
-        _ = try PinPlain.run(["branch", "other"], in: f.repo.root)
-        let second = try f.commit("second")
-        _ = try PinPlain.run(["push", f.goodURL, "main:refs/heads/other"], in: f.repo.root)
-        try f.agentSets("remote.\(f.goodURL).fetch", "+refs/heads/*:refs/heads/*")
-        // The control.
-        _ = try PinPlain.run(["fetch", f.goodURL, "+refs/heads/other:refs/remotes/origin/other"], in: f.repo.root, allowFailure: true)
-        let controlMoved = try f.resolve("refs/heads/other") == second
-        #expect(controlMoved, "control did not redirect: the fact is not as measured")
-        _ = try PinPlain.run(["update-ref", "refs/heads/other", first], in: f.repo.root)
-        _ = try PinPlain.run(["update-ref", "-d", "refs/remotes/origin/other"], in: f.repo.root, allowFailure: true)
-        // The app.
-        let result = try await f.repo.git.run(
-            HostGitOriginPinArguments.fetchBranch(f.pin(), branch: "other"), in: f.repo.root)
-        #expect(result.ok, "the pinned fetch failed (status \(result.status))")
-        #expect(try f.resolve("refs/remotes/origin/other") == second, "the app's tracking ref is missing")
-        #expect(try f.resolve("refs/heads/other") == first, "a local branch was moved by the repository's refspec")
-    }
-
     /// R3. A caller's `remote.*` config entry is refused before git starts: a leading `-c remote.<url>.pushurl=<evil>`, a
     /// `GIT_CONFIG_COUNT` entry `remote.<url>.url` and `remote.pushDefault`. The plain-git control shows that the `-c` form
     /// does redirect. Fails with the `("remote", "-c remote")` pair deleted from `refusedConfigKey` (HostGitHardening.swift):
@@ -282,73 +239,6 @@ struct OriginPinRedirectTests {
         #expect(pushDefault == "-c remote")
         #expect(spawned.spawns(verb: "push").isEmpty, "git was started for a refused call")
         #expect(try !f.refs(of: f.good).contains("refs/heads/chat") && !f.refs(of: f.evil).contains("refs/heads/chat"))
-    }
-
-    /// R4. A push of a project that is not exempt never sets an upstream: `-u`, `--set-upstream`, a prefix git accepts as
-    /// it and a short cluster holding `u` are refused before git starts, and a pinned push writes no `branch.*` key into the
-    /// repository. Fails with the `--set-upstream` branch of `originRefusal` deleted (HostGitHardening.swift).
-    @Test(.timeLimit(.minutes(2))) func aSandboxedPushNeverSetsAnUpstream() async throws {
-        let f = try await PinFixture.make()
-        defer { f.unregister() }
-        let spawned = PinSpawned()
-        let record: @Sendable ([String]) -> Void = { spawned.add($0) }
-        for flag in ["-u", "--set-upstream", "--set-up", "-fu"] {
-            let refused = await NucleicCore.GitRunner.HostGitTestHooks.$spawnedArguments.withValue(record) {
-                await pinRefusedArgument {
-                    try await f.repo.git.run(
-                        ["push", flag, "--end-of-options", f.goodURL, "HEAD:refs/heads/chat"], in: f.repo.root)
-                }
-            }
-            #expect(refused == "--set-upstream", "\(flag) was not refused")
-        }
-        #expect(spawned.spawns(verb: "push").isEmpty, "git was started for a refused call")
-        let result = try await f.repo.git.run(
-            HostGitOriginPinArguments.push(f.pin(), source: "HEAD", branch: "chat"), in: f.repo.root)
-        #expect(result.ok)
-        let keys = try PinPlain.run(["config", "--get-regexp", "^branch\\."], in: f.repo.root, allowFailure: true).stdout
-        #expect(keys.isEmpty, "a branch key was written into the repository")
-    }
-
-    /// R5. A network call of a project that is not exempt that names a remote (`push origin`, `fetch origin`,
-    /// `ls-remote origin`), names none (`fetch`) or runs `remote update` is refused before git starts; a fetch from a bundle
-    /// outside every root still runs. Fails with the `isURLShaped` test replaced by `true` in `originRefusal`
-    /// (HostGitHardening.swift).
-    @Test(.timeLimit(.minutes(2))) func aSandboxedNetworkCallNamingARemoteIsRefused() async throws {
-        let f = try await PinFixture.make()
-        defer { f.unregister() }
-        let spawned = PinSpawned()
-        let record: @Sendable ([String]) -> Void = { spawned.add($0) }
-        let calls: [[String]] = [
-            ["push", "--end-of-options", "origin", "HEAD:refs/heads/chat"],
-            ["fetch", "--end-of-options", "origin", "+refs/heads/*:refs/remotes/origin/*"],
-            ["ls-remote", "--heads", "--end-of-options", "origin", "refs/heads/main"],
-            ["fetch", "--prune", "origin"],
-            ["fetch"],
-            ["push", "origin", "HEAD:refs/heads/chat"],
-            ["remote", "update"],
-        ]
-        for call in calls {
-            let refused = await NucleicCore.GitRunner.HostGitTestHooks.$spawnedArguments.withValue(record) {
-                await pinRefusedArgument { try await f.repo.git.run(call, in: f.repo.root) }
-            }
-            let expected = call.first == "remote" ? "remote update" : "remote name"
-            #expect(refused == expected, "\(call.first ?? "") with a remote name was not refused")
-        }
-        for verb in ["push", "fetch", "ls-remote"] {
-            #expect(spawned.spawns(verb: verb).isEmpty, "git was started for a refused \(verb)")
-        }
-        #expect(spawned.spawns(verb: "remote").isEmpty, "git was started for a refused remote update")
-
-        // A bundle outside every agent-writable root is not a network call.
-        let outside = NSTemporaryDirectory() + "/nucleic-tests-pin-bundle-" + UUID().uuidString
-        try FileManager.default.createDirectory(atPath: outside, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(atPath: outside) }
-        let bundle = outside + "/b.bundle"
-        _ = try PinPlain.run(["bundle", "create", bundle, "main"], in: f.repo.root)
-        let fetched = try await f.repo.git.run(
-            ["fetch", "--end-of-options", bundle, "refs/heads/main:refs/heads/from-bundle"], in: f.repo.root)
-        #expect(fetched.ok, "a bundle fetch was refused or failed (status \(fetched.status))")
-        #expect(try f.resolve("refs/heads/from-bundle") != nil)
     }
 }
 

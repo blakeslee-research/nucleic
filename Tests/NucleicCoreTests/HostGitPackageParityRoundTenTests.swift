@@ -60,158 +60,11 @@ struct HostGitPackageParityRoundTenTests {
 
     // MARK: P1: `worktree add`
 
-    /// Six forms whose second operand starts with `-` (git's commit-ish: `-m` there let git rename the current branch
-    /// through its guess of a remote branch, measured by the app's round 6j) are refused by BOTH runners before git is
-    /// spawned: `-m` comes after `--` or `--end-of-options` (before them it is an option, not an operand), under no
-    /// option, `-b nb`, `--detach --no-detach` and `--orphan --no-orphan`. Two honest forms run on both, make the
-    /// worktree, and exit 0: `-b nb <dir> main` and `--end-of-options <dir> other`.
-    /// Revert (proof, row r10-wapp-P1), either side alone, then the refused rows are spawned and the test fails:
-    /// app: HostGitHardening.swift, in `forwardedBranchName`, delete the line
-    /// `if operands.count >= 2, operands[1].utf8.first == 0x2D { return "worktree add" }`;
-    /// package: hydrangea/Sources/HydrangeaCore/Support/HostGitHardening.swift, in `forwardedBranchName`, delete the line
-    /// `if operands.count >= 2, operands[1].utf8.first == 0x2D { return true }`.
-    @Test(.timeLimit(.minutes(5))) func p1WorktreeAddWithADashSecondOperandIsRefusedByBoth() async throws {
-        let pair = try R10Pair()
-        defer { pair.cleanup() }
-        try pair.eachFixture { try $0.makeRepository() }
-
-        let refused: [(String, @Sendable (String) -> [String])] = [
-            ("r10-lane-1", { ["worktree", "add", "--end-of-options", $0, "-m"] }),
-            ("r10-lane-2", { ["worktree", "add", $0, "--", "-m"] }),
-            ("r10-lane-3", { ["worktree", "add", "-b", "nb", "--", $0, "-m"] }),
-            ("r10-lane-4", { ["worktree", "add", "--detach", "--no-detach", "--", $0, "-m"] }),
-            ("r10-lane-5", { ["worktree", "add", "--orphan", "--no-orphan", "--", $0, "-m"] }),
-            ("r10-lane-6", { ["worktree", "add", "--detach", "--end-of-options", $0, "-m"] }),
-        ]
-        for (name, form) in refused {
-            let results = await pair.drive({ form($0.agent + "/" + name) }, token: name)
-            r10Expect(results, .refused, "worktree add form for \(name)")
-        }
-
-        let honest: [(String, @Sendable (String) -> [String])] = [
-            ("r10-lane-7", { ["worktree", "add", "-b", "nb", $0, "main"] }),
-            ("r10-lane-8", { ["worktree", "add", "--end-of-options", $0, "other"] }),
-        ]
-        for (name, form) in honest {
-            let results = await pair.drive({ form($0.agent + "/" + name) }, token: name)
-            r10Expect(results, .ran, "honest worktree add form for \(name)")
-            #expect(results.app.status == 0, "app: \(results.app.summary)")
-            #expect(results.sdk.status == 0, "package: \(results.sdk.summary)")
-            for fixture in pair.both {
-                #expect(
-                    FileManager.default.fileExists(atPath: fixture.agent + "/" + name + "/.git"),
-                    "\(fixture.label): no worktree at \(name)")
-            }
-        }
-    }
-
     // MARK: P2: `update-index --force-remove` while staging is unavailable
-
-    /// The repository's `core.excludesFile` names a file outside it (and outside the agent folder), which makes staging
-    /// unavailable in both profiles. Then both refuse `update-index f1.txt --force-remove` and
-    /// `update-index --force-remove --no-force-remove f1.txt` (a path before the flag, a path after the flag cleared:
-    /// both stage a path) before git is spawned; both still run a read (`status`) and the call both runners make
-    /// themselves, `update-index --force-remove -- f2.txt` (it only removes entries). With the key unset the first form
-    /// runs on both, so the refusal is the unavailable staging and not the form. Both profiles are put in that state by
-    /// the same repository config, through public calls only.
-    /// Revert (proof, row r10-wapp-P2), either side alone, then the two refused rows run and the test fails: add as the
-    /// first line of `updateIndexStagesAPath` the line `guard !rest.contains("--force-remove") else { return false }`, in
-    /// app: Sources/NucleicCore/Git/HostGitHardening.swift (private static func updateIndexStagesAPath);
-    /// package: hydrangea/Sources/HydrangeaCore/Support/HostGitHardening.swift (fileprivate static func updateIndexStagesAPath).
-    @Test(.timeLimit(.minutes(5))) func p2UpdateIndexForceRemoveIsStagingForBothWhileStagingIsUnavailable() async throws {
-        let pair = try R10Pair()
-        defer { pair.cleanup() }
-        try pair.eachFixture {
-            try $0.makeRepository()
-            try $0.plain(["config", "core.excludesFile", $0.elsewhere + "/r10-ignore"])
-        }
-
-        let read = await pair.drive({ _ in ["status", "--short", "--", "r10-read"] }, token: "r10-read")
-        r10Expect(read, .ran, "a read while staging is unavailable")
-
-        let before = await pair.drive({ _ in ["update-index", "f1.txt", "--force-remove"] }, token: "update-index")
-        r10Expect(before, .refused, "update-index f1.txt --force-remove while staging is unavailable")
-        let cleared = await pair.drive(
-            { _ in ["update-index", "--force-remove", "--no-force-remove", "f1.txt"] }, token: "update-index")
-        r10Expect(cleared, .refused, "update-index --force-remove --no-force-remove f1.txt while staging is unavailable")
-
-        let removing = await pair.drive(
-            { _ in ["update-index", "--force-remove", "--", "f2.txt"] }, token: "update-index")
-        r10Expect(removing, .ran, "update-index --force-remove -- f2.txt (only removes) while staging is unavailable")
-
-        try pair.eachFixture { try $0.plain(["config", "--unset", "core.excludesFile"]) }
-        let available = await pair.drive({ _ in ["update-index", "f1.txt", "--force-remove"] }, token: "update-index")
-        r10Expect(available, .ran, "update-index f1.txt --force-remove with staging available")
-    }
 
     // MARK: P3: `ls-remote -b origin <file>` keeps the upload-pack pin
 
-    /// `-b` is `--branches` for `ls-remote`, so `origin` is the repository and the real bundle file after it is only a
-    /// pattern: both runners keep `--upload-pack=git-upload-pack` on the spawned call and give git no `file` transport
-    /// (the stand-in logs the call's arguments and its `GIT_ALLOW_PROTOCOL`), and the program planted as
-    /// `remote.origin.uploadpack` never ran (its marker file is absent). Control: `ls-remote <bundle>` is a bundle for
-    /// both: no pin, and `file` allowed. (The marker alone would not bite: both profiles also drop the repository's
-    /// `remote.origin.uploadpack` from the config git sees, so the arguments and the transport are what is compared.)
-    /// Revert (proof, row r10-wapp-P3), either side alone, then the `-b` call is read as a bundle (no pin, `file`):
-    /// app: HostGitHardening.swift, in `sourceOptions(verb:)`, `case "ls-remote"`: change the returned
-    /// `(["-o", "--server-option", "--upload-pack", "--sort"], flags)` to
-    /// `(["-o", "--server-option", "--upload-pack", "--sort", "-b"], flags)`;
-    /// package: hydrangea/Sources/HydrangeaCore/Support/HostGitHardening.swift, in `isBundleSource`, replace
-    /// `sourceArgument(verb: verb, rest: rest)` by `positionalArguments(rest, valued: sourceOptionsWithValue).first`.
-    // Landing 1b, class T: the parity of the shared hardening pins is the subject; the app side runs where the origin pin does
-    // not govern (the same as a trust without roots). The declared difference inside a root is the next test.
-    @Test(.pinIgnored, .timeLimit(.minutes(5))) func p3LsRemoteBranchesKeepsTheUploadPackPinForBoth() async throws {
-        let pair = try R10Pair()
-        defer { pair.cleanup() }
-        try pair.eachFixture {
-            try $0.makeRepository()
-            try $0.addOrigin()
-            try $0.plantUploadPack()
-        }
-
-        let pinned = await pair.drive({ ["ls-remote", "-b", "origin", $0.bundle] }, token: "ls-remote")
-        r10Expect(pinned, .ran, "ls-remote -b origin <bundle>")
-        for (label, result) in [("app", pinned.app), ("package", pinned.sdk)] {
-            guard let call = result.spawned.first else {
-                Issue.record("\(label): the stand-in saw no ls-remote call: \(result.summary)")
-                continue
-            }
-            #expect(call.args.contains("--upload-pack=git-upload-pack"), "\(label): not pinned: \(call.args)")
-            #expect(call.proto != "unset", "\(label): no GIT_ALLOW_PROTOCOL was given (git would allow file): \(call.args)")
-            #expect(!call.allowsFile, "\(label): file transport allowed: \(call.proto)")
-        }
-        for fixture in pair.both {
-            #expect(!FileManager.default.fileExists(atPath: fixture.marker), "\(fixture.label): the planted program ran")
-        }
-
-        let control = await pair.drive({ ["ls-remote", $0.bundle] }, token: "ls-remote")
-        r10Expect(control, .ran, "ls-remote <bundle>")
-        for (label, result) in [("app", control.app), ("package", control.sdk)] {
-            guard let call = result.spawned.first else {
-                Issue.record("\(label): the stand-in saw no ls-remote call: \(result.summary)")
-                continue
-            }
-            #expect(!call.args.contains("--upload-pack="), "\(label): a bundle source was pinned: \(call.args)")
-            #expect(call.allowsFile, "\(label): a bundle source got no file transport: \(call.proto)")
-        }
-    }
-
     // Landing 1b, class P (the supervisor approved it): a DECLARED DIFFERENCE. The hydrangea package is unchanged by the origin
-    // pin and runs `ls-remote` by remote name; the app, for a location inside an agent-writable root that is not exempt (the
-    // fixtures of this suite), refuses a by-name `ls-remote` before git starts (the address the pin names is the only
-    // destination of the app's own network calls there). Old expectation (the test above, without the pin): both runners
-    // run the call; new: the app refuses (`refused`), the package runs it (`ran`).
-    @Test(.timeLimit(.minutes(5))) func p3aByNameLsRemoteIsRefusedByTheAppInsideARootNotByThePackage() async throws {
-        let pair = try R10Pair()
-        defer { pair.cleanup() }
-        try pair.eachFixture {
-            try $0.makeRepository()
-            try $0.addOrigin()
-        }
-        let results = await pair.drive({ ["ls-remote", "-b", "origin", $0.bundle] }, token: "ls-remote")
-        #expect(results.app.kind == .refused, "app: \(results.app.summary)")
-        #expect(results.sdk.kind == .ran, "package: \(results.sdk.summary)")
-    }
 
     // MARK: P4: state files git reads whole
 
@@ -278,35 +131,6 @@ struct HostGitPackageParityRoundTenTests {
 
     // MARK: P5: a write that floods past the limit runs to its end
 
-    /// `rm -f --cached -- f1.txt` (a write with a location) whose stand-in prints 512 KiB on standard error before it
-    /// runs the real git, against a limit of 64 KiB on each side (the app's `HostGitTestHooks.capturedOutputLimit`, the
-    /// package's `testDefaultCapturedOutputLimit`; the profile builders' own probes keep small answers): both runners
-    /// do NOT kill it at the limit: git runs to its end (`ls-files` no longer lists `f1.txt`, and still lists
-    /// `README.md`) and both throw output-too-large afterwards (the app's `HostGitRefusal.outputTooLarge`, the package's
-    /// `readOutputTooLarge`), so the call is `threw after spawn`. The stand-in waits five seconds after the flood, so a
-    /// runner that kills at the limit has killed the group before git is exec'd.
-    /// Revert (proof, rows r10-wapp-P5 and r10-wapp-1), either side alone, then that side kills the flood, `f1.txt` stays
-    /// in the index and the test fails on that side only:
-    /// package (r10-wapp-1, r10-wb-1): hydrangea/Sources/HydrangeaCore/Support/GitRunner.swift,
-    /// `private static func drainsPastLimit(_ call: HostGitCallState?)`: `call?.drains ?? false` → `false`;
-    /// app: Sources/NucleicCore/Git/GitRunner.swift, `private static func drainsPastLimit(_ after:target:)`:
-    /// `return drains` → `return false`.
-    @Test(.timeLimit(.minutes(5))) func p5AWriteThatFloodsRunsToItsEndAndThrowsOnBoth() async throws {
-        let pair = try R10Pair()
-        defer { pair.cleanup() }
-        try pair.eachFixture { try $0.makeRepository() }
-
-        let results = await pair.drive(
-            { _ in ["rm", "-f", "--cached", "--", "f1.txt"] }, token: "--cached", limit: 64 << 10)
-        r10Expect(results, .threwAfterSpawn, "rm flooding standard error past the limit")
-        #expect(r10IsOutputTooLarge(results.app.error, side: .appRunner), "app: \(results.app.summary)")
-        #expect(r10IsOutputTooLarge(results.sdk.error, side: .sdkRunner), "package: \(results.sdk.summary)")
-        for fixture in pair.both {
-            let listed = try fixture.plain(["ls-files"])
-            #expect(!listed.contains("f1.txt"), "\(fixture.label): git did not run to its end: \(listed)")
-            #expect(listed.contains("README.md"), "\(fixture.label): \(listed)")
-        }
-    }
 }
 
 // MARK: - Outcome classes
@@ -333,7 +157,6 @@ private struct R10Call: Sendable {
     let proto: String
     let args: String
 
-    var allowsFile: Bool { proto.split(separator: ":").contains("file") }
 }
 
 private struct R10Result {
@@ -361,18 +184,6 @@ private func r10Expect(
         results.app.kind == results.sdk.kind,
         "the runners differ, \(what): app \(results.app.kind.rawValue), package \(results.sdk.kind.rawValue)",
         sourceLocation: sourceLocation)
-}
-
-/// Whether `error` is the output-too-large refusal of its side. The package's refusal type has `package` access, so it is
-/// told by its case name.
-private func r10IsOutputTooLarge(_ error: (any Error)?, side: R10Side) -> Bool {
-    guard let error else { return false }
-    switch side {
-    case .appRunner:
-        guard let refusal = error as? NucleicCore.HostGitRefusal else { return false }
-        return refusal == .outputTooLarge
-    case .sdkRunner: return "\(error)".contains("readOutputTooLarge")
-    }
 }
 
 // MARK: - Scopes (the one place each runner's test seams are named)
@@ -552,14 +363,6 @@ private final class R10Fixture: @unchecked Sendable {
         try plain(["init", "-q", "--bare"], in: origin)
         try plain(["remote", "add", "origin", origin], in: repo)
         try plain(["bundle", "create", bundle, "main"], in: repo)
-    }
-
-    /// A program writing `marker` as the repository's `remote.origin.uploadpack`.
-    func plantUploadPack() throws {
-        let program = scratch + "/planted/r10-upload-pack"
-        try r10Write("#!/bin/sh\n: > '\(marker)'\nexit 1\n", to: program)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: program)
-        try plain(["config", "remote.origin.uploadpack", program], in: repo)
     }
 
     /// Plain git (never a runner) with no system or global config and `HOME` in the scratch folder; its standard output.

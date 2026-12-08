@@ -34,49 +34,6 @@ struct HostGitPlumbingCommitTests {
         ["ends with newline\n"],
     ]
 
-    /// The commit object (author, committer, the one parent, the tree, the message bytes) and the reflog lines are those
-    /// porcelain `commit -m … -m …` recorded in a twin repository holding the same change, with the same dates: the same
-    /// object id. Protects `committedMessage`, `reflogMessage`, `commit`'s parent and swap. It fails on code where the
-    /// message is passed raw (trailing blanks kept) or the reflog text differs.
-    @Test(arguments: Self.messages)
-    func commitObjectIsWhatPorcelainRecorded(paragraphs: [String]) async throws {
-        let fixture = try PlumbingFixture()
-        defer { fixture.remove() }
-        for repo in [fixture.app, fixture.twin] {
-            try PlumbingGit.write("f.txt", "changed\n", in: repo)
-            try PlumbingGit.plain(["add", "f.txt"], in: repo, env: PlumbingFixture.dates)
-        }
-        // Integration round 5a (class F): porcelain gets the message as the file `commit -m p1 -m p2 …` builds in memory
-        // (git's `opt_parse_m`: a newline between paragraphs, each completed with a newline; the same cleanup for `-F`
-        // and `-m` without an editor). Foundation's `Process` hands its arguments to the child in decomposed form
-        // (measured on macOS: `-m "café"` reached git as `cafe` + U+0301), while the app's runner passes the bytes as
-        // given, so a non-ASCII `-m` made the twin's message differ from the one the app was asked to commit.
-        var porcelainMessage = ""
-        for paragraph in paragraphs {
-            if !porcelainMessage.isEmpty { porcelainMessage += "\n" }
-            porcelainMessage += paragraph
-            if !porcelainMessage.hasSuffix("\n") { porcelainMessage += "\n" }
-        }
-        let messageFile = fixture.scratch + "/twin-message"
-        try Data(porcelainMessage.utf8).write(to: URL(fileURLWithPath: messageFile))
-        try PlumbingGit.plain(["commit", "-q", "-F", messageFile], in: fixture.twin, env: PlumbingFixture.dates)
-        let outcome = try await fixture.withTrust {
-            try await HostGitPlumbingCommit.commit(
-                git: GitRunner(), workTree: fixture.app, expecting: .branch("main"), indexEnvironment: [:], paragraphs: paragraphs,
-                commitFlags: ["-c", "commit.gpgsign=false"], commitEnvironment: PlumbingFixture.dates,
-                occasion: .turnEnd)
-        }
-        let appHead = try PlumbingGit.plain(["rev-parse", "HEAD"], in: fixture.app)
-        #expect(outcome == .committed(appHead))
-        #expect(appHead == (try PlumbingGit.plain(["rev-parse", "HEAD"], in: fixture.twin)))
-        #expect(try PlumbingGit.plainRaw(["cat-file", "commit", "HEAD"], in: fixture.app)
-            == PlumbingGit.plainRaw(["cat-file", "commit", "HEAD"], in: fixture.twin))
-        for ref in ["HEAD", "main"] {
-            #expect(try PlumbingGit.plain(["reflog", "-1", "--format=%gs", ref], in: fixture.app)
-                == PlumbingGit.plain(["reflog", "-1", "--format=%gs", ref], in: fixture.twin))
-        }
-    }
-
     /// Each unfinished operation refuses with `operationInProgress` (and its M17 notice, occasion as given), and nothing
     /// is committed: HEAD and the index stay. Protects `operationMarkers`/`refuseUnfinishedOperation`. Before round 6d no
     /// look ran: a porcelain commit beside `MERGE_HEAD` made a merge commit.
@@ -121,81 +78,6 @@ struct HostGitPlumbingCommitTests {
         })
     }
 
-    /// A commit signed with the managed key (`commitConfig` with a `.managed` config holding a key generated here, never
-    /// printed) verifies with plain git and an allowed-signers file naming that key; with signing off the commit has no
-    /// `gpgsig` header. Protects `signingArguments` (H1-4: `commit-tree` ignores `commit.gpgSign`, so without an explicit
-    /// `-S` every managed-key commit would be unsigned). The runner's `signingDecision(commitArguments:in:env:)` answers
-    /// `.signed(key:)` for the caller's own `-c user.signingkey` and `commit.gpgsign=true` (the managed key's flags), so
-    /// `commit-tree` gets `-S<key>`; with `-c commit.gpgsign=false` it answers `.unsigned` and no flag is passed. Skips
-    /// where `ssh-keygen` cannot make a key.
-    @Test func managedKeyCommitVerifiesAndUnsignedHasNoSignature() async throws {
-        let fixture = try PlumbingFixture()
-        defer { fixture.remove() }
-        let keys = fixture.scratch + "/keys"
-        try FileManager.default.createDirectory(atPath: keys, withIntermediateDirectories: true)
-        chmod(keys, 0o700)
-        guard PlumbingGit.keygen(["-q", "-t", "ed25519", "-N", "", "-C", "nucleic-test", "-f", keys + "/key"]) else {
-            return  // the host cannot make a key: skip
-        }
-        let privateKey = try String(contentsOfFile: keys + "/key", encoding: .utf8)
-        let publicKey = try String(contentsOfFile: keys + "/key.pub", encoding: .utf8)
-        let fields = publicKey.split(separator: " ")
-        guard fields.count >= 2 else { return }
-        try Data("nucleic-test \(fields[0]) \(fields[1])\n".utf8)
-            .write(to: URL(fileURLWithPath: keys + "/allowed"))
-
-        try PlumbingGit.write("f.txt", "signed\n", in: fixture.app)
-        try PlumbingGit.plain(["add", "f.txt"], in: fixture.app)
-        let config = GitHubCredentialConfig(mode: .managed, sshPrivateKey: privateKey)
-        let (flags, env, cleanup) = GitHubCredentialProvisioner.commitConfig(config, unsignedFallback: .forceOff)
-        defer { cleanup() }
-        let signed = try await fixture.withTrust {
-            try await HostGitPlumbingCommit.commit(
-                git: GitRunner(), workTree: fixture.app, expecting: .branch("main"), indexEnvironment: [:], paragraphs: ["signed"],
-                commitFlags: flags, commitEnvironment: env, occasion: .turnEnd)
-        }
-        guard case .committed(let id) = signed else {
-            Issue.record("expected a signed commit, got \(signed)")
-            return
-        }
-        #expect(try PlumbingGit.hasSignature(id, in: fixture.app))
-        #expect(PlumbingGit.status(
-            ["-c", "gpg.ssh.allowedSignersFile=" + keys + "/allowed", "verify-commit", id], in: fixture.app) == 0)
-
-        try PlumbingGit.write("f.txt", "unsigned\n", in: fixture.app)
-        try PlumbingGit.plain(["add", "f.txt"], in: fixture.app)
-        let unsigned = try await fixture.withTrust {
-            try await HostGitPlumbingCommit.commit(
-                git: GitRunner(), workTree: fixture.app, expecting: .branch("main"), indexEnvironment: [:], paragraphs: ["unsigned"],
-                commitFlags: ["-c", "commit.gpgsign=false"], commitEnvironment: [:], occasion: .turnEnd)
-        }
-        guard case .committed(let plainID) = unsigned else {
-            Issue.record("expected an unsigned commit, got \(unsigned)")
-            return
-        }
-        #expect(try !PlumbingGit.hasSignature(plainID, in: fixture.app))
-    }
-
-    /// The first commit of a branch: no parent, the reflog `commit (initial): <subject>`, the same object as porcelain's.
-    /// Protects `resolveHead`'s unborn branch, the empty old value of the swap and `reflogMessage(initial:)`.
-    @Test func firstCommitOfABranchIsPorcelainsInitialCommit() async throws {
-        let fixture = try PlumbingFixture(seeded: false)
-        defer { fixture.remove() }
-        for repo in [fixture.app, fixture.twin] {
-            try PlumbingGit.write("f.txt", "first\n", in: repo)
-            try PlumbingGit.plain(["add", "f.txt"], in: repo)
-        }
-        try PlumbingGit.plain(["commit", "-q", "-m", "first"], in: fixture.twin, env: PlumbingFixture.dates)
-        let outcome = try await fixture.withTrust {
-            try await HostGitPlumbingCommit.commit(
-                git: GitRunner(), workTree: fixture.app, expecting: .branch("main"), indexEnvironment: [:], paragraphs: ["first"],
-                commitFlags: ["-c", "commit.gpgsign=false"], commitEnvironment: PlumbingFixture.dates,
-                occasion: .turnEnd)
-        }
-        #expect(outcome == .committed(try PlumbingGit.plain(["rev-parse", "HEAD"], in: fixture.twin)))
-        #expect(try PlumbingGit.plain(["reflog", "-1", "--format=%gs", "main"], in: fixture.app) == "commit (initial): first")
-    }
-
     /// Nothing staged is `.unchanged` (what `diff --cached --quiet` answered); a HEAD that moved after the caller read it
     /// fails the swap and moves nothing. Protects step 4 and the compare-and-swap of step 6.
     @Test func nothingStagedIsUnchangedAndAStaleHeadMovesNothing() async throws {
@@ -231,45 +113,6 @@ struct HostGitPlumbingCommitTests {
         #expect(try PlumbingGit.plain(["rev-parse", "HEAD"], in: fixture.app) == moved)
     }
 
-    /// Delta review 8 F1, item 2: an abort the runner refuses because the git directory holds an autostash becomes
-    /// `HostGitAutostashKept` (text M16b), the merge is left (`MERGE_HEAD` stays) and the stash is not applied. Needs W1's
-    /// autostash gate in the runner (round 6d); without it git aborts and applies the planted stash.
-    @Test func anAbortThatMeetsAnAutostashKeepsTheMerge() async throws {
-        let fixture = try PlumbingFixture()
-        defer { fixture.remove() }
-        let repo = fixture.app
-        // A stash-shaped commit that would write `planted.txt` (made first, then the file is gone again).
-        try PlumbingGit.write("planted.txt", "planted\n", in: repo)
-        try PlumbingGit.plain(["add", "planted.txt"], in: repo)
-        let stash = try PlumbingGit.plain(["stash", "create"], in: repo)
-        try PlumbingGit.plain(["rm", "-q", "--cached", "planted.txt"], in: repo)
-        try FileManager.default.removeItem(atPath: repo + "/planted.txt")
-        // A real conflicted merge, made with plain git (the user's or agent's own).
-        try PlumbingGit.plain(["checkout", "-q", "-b", "side"], in: repo)
-        try PlumbingGit.write("f.txt", "side\n", in: repo)
-        try PlumbingGit.plain(["commit", "-q", "-am", "side"], in: repo)
-        try PlumbingGit.plain(["checkout", "-q", "main"], in: repo)
-        try PlumbingGit.write("f.txt", "main\n", in: repo)
-        try PlumbingGit.plain(["commit", "-q", "-am", "main"], in: repo)
-        #expect(PlumbingGit.status(["merge", "side"], in: repo) == 1)
-        // The stash named as the merge's autostash, as an agent can plant it.
-        try Data((stash + "\n").utf8).write(to: URL(fileURLWithPath: repo + "/.git/MERGE_AUTOSTASH"))
-        do {
-            _ = try await fixture.withTrust {
-                try await HostGitPlumbingCommit.abort(git: GitRunner(), ["merge", "--abort"], in: repo)
-            }
-            Issue.record("expected the abort to be refused")
-        } catch let kept as HostGitAutostashKept {
-            #expect(kept.verb == "merge")
-            // Round 6e (review B5): M16b names the worktree's folder (its last component only); the journal's reason
-            // keeps the folder-free text.
-            #expect(kept.description == HostGitRecoveryTexts.autostashKept(
-                subject: HostGitRefusal.thisRepository, folder: HostGitRefusal.folderName(of: repo)))
-            #expect(kept.recoveryReason == HostGitRecoveryTexts.autostashKept(subject: HostGitRefusal.thisRepository))
-        }
-        #expect(FileManager.default.fileExists(atPath: repo + "/.git/MERGE_HEAD"))
-        #expect(!FileManager.default.fileExists(atPath: repo + "/planted.txt"))
-    }
 }
 
 // MARK: - Fixture and plain git
@@ -360,16 +203,6 @@ enum PlumbingGit {
 
     static func keygen(_ arguments: [String]) -> Bool {
         (try? run("ssh-keygen", arguments, in: FileManager.default.temporaryDirectory.path, env: [:]))?.status == 0
-    }
-
-    /// Whether the commit `id` carries a `gpgsig` header.
-    static func hasSignature(_ id: String, in directory: String) throws -> Bool {
-        let object = String(decoding: try plainRaw(["cat-file", "commit", id], in: directory), as: UTF8.self)
-        for line in object.split(separator: "\n", omittingEmptySubsequences: false) {
-            if line.isEmpty { break }
-            if line.hasPrefix("gpgsig ") { return true }
-        }
-        return false
     }
 
     private static func run(

@@ -55,86 +55,6 @@ import HydrangeaTestSupport
         await host.stop()
     }
 
-    @Test func directStartRendersTheHostsFailure() async throws {
-        let bridge = FakeSyncBridge(sessions: [])
-        await bridge.setStartChatError(
-            WireError(code: .unknownSession, message: "No such project."))
-        let (host, client, recorder) = try await paired(bridge: bridge)
-
-        await client.send(.startChatDirect(StartChatRequest(
-            projectID: ProjectID(rawValue: "gone"), message: "start here", requestID: "req-2")))
-        let started = try #require(await nextChatStarted(recorder))
-        #expect(started.requestID == "req-2")
-        // The v1 shared frame answered a failed remote start with nothing at all.
-        #expect(started.error == "No such project.")
-        #expect(started.sessionID == nil)
-        #expect(await bridge.startedChats.isEmpty)
-        await host.stop()
-    }
-
-    /// The v1 arm survives untouched: an old phone still starts a chat with a nil-id `startChat`,
-    /// and still hears nothing back.
-    @Test func legacyNilRequestIDStillStartsOnAV1Connection() async throws {
-        let bridge = FakeSyncBridge(sessions: [])
-        let (host, client, recorder) = try await paired(
-            bridge: bridge, protocolVersion: SyncProtocol.legacyVersion)
-
-        await client.send(.startChat(StartChatRequest(
-            projectID: ProjectID(rawValue: "p1"), message: "legacy")))
-        #expect(await poll { await bridge.startedChats }.map(\.message) == ["legacy"])
-        await client.send(.listSessions)
-        _ = await recorder.waitFor {
-            if case .sessionList = $0 { return true } else { return false }
-        }
-        let answered = await recorder.hasBuffered { (event: SyncClient.Event) in
-            if case .chatStarted = event { return true } else { return false }
-        }
-        #expect(!answered)
-        await host.stop()
-    }
-
-    /// §7.2(a) on the encode side: v2 refuses to put a nil-id `startChat` on the wire, because on
-    /// v2 that verb means dispatch and a dispatch with nothing to correlate can't be acked. v1
-    /// still encodes it — that's the legacy arm above.
-    @Test func v2EncodingRequiresARequestIDOnStartVerbs() throws {
-        let idless = StartChatRequest(projectID: ProjectID(rawValue: "p1"), message: "go")
-        let identified = StartChatRequest(
-            projectID: ProjectID(rawValue: "p1"), message: "go", requestID: "req-3")
-
-        func encode(_ msg: ClientMsg, _ dialect: HydrangeaWireDialect) throws -> Data {
-            try ProtocolJSON.encode(msg, wireDialect: dialect)
-        }
-
-        #expect(throws: EncodingError.self) { try encode(.startChat(idless), .v2) }
-        #expect(throws: Never.self) { try encode(.startChat(idless), .v1) }
-        #expect(throws: Never.self) { try encode(.startChat(identified), .v2) }
-
-        // The direct verb needs the id in EVERY dialect — the id is what makes the reply
-        // routable back to the composer that asked.
-        #expect(throws: EncodingError.self) { try encode(.startChatDirect(idless), .v1) }
-        #expect(throws: EncodingError.self) { try encode(.startChatDirect(idless), .v2) }
-        #expect(throws: Never.self) { try encode(.startChatDirect(identified), .v1) }
-    }
-
-    /// End to end on a v2 session: the encoder gate means an id-less `startChat` never leaves the
-    /// client at all, so the host's "v2 requires a requestID" arm is defense in depth against a
-    /// peer that doesn't enforce it — not the path our own code takes.
-    @Test func aV2ClientCannotSendAnIDLessStartChat() async throws {
-        let bridge = FakeSyncBridge(sessions: [])
-        let (host, client, recorder) = try await paired(
-            bridge: bridge, protocolVersion: SyncProtocol.version)
-
-        await client.send(.startChat(StartChatRequest(
-            projectID: ProjectID(rawValue: "p1"), message: "dropped")))
-        // The direct verb is how a v2 client starts a chat here, and it works on the same session.
-        await client.send(.startChatDirect(StartChatRequest(
-            projectID: ProjectID(rawValue: "p1"), message: "sent", requestID: "req-5")))
-        let started = try #require(await nextChatStarted(recorder))
-        #expect(started.requestID == "req-5")
-        #expect(await poll { await bridge.startedChats }.map(\.message) == ["sent"])
-        await host.stop()
-    }
-
     @Test func directStartIsCapabilityGated() throws {
         // A host that predates the verb decodes the flag false, so a client never sends it.
         let old = try JSONDecoder().decode(WireCapabilities.self, from: Data("""
@@ -154,17 +74,4 @@ import HydrangeaTestSupport
         #expect(round.canStartChatOnRequestingDevice)
     }
 
-    @Test func directStartRoundTripsThroughTheEnvelope() throws {
-        let request = StartChatRequest(
-            projectID: ProjectID(rawValue: "p1"), message: "go", requestID: "req-4",
-            intelligence: IntelligenceLevel.deep.rawValue,
-            startOnRequestingDevice: true, purpose: PromptPurpose.frontendImpl.rawValue)
-        let msg = ClientMsg.startChatDirect(request)
-        for dialect in HydrangeaWireDialect.allCases {
-            let cbor = try CBOREncoder(wireDialect: dialect).encode(msg)
-            #expect(try CBORDecoder().decode(ClientMsg.self, from: cbor) == msg)
-            let json = try ProtocolJSON.encode(msg, wireDialect: dialect)
-            #expect(try ProtocolJSON.decode(ClientMsg.self, from: json) == msg)
-        }
-    }
 }

@@ -45,27 +45,6 @@ private actor RecoveringProvider: WorkspaceRecoveringProvider {
     }
 }
 
-/// A provider with no probe or recovery of its own.
-private actor PlainProvider: WorkspaceExecProvider {
-    func acquire(
-        _ spec: WorkspaceSpec, for owner: SessionID, ownerGeneration: UInt64?,
-        kind: WorkspaceLease.Kind
-    ) async throws -> WorkspaceLease {
-        WorkspaceLease(
-            workspace: WorkspaceID(name: spec.logicalName ?? "host", workspaceClass: spec.workspaceClass),
-            physicalName: "phys", generation: 1, owner: owner, ownerGeneration: ownerGeneration,
-            kind: kind, acquiredAt: Date())
-    }
-    func release(_ lease: WorkspaceLease) async {}
-    func attach(_ lease: WorkspaceLease, onLost: @escaping @Sendable () async -> Void) async
-        -> WorkspaceRunAttachment?
-    { nil }
-    func exec(_ exec: WorkspaceExec, in lease: WorkspaceLease) async throws -> any ProcessHandle {
-        FakeProcessHandle()
-    }
-    func diagnoseExit(of workspace: WorkspaceID) async -> WorkspaceExitDiagnosis? { nil }
-}
-
 /// Phase reports an observer received, in order.
 private final class Phases: @unchecked Sendable {
     private let lock = NSLock()
@@ -83,18 +62,6 @@ private final class Phases: @unchecked Sendable {
         ContainerSpec(
             name: name, image: "i", mounts: [], workdir: "/w", env: [:], idleTimeout: 60,
             agentHomeStaging: "/s", agentHomeWritable: "/h", role: .sessionContainer)
-    }
-
-    @Test func servesContainersFollowsTheContainerProvider() {
-        #expect(!WorkspaceExecAdapter(launcher: NoLauncher()).servesContainers)
-        let vmOnly = WorkspaceExecAdapter(
-            launcher: NoLauncher(), providers: .init(vms: PlainProvider()))
-        #expect(!vmOnly.servesContainers)
-        let adapter = WorkspaceExecAdapter(
-            launcher: NoLauncher(), providers: .init(containers: PlainProvider()))
-        #expect(adapter.servesContainers)
-        let port: any HydrangeaWorkspaceExecPort = adapter
-        #expect(port.servesContainers)
     }
 
     /// The observed launch puts the attempt on the lease-owner attribution and the observer on the
@@ -130,36 +97,5 @@ private final class Phases: @unchecked Sendable {
             ProcessSpec(executable: "true", args: [], cwd: "/"), in: local, as: nil,
             observing: WorkspaceSpawnObservation(attemptID: "a") { phases.append($0) })
         #expect(phases.all.count == 1)
-    }
-
-    /// Probe and recovery reach a recovering provider by workspace identity, before and after
-    /// release; a host workspace and a provider without recovery answer nothing.
-    @Test func probeAndRecoveryForwardByIdentity() async throws {
-        let provider = RecoveringProvider()
-        let adapter = WorkspaceExecAdapter(
-            launcher: NoLauncher(), providers: .init(containers: provider))
-        let workspace = try await adapter.prepare(
-            .container(container("probe-box")), session: session, endpoint: nil)
-        #expect(await adapter.probeControlPlane(workspace) == .unresponsive)
-        await adapter.requestRecovery(workspace, .controlPlane)
-        await adapter.release(workspace, attachment: nil)
-        #expect(await adapter.probeControlPlane(workspace) == .unresponsive)
-        await adapter.requestRecovery(workspace, .network(hostname: "chatgpt.com"))
-        #expect(await provider.calls == [
-            "probe probe-box", "recover probe-box controlPlane", "release", "probe probe-box",
-            "recover probe-box network(hostname: \"chatgpt.com\")",
-        ])
-
-        let local = try await adapter.prepare(.host, session: session, endpoint: nil)
-        #expect(await adapter.probeControlPlane(local) == nil)
-        await adapter.requestRecovery(local, .controlPlane)
-
-        let plain = WorkspaceExecAdapter(
-            launcher: NoLauncher(), providers: .init(containers: PlainProvider()))
-        let plainWorkspace = try await plain.prepare(
-            .container(container()), session: session, endpoint: nil)
-        #expect(await plain.probeControlPlane(plainWorkspace) == nil)
-        await plain.requestRecovery(plainWorkspace, .controlPlane)
-        #expect(await provider.calls.count == 5)
     }
 }

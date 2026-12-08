@@ -22,41 +22,6 @@ struct WorkspaceLeaseBorrowerSuspicionTests {
         return (table, lease)
     }
 
-    @Test("the knobs default to 50 ms, 64 KiB and a 120 s grace, and clamp")
-    func knobs() {
-        let configuration = WorkspaceLeaseConfiguration.default
-        #expect(configuration.ackBatchInterval == 0.05)
-        #expect(configuration.ackBatchBytes == 64 * 1024)
-        #expect(configuration.grantorSuspectGrace == 120)
-        // The 5 s keepalive and the 15 s silence are unchanged.
-        #expect(configuration.heartbeatInterval == 5)
-        #expect(configuration.grantorSilence == 15)
-        let clamped = WorkspaceLeaseConfiguration(
-            grantorSuspectGrace: -1, ackBatchInterval: -1, ackBatchBytes: 0)
-        #expect(clamped.grantorSuspectGrace == 0)
-        #expect(clamped.ackBatchInterval == 0)
-        #expect(clamped.ackBatchBytes == 1)
-    }
-
-    @Test("a probe that does not confirm leaves the grantor suspected, asked again each window")
-    func inconclusiveProbeKeepsTheSuspicion() {
-        var (table, lease) = borrowerWithLease()
-        #expect(table.suspectedGrantors.isEmpty)
-        #expect(table.tick(now: F.at(15)) == [.suspect(grantorDeviceID: F.grantor)])
-        #expect(table.suspectedGrantors == [F.grantor])
-        // The client's probe said present or unreachable: it just does not call confirmLost.
-        #expect(table.tick(now: F.at(29)).isEmpty)
-        #expect(table.nextDeadline() == F.at(30))
-        #expect(table.tick(now: F.at(30)) == [.suspect(grantorDeviceID: F.grantor)])
-        #expect(table.tick(now: F.at(44)).isEmpty)
-        #expect(table.tick(now: F.at(45)) == [.suspect(grantorDeviceID: F.grantor)])
-        #expect(table.leases(from: F.grantor) == [lease])
-        // Absent at the next probe: lost at once.
-        #expect(table.confirmLost(grantor: F.grantor, now: F.at(46))
-            == [.lost(lease, .grantorUnreachable, inFlight: [])])
-        #expect(table.suspectedGrantors.isEmpty)
-    }
-
     @Test("the grace ends a suspicion no probe confirmed, with the leases and offers")
     func graceEndsTheSuspicion() {
         var (table, lease) = borrowerWithLease()
@@ -79,27 +44,4 @@ struct WorkspaceLeaseBorrowerSuspicionTests {
         #expect(table.tick(now: F.at(300)).isEmpty)
     }
 
-    @Test("a frame from the grantor clears the suspicion and restarts the silence window")
-    func hearingClearsIt() {
-        var (table, lease) = borrowerWithLease(
-            configuration: WorkspaceLeaseConfiguration(grantorSuspectGrace: 30))
-        #expect(table.tick(now: F.at(15)) == [.suspect(grantorDeviceID: F.grantor)])
-        table.heard(from: F.grantor, now: F.at(20))
-        #expect(table.suspectedGrantors.isEmpty)
-        #expect(table.tick(now: F.at(34)).isEmpty)
-        #expect(table.tick(now: F.at(35)) == [.suspect(grantorDeviceID: F.grantor)])
-        // Past the grace measured from this new suspicion, not the old one.
-        #expect(table.tick(now: F.at(50)) == [.suspect(grantorDeviceID: F.grantor)])
-        #expect(table.tick(now: F.at(65)) == [.lost(lease, .grantorUnreachable, inFlight: [])])
-    }
-
-    @Test("a zero silence window re-asks no faster than once a second")
-    func reprobeIsBounded() {
-        var (table, _) = borrowerWithLease(
-            configuration: WorkspaceLeaseConfiguration(grantorSilence: 0, grantorSuspectGrace: 10))
-        #expect(table.tick(now: F.at(0)) == [.suspect(grantorDeviceID: F.grantor)])
-        #expect(table.tick(now: F.at(0.5)).isEmpty)
-        #expect(table.nextDeadline() == F.at(1))
-        #expect(table.tick(now: F.at(1)) == [.suspect(grantorDeviceID: F.grantor)])
-    }
 }

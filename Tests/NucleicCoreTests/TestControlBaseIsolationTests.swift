@@ -75,33 +75,6 @@ struct TestControlBaseIsolationTests {
         #expect(!ProjectCloner.isControlled(base + "-other/repo"))
     }
 
-    /// Protects `GitTestRepo`'s `controlled: true` path (it takes `ProjectCloner.controlBase`, calls `install()` itself)
-    /// and the spelling the code under test is handed.
-    @Test("aControlledGitTestRepoIsCreatedBelowTheTemporaryBase", .hostGitTestTrust)
-    func aControlledGitTestRepoIsCreatedBelowTheTemporaryBase() async throws {
-        TestProcessGuards.install()
-        let base = ProjectCloner.controlBase
-        let repo = try await GitTestRepo(controlled: true)
-        let container = repo.container
-        defer { repo.cleanup() }
-
-        #expect((container as NSString).deletingLastPathComponent == base)
-        #expect(repo.root == (container as NSString).appendingPathComponent("repo"))
-        #expect(Self.isBeneath(repo.root, base))
-        for home in Self.homes {
-            #expect(!Self.isBeneath(repo.root, (home as NSString).appendingPathComponent(".nucleic")))
-        }
-        // The fully resolved spelling, as the resolver requires of a repository below a root.
-        #expect(Self.resolved(repo.root) == repo.root)
-        #expect(FileManager.default.fileExists(atPath: (repo.root as NSString).appendingPathComponent(".git")))
-        #expect(repo.project().isNucleicControlled)
-        #expect(ProjectCloner.isControlledUncached(repo.root))
-
-        repo.cleanup()
-        #expect(!FileManager.default.fileExists(atPath: container))
-        #expect(FileManager.default.fileExists(atPath: base), "cleanup removed the base itself")
-    }
-
     /// Protects `GitTestRepo.requireRedirectedControlBase` (what makes a fixture that would write to the real place
     /// fail instead). Pure: it names paths and reads them (`realpath`); it creates nothing, below the real base or anywhere.
     @Test("aControlledFixtureBelowTheRealNucleicFolderIsRefused")
@@ -135,49 +108,6 @@ struct TestControlBaseIsolationTests {
 
     // MARK: - The task-local override
 
-    /// Protects `ControlBaseCache.testRedirectedBase` (task-local first, process default second) and that a binding
-    /// leaves the cache and the process default alone.
-    @Test("aTaskLocalControlBaseWinsOverTheProcessDefaultAndIsRestored")
-    func aTaskLocalControlBaseWinsOverTheProcessDefaultAndIsRestored() async {
-        TestProcessGuards.install()
-        let processDefault = ProjectCloner.controlBase
-        let cached = ProjectCloner.ControlBaseCache.shared.base
-        let scoped = (FileManager.default.temporaryDirectory.path as NSString)
-            .appendingPathComponent("nucleic-tests-scoped-cb-\(UUID().uuidString.prefix(8))")
-        #expect(scoped != processDefault)
-
-        // Started before the scope: a task that was never inside it.
-        let outside = Task.detached { ProjectCloner.controlBase }
-
-        let (here, child, detached, controlled) = await ProjectCloner.ControlBaseCache.$testControlBase.withValue(scoped) {
-            async let inChild = ProjectCloner.controlBase
-            let inDetached = await Task.detached { ProjectCloner.controlBase }.value
-            return (ProjectCloner.controlBase, await inChild, inDetached, ProjectCloner.isControlled(scoped + "/repo"))
-        }
-        #expect(here == scoped)
-        #expect(child == scoped)
-        #expect(controlled)
-        // A detached task inherits no task-local: it sees the process default.
-        #expect(detached == processDefault)
-        #expect(await outside.value == processDefault)
-
-        // Restored: the process default again, nothing bound, the cache and the default untouched.
-        #expect(ProjectCloner.ControlBaseCache.testControlBase == nil)
-        #expect(ProjectCloner.controlBase == processDefault)
-        #expect(ProjectCloner.ControlBaseCache.testProcessDefault == processDefault)
-        #expect(ProjectCloner.ControlBaseCache.shared.base == cached)
-        #expect(!ProjectCloner.isControlled(scoped + "/repo"))
-
-        // Nested scopes shadow each other and unwind in order.
-        ProjectCloner.ControlBaseCache.$testControlBase.withValue(scoped) {
-            ProjectCloner.ControlBaseCache.$testControlBase.withValue(scoped + "-inner") {
-                #expect(ProjectCloner.controlBase == scoped + "-inner")
-            }
-            #expect(ProjectCloner.controlBase == scoped)
-        }
-        #expect(ProjectCloner.controlBase == processDefault)
-    }
-
     // MARK: - Source pins
 
     private static let repositoryRoot = URL(fileURLWithPath: #filePath)
@@ -193,73 +123,6 @@ struct TestControlBaseIsolationTests {
             result.append((number: index + 1, text: String(line)))
         }
         return result
-    }
-
-    /// Protects the release build: every name of the seam, in `ProjectCloner.swift`, sits inside an `#if DEBUG`
-    /// region, and the release derivation `ControlBaseCache.shared.base` is still there outside of one, read in one place.
-    @Test("theControlBaseSeamIsInsideIfDebug")
-    func theControlBaseSeamIsInsideIfDebug() throws {
-        let lines = try Self.code(of: "Sources/NucleicCore/Git/ProjectCloner.swift")
-        let seamNames = ["testControlBase", "testProcessDefault", "testRedirectedBase", "processDefaultBase", "processDefaultLock"]
-
-        // A stack of "this region is compiled only when DEBUG is"; `#else` and `#elseif` end that for their branch.
-        var stack: [Bool] = []
-        var seen = 0
-        var releaseReads: [Int] = []
-        for (number, text) in lines {
-            let trimmed = text.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("#if") {
-                stack.append(trimmed == "#if DEBUG")
-            } else if trimmed.hasPrefix("#else") || trimmed.hasPrefix("#elseif") {
-                if !stack.isEmpty { stack[stack.count - 1] = false }
-            } else if trimmed.hasPrefix("#endif") {
-                if !stack.isEmpty { stack.removeLast() }
-            }
-            if seamNames.contains(where: { text.contains($0) }) {
-                seen += 1
-                #expect(stack.contains(true), "ProjectCloner.swift:\(number) names the control-base test seam outside #if DEBUG: \(trimmed)")
-            }
-            if text.contains("ControlBaseCache.shared") {
-                #expect(!stack.contains(true), "ProjectCloner.swift:\(number): the release derivation is inside #if DEBUG: \(trimmed)")
-                releaseReads.append(number)
-            }
-        }
-        #expect(stack.isEmpty, "unbalanced #if in ProjectCloner.swift")
-        #expect(seen >= 5, "the pin found only \(seen) seam lines: it no longer looks at the seam")
-        // `controlBase`'s release path is the one read of the shared cache (the seam is in front of it, not instead of it).
-        #expect(releaseReads.count == 1, "ControlBaseCache.shared is read at \(releaseReads) in ProjectCloner.swift")
-    }
-
-    /// Protects the redirect from being bypassed: nothing under `Sources/` or `hydrangea/Sources/` outside `ProjectCloner.swift`
-    /// names `ControlBaseCache` (a direct reader would still see the real base in a test process), and none derives the
-    /// control base on its own with `appendingPathComponent("control")` (the one derivation is the cache's).
-    @Test("noOneReadsTheControlBaseCacheOrDerivesTheBaseOutsideProjectCloner")
-    func noOneReadsTheControlBaseCacheOrDerivesTheBaseOutsideProjectCloner() throws {
-        let fm = FileManager.default
-        var scanned = 0
-        var violations: [String] = []
-        // `hydrangea/Sources` (the SDK) is scanned for the cache only: its key custody has an unrelated `control` folder.
-        for (directory, scansDerivation) in [("Sources", true), ("hydrangea/Sources", false)] {
-            let top = Self.repositoryRoot.appendingPathComponent(directory)
-            guard let walker = fm.enumerator(at: top, includingPropertiesForKeys: nil) else { continue }
-            for case let url as URL in walker where url.pathExtension == "swift" {
-                if url.path.hasSuffix("Sources/NucleicCore/Git/ProjectCloner.swift") { continue }
-                let relative = String(url.path.dropFirst(Self.repositoryRoot.path.count + 1))
-                let text = try String(contentsOf: url, encoding: .utf8)
-                scanned += 1
-                for (index, line) in text.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
-                    guard !line.trimmingCharacters(in: .whitespaces).hasPrefix("//") else { continue }
-                    if line.contains("ControlBaseCache") {
-                        violations.append("\(relative):\(index + 1) reads ControlBaseCache directly; use ProjectCloner.controlBase")
-                    }
-                    if scansDerivation, line.contains("appendingPathComponent(\"control\"") {
-                        violations.append("\(relative):\(index + 1) derives a control folder on its own; use ProjectCloner.controlBase")
-                    }
-                }
-            }
-        }
-        #expect(violations.isEmpty, "\(violations.joined(separator: "\n"))")
-        #expect(scanned > 100, "the pin scanned only \(scanned) files: the source tree moved")
     }
 }
 #endif

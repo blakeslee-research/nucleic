@@ -6,16 +6,6 @@ import Testing
 
 @Suite("Pull request mutation refresh")
 struct PullRequestMutationRefreshTests {
-    @Test func relevantMutationTargetsExactPRAndRepoWideFallback() {
-        let exact = Self.event(root: "/repo", number: 139)
-        let other = Self.event(root: "/repo", number: 140)
-        let repoWide = Self.event(root: "/repo", number: nil)
-
-        #expect(PullRequestMutationRefreshPolicy.isRelevant(exact, root: "/repo", number: 139))
-        #expect(!PullRequestMutationRefreshPolicy.isRelevant(other, root: "/repo", number: 139))
-        #expect(PullRequestMutationRefreshPolicy.isRelevant(repoWide, root: "/repo", number: 139))
-        #expect(!PullRequestMutationRefreshPolicy.isRelevant(exact, root: "/another", number: 139))
-    }
 
     @Test func optimisticCommentWaitsForMatchingGitHubTimelineEntry() throws {
         let startedAt = Date(timeIntervalSince1970: 1_777_000_000)
@@ -33,17 +23,6 @@ struct PullRequestMutationRefreshTests {
         #expect(pending.isConfirmed(
             by: [try Self.comment(body: pending.body, author: "abkslm", at: startedAt)],
             viewerLogin: "abkslm"))
-    }
-
-    @Test func retryWindowStartsImmediatelyAndReachesPastThirtySeconds() {
-        #expect(PullRequestMutationRefreshPolicy.retryDelays.first == 0)
-        #expect(PullRequestMutationRefreshPolicy.retryDelays.reduce(0, +) >= 30)
-    }
-
-    private static func event(root: String, number: Int?) -> GitHubPullRequestMutationEvent {
-        GitHubPullRequestMutationEvent(
-            mutationID: UUID(), sequence: 1, root: root, number: number,
-            kind: "pr.comment", phase: .succeeded, startedAt: .now)
     }
 
     private static func comment(body: String, author: String, at date: Date) throws

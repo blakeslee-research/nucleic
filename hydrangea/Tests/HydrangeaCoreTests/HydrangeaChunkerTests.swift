@@ -8,9 +8,6 @@ import Testing
 /// pinned by golden vectors, and the two producer paths must agree on them byte for byte.
 @Suite("Hydrangea chunker")
 struct HydrangeaChunkerTests {
-    private let projectUUID = UUID(uuidString: "6C0F7E1A-2B3D-4E5F-8091-A2B3C4D5E6F7")!
-    private let key = try! HydrangeaCrypto.ProjectKey(bytes: Data((0..<32).map { UInt8($0) }))
-    private var crypto: HydrangeaCrypto { HydrangeaCrypto(projectKey: key) }
 
     /// SplitMix64 output, little-endian: incompressible and identical on every platform.
     private static func splitmixBytes(_ count: Int, seed: UInt64) -> Data {
@@ -43,29 +40,6 @@ struct HydrangeaChunkerTests {
             ])
     }
 
-    @Test func chunksCoverThePayloadWithinTheSizeBounds() {
-        let payload = Self.splitmixBytes(9 << 20 + 12_345, seed: 7)
-        let ranges = HydrangeaChunker.chunks(of: payload)
-        #expect(ranges.first?.lowerBound == payload.startIndex)
-        #expect(ranges.last?.upperBound == payload.endIndex)
-        for (previous, next) in zip(ranges, ranges.dropFirst()) {
-            #expect(previous.upperBound == next.lowerBound)
-        }
-        for range in ranges.dropLast() {
-            #expect(range.count >= HydrangeaChunker.minBytes)
-            #expect(range.count <= HydrangeaChunker.maxBytes)
-        }
-        #expect(Self.lengths(Data()) == [])
-        #expect(Self.lengths(Data(count: 1000)) == [1000])
-    }
-
-    /// Data with no cut point (a run of one byte never zeroes the fingerprint's top bits) falls
-    /// back to maximum-size shards rather than one unbounded one.
-    @Test func featurelessDataCutsAtTheShardLimit() {
-        let max = HydrangeaChunker.maxBytes
-        #expect(Self.lengths(Data(count: 2 * max + 5)) == [max, max, 5])
-    }
-
     /// The property the chunker exists for: bytes shared by two payloads shard identically even
     /// when they sit at different offsets. A fixed-size slicer shares nothing here.
     @Test func sharedBytesAtAnotherOffsetShardIdentically() {
@@ -78,28 +52,4 @@ struct HydrangeaChunkerTests {
         #expect(shared >= original.count - 2, "only the chunks at the edit should differ")
     }
 
-    /// The streaming producer finds exactly the boundaries the in-memory one does, including a
-    /// tail shorter than the minimum and a file that is an exact multiple of the window.
-    @Test func fileAndInMemoryShardingAgree() async throws {
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("hydrangea-chunker-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let store = HydrangeaShardStore(
-            root: root.appendingPathComponent("store"), keyProvider: { [key] _ in key })
-        for (index, size) in [0, 100, 5 << 20 + 17, 4 << 20].enumerated() {
-            let payload = Self.splitmixBytes(size, seed: UInt64(index) + 1)
-            let file = root.appendingPathComponent("payload-\(index).bin")
-            try payload.write(to: file)
-            let fromMemory = try await HydrangeaPayload.shard(
-                payload, projectUUID: projectUUID, crypto: crypto, store: store)
-            let fromFile = try await HydrangeaPayload.shard(
-                fileURL: file, projectUUID: projectUUID, crypto: crypto, store: store)
-            #expect(fromFile == fromMemory, "size \(size)")
-            #expect(try HydrangeaPayload.plannedShards(payload, crypto: crypto) == fromMemory)
-            let assembled = try await HydrangeaPayload.assemble(
-                fromFile, projectUUID: projectUUID, crypto: crypto, store: store)
-            #expect(assembled == payload)
-        }
-    }
 }

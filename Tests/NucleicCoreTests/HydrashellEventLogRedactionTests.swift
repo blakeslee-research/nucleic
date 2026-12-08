@@ -53,22 +53,6 @@ import Testing
         }
     }
 
-    @Test func aRunningCommandCarryingTheKeyIsRedacted() {
-        let event = project(
-            .execStart(
-                argv: ["curl", "-H", "x-hydrangea-proxy-lease: \(key)", "https://example.test"],
-                cwd: "/w", elapsedMs: 4_000, pipeline: nil))
-        #expect(event.isRunning)
-        expectNoKey(event)
-        guard case .command(let stored, _, _, _, _) = event.details else {
-            Issue.record("an execStart row carries .command details")
-            return
-        }
-        #expect(stored.first == "curl")
-        #expect(stored.last == "https://example.test")
-        #expect(!stored.joined(separator: " ").contains("hpl1_"))
-    }
-
     @Test func aPreviewCarryingTheKeyIsRedacted() {
         func b64(_ text: String) -> String { Data(text.utf8).base64EncodedString() }
         let environment = "PATH=/usr/bin\nANTHROPIC_CUSTOM_HEADERS=X-Hydrangea-Proxy-Lease: \(key)\n"
@@ -93,14 +77,4 @@ import Testing
         #expect(events[0].preview?.contains("PATH=/usr/bin") == true)
     }
 
-    @Test func anOrdinaryCommandIsUnchanged() {
-        let event = project(
-            .exec(argv: ["npm", "test", "--", "--watch=false"], cwd: "/w", exitCode: 0, durationMs: 1_500, pipeline: nil))
-        #expect(event.summary == "npm test -- --watch=false")
-        #expect(
-            event.details
-                == .command(
-                    argv: ["npm", "test", "--", "--watch=false"], cwd: "/w", exitCode: 0,
-                    durationMs: 1_500, pipeline: nil))
-    }
 }

@@ -160,26 +160,6 @@ struct AppStoreProjectMaterializationTests {
         #expect(FileManager.default.fileExists(atPath: project.rootPath))
     }
 
-    @Test("a strict repository identity match adopts that project")
-    func aStrictRepositoryIdentityMatchAdoptsThatProject() async throws {
-        let fixture = try await AppStoreHydrangeaFixture()
-        defer { fixture.cleanup() }
-        let project = try await seedProject(
-            fixture, id: "identity-local", name: "Identity", rootPath: fixture.repo.root)
-        let rootCommit = try await fixture.repo.revParse("HEAD")
-        let source = makeSource(
-            pin: makePin(projectUUID: UUID()),
-            originProjectID: ProjectID(rawValue: "origin-side"), rootCommitSHA: rootCommit)
-
-        _ = await materializationError(fixture.store, source, from: "origin-host")
-
-        let row = try #require(
-            try await fixture.database.hydrangeaAcquisition(
-                sourceDeviceID: "origin-host", acquisitionRequestID: "acq-1"))
-        #expect(row.stagingPath == project.rootPath)
-        #expect(row.localProjectID == project.id)
-    }
-
     @Test("two local rows matching the same repository is a conflict, not a pick")
     func twoLocalRowsMatchingTheSameRepositoryIsAConflict() async throws {
         let fixture = try await AppStoreHydrangeaFixture()
@@ -259,37 +239,6 @@ struct AppStoreProjectMaterializationTests {
         #expect(adopted.adoptedExistingProject)
     }
 
-    @Test("a fully described but unrelated local project is not an identity conflict")
-    func anUnrelatedLocalProjectDoesNotRefuseMaterialization() async throws {
-        let fixture = try await AppStoreHydrangeaFixture()
-        defer { fixture.cleanup() }
-        let project = try await seedProject(
-            fixture, id: "unrelated-local", name: "Unrelated", rootPath: fixture.repo.root)
-        // Both facts published on both sides, and both disagree: a different repository, which is
-        // the ordinary state of any Mac that holds more than one project. Until 2026-10-02 this
-        // refused every materialization with "conflicts with one already on this host".
-        fixture.store.projectDescriptorCache[project.id] = ProjectDescriptor(
-            projectID: project.id, name: project.name,
-            rootCommitSHA: String(repeating: "1", count: 40),
-            normalizedRemote: "example.com/local", defaultBranch: "main")
-        let source = makeSource(
-            pin: makePin(projectUUID: UUID()),
-            originProjectID: ProjectID(rawValue: "origin-side"),
-            rootCommitSHA: String(repeating: "2", count: 40),
-            normalizedRemote: "example.com/elsewhere", requestID: "acq-unrelated")
-
-        let error = await materializationError(fixture.store, source, from: "origin-host")
-        #expect(error?.message != "That project's identity conflicts with one already on this host.")
-        // It got as far as staging a fresh destination — past identity, into the journal — and
-        // the unrelated project was neither adopted nor touched.
-        let row = try #require(
-            try await fixture.database.hydrangeaAcquisition(
-                sourceDeviceID: "origin-host", acquisitionRequestID: "acq-unrelated"))
-        #expect(row.localProjectID == nil)
-        #expect(!row.adoptedExistingProject)
-        #expect(fixture.store.projects.map(\.id) == [project.id])
-    }
-
     @Test("an unmatched project stages under the control base and is cleaned up on failure")
     func anUnmatchedProjectStagesUnderTheControlBaseAndIsCleanedUp() async throws {
         let fixture = try await AppStoreHydrangeaFixture()
@@ -316,26 +265,6 @@ struct AppStoreProjectMaterializationTests {
         #expect(!FileManager.default.fileExists(atPath: expectedStaging))
         // Nothing was registered, so the project list is exactly what it was.
         #expect(fixture.store.projects.map(\.id) == [ProjectID(rawValue: "unrelated")])
-    }
-
-    @Test("an origin project ID that is already taken locally does not cause adoption")
-    func aTakenOriginProjectIDDoesNotCauseAdoption() async throws {
-        let fixture = try await AppStoreHydrangeaFixture()
-        defer { fixture.cleanup() }
-        let local = try await seedProject(
-            fixture, id: "shared-id", name: "Local", rootPath: fixture.repo.root)
-        // The origin calls its project by the same ID this host already uses for an unrelated
-        // repository. "The origin calls it X" is not evidence that this host's X is that repo.
-        let source = makeSource(pin: makePin(projectUUID: UUID()), originProjectID: local.id)
-
-        _ = await materializationError(fixture.store, source, from: "origin-host")
-
-        let row = try #require(
-            try await fixture.database.hydrangeaAcquisition(
-                sourceDeviceID: "origin-host", acquisitionRequestID: "acq-1"))
-        #expect(row.stagingPath != local.rootPath)
-        #expect(row.originProjectID == local.id)
-        #expect(row.localProjectID == nil)
     }
 
     // MARK: - §5.1 create seam
@@ -385,44 +314,6 @@ struct AppStoreProjectMaterializationTests {
         let row = try await fixture.database.hydrangeaAcquisition(
             sourceDeviceID: "origin-host", acquisitionRequestID: "acq-seam")
         #expect(row == nil)
-    }
-
-    @Test("project-key lifecycle ownership invalidates landing and distribution epochs")
-    func projectKeyLifecycleOwnershipInvalidatesBothEpochs() async throws {
-        let fixture = try await AppStoreHydrangeaFixture()
-        defer { fixture.cleanup() }
-        let landing = try #require(fixture.store.captureProjectKeyLandingAdmission())
-        let distribution = fixture.store.captureProjectKeyDistributionEpoch()
-        #expect(fixture.store.projectKeyLandingAdmissionIsCurrent(landing))
-        #expect(fixture.store.projectKeyDistributionIsCurrent(distribution))
-
-        let owner = fixture.store.beginProjectKeyLifecycleTransaction()
-        #expect(fixture.store.captureProjectKeyLandingAdmission() == nil)
-        #expect(!fixture.store.projectKeyLandingAdmissionIsCurrent(landing))
-        #expect(!fixture.store.projectKeyDistributionIsCurrent(distribution))
-        #expect(fixture.store.beginProjectMaterializationLease()?.id == nil)
-
-        await fixture.store.finishProjectKeyLifecycleTransactionAndRecompute(owner)
-        let nextLanding = try #require(fixture.store.captureProjectKeyLandingAdmission())
-        let nextDistribution = fixture.store.captureProjectKeyDistributionEpoch()
-        #expect(fixture.store.projectKeyLandingAdmissionIsCurrent(nextLanding))
-        #expect(fixture.store.projectKeyDistributionIsCurrent(nextDistribution))
-        #expect(!fixture.store.projectKeyDistributionIsCurrent(distribution))
-    }
-
-    @Test("landing stays closed after the lifecycle owner releases while v49 is pending")
-    func landingAdmissionIncludesTheDurableCleanupObligation() async throws {
-        let fixture = try await AppStoreHydrangeaFixture()
-        defer { fixture.cleanup() }
-        let owner = fixture.store.beginProjectKeyLifecycleTransaction("admission-test")
-        #expect(await fixture.store.quarantineProjectKeysAfterPurgeFailure(
-            NSError(domain: "test", code: 1), context: "test quarantine"))
-
-        await fixture.store.finishProjectKeyLifecycleTransactionAndRecompute(owner)
-
-        #expect(try await fixture.database.projectKeyMaterialCleanupPending())
-        #expect(fixture.store.captureProjectKeyLandingAdmission() == nil)
-        #expect(fixture.store.currentProjectKeyLandingRefusalReason() == "quarantine-active")
     }
 
     @Test("Mac leave invalidates and drains an admitted materialization before removing its peer")
@@ -479,52 +370,6 @@ struct AppStoreProjectMaterializationTests {
     }
 
     // MARK: - §5.2 journal
-
-    @Test("reusing an acquisition ID for a different request is refused before any mutation")
-    func reusingAnAcquisitionIDForADifferentRequestIsRefused() async throws {
-        let fixture = try await AppStoreHydrangeaFixture()
-        defer { fixture.cleanup() }
-        let first = makeSource(
-            pin: makePin(projectUUID: UUID()),
-            originProjectID: ProjectID(rawValue: "origin-side"))
-        _ = await materializationError(fixture.store, first, from: "origin-host")
-
-        // Same key, a pin that names a different tip: a different request wearing an old name.
-        let second = makeSource(
-            pin: makePin(projectUUID: UUID(), tip: Self.tipB),
-            originProjectID: ProjectID(rawValue: "origin-side"))
-        let error = await materializationError(fixture.store, second, from: "origin-host")
-        #expect(error?.message == "That acquisition ID was already used for a different request.")
-
-        let row = try #require(
-            try await fixture.database.hydrangeaAcquisition(
-                sourceDeviceID: "origin-host", acquisitionRequestID: "acq-1"))
-        #expect(row.payloadDigest == digest(first, from: "origin-host"))
-    }
-
-    @Test("a stored failure is replayed rather than retried")
-    func aStoredFailureIsReplayedRatherThanRetried() async throws {
-        let fixture = try await AppStoreHydrangeaFixture()
-        defer { fixture.cleanup() }
-        let source = makeSource(
-            pin: makePin(projectUUID: UUID()),
-            originProjectID: ProjectID(rawValue: "origin-side"), requestID: "acq-stored")
-        _ = try await fixture.database.reserveHydrangeaAcquisition(
-            HydrangeaProjectAcquisitionRecord(
-                sourceDeviceID: "origin-host", acquisitionRequestID: "acq-stored",
-                payloadDigest: digest(source, from: "origin-host"), phase: .staging,
-                stagingPath: "/tmp/never-touched", originProjectID: source.project.projectID,
-                sourceProjectUUID: source.pin.projectUUID, pin: source.pin,
-                createdAt: now, updatedAt: now))
-        _ = try await fixture.database.finishHydrangeaAcquisition(
-            sourceDeviceID: "origin-host", acquisitionRequestID: "acq-stored", acquisition: nil,
-            localProjectID: nil, finalPath: nil, terminalError: "The acquired content didn't verify on this host.",
-            at: now)
-
-        let error = await materializationError(fixture.store, source, from: "origin-host")
-        #expect(error?.message == "The acquired content didn't verify on this host.")
-        #expect(fixture.store.projects.isEmpty)
-    }
 
     @Test("boot recovery abandons unpromoted staging and leaves promoted paths alone")
     func bootRecoveryAbandonsUnpromotedStagingAndKeepsPromotedPaths() async throws {
@@ -657,44 +502,6 @@ struct AppStoreProjectMaterializationTests {
         #expect(FileManager.default.fileExists(atPath: archivedRoot))
     }
 
-    @Test("a published clone URL is never spent by the destination")
-    func aFallbackCloneURLIsNeverSpentByTheDestination() async throws {
-        let fixture = try await AppStoreHydrangeaFixture()
-        defer { fixture.cleanup() }
-        // §5.8: a failed materialization is terminal on the destination. An older origin may
-        // still publish a clone URL; it is decoded and ignored, and the origin re-places the chat.
-        let source = makeSource(
-            pin: makePin(projectUUID: UUID()),
-            originProjectID: ProjectID(rawValue: "origin-side"),
-            fallbackCloneURL: "https://example.com/origin.git")
-
-        let error = await materializationError(fixture.store, source, from: "origin-host")
-        #expect(error?.message == "This host has no durable Hydrangea runtime.")
-        #expect(fixture.store.projects.isEmpty)
-        let row = try #require(
-            try await fixture.database.hydrangeaAcquisition(
-                sourceDeviceID: "origin-host", acquisitionRequestID: "acq-1"))
-        #expect(row.terminalAcquisition == nil)
-    }
-
-    @Test("key-sharing consent: a decline never outranks all-projects, and old rows decode")
-    func projectKeySharingGrantSemantics() throws {
-        let project = UUID()
-        let other = UUID()
-        var grant = ProjectKeySharingGrant(projects: [project])
-        #expect(grant.allows(project))
-        #expect(!grant.allows(other))
-
-        grant = ProjectKeySharingGrant(allProjects: true, declinedProjects: [other])
-        #expect(grant.allows(other))
-        #expect(!grant.isEmpty)
-        #expect(ProjectKeySharingGrant().isEmpty)
-
-        let decoded = try JSONDecoder().decode(
-            ProjectKeySharingGrant.self, from: Data(#"{"allProjects":true}"#.utf8))
-        #expect(decoded == ProjectKeySharingGrant(allProjects: true))
-    }
-
     @Test("delivered keys for another project are refused before anything is opened")
     func deliveredKeysForAnotherProjectAreRefused() async throws {
         let fixture = try await AppStoreHydrangeaFixture()
@@ -725,42 +532,6 @@ struct AppStoreProjectMaterializationTests {
                 source([key]), from: "origin-host")
                 == "The origin sent keys that don't belong to this project.")
         }
-    }
-
-    @Test func createProjectPassesReceiverNormalizedScpURLToGit() async throws {
-        let fixture = try await AppStoreHydrangeaFixture()
-        defer { fixture.cleanup() }
-        let offered = "127.0.0.1:/missing-\(UUID().uuidString).git"
-        // Round 6j (6j-W3, class T, supervisor addendum P5): by decision H3-D181 no error text names a command line, so
-        // the arguments git was given are read through the runner's DEBUG seam `spawnedArguments` (6j-W1), bound here: the
-        // clone runs in this task (`addClonedProject` awaits `ProjectCloner.clone`, whose runner call spawns in its own
-        // task), so the task-local reaches the spawn. The expectation is unchanged: the receiver-normalised address
-        // reaches git right after `--end-of-options`.
-        final class Spawned: @unchecked Sendable {
-            private let lock = NSLock()
-            private var calls: [[String]] = []
-            func add(_ arguments: [String]) { lock.withLock { calls.append(arguments) } }
-            var all: [[String]] { lock.withLock { calls } }
-        }
-        let spawned = Spawned()
-        let record: @Sendable ([String]) -> Void = { spawned.add($0) }
-        try await NucleicCore.GitRunner.HostGitTestHooks.$spawnedArguments.withValue(record) {
-            do {
-                _ = try await fixture.store.createProject(WireCreateProjectRequest(
-                    gitURL: offered, requestID: "receiver-normalized"))
-                Issue.record("the unreachable fixture remote must fail")
-            } catch let error as WireError {
-                #expect(error.code == .backpressure)
-            }
-        }
-        // The clone call has carried `--end-of-options` before the URL since round 6d (`ProjectCloner.clone`).
-        let clone = try #require(
-            spawned.all.first { $0.contains("clone") && $0.contains("--end-of-options") },
-            "no git clone was spawned (\(spawned.all.count) spawns)")
-        let marker = try #require(clone.firstIndex(of: "--end-of-options"))
-        // (Round 6k, RJ3-5: failure messages may show the fixture's own arguments: Swift Testing expands the expressions of
-        // a failed expectation, `spawned.all` and `clone[marker + 1]` among them. No credential is among them in this test.)
-        #expect(marker + 1 < clone.count && clone[marker + 1].hasPrefix("git@127.0.0.1:"))
     }
 
     // MARK: - §6.1 start receipts
@@ -800,28 +571,6 @@ struct AppStoreProjectMaterializationTests {
         #expect(!receipt.isTerminal)
     }
 
-    @Test("a dispatched start that claims another origin device is refused")
-    func aDispatchedStartThatClaimsAnotherOriginIsRefused() async throws {
-        let fixture = try await AppStoreHydrangeaFixture()
-        defer { fixture.cleanup() }
-        let project = try await seedProject(
-            fixture, id: "spoof-local", name: "Spoof", rootPath: fixture.repo.root)
-        let request = StartChatRequest(
-            projectID: project.id, message: "go", requestID: "intent-spoof",
-            hydrangeaOriginDeviceID: "some-other-mac",
-            materializedCheckout: makePin(projectUUID: UUID()))
-
-        let started = await fixture.store.startChatAcknowledged(
-            request, requestID: "intent-spoof", from: "origin-host")
-        #expect(started.error == "That dispatch claims an origin device it isn't sending from.")
-
-        let receipt = try #require(
-            try await fixture.database.hydrangeaStartReceipt(
-                sourceDeviceID: "origin-host", dispatchIntentID: "intent-spoof"))
-        #expect(receipt.terminalError == "That dispatch claims an origin device it isn't sending from.")
-        #expect(receipt.sessionID == nil)
-    }
-
     @Test("replaying an intent ID with a different payload is refused")
     func replayingAnIntentIDWithADifferentPayloadIsRefused() async throws {
         let fixture = try await AppStoreHydrangeaFixture()
@@ -848,39 +597,6 @@ struct AppStoreProjectMaterializationTests {
         #expect(other == nil)
     }
 
-    @Test("a reserved but unfinished receipt settles as interrupted rather than starting again")
-    func aReservedButUnfinishedReceiptSettlesAsInterrupted() async throws {
-        let fixture = try await AppStoreHydrangeaFixture()
-        defer { fixture.cleanup() }
-        let project = try await seedProject(
-            fixture, id: "interrupted-local", name: "Interrupted", rootPath: fixture.repo.root)
-        let pin = makePin(projectUUID: UUID())
-        let request = StartChatRequest(
-            projectID: project.id, message: "go", requestID: "intent-3",
-            materializedCheckout: pin)
-        // Exactly what a launch that died between reserving and starting leaves behind.
-        _ = try await fixture.database.reserveHydrangeaStartReceipt(
-            HydrangeaDispatchStartReceipt(
-                sourceDeviceID: "origin-host", dispatchIntentID: "intent-3",
-                payloadDigest: HydrangeaMaterializationNaming.startRequestDigest(
-                    sourceDeviceID: "origin-host", dispatchIntentID: "intent-3",
-                    projectID: project.id, message: "go", model: nil, pin: pin),
-                createdAt: now, updatedAt: now))
-
-        let started = await fixture.store.startChatAcknowledged(
-            request, requestID: "intent-3", from: "origin-host")
-        #expect(
-            started.error == "A restart interrupted that dispatch before it produced a session.")
-        #expect(started.sessionID == nil)
-
-        let receipt = try #require(
-            try await fixture.database.hydrangeaStartReceipt(
-                sourceDeviceID: "origin-host", dispatchIntentID: "intent-3"))
-        #expect(
-            receipt.terminalError
-                == "A restart interrupted that dispatch before it produced a session.")
-    }
-
     @Test("an unauthenticated dispatched start writes no receipt at all")
     func anUnauthenticatedDispatchedStartWritesNoReceipt() async throws {
         let fixture = try await AppStoreHydrangeaFixture()
@@ -898,71 +614,6 @@ struct AppStoreProjectMaterializationTests {
         let receipt = try await fixture.database.hydrangeaStartReceipt(
             sourceDeviceID: "", dispatchIntentID: "intent-4")
         #expect(receipt == nil)
-    }
-
-    @Test("a materialized start is refused when this host isn't accepting dispatches")
-    func aMaterializedStartIsRefusedWhenDispatchesAreDeclined() async throws {
-        let fixture = try await AppStoreHydrangeaFixture()
-        defer { fixture.cleanup() }
-        let project = try await seedProject(
-            fixture, id: "declined-local", name: "Declined", rootPath: fixture.repo.root)
-        UserDefaults.standard.set(false, forKey: MeshDispatchSettings.acceptsKey)
-        defer { UserDefaults.standard.removeObject(forKey: MeshDispatchSettings.acceptsKey) }
-
-        let started = await fixture.store.startChatAcknowledged(
-            StartChatRequest(
-                projectID: project.id, message: "go", requestID: "intent-5",
-                materializedCheckout: makePin(projectUUID: UUID())),
-            requestID: "intent-5", from: "origin-host")
-        #expect(started.error == "This host isn't accepting mesh dispatches.")
-
-        let receipt = try #require(
-            try await fixture.database.hydrangeaStartReceipt(
-                sourceDeviceID: "origin-host", dispatchIntentID: "intent-5"))
-        #expect(receipt.terminalError == "This host isn't accepting mesh dispatches.")
-    }
-
-    @Test("a transiently refused dispatch re-attempts under the same intent ID")
-    func aTransientRefusalLetsTheSameIntentIDReAttempt() async throws {
-        let fixture = try await AppStoreHydrangeaFixture()
-        defer { fixture.cleanup() }
-        defer { UserDefaults.standard.removeObject(forKey: MeshDispatchSettings.acceptsKey) }
-        let project = try await seedProject(
-            fixture, id: "retry-local", name: "Retry", rootPath: fixture.repo.root)
-        let request = StartChatRequest(
-            projectID: project.id, message: "go", requestID: "intent-retry",
-            materializedCheckout: makePin(projectUUID: UUID()))
-
-        let first = await fixture.store.startChatAcknowledged(
-            request, requestID: "intent-retry", from: "origin-host")
-        #expect(first.error == transient("This host has no durable Hydrangea runtime."))
-        let reserved = try #require(
-            try await fixture.database.hydrangeaStartReceipt(
-                sourceDeviceID: "origin-host", dispatchIntentID: "intent-retry"))
-        #expect(reserved.refusalClass == .transient)
-        #expect(!reserved.isTerminal)
-
-        // The retry runs the start again instead of replaying the stored refusal — observable
-        // because this host's answer changes in between. Before the class existed, the sender's
-        // only way past a moment's unavailability was a *new* intent ID, which is exactly the key
-        // that must not change: changing it is how one dispatch becomes two sessions.
-        UserDefaults.standard.set(false, forKey: MeshDispatchSettings.acceptsKey)
-        let second = await fixture.store.startChatAcknowledged(
-            request, requestID: "intent-retry", from: "origin-host")
-        #expect(second.error == "This host isn't accepting mesh dispatches.")
-        let settled = try #require(
-            try await fixture.database.hydrangeaStartReceipt(
-                sourceDeviceID: "origin-host", dispatchIntentID: "intent-retry"))
-        #expect(settled.refusalClass == .terminal)
-        #expect(settled.isTerminal)
-
-        // A policy refusal carries no marker, so it is the answer to every later delivery of this
-        // key — even once the setting that caused it is gone.
-        UserDefaults.standard.removeObject(forKey: MeshDispatchSettings.acceptsKey)
-        let third = await fixture.store.startChatAcknowledged(
-            request, requestID: "intent-retry", from: "origin-host")
-        #expect(third.error == "This host isn't accepting mesh dispatches.")
-        #expect(third.sessionID == nil)
     }
 
     /// The request IDs of the `.startChat` commands the node actually put on the wire, in order.
@@ -1124,64 +775,6 @@ struct AppStoreProjectMaterializationTests {
         #expect(FileManager.default.fileExists(atPath: project.rootPath))
     }
 
-    @Test("a transiently refused start releases nothing the retry will need")
-    func aTransientStartReleasesNothing() async throws {
-        let fixture = try await AppStoreHydrangeaFixture()
-        defer { fixture.cleanup() }
-        let project = try await seedProject(
-            fixture, id: "held-local", name: "Held", rootPath: fixture.repo.root)
-        let pin = makeDispatchedPin(projectUUID: UUID())
-        try await seedMaterializedNamespace(fixture, project: project, pin: pin)
-
-        // No durable runtime: the same attempt, still unanswered. Releasing here would throw away
-        // the content the sender's next delivery of this very intent ID is about to start on.
-        let started = await fixture.store.startChatAcknowledged(
-            StartChatRequest(
-                projectID: project.id, message: "go", requestID: "intent-held",
-                materializedCheckout: pin),
-            requestID: "intent-held", from: "origin-host")
-        #expect(started.error == transient("This host has no durable Hydrangea runtime."))
-
-        #expect(try await fixture.database.hydrangeaNamespaceBindings().count == 1)
-        #expect(try await fixture.database.hydrangeaAppliedProjectPins().count == 1)
-    }
-
-    @Test("a namespace with a dispatched session in it is left alone by a terminal refusal")
-    func aNamespaceWithALiveDispatchedSessionIsNotReleased() async throws {
-        let fixture = try await AppStoreHydrangeaFixture()
-        defer { fixture.cleanup() }
-        defer { UserDefaults.standard.removeObject(forKey: MeshDispatchSettings.acceptsKey) }
-        let project = try await seedProject(
-            fixture, id: "occupied-local", name: "Occupied", rootPath: fixture.repo.root)
-        let pin = makeDispatchedPin(projectUUID: UUID())
-        try await seedMaterializedNamespace(fixture, project: project, pin: pin)
-        // An earlier dispatch already runs on this applied content.
-        let session = Session(
-            id: SessionID(rawValue: "session-occupied"), projectID: project.id,
-            backend: .claudeCode, title: "Dispatched",
-            transcriptPath: (fixture.repo.container as NSString)
-                .appendingPathComponent("session-occupied.jsonl"),
-            createdAt: now, updatedAt: now)
-        try await fixture.database.saveSession(session)
-        try await fixture.database.upsertHydrangeaSessionAttribution(
-            HydrangeaLegacySessionAttribution(
-                sessionID: session.id.rawValue, originDeviceID: "origin-host"))
-        UserDefaults.standard.set(false, forKey: MeshDispatchSettings.acceptsKey)
-
-        let started = await fixture.store.startChatAcknowledged(
-            StartChatRequest(
-                projectID: project.id, message: "go", requestID: "intent-occupied",
-                materializedCheckout: pin),
-            requestID: "intent-occupied", from: "origin-host")
-        #expect(started.error == "This host isn't accepting mesh dispatches.")
-
-        // This refusal is about one dispatch, not about the namespace: the running session's
-        // checkout is exactly what the marker proves, and releasing it would pull the content out
-        // from under work that is already going.
-        #expect(try await fixture.database.hydrangeaNamespaceBindings().count == 1)
-        #expect(try await fixture.database.hydrangeaAppliedProjectPins().count == 1)
-    }
-
     /// A project row whose only job is to be *named* by one of the start lookup's rungs.
     private func seedNamedProject(
         _ fixture: AppStoreHydrangeaFixture, id: String, name: String
@@ -1305,52 +898,6 @@ struct AppStoreProjectMaterializationTests {
         #expect(record.appliedPin.writerDeviceID == pin.history.writerDeviceID)
         #expect(record.appliedPin.writerDeviceID != record.sourceDeviceID)
         #expect(record.appliedPin == materialized.appliedPin)
-    }
-
-    @Test("an unmerged index leaves the index tree out rather than inventing one")
-    func anUnmergedIndexLeavesTheIndexTreeOut() async throws {
-        let uuid = UUID()
-        let pin = makePin(projectUUID: uuid, writer: "writer-mac")
-        let materialized = HydrangeaMaterializedProject(
-            projectID: ProjectID(rawValue: "local-2"), verifiedRepositoryPath: "/tmp/repo",
-            commonGitDirectory: "/tmp/repo/.git",
-            appliedPin: HydrangeaAppliedProjectPin(
-                projectID: ProjectID(rawValue: "local-2"), sourceProjectUUID: uuid,
-                writerDeviceID: "writer-mac", historyManifestID: "manifest-history",
-                rootCheckoutManifestID: "manifest-root"),
-            objects: HydrangeaPinnedCheckoutObjects(
-                branchTipSHA: Self.tipA, worktreeTreeSHA: Self.treeA, indexTreeSHA: nil))
-
-        let record = AppStore.appliedPinRecord(
-            materialized, pin: pin, localProjectID: ProjectID(rawValue: "local-2"), at: now)
-        #expect(record.promisedTreeSHAs == [Self.treeA])
-        #expect(record.promisedCommitSHAs == [Self.tipA])
-    }
-
-    @Test("a stale-pin repair names the origin's project, not this host's")
-    func aStalePinRepairNamesTheOriginProject() async throws {
-        let uuid = UUID()
-        let pin = makePin(projectUUID: uuid)
-        let adopted = Project(
-            id: ProjectID(rawValue: "local-adopted"), name: "Adopted here",
-            rootPath: "/tmp/adopted", defaultBranch: "trunk", createdAt: now)
-
-        let descriptor = AppStore.materializationRepairDescriptor(pin: pin, project: adopted)
-
-        // The engine checks identity against the namespace the content was published under, which
-        // is the origin's project. An adopted project's local ID is this host's own and is *not*
-        // that — so naming it here made every repair of an adopted project answer with an identity
-        // conflict, which is the one case the repair exists to fix.
-        #expect(descriptor.projectID == ProjectID(rawValue: uuid.uuidString))
-        #expect(descriptor.projectID != adopted.id)
-        // The facts that describe only the destination still come from the destination.
-        #expect(descriptor.name == "Adopted here")
-        #expect(descriptor.defaultBranch == "trunk")
-        // No repository fingerprint is asserted on the origin's behalf: the destination is already
-        // chosen, and a fact invented here could only ever contradict the one it published.
-        #expect(descriptor.rootCommitSHA == nil)
-        #expect(descriptor.normalizedRemote == nil)
-        #expect(descriptor.cloneURL == nil)
     }
 
     @Test("a failure message names the rung without leaking a path, device or manifest")

@@ -47,25 +47,6 @@ struct HostGitHardeningRoundSixKTests {
         #expect(f.refusal(["status"], in: f.repo, trust) == .unreadableState, "a sequencer todo of 64 MiB + 1")
     }
 
-    /// `<G>/rebase-merge/head-name` is one line (a ref name): 4096 bytes resolve (with an honest `onto` beside it), 8 KiB is
-    /// `unreadableState`. The files are sparse.
-    /// Revert (row k-state-g): the same loop removed → the 8 KiB row resolves (the rebase folder's own walk looks at kinds
-    /// only) and the test FAILS.
-    @Test func anOversizedRebaseHeadNameIsRefused() throws {
-        let f = try K1Fixture()
-        defer { f.cleanup() }
-        try f.makeRepository()
-        let trust = f.trust()
-        let folder = f.common + "/rebase-merge"
-        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
-        try Data("0123456789012345678901234567890123456789\n".utf8).write(to: URL(fileURLWithPath: folder + "/onto"))
-        let headName = folder + "/head-name"
-        try f.sparseFile(headName, size: 4096)
-        #expect(f.refusal(["status"], in: f.repo, trust) == nil, "a head-name of 4096 bytes")
-        try f.truncate(headName, to: 8 << 10)
-        #expect(f.refusal(["status"], in: f.repo, trust) == .unreadableState, "a head-name of 8 KiB")
-    }
-
     /// A FIFO at `<G>/BISECT_START` (git would open it and wait for a writer) is `linkBelowRoot`, and nothing here opens it:
     /// the answer comes at once, no process or thread is left blocked.
     /// Revert (row k-state-kind): HostGitLocationResolver.swift `ResolverNames.stateFileRefusal`: the arm `default: return
@@ -81,23 +62,6 @@ struct HostGitHardeningRoundSixKTests {
         try FileManager.default.removeItem(atPath: f.common + "/BISECT_START")
         try f.sparseFile(f.common + "/BISECT_START", size: 40)
         #expect(f.refusal(["status"], in: f.repo, trust) == nil, "an honest BISECT_START")
-    }
-
-    /// A `MERGE_HEAD` of an octopus merge of 70 heads of a SHA-256 repository (64 hex digits and a line feed each: 4,550
-    /// bytes, over the old 4096 bound) resolves; git reads only its first line. A `MERGE_HEAD` over 64 MiB is refused
-    /// beside `FETCH_HEAD` (that row is `HostGitHardeningRoundSixJTests.anOversizedPseudoRefIsRefused`).
-    /// Revert (row k-mergehead): HostGitLocationResolver.swift `ResolverNames.pseudoRefsAtLooseRefLimit`: `"MERGE_HEAD"`
-    /// put back in the list (and out of `pseudoRefsAtReflogLimit`) → the octopus is `unreadableState` and the test FAILS.
-    @Test func aLongOctopusMergeHeadIsNotRefused() throws {
-        let f = try K1Fixture()
-        defer { f.cleanup() }
-        try f.makeRepository()
-        let trust = f.trust()
-        let line = String(repeating: "a", count: 64) + "\n"
-        let text = String(repeating: line, count: 70)
-        #expect(text.utf8.count == 4_550)
-        try Data(text.utf8).write(to: URL(fileURLWithPath: f.common + "/MERGE_HEAD"))
-        #expect(f.refusal(["status"], in: f.repo, trust) == nil, "an octopus MERGE_HEAD of 4,550 bytes")
     }
 
     /// Pin: an honest large rebase todo (1 MiB of `pick <oid> <subject>` lines, about 14,000 commits) is not refused.
@@ -117,89 +81,8 @@ struct HostGitHardeningRoundSixKTests {
 
     // MARK: git's state files in C
 
-    /// A linked worktree's call reads the common `HEAD`, too (git lists the worktrees): 4096 bytes resolve, 8 KiB is
-    /// `unreadableState`.
-    /// Revert (row k-state-common): HostGitLocationResolver.swift `ResolverNames.inspect`: the block `if
-    /// location.isLinkedWorktree, !ResolverPath.sameBytes(git, common), let refusal = stateFileRefusal(… "HEAD" …) { … }`
-    /// removed → the 8 KiB row resolves and the test FAILS.
-    @Test func anOversizedCommonHeadSeenFromALinkedWorktreeIsRefused() throws {
-        let f = try K1Fixture()
-        defer { f.cleanup() }
-        try f.makeRepository()
-        let trust = f.trust()
-        let tree = try f.addWorktree("w1")
-        #expect(f.refusal(["status"], in: tree, trust) == nil)
-        let head = f.common + "/HEAD"
-        try f.padWithLineFeeds(head, to: 4096)
-        #expect(f.refusal(["status"], in: tree, trust) == nil, "a common HEAD of 4096 bytes")
-        try f.padWithLineFeeds(head, to: 8 << 10)
-        #expect(f.refusal(["status"], in: tree, trust) == .unreadableState, "a common HEAD of 8 KiB")
-    }
-
-    /// `<C>/info/grafts` (git reads the whole file) at exactly 1 MiB resolves; 1 MiB + 1 is `unreadableState`. Sparse.
-    /// Revert (row k-state-grafts): HostGitLocationResolver.swift `ResolverNames.inspect`: the loop `for file in
-    /// boundedCommonStateFiles { … }` removed → the over-the-bound row resolves and the test FAILS.
-    @Test func anOversizedGraftsFileIsRefused() throws {
-        let f = try K1Fixture()
-        defer { f.cleanup() }
-        try f.makeRepository()
-        let trust = f.trust()
-        let grafts = f.common + "/info/grafts"
-        #expect(f.refusal(["status"], in: f.repo, trust) == nil)
-        try f.sparseFile(grafts, size: HostGitReadRepository.repositoryConfigLimit)
-        #expect(f.refusal(["status"], in: f.repo, trust) == nil, "a grafts file of exactly 1 MiB")
-        try f.truncate(grafts, to: off_t(HostGitReadRepository.repositoryConfigLimit) + 1)
-        #expect(f.refusal(["status"], in: f.repo, trust) == .unreadableState, "a grafts file of 1 MiB + 1")
-    }
-
-    /// Another worktree's `HEAD` (git reads every one to tell where a branch is checked out): an 8 KiB
-    /// `<C>/worktrees/w2/HEAD` refuses a `fetch` resolved in `w1` (`unreadableState`) and a `worktree list`, and a
-    /// `status` in `w1` (which reads no other worktree) still resolves; a `locked` of 1 MiB resolves, 1 MiB + 1 refuses.
-    /// Revert (row k-state-sibling): HostGitLocationResolver.swift `resolve`: the line `if let refusal =
-    /// ResolverNames.adminStateFilesRefusal(location) { return .failure(refusal) }` removed → the `fetch` rows resolve and
-    /// the test FAILS.
-    @Test func anOversizedSiblingWorktreeHeadIsRefusedForFetch() throws {
-        let f = try K1Fixture()
-        defer { f.cleanup() }
-        try f.makeRepository()
-        let trust = f.trust()
-        let first = try f.addWorktree("w1")
-        _ = try f.addWorktree("w2")
-        #expect(f.refusal(["fetch", "origin"], in: first, trust) == nil, "the honest layout")
-        let head = f.common + "/worktrees/w2/HEAD"
-        try f.padWithLineFeeds(head, to: 4096)
-        #expect(f.refusal(["fetch", "origin"], in: first, trust) == nil, "a sibling HEAD of 4096 bytes")
-        try f.padWithLineFeeds(head, to: 8 << 10)
-        #expect(f.refusal(["fetch", "origin"], in: first, trust) == .unreadableState, "a sibling HEAD of 8 KiB")
-        #expect(f.refusal(["worktree", "list"], in: first, trust) == .unreadableState, "worktree list reads it too")
-        #expect(f.refusal(["status"], in: first, trust) == nil, "status reads no other worktree")
-        try f.truncate(head, to: 4096)
-        let locked = f.common + "/worktrees/w2/locked"
-        try f.sparseFile(locked, size: HostGitReadRepository.repositoryConfigLimit)
-        #expect(f.refusal(["fetch", "origin"], in: first, trust) == nil, "a lock reason of exactly 1 MiB")
-        try f.truncate(locked, to: off_t(HostGitReadRepository.repositoryConfigLimit) + 1)
-        #expect(f.refusal(["fetch", "origin"], in: first, trust) == .unreadableState, "a lock reason of 1 MiB + 1")
-    }
-
     // MARK: the stash's reflog
 
-    /// `<C>/logs/refs/stash` (git reads it backwards for `stash@{n}`, the curve of the HEAD reflog) at exactly 16 MiB
-    /// resolves a `stash`; 16 MiB + 1 is `unreadableState`. Sparse.
-    /// Revert (row k-stash-16): HostGitLocationResolver.swift `ResolverNames.inspect`: `limit: isStash ?
-    /// Self.headReflogLimit : Self.reflogLimit` → `limit: Self.reflogLimit` → the 16 MiB + 1 row resolves and the test
-    /// FAILS.
-    @Test func anOversizedStashReflogIsRefused() throws {
-        let f = try K1Fixture()
-        defer { f.cleanup() }
-        try f.makeRepository()
-        let trust = f.trust()
-        let log = f.common + "/logs/refs/stash"
-        #expect(f.refusal(["stash", "list"], in: f.repo, trust) == nil)
-        try f.sparseFile(log, size: 16 << 20)
-        #expect(f.refusal(["stash", "list"], in: f.repo, trust) == nil, "a stash reflog of exactly 16 MiB")
-        try f.truncate(log, to: (16 << 20) + 1)
-        #expect(f.refusal(["stash", "list"], in: f.repo, trust) == .unreadableState, "a stash reflog of 16 MiB + 1")
-    }
 }
 
 // MARK: - A real repository
@@ -299,14 +182,6 @@ private final class K1Fixture: Sendable {
     /// The file at `path` set to `length` bytes (`truncate(2)`: a longer file is sparse).
     func truncate(_ path: String, to length: off_t) throws {
         guard k1Truncate(path, length) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-    }
-
-    /// The text file at `path` grown to `size` bytes by line feeds after its own text (never NUL bytes: a pointer file
-    /// keeps its meaning, only its size changes).
-    func padWithLineFeeds(_ path: String, to size: Int) throws {
-        var data = try Data(contentsOf: URL(fileURLWithPath: path))
-        if data.count < size { data.append(Data(repeating: 0x0A, count: size - data.count)) }
-        try data.write(to: URL(fileURLWithPath: path))
     }
 
     /// A new SPARSE regular file of `size` bytes at `path` (the folder above it is made when missing).

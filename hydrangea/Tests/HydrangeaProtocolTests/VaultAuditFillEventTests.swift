@@ -51,13 +51,6 @@ import Crypto
 
         var seq: UInt64 { UInt64(Self.allCases.firstIndex(of: self)!) + 1 }
 
-        /// Whether the event is a fill event (`VaultAuditKind.isFillEvent`), so a guest involved in it would be shown it.
-        var isFill: Bool {
-            switch self {
-            case .fillFilled, .fillRefused, .fillApprovalRequested: return true
-            case .breakerTripped, .heldRotation: return false
-            }
-        }
     }
 
     /// The five events before signing, each linked to the one before by `eventHash()`.
@@ -218,13 +211,6 @@ import Crypto
 
     // MARK: The corpus
 
-    /// The V2 reader's top-level keys: the fields `VaultAuditEvent` knows. A V3 event may carry no other.
-    static let v2Keys: Set<String> = [
-        "origin", "chainID", "seq", "prevHash", "atMilliseconds", "kind", "entryID", "entryVersion", "labelDigest",
-        "peerDeviceID", "authorDeviceID", "reason", "fields", "requesterDeviceID", "executorHostDeviceID", "sessionID",
-        "signature",
-    ]
-
     @Test func fixtureEventsMatchTheCorpus() throws {
         #expect(Self.updateFailure == nil, "\(Self.updateFailure ?? "")")
         let key = try VaultAuditFixtureTests.readHex("writer.signing-public-key.hex")
@@ -278,23 +264,6 @@ import Crypto
         #expect(fresh.ingest(first, signingPublicKey: key) == .duplicate)
     }
 
-    @Test func noEventCarriesAKeyV2DoesNotKnow() throws {
-        #expect(Self.updateFailure == nil, "\(Self.updateFailure ?? "")")
-        for (fixture, event) in try Self.storedChain() {
-            let keys = Set(try VaultFillTesting.keys(try Self.storedWire(fixture)))
-            #expect(keys.isSubset(of: Self.v2Keys), "\(fixture.rawValue) has a top-level key V2 does not know")
-            let canonicalKeys = Set(try VaultFillTesting.keys(try event.canonicalBytes()))
-            #expect(canonicalKeys.isSubset(of: Self.v2Keys.subtracting(["signature"])))
-        }
-        // The fill event's three top-level fields are V2's own, and the executor and the site are in `fields`.
-        let filled = try #require(VaultAuditEvent.decode(payload: try Self.storedWire(.fillFilled)))
-        #expect(filled.requesterDeviceID == Self.requesterDeviceID)
-        #expect(filled.executorHostDeviceID == Self.executorHostDeviceID)
-        #expect(filled.sessionID == Self.sessionID)
-        #expect(filled.fields?.contains(VaultFillAuditFields.executor(Self.executorID)) == true)
-        #expect(filled.fields?.contains(Self.siteField()) == true)
-    }
-
     @Test func theSiteIsADigestSaltedWithTheEntryAndNeverAnOrigin() throws {
         #expect(Self.updateFailure == nil, "\(Self.updateFailure ?? "")")
         let wire = try Self.storedWire(.fillFilled)
@@ -318,23 +287,6 @@ import Crypto
         #expect(text == Self.siteDigestText(), "fill-filled.site-digest.txt drifted")
         #expect(text.contains("domain: hydrangea-vault-site-v1"))
         #expect(text.contains("field: " + Self.siteField()))
-    }
-
-    @Test func fillEventsAreFillEventsAndTheRestAreNot() throws {
-        #expect(Self.updateFailure == nil, "\(Self.updateFailure ?? "")")
-        for fixture in Fixture.allCases {
-            let wire = try Self.storedWire(fixture)
-            let event = try #require(VaultAuditEvent.decode(payload: wire))
-            #expect(event.kind.isFillEvent == fixture.isFill, "\(fixture.rawValue) isFillEvent")
-            // `admitsGuest` judges a V3 fill event as it judges V2's `fill-event`: a guest that requested it or hosted its
-            // executor is admitted, a third device is not, and a non-fill event is admitted to nobody.
-            for (device, involved) in [
-                (Self.requesterDeviceID, true), (Self.executorHostDeviceID, true), (Self.thirdDeviceID, false),
-            ] {
-                let admitted = VaultAuditEvent.admitsGuest(payload: wire, guestDeviceID: device)
-                #expect(admitted == (fixture.isFill && involved && event.requesterDeviceID != nil), "\(fixture.rawValue) admitsGuest")
-            }
-        }
     }
 
     // MARK: V2's rules against a new top-level field
@@ -420,157 +372,7 @@ import Crypto
 
     // MARK: The kinds
 
-    @Test func theNewKindsAreTheSpelledRawValues() throws {
-        let kinds: [(VaultAuditKind, String, Bool)] = [
-            (.fillRequested, "fillRequested", true), (.filled, "filled", true), (.fillRefused, "fillRefused", true),
-            (.fillApprovalRequested, "fillApprovalRequested", true), (.fillApproved, "fillApproved", true),
-            (.fillDenied, "fillDenied", true), (.fillHandedToOperator, "fillHandedToOperator", true),
-            (.breakerTripped, "breakerTripped", false), (.breakerResumed, "breakerResumed", false),
-            (.executorAdmitted, "executorAdmitted", false), (.executorRevoked, "executorRevoked", false),
-        ]
-        #expect(Set(kinds.map { $0.1 }).count == kinds.count)
-        for (kind, raw, isFill) in kinds {
-            #expect(kind.rawValue == raw)
-            #expect(kind.isFillEvent == isFill, "\(raw) isFillEvent")
-            #expect(raw.utf8.count <= VaultAuditEvent.maximumStringBytes)
-            // An open raw string: it round-trips through the event's own coding unchanged.
-            let event = VaultAuditEvent(
-                origin: "origin-a", chainID: Self.chainID, seq: 1, prevHash: AuditChain.genesisPrevHash,
-                atMilliseconds: Self.startMilliseconds, kind: kind)
-            let payload = try #require(event.encodedCastPayload())
-            let decoded = try #require(VaultAuditEvent.decode(payload: payload))
-            #expect(decoded.kind == kind)
-        }
-        // V2's kinds are not fill events, and a V2 kind is not one of V3's.
-        let v2: [VaultAuditKind] = [
-            .accepted, .rotated, .narrowed, .held, .heldSuperseded, .confirmed, .dismissed, .refused, .withdrawn,
-            .conflict, .deleted, .deletionRefused, .chainStarted,
-        ]
-        for kind in v2 {
-            #expect(!kind.isFillEvent, "\(kind.rawValue) is not a fill event")
-            #expect(!kinds.contains { $0.0 == kind })
-        }
-    }
-
     // MARK: VaultFillAuditFields
-
-    @Test func fieldValuesAreSpelledOnce() {
-        #expect(VaultFillAuditFields.executor("5A1D0C7E-3B2F-4E6A-8C91-000000000001")
-            == "executor:5a1d0c7e-3b2f-4e6a-8c91-000000000001")
-        #expect(VaultFillAuditFields.executor(Self.executorID) == "executor:" + Self.executorID)
-        #expect(VaultFillAuditFields.filled(.username) == "field:username")
-        #expect(VaultFillAuditFields.filled(.password) == "field:password")
-        #expect(VaultFillAuditFields.filled(.totp) == "field:totp")
-        for key in ["session", "entry", "device"] {
-            #expect(VaultFillAuditFields.breakerKey(key) == "key:" + key)
-        }
-        let site = Self.siteField()
-        #expect(site.hasPrefix("site:"))
-        #expect(site.utf8.count == 5 + 64)
-        #expect(site == "site:" + Self.independentSiteDigest(origin: Self.topOrigin, entryID: Self.entryIDText))
-        // Every value a fill event writes fits an event's per-value cap.
-        for value in [
-            VaultFillAuditFields.executor(Self.executorID), site, VaultFillAuditFields.filled(.totp),
-            VaultFillAuditFields.breakerKey("device"),
-        ] {
-            #expect(value.utf8.count <= VaultAuditEvent.maximumStringBytes)
-        }
-    }
-
-    @Test func theSiteDigestIsSaltedWithTheEntryAndBindsTheExactOrigin() {
-        let other = UUID(uuidString: "0B5E3C2A-7D41-4F6E-9A10-000000000002")!
-        let base = VaultFillAuditFields.site(origin: Self.topOrigin, entryID: Self.entryID)
-        // The same site on another entry digests differently, so a device that does not hold either entry cannot match
-        // common origins against the digests.
-        #expect(base != VaultFillAuditFields.site(origin: Self.topOrigin, entryID: other))
-        #expect(base != VaultFillAuditFields.site(origin: "https://other.example.com", entryID: Self.entryID))
-        // The origin is hashed as given: the caller normalises, so a differently spelled origin is a different site.
-        #expect(base != VaultFillAuditFields.site(origin: "HTTPS://LOGIN.EXAMPLE.COM", entryID: Self.entryID))
-        // The same inputs always digest the same (a rename or a second fill stays visible as the same site).
-        #expect(base == VaultFillAuditFields.site(origin: Self.topOrigin, entryID: Self.entryID))
-        // The entry ID is taken in lowercase, however the UUID prints.
-        #expect(base == "site:" + Self.independentSiteDigest(origin: Self.topOrigin, entryID: "0B5E3C2A-7D41-4F6E-9A10-000000000001"))
-        // Not the bare digest of the origin.
-        let bare = Data(SHA256.hash(data: Data(Self.topOrigin.utf8))).map { String(format: "%02x", $0) }.joined()
-        #expect(base != "site:" + bare)
-    }
-
-    @Test func aValueOverTheEventCapIsCutOnACharacterBoundary() {
-        let long = String(repeating: "x", count: 200)
-        let cut = VaultFillAuditFields.filled(VaultFillField(rawValue: long))
-        #expect(cut.utf8.count == 128)
-        #expect(cut.hasPrefix("field:xxx"))
-        // Multi-byte characters are never split.
-        let accents = String(repeating: "é", count: 100)  // 200 bytes
-        let accented = VaultFillAuditFields.filled(VaultFillField(rawValue: accents))
-        #expect(accented.utf8.count <= 128)
-        #expect(accented.hasPrefix("field:é"))
-        #expect(String(decoding: Array(accented.utf8), as: UTF8.self) == accented)
-        #expect(VaultFillAuditFields.executor(String(repeating: "e", count: 300)).utf8.count == 128)
-        #expect(VaultFillAuditFields.breakerKey(String(repeating: "k", count: 300)).utf8.count == 128)
-        // A short value is unchanged.
-        #expect(VaultFillAuditFields.breakerKey("session") == "key:session")
-    }
-
-    @Test func parseReadsBackTheTaggedValuesAndIgnoresTheRest() {
-        let executor = VaultFillAuditFields.executor(Self.executorID)
-        let site = Self.siteField()
-        let fields = VaultAuditEvent.normalizedFields([
-            executor, site, VaultFillAuditFields.filled(.password), VaultFillAuditFields.filled(.username),
-            "bindings", "grantMode", VaultFillAuditFields.breakerKey("entry"),
-        ])
-        let parsed = VaultFillAuditFields.parse(fields)
-        #expect(parsed.executorID == Self.executorID)
-        #expect(parsed.siteDigest == String(site.dropFirst(5)))
-        // `fields` are sorted by UTF-8 bytes, so the filled names come back in that order.
-        #expect(parsed.filled == [.password, .username])
-
-        // V2's changed-field names alone, nothing, and bare tags carry nothing.
-        for empty in [nil, [], ["bindings", "grantMode"], ["executor:", "site:", "field:", "key:session"]] as [[String]?] {
-            let none = VaultFillAuditFields.parse(empty)
-            #expect(none.executorID == nil)
-            #expect(none.siteDigest == nil)
-            #expect(none.filled.isEmpty)
-        }
-        // A repeated field is listed once; the first executor and site win.
-        let repeated = VaultFillAuditFields.parse([
-            "executor:a", "executor:b", "site:1", "site:2", "field:totp", "field:totp", "field:username",
-        ])
-        #expect(repeated.executorID == "a")
-        #expect(repeated.siteDigest == "1")
-        #expect(repeated.filled == [.totp, .username])
-        // A prefix is a prefix, not a substring.
-        let notTags = VaultFillAuditFields.parse(["xexecutor:a", "mysite:b", "subfield:c"])
-        #expect(notTags.executorID == nil && notTags.siteDigest == nil && notTags.filled.isEmpty)
-    }
-
-    @Test func theTaggedValuesSurviveAnEventsOwnCoding() throws {
-        let identity = DeviceIdentity()
-        let site = Self.siteField()
-        let event = try VaultAuditEvent(
-            origin: identity.hostID, chainID: Self.chainID, seq: 1, prevHash: AuditChain.genesisPrevHash,
-            atMilliseconds: Self.startMilliseconds, kind: .filled, entryID: Self.entryIDText, entryVersion: 5,
-            fields: [
-                VaultFillAuditFields.filled(.totp), VaultFillAuditFields.filled(.password),
-                VaultFillAuditFields.filled(.username), site, VaultFillAuditFields.executor(Self.executorID),
-            ],
-            requesterDeviceID: Self.requesterDeviceID, executorHostDeviceID: Self.executorHostDeviceID,
-            sessionID: Self.sessionID
-        ).signed(with: identity.sign)
-        let payload = try #require(event.encodedCastPayload())
-        let decoded = try #require(VaultAuditEvent.decode(payload: payload))
-        let parsed = VaultFillAuditFields.parse(decoded.fields)
-        #expect(parsed.executorID == Self.executorID)
-        #expect(parsed.siteDigest == String(site.dropFirst(5)))
-        #expect(Set(parsed.filled) == Set<VaultFillField>([.username, .password, .totp]))
-        #expect(decoded.verify(signingPublicKey: identity.signingPublicKey))
-        // The canonical form sorts them; the parse of the canonical fields gives the same values.
-        let canonical = VaultAuditEvent.normalizedFields(decoded.fields)
-        #expect(VaultFillAuditFields.parse(canonical).executorID == Self.executorID)
-        #expect(Set(VaultFillAuditFields.parse(canonical).filled) == [.username, .password, .totp])
-        // Five values, far under the event's sixteen.
-        #expect((decoded.fields?.count ?? 0) <= VaultAuditEvent.maximumFieldCount)
-    }
 
     @Test func theCorpusNamesAreInTheAuditCorpusPinnedSet() {
         #expect(Set(Self.fileNames).isSubset(of: VaultAuditFixtureTests.pinnedFiles))

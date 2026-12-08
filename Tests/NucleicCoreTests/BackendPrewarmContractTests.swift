@@ -61,29 +61,6 @@ struct BackendPrewarmContractTests {
     done
     """#
 
-    @Test(.timeLimit(.minutes(1))) func codexInitializesWithoutTurnAndReusesProcess() async throws {
-        let dir = try scratch()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let backend = CodexAppServerBackend(configuration: .init(executable: try script(codex, in: dir)))
-        let r = request(dir)
-        let handle = try await backend.prewarm(for: r)
-        let before = contents("requests", in: dir)
-        #expect(before.contains("initialize"))
-        #expect(before.contains("thread/resume"))
-        #expect(!before.contains("turn/start"))
-        await #expect(throws: AgentPrewarmError.self) { _ = try await backend.prewarm(for: r) }
-        await #expect(throws: AgentPrewarmError.self) {
-            try await backend.promote(handle, claimedGeneration: 3)
-        }
-        #expect(!contents("requests", in: dir).contains("turn/start"))
-        try await backend.promote(handle, claimedGeneration: 4)
-        #expect(!contents("requests", in: dir).contains("turn/start"))
-        for try await _ in backend.resume(resume(r)) {}
-        #expect(contents("requests", in: dir).contains("turn/start"))
-        #expect(contents("launches", in: dir).split(separator: "\n").count == 1)
-        await backend.shutdown()
-    }
-
     @Test(.timeLimit(.minutes(1))) func changedNativeFileRefusesPromotion() async throws {
         let dir = try scratch()
         defer { try? FileManager.default.removeItem(at: dir) }

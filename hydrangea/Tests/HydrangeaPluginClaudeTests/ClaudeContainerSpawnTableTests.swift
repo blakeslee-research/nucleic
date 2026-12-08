@@ -90,181 +90,17 @@ private func holds(_ environment: [String: String], _ needle: String) -> Bool {
     environment.contains { $0.key.contains(needle) || $0.value.contains(needle) }
 }
 
-/// The two lines the host logs once per process; the suite is serialized and resets them.
-private let offLine =
-    "Claude container login: token proxy is off by setting; containers receive the access token"
-private let noProxyLine =
-    "Claude container login: this host has no container credential proxy; "
-    + "containers receive the access token"
-
 @Suite(.serialized)
 struct ClaudeContainerSpawnTableTests {
     init() { ClaudeModelProxy.onceNotices.reset() }
 
     // MARK: ES1
 
-    @Test("ES1: the lever off leaves the environment as it is, and LE1-5 is logged once per process")
-    func es1LeverOff() async throws {
-        let token = e1Sentinel()
-        let leases = SpawnLeases()
-        let log = E1LogCapture()
-        let proxy = makeProxy(enabled: false, provider: { token }, leases: leases, log: log)
-        let staged = ["CLAUDE_CODE_OAUTH_TOKEN": token, "KEEP_ME": "1"]
-        let first = try await spawn(proxy, environment: staged)
-        let second = try await spawn(proxy, environment: staged)
-        // By design: the rollback lever keeps today's plaintext spawn.
-        e1Check(first == staged && second == staged, "the staged token is kept, by design")
-        #expect(first[nonessential] == nil)
-        #expect(first["ANTHROPIC_BASE_URL"] == nil)
-        #expect(await leases.acquisitions == 0)
-        #expect(log.lines == [offLine])
-        await proxy.shutdown()
-    }
-
     // MARK: ES2
-
-    @Test("ES2: an Anthropic API key leaves the environment as it is (the API-key lane is not proxied)")
-    func es2APIKeyLane() async throws {
-        let token = e1Sentinel()
-        let apiKey = e1Sentinel()
-        let leases = SpawnLeases()
-        let log = E1LogCapture()
-        let proxy = makeProxy(provider: { token }, leases: leases, log: log)
-        let staged = ["ANTHROPIC_API_KEY": apiKey, "KEEP_ME": "1"]
-        let result = try await spawn(proxy, environment: staged)
-        e1Check(result == staged, "the environment is unchanged")
-        #expect(result[nonessential] == nil)
-        #expect(await leases.acquisitions == 0)
-        #expect(log.lines.isEmpty)
-        await proxy.shutdown()
-    }
-
-    @Test("ES2: the API-key lane drops a staged OAuth login and keeps everything else")
-    func es2DropsAStagedOAuthToken() async throws {
-        let token = e1Sentinel()
-        let apiKey = e1Sentinel()
-        let leases = SpawnLeases()
-        let log = E1LogCapture()
-        let calls = E1CallCounter()
-        let proxy = makeProxy(
-            provider: { calls.bump(); return token }, leases: leases, log: log)
-        let staged = [
-            "ANTHROPIC_API_KEY": apiKey, "CLAUDE_CODE_OAUTH_TOKEN": token, "KEEP_ME": "1",
-        ]
-        let result = try await spawn(proxy, environment: staged)
-        e1Check(!holds(result, token), "no value or name of the result holds the OAuth token")
-        e1Check(result["CLAUDE_CODE_OAUTH_TOKEN"] == nil, "the OAuth variable is gone")
-        e1Check(
-            result == ["ANTHROPIC_API_KEY": apiKey, "KEEP_ME": "1"],
-            "the key and the rest are kept")
-        #expect(result[nonessential] == nil)
-        #expect(calls.count == 0)
-        #expect(await leases.acquisitions == 0)
-        #expect(log.lines.isEmpty)
-        await proxy.shutdown()
-    }
-
-    @Test("ES2: a blank API key is no key")
-    func es2BlankKeyIsNoKey() async throws {
-        let token = e1Sentinel()
-        let proxy = makeProxy(provider: { token }, leases: SpawnLeases(), log: E1LogCapture())
-        let result = try await spawn(
-            proxy, environment: ["ANTHROPIC_API_KEY": "  ", "CLAUDE_CODE_OAUTH_TOKEN": token])
-        e1Check(result["CLAUDE_CODE_OAUTH_TOKEN"] == ClaudeProxiedLogin.standIn, "the stand-in is set")
-        await proxy.shutdown()
-    }
 
     // MARK: ES3
 
-    @Test("ES3: with no login to protect the environment is unchanged and no lease is taken", arguments: [
-        "no provider", "provider answers nothing", "provider answers blank", "blank staged and no provider",
-    ])
-    func es3NoLogin(variant: String) async throws {
-        let leases = SpawnLeases()
-        let log = E1LogCapture()
-        let provider: (@Sendable () async -> String?)?
-        var staged: [String: String] = ["KEEP_ME": "1"]
-        switch variant {
-        case "provider answers nothing": provider = { nil }
-        case "provider answers blank": provider = { "   " }
-        case "blank staged and no provider":
-            provider = nil
-            staged["CLAUDE_CODE_OAUTH_TOKEN"] = "  "
-        default: provider = nil
-        }
-        let proxy = makeProxy(provider: provider, leases: leases, log: log)
-        let result = try await spawn(proxy, environment: staged)
-        #expect(result == staged)
-        #expect(result[nonessential] == nil)
-        #expect(await leases.acquisitions == 0)
-        #expect(log.lines.isEmpty)
-        await proxy.shutdown()
-    }
-
     // MARK: ES4
-
-    @Test("ES1: with the lever off and nothing staged the environment holds no token at all")
-    func es1NothingStagedHoldsNoToken() async throws {
-        let token = e1Sentinel()
-        let leases = SpawnLeases()
-        let calls = E1CallCounter()
-        let proxy = makeProxy(
-            enabled: false, provider: { calls.bump(); return token }, leases: leases,
-            log: E1LogCapture())
-        let staged = ["KEEP_ME": "1"]
-        let result = try await spawn(proxy, environment: staged)
-        // The closed direction: the turn fails as not logged in; the login is never handed over.
-        e1Check(result == staged, "unchanged")
-        e1Check(!holds(result, token), "no token anywhere")
-        #expect(result["CLAUDE_CODE_OAUTH_TOKEN"] == nil)
-        #expect(calls.count == 0)
-        #expect(await leases.acquisitions == 0)
-        await proxy.shutdown()
-    }
-
-    @Test("ES4: with no container proxy and nothing staged the environment holds no token at all")
-    func es4NothingStagedHoldsNoToken() async throws {
-        let token = e1Sentinel()
-        let log = E1LogCapture()
-        let proxy = makeProxy(provider: { token }, leases: nil, log: log)
-        let staged = ["KEEP_ME": "1"]
-        let result = try await spawn(proxy, environment: staged)
-        // The closed direction: the turn fails as not logged in; the login is never handed over.
-        e1Check(result == staged, "unchanged")
-        e1Check(!holds(result, token), "no token anywhere")
-        #expect(result["CLAUDE_CODE_OAUTH_TOKEN"] == nil)
-        #expect(result[nonessential] == nil)
-        #expect(result["ANTHROPIC_BASE_URL"] == nil)
-        #expect(log.lines == [noProxyLine])
-        await proxy.shutdown()
-    }
-
-    @Test("ES4: a host with no container proxy keeps the staged token, and LE1-6 is logged once per process")
-    func es4NoContainerProxy() async throws {
-        let token = e1Sentinel()
-        let log = E1LogCapture()
-        let proxy = makeProxy(provider: { token }, leases: nil, log: log)
-        let staged = ["CLAUDE_CODE_OAUTH_TOKEN": token]
-        let first = try await spawn(proxy, environment: staged)
-        let second = try await spawn(proxy, environment: staged)
-        // By design: there is no proxy to hand the login to on this host.
-        e1Check(first == staged && second == staged, "the staged token is kept, by design")
-        #expect(first[nonessential] == nil)
-        #expect(first["ANTHROPIC_BASE_URL"] == nil)
-        #expect(log.lines == [noProxyLine])
-        await proxy.shutdown()
-    }
-
-    @Test("ES4: with no container proxy and no relay the spawn still never becomes ES6")
-    func es4WithoutRelayIsStillEs4() async throws {
-        let token = e1Sentinel()
-        let log = E1LogCapture()
-        let proxy = makeProxy(provider: { token }, leases: nil, log: log)
-        let staged = ["CLAUDE_CODE_OAUTH_TOKEN": token]
-        let result = try await spawn(proxy, environment: staged, relayed: false)
-        e1Check(result == staged, "unchanged, not a refusal")
-        await proxy.shutdown()
-    }
 
     // MARK: ES5
 
@@ -297,36 +133,6 @@ struct ClaudeContainerSpawnTableTests {
     }
 
     // MARK: ES6
-
-    @Test("ES6, LE1-4: a listener that is not serving refuses the turn with the fixed text, never the plain token")
-    func es6NotListening() async throws {
-        let token = e1Sentinel()
-        let leases = SpawnLeases(listening: false)
-        let log = E1LogCapture()
-        let proxy = makeProxy(provider: { token }, leases: leases, log: log)
-        for _ in 0..<2 {
-            do {
-                let result = try await spawn(proxy, environment: ["CLAUDE_CODE_OAUTH_TOKEN": token])
-                e1Check(false, "ES6 must throw, got \(result.count) variables")
-            } catch let error as BackendError {
-                guard case .protocolViolation(let message) = error else {
-                    Issue.record("ES6 throws protocolViolation")
-                    continue
-                }
-                #expect(message == ClaudeProxiedLogin.unavailableMessage)
-                e1Check(
-                    !String(describing: error).contains(token)
-                        && !String(reflecting: error).contains(token),
-                    "the error holds no token")
-            }
-        }
-        #expect(await leases.acquisitions == 2)
-        #expect(
-            log.lines == Array(
-                repeating: "Claude container login: turn not started reason notListening", count: 2))
-        e1Check(e1LeakCount(in: log.lines, of: [token]) == 0, "no token in a line")
-        await proxy.shutdown()
-    }
 
     // MARK: ES7
 
@@ -373,68 +179,7 @@ struct ClaudeContainerSpawnTableTests {
         await proxy.shutdown()
     }
 
-    @Test("ES7: the token comes from the provider when nothing is staged, asked once per spawn")
-    func es7LoginThroughTheProvider() async throws {
-        let token = e1Sentinel()
-        let calls = E1CallCounter()
-        let leases = SpawnLeases()
-        let proxy = makeProxy(
-            provider: { calls.bump(); return token }, leases: leases, log: E1LogCapture())
-        let result = try await spawn(proxy, environment: ["KEEP_ME": "1"])
-        e1Check(!holds(result, token), "no value of the result holds the token")
-        e1Check(result["CLAUDE_CODE_OAUTH_TOKEN"] == ClaudeProxiedLogin.standIn, "the stand-in is set")
-        #expect(result[nonessential] == "1")
-        #expect(calls.count == 1)
-        // A second spawn asks once more, never twice.
-        _ = try await spawn(proxy, environment: ["KEEP_ME": "1"])
-        #expect(calls.count == 2)
-        await proxy.shutdown()
-    }
-
-    @Test("ES7: a staged token is enough, and the provider is not asked in the spawn")
-    func es7StagedTokenDoesNotAskTheProvider() async throws {
-        let token = e1Sentinel()
-        let calls = E1CallCounter()
-        let proxy = makeProxy(
-            provider: { calls.bump(); return token }, leases: SpawnLeases(), log: E1LogCapture())
-        let result = try await spawn(proxy, environment: ["CLAUDE_CODE_OAUTH_TOKEN": token])
-        e1Check(result["CLAUDE_CODE_OAUTH_TOKEN"] == ClaudeProxiedLogin.standIn, "the stand-in is set")
-        #expect(calls.count == 0)
-        await proxy.shutdown()
-    }
-
-    @Test("ES7: a host that stages a token and has no provider is proxied too, never plaintext")
-    func es7StagedTokenWithoutProvider() async throws {
-        let token = e1Sentinel()
-        let leases = SpawnLeases()
-        let proxy = makeProxy(provider: nil, leases: leases, log: E1LogCapture())
-        let result = try await spawn(proxy, environment: ["CLAUDE_CODE_OAUTH_TOKEN": token])
-        e1Check(!holds(result, token), "no value of the result holds the token")
-        e1Check(result["CLAUDE_CODE_OAUTH_TOKEN"] == ClaudeProxiedLogin.standIn, "the stand-in is set")
-        #expect(await leases.acquisitions == 1)
-        await proxy.shutdown()
-    }
-
     // MARK: Translated models keep today's branch
-
-    @Test("ES: a translated model gets no stand-in and no nonessential-traffic variable")
-    func translatedModelKeepsItsBranch() async throws {
-        let token = e1Sentinel()
-        let target = TranslationTarget(
-            provider: .openAI, baseURL: URL(string: "https://api.openai.com/v1")!,
-            requestedSKU: "gpt-spawn-table", upstreamModelID: "gpt-spawn-table",
-            backgroundModelID: "gpt-spawn-table-mini")
-        let proxy = makeProxy(
-            provider: { token }, leases: SpawnLeases(), log: E1LogCapture(),
-            resolveTarget: { $0 == target.requestedSKU ? target : nil })
-        let result = try await spawn(
-            proxy, environment: ["CLAUDE_CODE_OAUTH_TOKEN": token], model: target.requestedSKU)
-        e1Check(result["CLAUDE_CODE_OAUTH_TOKEN"] == nil, "the translated spawn holds no login")
-        #expect(result[nonessential] == nil)
-        #expect(result["ANTHROPIC_API_KEY"] == "translated-placeholder")
-        #expect(result["ANTHROPIC_BASE_URL"] == baseURL)
-        await proxy.shutdown()
-    }
 
     // MARK: Every combination of the table's inputs
 

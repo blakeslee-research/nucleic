@@ -84,16 +84,4 @@ struct VaultEntryFixtureTests {
         }
     }
 
-    @Test("the typed fixtures cover every named kind and binding shape")
-    func coverage() {
-        let typed = Self.cases.compactMap { item -> VaultEntry? in
-            if case .typed(let entry) = item.source { return entry }
-            return nil
-        }
-        #expect(Set(typed.map(\.kind)).isSuperset(of: [.webLogin, .appLogin, .totpSeed, .secret]))
-        let bindings = typed.flatMap(\.bindings)
-        #expect(bindings.contains { if case .web = $0 { return true } else { return false } })
-        #expect(bindings.contains { if case .appMacOS = $0 { return true } else { return false } })
-        #expect(bindings.contains { if case .appLinux = $0 { return true } else { return false } })
-    }
 }

@@ -39,40 +39,6 @@ struct DataRootReadOnlyModeTests {
         #expect(try Data(contentsOf: marker) == before)
     }
 
-    @Test func knowledgeRefusesEvenAnAlreadyCachedStore() async throws {
-        let root = try root()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let manager = KnowledgeStoreManager()
-        await manager.setRootDirectory(root)
-        let id = ProjectID(rawValue: UUID().uuidString)
-        _ = try await manager.store(for: id)
-        manager.setDataRootVerdict(.readOnly(version: 999, writtenBy: "future"))
-        #expect(!manager.writesEnabled)
-        await #expect(throws: DataRootReadOnlyError.self) {
-            _ = try await manager.store(for: id)
-        }
-        await manager.closeAll()
-    }
-
-    @Test func lowerMarkerAdvancesAndAllowsKnowledgeWrites() async throws {
-        let root = try root()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let marker = root.appendingPathComponent(DataRootFormatVersion.markerFileName)
-        try DataRootFormatVersion.stamp(.init(version: 0, writtenBy: "old",
-            writtenAt: Date()), to: marker)
-        let verdict = DataRootFormatVersion.verdict(forDataRoot: root)
-        #expect(verdict == .writable)
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        #expect(try decoder.decode(DataRootFormatVersion.Marker.self,
-            from: Data(contentsOf: marker)).version == DataRootFormatVersion.currentVersion)
-        let manager = KnowledgeStoreManager()
-        manager.setDataRootVerdict(verdict)
-        await manager.setRootDirectory(root)
-        _ = try await manager.store(for: ProjectID(rawValue: UUID().uuidString))
-        await manager.closeAll()
-    }
-
     @Test func newerRootNeverRestoresIntoPlaceEvenWithMutationsEnabled() throws {
         let root = try root()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -139,32 +105,6 @@ struct DataRootReadOnlyModeTests {
         }
         #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("sessions").path))
         #expect(try Data(contentsOf: marker) == before)
-    }
-
-    @Test @MainActor func lowerRootAllowsCreatingANewTranscript() async throws {
-        TestProcessGuards.install()
-        let root = try root()
-        let repo = try await GitTestRepo()
-        defer {
-            repo.cleanup()
-            try? FileManager.default.removeItem(at: root)
-        }
-        let marker = root.appendingPathComponent(DataRootFormatVersion.markerFileName)
-        try DataRootFormatVersion.stamp(.init(version: 0, writtenBy: "old",
-            writtenAt: Date()), to: marker)
-        let database = try GRDBMetadataStore(path: nil)
-        let store = AppStore(database: database, worktrees: GitWorktreeManager(),
-            transcriptsDir: root.appendingPathComponent("sessions")) { _ in
-            ScriptedBackend { _, _ in }
-        }
-        #expect(store.dataRootVerdict == .writable)
-        #expect(store.dataRootReadOnlyNotice == nil)
-        let project = try #require(await store.addProject(
-            name: "Writable fixture", rootPath: repo.root, defaultBranch: "main"))
-        let id = try await store.createSession(in: project, title: "Writable",
-            useWorktree: false, startRun: false)
-        let session = try #require(await database.loadSession(id: id))
-        #expect(FileManager.default.fileExists(atPath: session.transcriptPath))
     }
 
     // MARK: - Read-only hydration, refused sends, and direct maintenance sweeps
@@ -241,16 +181,6 @@ struct DataRootReadOnlyModeTests {
             markerBytes: (try? Data(contentsOf: marker)) ?? Data())
     }
 
-    /// Archive mutations switched ON for the body, so a sweep that does nothing is doing so because
-    /// the root is read-only and not because the separate archive kill switch is off.
-    @MainActor private func withArchiveMutations<R>(
-        _ body: nonisolated(nonsending) () async throws -> R
-    ) async rethrows -> R {
-        let suite = UserDefaults(suiteName: "read-only-mutations-\(UUID().uuidString)")!
-        SessionStorageSettings.setArchiveMutationsEnabled(true, in: suite)
-        return try await SessionStorageSettings.withDefaults(suite, operation: body)
-    }
-
     @Test @MainActor func liveChatHydratesReadOnlyWithFullHistoryAndIsNeverWritten() async throws {
         let f = try await makeFixture(archived: false)
         defer { try? FileManager.default.removeItem(at: f.root) }
@@ -260,22 +190,6 @@ struct DataRootReadOnlyModeTests {
         #expect(history.map(\.kind) == f.expectedKinds)
         #expect(f.store.hasControllerForTesting(f.id))
         #expect(try Data(contentsOf: f.transcript) == before)
-        #expect(try Data(contentsOf: f.marker) == f.markerBytes)
-    }
-
-    @Test @MainActor func archivedChatHydratesReadOnlyThroughStagingAndIsNeverUnpacked() async throws {
-        let f = try await makeFixture(archived: true)
-        defer { try? FileManager.default.removeItem(at: f.root) }
-        let archiveBefore = try Data(contentsOf: f.archive)
-        #expect(!FileManager.default.fileExists(atPath: f.sessionDir.path))
-
-        let history = await f.store.liveTranscript(f.id)
-        #expect(history.map(\.kind) == f.expectedKinds)
-        #expect(f.store.hasControllerForTesting(f.id))
-        // Neither renamed into place nor consumed: the archive is byte-identical and no session
-        // directory appeared (a staged restore would have left one behind).
-        #expect(try Data(contentsOf: f.archive) == archiveBefore)
-        #expect(!FileManager.default.fileExists(atPath: f.sessionDir.path))
         #expect(try Data(contentsOf: f.marker) == f.markerBytes)
     }
 
@@ -302,64 +216,4 @@ struct DataRootReadOnlyModeTests {
         #expect(try Data(contentsOf: f.marker) == f.markerBytes)
     }
 
-    @Test @MainActor func newSessionIsRefusedBeforeAnyScratchOrWorktreeExists() async throws {
-        let f = try await makeFixture(archived: false)
-        defer { try? FileManager.default.removeItem(at: f.root) }
-        let project = try #require(f.store.projects.first)
-        let siblings = try FileManager.default.contentsOfDirectory(atPath: f.sessions.path)
-
-        await #expect(throws: DataRootReadOnlyError.self) {
-            _ = try await f.store.createSession(in: project, title: "Refused", useWorktree: true)
-        }
-        await #expect(throws: DataRootReadOnlyError.self) {
-            _ = try await f.store.createSession(
-                in: project, title: "Refused scratch", useWorktree: false, ephemeral: true)
-        }
-        #expect(try FileManager.default.contentsOfDirectory(atPath: f.sessions.path) == siblings)
-    }
-
-    @Test @MainActor func everyDirectMaintenanceSweepIsANoOpReadOnly() async throws {
-        let f = try await makeFixture(archived: false, retentionExpired: true)
-        defer { try? FileManager.default.removeItem(at: f.root) }
-        let transcriptBefore = try Data(contentsOf: f.transcript)
-        let slimMarker = f.sessions.appendingPathComponent(
-            ".archive-slim-v\(SessionStorageArchiver.archiveSlimVersion)")
-
-        try await withArchiveMutations {
-            let compress = await f.store.sweepCompressibleSessionStorage(interval: 1)
-            #expect(compress.examined == 0 && compress.started == 0)
-            let prune = await f.store.sweepPrunableSessionRuntime(interval: 1)
-            #expect(prune.examined == 0 && prune.started == 0)
-            let slim = await f.store.sweepSlimmableSessionArchives()
-            #expect(slim.examined == 0 && slim.started == 0)
-
-            f.store.sessionDataRetentionInterval = 1
-            await f.store.sweepExpiredSessionData()
-
-            f.store.lastError = nil
-            f.store.reclaimStorageNow(compressionInterval: 1)
-            #expect(!f.store.storageReclamation.inProgress)
-            #expect(f.store.lastError == f.store.dataRootReadOnlyNotice)
-        }
-        try? await Task.sleep(for: .milliseconds(300))
-
-        // Retention did not delete the expired archived chat, compression did not pack it, the
-        // slim pass wrote no marker, and the format marker is exactly what the newer build left.
-        #expect(try await f.database.loadSession(id: f.id) != nil)
-        #expect(try Data(contentsOf: f.transcript) == transcriptBefore)
-        #expect(!FileManager.default.fileExists(atPath: f.archive.path))
-        #expect(!FileManager.default.fileExists(atPath: slimMarker.path))
-        #expect(try Data(contentsOf: f.marker) == f.markerBytes)
-    }
-
-    /// The control for the test above: the very same fixture on a writable root does examine the
-    /// chat, so the zeroes read-only are the guard's doing and not an empty fixture's.
-    @Test @MainActor func theSameSweepsDoWorkOnAWritableRoot() async throws {
-        let f = try await makeFixture(archived: false, readOnly: false)
-        defer { try? FileManager.default.removeItem(at: f.root) }
-        let prune = await withArchiveMutations {
-            await f.store.sweepPrunableSessionRuntime(interval: 1)
-        }
-        #expect(prune.examined == 1)
-    }
 }

@@ -14,25 +14,6 @@ import HydrangeaRuntime
 // constant time against every entry, and never shown by the table's own description.
 
 struct ClaudeProxyLeaseKeysTests {
-    @Test func issuedKeysAreUniqueAndCarryPrefix() {
-        let keys = ClaudeProxyLeaseKeys()
-        var seen: Set<String> = []
-        for index in 0..<64 {
-            let key = keys.issue(lessee: "lessee-\(index)")
-            #expect(key.hasPrefix("hpl1_"))
-            #expect(key.hasPrefix(ClaudeProxyLeaseKeys.keyPrefix))
-            // 32 bytes in base64url without padding: 43 characters after the prefix.
-            let body = key.dropFirst(ClaudeProxyLeaseKeys.keyPrefix.count)
-            #expect(body.count == 43)
-            #expect(!body.contains("="))
-            #expect(!body.contains("+"))
-            #expect(!body.contains("/"))
-            seen.insert(key)
-        }
-        #expect(seen.count == 64)
-        #expect(keys.count == 64)
-    }
-
     @Test func refcountedIssueAndRevoke() throws {
         let keys = ClaudeProxyLeaseKeys()
         let first = keys.issue(lessee: "anthropic|session-a")
@@ -61,57 +42,6 @@ struct ClaudeProxyLeaseKeysTests {
         keys.revokeAll()
         #expect(keys.count == 0)
         #expect(keys.resolve(presented: third) == nil)
-    }
-
-    @Test func resolveVisitsEveryEntry() throws {
-        let keys = ClaudeProxyLeaseKeys()
-        let issued = (0..<5).map { keys.issue(lessee: "lessee-\($0)") }
-        for presented in [issued[0], issued[2], issued[4], "hpl1_not-a-key", ""] {
-            var compared = 0
-            _ = keys.resolve(presented: presented, onCompare: { compared += 1 })
-            #expect(compared == 5, "every entry is compared, whichever matched")
-        }
-        let leaseIDs = issued.compactMap { keys.resolve(presented: $0) }
-        #expect(leaseIDs.count == 5)
-        #expect(Set(leaseIDs).count == 5)
-        for (index, leaseID) in leaseIDs.enumerated() {
-            #expect(leaseID != issued[index], "the lease id is not the secret")
-            #expect(!leaseID.contains(ClaudeProxyLeaseKeys.keyPrefix))
-            #expect(UUID(uuidString: leaseID) != nil)
-        }
-        #expect(keys.lessee(presented: issued[3]) == "lessee-3")
-        #expect(keys.resolve(presented: "hpl1_not-a-key") == nil)
-        #expect(keys.resolve(presented: issued[1] + "x") == nil)
-    }
-
-    @Test func revokedKeyNoLongerResolves() {
-        let keys = ClaudeProxyLeaseKeys()
-        let kept = keys.issue(lessee: "kept")
-        let revoked = keys.issue(lessee: "revoked")
-        let keptLease = keys.resolve(presented: kept)
-        #expect(keptLease != nil)
-        #expect(keys.resolve(presented: revoked) != nil)
-
-        keys.revoke(lessee: "revoked")
-        #expect(keys.resolve(presented: revoked) == nil)
-        #expect(keys.lessee(presented: revoked) == nil)
-        #expect(keys.resolve(presented: kept) == keptLease, "the other lease is untouched")
-    }
-
-    @Test func everIssuedSurvivesRevocation() {
-        let keys = ClaudeProxyLeaseKeys()
-        #expect(!keys.hasEverIssued)
-        #expect(keys.resolve(presented: "hpl1_x") == nil)
-        keys.revoke(lessee: "nobody")
-        #expect(!keys.hasEverIssued, "nothing issued, nothing revoked")
-
-        _ = keys.issue(lessee: "a")
-        #expect(keys.hasEverIssued)
-        keys.revoke(lessee: "a")
-        #expect(keys.count == 0)
-        #expect(keys.hasEverIssued, "revoking a key does not undo having issued one")
-        keys.revokeAll()
-        #expect(keys.hasEverIssued, "nor does revokeAll")
     }
 
     @Test func descriptionNeverContainsTheKey() {

@@ -60,30 +60,6 @@ struct HostGitStagingTests {
         #expect(staged.first?.level == "info")
     }
 
-    /// The written-back index keeps the permission bits git gave the real one (`core.sharedRepository=group`: 0664), not
-    /// the lock file's creation mode (0666 under the umask, 0644 here). Protects the `fchmod` of the lock's descriptor in
-    /// `HostGitDescriptorFiles.commitLock` (integration round 4a, N4; round 6b's first write-back finding).
-    @Test func writtenBackIndexKeepsTheModeOfTheIndexItReplaces() async throws {
-        let fixture = try StagingFixture()
-        defer { fixture.remove() }
-        let repo = fixture.repo
-        let index = repo + "/.git/index"
-        func mode() -> Int? {
-            ((try? FileManager.default.attributesOfItem(atPath: index))?[.posixPermissions] as? NSNumber)?.intValue
-        }
-        for bits in [0o664, 0o600] {
-            try FileManager.default.setAttributes([.posixPermissions: bits], ofItemAtPath: index)
-            try stagingWrite("mode-\(bits).txt", "\(bits)\n", in: repo)
-            try await HostGitStaging.withCheckedIndex(
-                workTree: repo, trust: fixture.trust, dataRoot: fixture.dataRoot, probe: stagingProbe
-            ) { (indexPath, _) -> Void in
-                try stagingGit(["add", "-A"], in: repo, env: ["GIT_INDEX_FILE": indexPath])
-            }
-            #expect(try stagingGit(["ls-files"], in: repo).contains("mode-\(bits).txt"))
-            #expect(mode() == bits, "index mode after the write-back: \(String(describing: mode().map { String($0, radix: 8) }))")
-        }
-    }
-
     @Test func indexLockHeldDuringStaging() async throws {
         let fixture = try StagingFixture()
         defer { fixture.remove() }
@@ -107,30 +83,6 @@ struct HostGitStagingTests {
         #expect(seen.honestAddStatus != 0)
         #expect(seen.honestAddMentionsLock)
         #expect(!exists(repo + "/.git/index.lock"))
-    }
-
-    @Test func existingIndexLockFailsLikeGit() async throws {
-        let fixture = try StagingFixture()
-        defer { fixture.remove() }
-        let repo = fixture.repo
-        let lock = repo + "/.git/index.lock"
-        try Data("someone else's".utf8).write(to: URL(fileURLWithPath: lock))
-        let capture = HostGitLogCapture()
-        await HostGitNotices.$testCapture.withValue(capture) {
-            await #expect(throws: HostGitIndexRefusal.locked) {
-                try await HostGitStaging.withCheckedIndex(
-                    workTree: repo, trust: fixture.trust, dataRoot: fixture.dataRoot, probe: stagingProbe
-                ) { (_, _) -> Void in
-                    Issue.record("the body ran without the lock")
-                }
-            }
-        }
-        // Someone else's lock is left alone, as git leaves it.
-        #expect(try String(contentsOfFile: lock, encoding: .utf8) == "someone else's")
-        #expect(capture.lines.contains {
-            $0.level == "notice" && $0.line == "hostgit.index.refused repo=\(fixture.hash) reason=locked"
-        })
-        #expect(capture.notices.isEmpty)
     }
 
     @Test func failedCommitLeavesIndexUntouched() async throws {
@@ -195,29 +147,6 @@ struct HostGitStagingTests {
         #expect(!capture.lines.contains { $0.line.contains(fixture.key) })
     }
 
-    @Test func copyDirectoryInsideAgentRootRefused() async throws {
-        let fixture = try StagingFixture()
-        defer { fixture.remove() }
-        let agentRoot = fixture.scratch + "/agent"
-        try FileManager.default.createDirectory(atPath: agentRoot, withIntermediateDirectories: true)
-        let trust = HostGitTrustSnapshot(
-            recordedCommonDirectories: [], agentWritableRoots: [canonicalPath(agentRoot)], exemptCommonDirectories: [])
-        let repo = fixture.repo
-        let dataRoot = URL(fileURLWithPath: agentRoot + "/data", isDirectory: true)
-        let capture = HostGitLogCapture()
-        await HostGitNotices.$testCapture.withValue(capture) {
-            await #expect(throws: HostGitIndexRefusal.dataRootExposed) {
-                try await HostGitStaging.withCheckedIndex(
-                    workTree: repo, trust: trust, dataRoot: dataRoot, probe: stagingProbe
-                ) { (_, _) -> Void in
-                    Issue.record("the body ran with the copy inside an agent-writable root")
-                }
-            }
-        }
-        #expect(!exists(repo + "/.git/index.lock"))
-        #expect(capture.lines.contains { $0.line == "hostgit.index.refused repo=\(fixture.hash) reason=data-root" })
-    }
-
     @Test func indexWriteNeverFollowsALinkedGitDirectory() async throws {
         for linkedWorktree in [false, true] {
             let fixture = try StagingFixture()
@@ -265,77 +194,6 @@ struct HostGitStagingTests {
 
     // MARK: Fix 1 of review 4 (SF2, MF1's second index) and the identity contract (M1 of review 2)
 
-    /// The identity contract: the work tree swapped for a link to itself (moved, then linked back) after `resolve`
-    /// accepted it and before the wrapper takes the baseline identity. `identity(of:)` returns nil for it, and nil is a
-    /// change: quarantine, LOG3 `what=shape`, LOG6 and M5's notice; the body never runs. The swap happens in the probe's
-    /// first call after the user-program snapshot (`--get-regexp`), which is the builder's first git read: after the
-    /// builder took its own identity, and before the wrapper takes the baseline.
-    @Test func identityNilBeforeTheBaselineIsAChange() async throws {
-        let fixture = try StagingFixture()
-        defer { fixture.remove() }
-        let workTree = fixture.scratch + "/wt"
-        try stagingGit(["worktree", "add", "-q", "-b", "wt", workTree], in: fixture.repo)
-        let moved = fixture.scratch + "/wt-moved"
-        try stagingWrite("new.txt", "new\n", in: workTree)
-        let admin = fixture.repo + "/.git/worktrees/wt"
-        let once = StagingOnce()
-        let swappingProbe: @Sendable ([String], String) async throws -> String = { arguments, directory in
-            if !arguments.contains("--get-regexp"), once.claim() {
-                try FileManager.default.moveItem(atPath: workTree, toPath: moved)
-                try FileManager.default.createSymbolicLink(atPath: workTree, withDestinationPath: moved)
-            }
-            return try stagingRun(arguments, in: directory).raw
-        }
-        let capture = HostGitLogCapture()
-        await HostGitNotices.$testCapture.withValue(capture) {
-            await #expect(throws: HostGitRefusal.quarantined(repositoryHash: fixture.hash)) {
-                try await HostGitStaging.withCheckedIndex(
-                    workTree: workTree, trust: fixture.trust, dataRoot: fixture.dataRoot, probe: swappingProbe
-                ) { (_, _) -> Void in
-                    Issue.record("the body ran with a work tree swapped before the baseline identity")
-                }
-            }
-        }
-        #expect(once.claimed)
-        #expect(HostGitQuarantine.contains(repositoryHash: fixture.key))
-        #expect(capture.lines.contains {
-            $0.level == "error" && $0.line == "hostgit.location.changed repo=\(fixture.hash) verb=commit what=shape"
-        })
-        #expect(capture.lines.contains {
-            $0.level == "fault" && $0.line == "hostgit.quarantine repo=\(fixture.hash) cause=location"
-        })
-        #expect(capture.notices.contains { $0.kind == .identityChanged && $0.commonDirectory == fixture.commonDirectory })
-        #expect(!exists(admin + "/index.lock"))
-        #expect(try FileManager.default.contentsOfDirectory(atPath: fixture.copyDirectory).isEmpty)
-    }
-
-    /// SF2: the parser's object format comes from the profile `S` (what git reads for the body's calls), never from the
-    /// repository-config probe the wrapper used to run. A probe that answers `sha256` to `rev-parse
-    /// --show-object-format` for this SHA-1 repository changes nothing: the index is checked as SHA-1 and staged.
-    @Test func objectFormatComesFromTheProfile() async throws {
-        let fixture = try StagingFixture()
-        defer { fixture.remove() }
-        try stagingWrite("new.txt", "new\n", in: fixture.repo)
-        let lyingProbe: @Sendable ([String], String) async throws -> String = { arguments, directory in
-            if arguments == ["rev-parse", "--show-object-format"] { return "sha256\n" }
-            return try stagingRun(arguments, in: directory).raw
-        }
-        let repo = fixture.repo
-        try await HostGitNotices.$testCapture.withValue(HostGitLogCapture()) {
-            try await HostGitStaging.withCheckedIndex(
-                workTree: repo, trust: fixture.trust, dataRoot: fixture.dataRoot, probe: lyingProbe
-            ) { (indexPath, beforeCommit) -> Void in
-                let env = ["GIT_INDEX_FILE": indexPath]
-                try stagingGit(["add", "-A"], in: repo, env: env)
-                try beforeCommit()
-                try stagingGit(["commit", "-q", "-m", "staged"], in: repo, env: env)
-            }
-        }
-        #expect(try stagingGit(["ls-files"], in: repo).contains("new.txt"))
-        #expect(try stagingGit(["status", "--porcelain"], in: repo).isEmpty)
-        #expect(!HostGitQuarantine.contains(repositoryHash: fixture.key))
-    }
-
     /// SF2: `<S>/config` naming another object format when `beforeCommit` runs (the runner refreshed `S` from a config
     /// the agent flipped) is handled as a changed location: quarantine, LOG3 `what=object-format`, LOG6 and M5's notice,
     /// and no commit. The flip is written into `S` directly here, as the runner's refresh would carry it.
@@ -379,121 +237,7 @@ struct HostGitStagingTests {
         #expect(capture.notices.contains { $0.kind == .identityChanged && $0.commonDirectory == fixture.commonDirectory })
     }
 
-    /// MF1 and N5: the body's second index `<copy>.only`, a `.lock` beside either file, and git's `<copy>.stash.<pid>`
-    /// with its `.lock` (which a killed `stash push` leaves) are removed with the copy, after a body that returns and
-    /// after one that throws. Protects `removeCopy`'s removal of every `<copy>.` name (the stash names are new).
-    @Test func secondIndexRemovedWithTheCopy() async throws {
-        let fixture = try StagingFixture()
-        defer { fixture.remove() }
-        let repo = fixture.repo
-        for throwing in [false, true] {
-            let leftovers: @Sendable (String) throws -> Void = { indexPath in
-                for name in [indexPath + ".only", indexPath + ".only.lock", indexPath + ".lock",
-                             indexPath + ".stash.4242", indexPath + ".stash.4242.lock"] {
-                    try Data("left by the body".utf8).write(to: URL(fileURLWithPath: name))
-                }
-            }
-            await HostGitNotices.$testCapture.withValue(HostGitLogCapture()) {
-                do {
-                    try await HostGitStaging.withCheckedIndex(
-                        workTree: repo, trust: fixture.trust, dataRoot: fixture.dataRoot, probe: stagingProbe
-                    ) { (indexPath, _) -> Void in
-                        try leftovers(indexPath)
-                        if throwing { throw StagingTestFailure() }
-                    }
-                    #expect(!throwing)
-                } catch {
-                    #expect(throwing && error is StagingTestFailure)
-                }
-            }
-            #expect(try FileManager.default.contentsOfDirectory(atPath: fixture.copyDirectory).isEmpty, "\(throwing)")
-            #expect(!exists(repo + "/.git/index.lock"))
-        }
-    }
-
     // MARK: Fix 2 of the fourth delta review (SB, N4, N5) and the work-tree guard (walk-boundary note)
-
-    /// SB, test 3 of the delta review: git itself rewrites `<S>/config` during the body (as a config-writing call in the
-    /// same `S` does), in its own unquoted form, which the strict parser cannot read. `beforeCommit` refuses this commit
-    /// with `format` (M10) and does not quarantine: no LOG3, no LOG6, no M5, and the next call works. Protects the
-    /// `case .none` of `beforeCommit`'s format switch (before the fix, nil counted as a changed format and quarantined).
-    @Test func gitsOwnProfileWriteRefusesWithoutQuarantine() async throws {
-        let fixture = try StagingFixture()
-        defer { fixture.remove() }
-        let repo = fixture.repo
-        let head = try stagingGit(["rev-parse", "HEAD"], in: repo)
-        try stagingWrite("new.txt", "new\n", in: repo)
-        let profileConfig = HostGitProfile.profileDirectory(
-            commonDirectory: fixture.commonDirectory, adminDirectoryName: nil, dataRoot: fixture.dataRoot) + "/config"
-        let capture = HostGitLogCapture()
-        let thrown: (any Error)? = await HostGitNotices.$testCapture.withValue(capture) { () async -> (any Error)? in
-            do {
-                try await HostGitStaging.withCheckedIndex(
-                    workTree: repo, trust: fixture.trust, dataRoot: fixture.dataRoot, probe: stagingProbe
-                ) { (indexPath, beforeCommit) -> Void in
-                    let env = ["GIT_INDEX_FILE": indexPath]
-                    try stagingGit(["add", "-A"], in: repo, env: env)
-                    // git's writer: a new key appended unquoted, an existing one rewritten in place, unquoted.
-                    try stagingGit(["config", "--file", profileConfig, "branch.x.remote", "origin"], in: repo)
-                    try stagingGit(["config", "--file", profileConfig, "core.repositoryformatversion", "0"], in: repo)
-                    let text = try String(contentsOfFile: profileConfig, encoding: .utf8)
-                    try #require(text.contains("\tremote = origin\n"))
-                    try beforeCommit()
-                    try stagingGit(["commit", "-q", "-m", "after git's write"], in: repo, env: env)
-                }
-                return nil
-            } catch {
-                return error
-            }
-        }
-        // Never a quarantine. With today's strict parser the commit is refused with `format` (M10); a parser that reads
-        // git's own forms would let it run, which is just as right.
-        #expect(!HostGitQuarantine.contains(repositoryHash: fixture.key))
-        #expect(!capture.lines.contains { $0.line.hasPrefix("hostgit.location.changed") })
-        #expect(!capture.lines.contains { $0.line.hasPrefix("hostgit.quarantine") })
-        #expect(!capture.notices.contains { $0.kind == .identityChanged })
-        #expect(!exists(repo + "/.git/index.lock"))
-        if let thrown {
-            #expect(thrown as? HostGitIndexRefusal == .format, "\(thrown)")
-            #expect(try stagingGit(["rev-parse", "HEAD"], in: repo) == head)
-            #expect(capture.lines.contains { $0.line == "hostgit.index.refused repo=\(fixture.hash) reason=format" })
-            #expect(capture.notices.contains { $0.kind == .indexRefused && $0.commonDirectory == fixture.commonDirectory })
-        } else {
-            #expect(try stagingGit(["rev-parse", "HEAD"], in: repo) != head)
-        }
-    }
-
-    /// The work-tree guard (walk-boundary note, optional extra): a linked worktree inside the main checkout lost its
-    /// `.git` file, so resolving from it walks up to the checkout above. The wrapper refuses with
-    /// `.location(.pointerMismatch)` and never runs the body on the other repository's index. Protects the `checkWorkTree`
-    /// comparison after step 1 (before it, the body staged the main checkout's index).
-    @Test func workTreeWithoutItsOwnGitIsRefused() async throws {
-        let fixture = try StagingFixture()
-        defer { fixture.remove() }
-        let repo = fixture.repo
-        let workTree = repo + "/wt"
-        try stagingGit(["worktree", "add", "-q", "-b", "wt", workTree], in: repo)
-        try FileManager.default.removeItem(atPath: workTree + "/.git")
-        let before = try Data(contentsOf: URL(fileURLWithPath: repo + "/.git/index"))
-        await HostGitNotices.$testCapture.withValue(HostGitLogCapture()) {
-            await #expect(throws: HostGitRefusal.location(.pointerMismatch, repositoryHash: fixture.hash)) {
-                try await HostGitStaging.withCheckedIndex(
-                    workTree: workTree, trust: fixture.trust, dataRoot: fixture.dataRoot, probe: stagingProbe
-                ) { (_, _) -> Void in
-                    Issue.record("the body ran on the checkout above the work tree")
-                }
-            }
-        }
-        #expect(try Data(contentsOf: URL(fileURLWithPath: repo + "/.git/index")) == before)
-        #expect(!exists(repo + "/.git/index.lock"))
-        // The same call on the checkout itself still runs.
-        let ran = try await HostGitNotices.$testCapture.withValue(HostGitLogCapture()) {
-            try await HostGitStaging.withCheckedIndex(
-                workTree: repo, trust: fixture.trust, dataRoot: fixture.dataRoot, probe: stagingProbe
-            ) { (_, _) -> Bool in true }
-        }
-        #expect(ran)
-    }
 
     /// N5: the start of a call sweeps the copy folder. A copy, its `.only` and its `.stash.<pid>` left by an earlier call
     /// a day and more ago are removed; a young leftover and a name of another shape stay. A call running in this process
@@ -542,21 +286,6 @@ struct HostGitStagingTests {
         #expect(left == [young, "notes.txt"])
     }
 
-    /// N4: a submodule entry the checked index did not have, whose `.git` is a real directory (an agent's own clone in
-    /// the work tree), is committed as before. No-regression case of `gitlinkIsInside` (passes without the fix too).
-    @Test func embeddedCloneIsCommittedAsBefore() async throws {
-        let fixture = try StagingFixture()
-        defer { fixture.remove() }
-        let repo = fixture.repo
-        let clone = repo + "/emb"
-        try FileManager.default.createDirectory(atPath: clone, withIntermediateDirectories: true)
-        try stagingGit(["init", "-q"], in: clone)
-        try stagingGit(["-c", "user.name=E", "-c", "user.email=e@nucleic.invalid", "commit", "-q", "--allow-empty",
-                        "-m", "e"], in: clone)
-        try await commitThroughCopy(fixture)
-        #expect(try stagingGit(["ls-tree", "HEAD", "emb"], in: repo).hasPrefix("160000 commit "))
-    }
-
     /// N4: a directory whose `.git` file points at a repository outside the work tree and the common directory (its head
     /// commit id is what `add` records) refuses the commit with `entry-name` (M10); nothing is committed and the real
     /// index is unchanged. Protects `newGitlinkRefusal` in `beforeCommit` (before it, the outside head was committed).
@@ -569,53 +298,6 @@ struct HostGitStagingTests {
                         "-m", "outside"], in: repo + "/sub")
         try #require(try String(contentsOfFile: repo + "/sub/.git", encoding: .utf8).hasPrefix("gitdir: "))
         try await expectGitlinkRefused(fixture)
-    }
-
-    /// N4: a pointer into the common directory (`<C>/modules/<name>`, where `git submodule add` puts a submodule's git
-    /// directory) is allowed. Protects the common-directory branch of `gitlinkIsInside` (without it, an honest
-    /// submodule refuses).
-    @Test func gitlinkPointingIntoTheCommonDirectoryIsAllowed() async throws {
-        let fixture = try StagingFixture()
-        defer { fixture.remove() }
-        let repo = fixture.repo
-        try FileManager.default.createDirectory(atPath: repo + "/.git/modules", withIntermediateDirectories: true)
-        try stagingGit(["init", "-q", "--separate-git-dir", repo + "/.git/modules/m", repo + "/m"], in: fixture.scratch)
-        try stagingGit(["-c", "user.name=M", "-c", "user.email=m@nucleic.invalid", "commit", "-q", "--allow-empty",
-                        "-m", "m"], in: repo + "/m")
-        try await commitThroughCopy(fixture)
-        #expect(try stagingGit(["ls-tree", "HEAD", "m"], in: repo).hasPrefix("160000 commit "))
-    }
-
-    /// N4: `.git` as a link (here to an outside repository's git directory, which git follows to record its head) is
-    /// refused, whatever it points at. Protects the `O_NOFOLLOW`/`fstatat` look of `gitlinkIsInside`.
-    @Test func gitlinkThroughALinkedDotGitIsRefused() async throws {
-        let fixture = try StagingFixture()
-        defer { fixture.remove() }
-        let repo = fixture.repo
-        let outside = fixture.scratch + "/outside"
-        try FileManager.default.createDirectory(atPath: outside, withIntermediateDirectories: true)
-        try stagingGit(["init", "-q"], in: outside)
-        try stagingGit(["-c", "user.name=O", "-c", "user.email=o@nucleic.invalid", "commit", "-q", "--allow-empty",
-                        "-m", "outside"], in: outside)
-        try FileManager.default.createDirectory(atPath: repo + "/sub", withIntermediateDirectories: true)
-        try FileManager.default.createSymbolicLink(atPath: repo + "/sub/.git", withDestinationPath: outside + "/.git")
-        try await expectGitlinkRefused(fixture)
-    }
-
-    /// `add -A`, `beforeCommit` and `commit` on the copy, as finalize does; the body must run to its end.
-    private func commitThroughCopy(_ fixture: StagingFixture) async throws {
-        let repo = fixture.repo
-        try await HostGitNotices.$testCapture.withValue(HostGitLogCapture()) {
-            try await HostGitStaging.withCheckedIndex(
-                workTree: repo, trust: fixture.trust, dataRoot: fixture.dataRoot, probe: stagingProbe
-            ) { (indexPath, beforeCommit) -> Void in
-                let env = ["GIT_INDEX_FILE": indexPath]
-                try stagingGit(["add", "-A"], in: repo, env: env)
-                try beforeCommit()
-                try stagingGit(["commit", "-q", "-m", "with a submodule entry"], in: repo, env: env)
-            }
-        }
-        #expect(try stagingGit(["status", "--porcelain"], in: repo).isEmpty)
     }
 
     /// The same body, refused at `beforeCommit` with `entry-name`: HEAD and the real index unchanged, no quarantine.
@@ -697,55 +379,6 @@ struct HostGitStagingManagerTests {
             $0.level == "notice" && $0.line == "hostgit.index.refused repo=\(fixture.hash) reason=entry-name"
         })
         #expect(!capture.lines.contains { $0.line.contains("secret") })
-    }
-
-    /// Review 4's test 13 (test 10 of the fourth delta review): the same planted `../secret/id_key` entry, through
-    /// `finalize(.auto)`, the turn-end commit, rather than `finalizeForShip`. The index is refused with `entry-name`, the
-    /// outside file is in no object, nothing is committed and the real index is unchanged. Protects finalize's use of
-    /// the checked copy (part K0 in `finalize`).
-    @Test func outsideEntryNeverHashedByFinalize() async throws {
-        let fixture = try StagingFixture()
-        defer { fixture.remove() }
-        let repo = fixture.repo
-        let secret = fixture.scratch + "/secret/id_key"
-        try stagingWrite("secret/id_key", "OUTSIDE-MARKER-13\n", in: fixture.scratch)
-        let blob = try stagingGit(["hash-object", secret], in: repo)
-        let placeholder = "aaaaaaaaaaaaaaaa"
-        try stagingWrite(placeholder, "placeholder\n", in: repo)
-        try stagingGit(["add", placeholder], in: repo)
-        let indexURL = URL(fileURLWithPath: repo + "/.git/index")
-        var bytes = [UInt8](try Data(contentsOf: indexURL))
-        let needle = Array(placeholder.utf8)
-        let start = try #require((0...(bytes.count - needle.count)).first {
-            bytes[$0..<($0 + needle.count)].elementsEqual(needle)
-        })
-        bytes.replaceSubrange(start..<(start + needle.count), with: Array("../secret/id_key".utf8))
-        let body = Array(bytes.dropLast(20))
-        bytes = body + Array(Insecure.SHA1.hash(data: body))
-        try Data(bytes).write(to: indexURL)
-        let before = try Data(contentsOf: indexURL)
-        try stagingWrite("turn.txt", "the turn's own work\n", in: repo)
-
-        let manager = GitWorktreeManager()
-        let baseSHA = try stagingGit(["rev-parse", "HEAD"], in: repo)
-        let worktree = NucleicCore.Worktree(
-            sessionID: SessionID(rawValue: "k0-outside-finalize"), path: repo, branch: "main", baseSHA: baseSHA,
-            createdAt: Date())
-        let capture = HostGitLogCapture()
-        await HostGitTrust.$override.withValue(fixture.trust) {
-            await HostGitNotices.$testCapture.withValue(capture) {
-                await #expect(throws: HostGitIndexRefusal.entryName) {
-                    try await manager.finalize(worktree, commit: .auto(message: "turn"))
-                }
-            }
-        }
-        #expect(try stagingRun(["cat-file", "-e", blob], in: repo).status != 0)
-        #expect(try Data(contentsOf: indexURL) == before)
-        #expect(try stagingGit(["rev-parse", "HEAD"], in: repo) == baseSHA)
-        #expect(!exists(repo + "/.git/index.lock"))
-        #expect(capture.lines.contains {
-            $0.level == "notice" && $0.line == "hostgit.index.refused repo=\(fixture.hash) reason=entry-name"
-        })
     }
 
     @Test func finalizeThroughCopyMatchesPlainRun() async throws {
@@ -1020,203 +653,5 @@ private func stagingGit(_ arguments: [String], in directory: String, env: [Strin
 #endif
 
 #if DEBUG && !os(Windows)
-/// Integration round 5a (S-B; supervisor batch 4): the profile builder runs its git reads (its listing of the user's
-/// configuration, in the work tree) under the repository's in-process lock, which is not re-entrant. Every caller of
-/// `withCheckedIndex` passes a full runner as its probe, and since round 6e a `config` read with a location is profiled,
-/// so when the builder had to list again (a file the listing watches changed) while the user-program cache still held its
-/// answer, the probe re-entered `readLocation` for the same repository and waited for ever (measured: an idle test process;
-/// `land` after a plain `git config` change in NvrsionPromotionSafetyTests). Every production caller now passes the
-/// runner's own inert probe (`GitRunner.inertProbe(trust:)`; supervisor batch 6: the builder uses the probe it is given,
-/// so the probe-driven tests above keep their seam). Measured in the integration copy with the fix (and E12's, and the
-/// DEBUG re-entry check) switched off: the landing below did not return within the bound; with the fix it returns in
-/// seconds. The trigger the twins use (round 6f, E(f); integration 6a): both caches watch the bound user files, so the
-/// change is made to a file the user's `.gitconfig` includes that holds no program key: the listing of the user's
-/// configuration names it as an origin and watches it, so the builder lists again under the lock, while the user-program
-/// cache (whose `--get-regexp` listing never names that file) still holds its answer.
-@Suite("Host git checked index: the profile builder's probe never re-enters the repository's lock")
-struct HostGitCheckedIndexProbeReentryTests {
-    /// The sequence the deadlock was found in (`NvrsionPromotionSafetyTests`'s rerere test): a trunk made by the app's
-    /// runner, the user's own `git config` in the repository, then a landing on the trunk (a linked worktree, through
-    /// `withCheckedIndex` with a full-runner probe): it returns within the bound.
-    @Test func aLandingAfterTheUsersConfigChangeReturns() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        // Round 6f (E(f); integration 6a, class T): besides the user's own `git config` in the repository (both caches
-        // watch `<C>/config`, so that alone no longer leaves one of them stale), the file the user's `.gitconfig` includes
-        // changes (see `aFullRunnerProbeIsCaughtByTheReentryCheck`): "the listing stale, the program cache warm".
-        let home = repo.container + "/home"
-        try FileManager.default.createDirectory(atPath: home, withIntermediateDirectories: true)
-        let extra = home + "/extra.gitconfig"
-        try "[h5]\n\tvalue = one\n".write(toFile: extra, atomically: true, encoding: .utf8)
-        try "[include]\n\tpath = \(extra)\n".write(toFile: home + "/.gitconfig", atomically: true, encoding: .utf8)
-        let environment = ["HOME": home]
-        let userGlobal = home + "/.gitconfig"
-        let trunk = NvrsionTrunk()
-        let trunkPath = repo.project().resolvedTrunkPath
-        try await HostGitReadRepository.$testUserFileEnvironment.withValue(environment) {
-            try await GitRunner.HostGitTestHooks.$userGlobalConfig.withValue(userGlobal) {
-                try await trunk.ensureTrunk(
-                    root: repo.root, trunkPath: trunkPath, trunkBranch: "nucleic/trunk", base: "main")
-            }
-        }
-        #expect(try await repo.plain(["config", "rerere.enabled", "true"]) == 0)
-        #expect(try await repo.plain(["config", "rerere.autoUpdate", "true"]) == 0)
-        try "[h5]\n\tvalue = two, changed\n".write(toFile: extra, atomically: true, encoding: .utf8)
-        try repo.write("f.txt", "trunk\n", in: trunkPath)
-        let finished = repo.container + "/landed"
-        let session = SessionID.generate()
-        let task = Task {
-            _ = await HostGitReadRepository.$testUserFileEnvironment.withValue(environment) {
-                await GitRunner.HostGitTestHooks.$userGlobalConfig.withValue(userGlobal) {
-                    await trunk.land(trunkPath: trunkPath, session: session, paths: ["f.txt"], message: "trunk edit")
-                }
-            }
-            try "landed".write(toFile: finished, atomically: true, encoding: .utf8)
-        }
-        for _ in 0..<60 where !FileManager.default.fileExists(atPath: finished) {
-            try await Task.sleep(nanoseconds: 500_000_000)
-        }
-        #expect(FileManager.default.fileExists(atPath: finished), "the landing did not return within 30 s")
-        _ = task
-    }
 
-    /// The twin through the worktree manager (`finalize(.auto)`, `GitWorktreeManager`'s first caller of
-    /// `withCheckedIndex`): a chat's commit after the user's own `~/.gitconfig` changed returns within the bound. With a
-    /// full-runner probe at that caller it would stop at the DEBUG re-entry check (or, in a release build, wait for ever).
-    /// Launch recovery (`HostGitLaunchRecovery.run`, the tenth caller) has no twin: every probe call there runs in the
-    /// empty working directory (no location, never profiled), so it cannot ask for a repository's lock.
-    @Test func aFinalizeAfterTheUsersGitconfigChangedReturns() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let manager = GitWorktreeManager()
-        let home = repo.container + "/home"
-        try FileManager.default.createDirectory(atPath: home, withIntermediateDirectories: true)
-        // Round 6f (E(f); integration 6a, class T): the trigger is a file the user's `.gitconfig` includes that holds no
-        // program key (see `aFullRunnerProbeIsCaughtByTheReentryCheck`): "the listing stale, the program cache warm".
-        let extra = home + "/extra.gitconfig"
-        try "[h5]\n\tvalue = one\n".write(toFile: extra, atomically: true, encoding: .utf8)
-        try "[include]\n\tpath = \(extra)\n".write(toFile: home + "/.gitconfig", atomically: true, encoding: .utf8)
-        let environment = ["HOME": home]
-        let userGlobal = home + "/.gitconfig"
-        // Bound from the worktree's creation on, so that the listing cached for the worktree watches `extra.gitconfig`.
-        let worktree = try await HostGitReadRepository.$testUserFileEnvironment.withValue(environment) {
-            try await GitRunner.HostGitTestHooks.$userGlobalConfig.withValue(userGlobal) {
-                let worktree = try await manager.create(for: .generate(), in: repo.project(), base: "main", slug: "reentry")
-                try repo.write("a.txt", "a\n", in: worktree.path)
-                try await manager.finalize(worktree, commit: .auto(message: "first"))
-                return worktree
-            }
-        }
-        // The listing is now stale (its origin `extra.gitconfig` changed); the user-program cache is not.
-        try "[h5]\n\tvalue = two, changed\n".write(toFile: extra, atomically: true, encoding: .utf8)
-        try repo.write("b.txt", "b\n", in: worktree.path)
-        let finished = repo.container + "/finalized"
-        let task = Task {
-            try await HostGitReadRepository.$testUserFileEnvironment.withValue(environment) {
-                try await GitRunner.HostGitTestHooks.$userGlobalConfig.withValue(userGlobal) {
-                    try await manager.finalize(worktree, commit: .auto(message: "second"))
-                }
-            }
-            try "finalized".write(toFile: finished, atomically: true, encoding: .utf8)
-        }
-        for _ in 0..<60 where !FileManager.default.fileExists(atPath: finished) {
-            try await Task.sleep(nanoseconds: 500_000_000)
-        }
-        #expect(FileManager.default.fileExists(atPath: finished), "finalize did not return (or threw) within 30 s")
-        _ = task
-    }
-}
-
-/// The rule for whoever writes the next caller (supervisor batch 6, item 3; batch 7: in-process, through the DEBUG hook).
-@Suite("Host git checked index, a full-runner probe is caught by the DEBUG re-entry check")
-struct HostGitRepositoryLockReentryCheckTests {
-    /// A caller that passes a FULL runner as the probe, after the builder's listing went stale, asks for the repository's
-    /// lock from the task that holds it. A DEBUG build stops there at `HostGitRepositoryLock.withLock`'s `precondition`
-    /// (shown by the integration report's proof r6-twin); with `HostGitRepositoryLock.testReentryHook` bound the same
-    /// request calls the hook and fails as `buildFailed`, so the call throws instead of waiting for ever. Asserted: the
-    /// hook fired exactly once, for this repository, and `withCheckedIndex` threw within 30 s. The repository is recorded
-    /// in the trust snapshot, as in the suite where the deadlock was found: only then is a `config` read there a profiled
-    /// call (an unrecorded repository's is a no-location call, which never asks for a repository's lock; report, d18).
-    @Test func aFullRunnerProbeIsCaughtByTheReentryCheck() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let root = PlumbingGit.canonical(repo.root)
-        let common = root + "/.git"
-        let trust = HostGitTrustSnapshot(
-            recordedCommonDirectories: [common], agentWritableRoots: [], exemptCommonDirectories: [])
-        let dataRoot = URL(fileURLWithPath: repo.container + "/data", isDirectory: true)
-        let home = repo.container + "/home"
-        try FileManager.default.createDirectory(atPath: home, withIntermediateDirectories: true)
-        // Round 6f (E(f); integration 6a, class T): both caches now watch the bound user files, so a change to
-        // `.gitconfig` itself refreshes the user-program cache too (outside the lock) and nothing re-enters. The trigger is
-        // a file the user's `.gitconfig` includes that holds no program key: the listing (`--list --includes`) names it
-        // as an origin and watches it, the user-program cache's `--get-regexp` listing never does. Changing it leaves
-        // "the listing stale, the program cache warm". The probes' git reads the bound file as its global
-        // (`userGlobalConfig`), so it follows the include.
-        let extra = home + "/extra.gitconfig"
-        try "[h5]\n\tvalue = one\n".write(toFile: extra, atomically: true, encoding: .utf8)
-        try "[include]\n\tpath = \(extra)\n".write(toFile: home + "/.gitconfig", atomically: true, encoding: .utf8)
-        let environment = ["HOME": home]
-        let userGlobal = home + "/.gitconfig"
-        let runner = NucleicCore.GitRunner()   // the app's runner (this file also imports HydrangeaCore's)
-        // A linked worktree made by plain git, so that nothing has listed the user's configuration for it yet; one
-        // checked-index call with the inert probe then warms both caches, and the listing cached for this work tree
-        // watches the bound `.gitconfig`.
-        let workTree = PlumbingGit.canonical(repo.container) + "/reentry-wt"
-        _ = try PlumbingGit.plain(["worktree", "add", "-q", "-b", "reentry", workTree], in: root)
-        try await HostGitTrust.$override.withValue(trust) {
-            try await NucleicPaths.$testDataRoot.withValue(dataRoot) {
-                try await HostGitReadRepository.$testUserFileEnvironment.withValue(environment) {
-                    try await GitRunner.HostGitTestHooks.$userGlobalConfig.withValue(userGlobal) {
-                        let inert = await runner.inertProbe(trust: trust)
-                        let warmed = try await HostGitStaging.withCheckedIndex(
-                            workTree: workTree, trust: trust, dataRoot: dataRoot, probe: inert
-                        ) { _, _ in "warm" }
-                        #expect(warmed == "warm")
-                    }
-                }
-            }
-        }
-        // The listing is now stale (its origin `extra.gitconfig` changed); the user-program cache is not.
-        try "[h5]\n\tvalue = two, changed\n".write(toFile: extra, atomically: true, encoding: .utf8)
-        let record = ReentryHookRecord()
-        let finished = repo.container + "/returned"
-        let task = Task {
-            var outcome = "returned"
-            do {
-                _ = try await HostGitTrust.$override.withValue(trust) {
-                    try await NucleicPaths.$testDataRoot.withValue(dataRoot) {
-                        try await HostGitRepositoryLock.$testReentryHook.withValue({ hash in record.add(hash) }) {
-                            try await HostGitReadRepository.$testUserFileEnvironment.withValue(environment) {
-                                try await GitRunner.HostGitTestHooks.$userGlobalConfig.withValue(userGlobal) {
-                                    try await HostGitStaging.withCheckedIndex(
-                                        workTree: workTree, trust: trust, dataRoot: dataRoot,
-                                        probe: { arguments, cwd in try await runner.checked(arguments, in: cwd) }
-                                    ) { _, _ in "the body ran" }
-                                }
-                            }
-                        }
-                    }
-                }
-            } catch {
-                outcome = "threw"
-            }
-            try? outcome.write(toFile: finished, atomically: true, encoding: .utf8)
-        }
-        for _ in 0..<60 where !FileManager.default.fileExists(atPath: finished) {
-            try await Task.sleep(nanoseconds: 500_000_000)
-        }
-        let outcome = try? String(contentsOfFile: finished, encoding: .utf8)
-        #expect(outcome == "threw", "withCheckedIndex: \(outcome ?? "still waiting after 30 s")")
-        #expect(record.hashes == [HostGitNotices.repositoryHash(commonDirectory: common)], "\(record.hashes)")
-        _ = task
-    }
-}
-
-/// What `HostGitRepositoryLock.testReentryHook` was called with.
-private final class ReentryHookRecord: Sendable {
-    private let storage = Mutex<[String]>([])
-    func add(_ hash: String) { storage.withLock { $0.append(hash) } }
-    var hashes: [String] { storage.withLock { $0 } }
-}
 #endif

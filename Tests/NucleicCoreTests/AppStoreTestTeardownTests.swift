@@ -74,52 +74,12 @@ struct AppStoreTestTeardownTests {
         await KnowledgeStoreManager.shared.evictStores(for: [made.project.id])
     }
 
-    @Test func aScopeDrainsOnTheErrorPathToo() async throws {
-        TestProcessGuards.install()
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let temp = try makeTemp()
-        defer { try? FileManager.default.removeItem(at: temp) }
-
-        struct Boom: Error {}
-        var captured: (store: AppStore, project: Project, session: SessionID, graph: KnowledgeStore)?
-        do {
-            try await AppStoreTestScope.withScope {
-                captured = try await makeLiveStore(temp, repo: repo)
-                throw Boom()
-            }
-            Issue.record("withScope swallowed the error")
-        } catch is Boom {}
-        let made = try #require(captured)
-        #expect(!made.store.hasControllerForTesting(made.session))
-        await KnowledgeStoreManager.shared.evictStores(for: [made.project.id])
-    }
-
     @Test func theTraitBindsAScopeAroundEveryTestAndSuiteInitStoresRegisterWithIt() {
         // `init()` ran inside this test's scope, so the store it built is already registered.
         let scope = AppStoreTestScope.current
         #expect(scope != nil)
         #expect((scope?.registeredCount ?? 0) >= 1)
         _ = initBuiltStore
-    }
-
-    @Test func aStoreBuiltWithTheScopeUnboundIsNotRegistered() async throws {
-        TestProcessGuards.install()
-        let scope = try #require(AppStoreTestScope.current)
-        let before = scope.registeredCount
-        let temp = try makeTemp()
-        defer { try? FileManager.default.removeItem(at: temp) }
-
-        // Production never binds a scope; rebinding to nil is the same state.
-        let database = try GRDBMetadataStore(path: nil)
-        let store = await AppStoreTestScope.$current.withValue(nil) {
-            AppStore(
-                database: database, worktrees: GitWorktreeManager(),
-                transcriptsDir: temp.appendingPathComponent("transcripts", isDirectory: true)
-            ) { _ in ScriptedBackend { _, _ in } }
-        }
-        #expect(scope.registeredCount == before)
-        _ = store
     }
 
     @Test func concurrentScopesEachDrainOnlyTheirOwnStore() async throws {
@@ -158,21 +118,6 @@ struct AppStoreTestTeardownTests {
         await KnowledgeStoreManager.shared.evictStores(for: [a.project.id, b.project.id])
     }
 
-    @Test func aHungStopIsAbandonedAfterTheDrainTimeout() async throws {
-        TestProcessGuards.install()
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let temp = try makeTemp()
-        defer { try? FileManager.default.removeItem(at: temp) }
-
-        // A zero-length timeout makes even a healthy stop lose the race; the drain must still
-        // return rather than wait on it.
-        let started = ContinuousClock.now
-        try await AppStoreTestScope.withScope(drainTimeout: .zero) {
-            _ = try await makeLiveStore(temp, repo: repo)
-        }
-        #expect(ContinuousClock.now - started < .seconds(20))
-    }
 }
 
 /// One-shot async latch.

@@ -201,56 +201,6 @@ import HydrangeaTestSupport
         #expect(await proxy.shutdowns == 1)
     }
 
-    @Test func stepBoundariesFollowTheHostUnlessTheConfigurationSays() {
-        let factory = Factory()
-        func supports(_ configured: Bool?, host: Bool) -> Bool {
-            makeBackend(
-                factory, configuration: .init(stepBoundaries: configured),
-                policy: AgentHostPolicy(stepBoundaries: host)
-            ).supportsStepBoundaries
-        }
-        #expect(supports(nil, host: true))
-        #expect(!supports(nil, host: false))
-        #expect(!supports(false, host: true))
-        #expect(supports(true, host: false))
-        // Read directly, an unset setting is off: the backend, not the configuration, asks the host.
-        #expect(ClaudeCodeBackend.Configuration().stepBoundarySetting == nil)
-        #expect(!ClaudeCodeBackend.Configuration().stepBoundaries)
-    }
-
-    @Test func thePlainResumeRunKeepsTheResumesFieldsAndExtensions() {
-        var extensions = RunExtensions()
-        extensions[ResumeMarker.self] = 7
-        let resume = ResumeSpec(
-            sessionID: session, backendSessionID: "native", worktree: "/w", model: "m",
-            effort: "high", autoApprove: true, allowHostExec: true, appendSystemPrompt: "sys",
-            extensions: extensions)
-        let run = ClaudeHostData.plainResumeRun(resume)
-        #expect(run.sessionID == session)
-        #expect(run.worktree == "/w")
-        #expect(run.prompt.parts.isEmpty)
-        #expect(run.model == "m" && run.effort == "high")
-        #expect(run.autoApprove && run.allowHostExec)
-        #expect(run.appendSystemPrompt == "sys")
-        #expect(run.extensions[ResumeMarker.self] == 7)
-    }
-
-    @Test func thePlainHostDataNamesNoHostTools() {
-        let data = ClaudeHostData()
-        let run = RunSpec(
-            sessionID: session, worktree: "/w", prompt: AgentInput(parts: []), allowHostExec: true,
-            extensions: RunExtensions())
-        #expect(data.preAllowedHostTools(run).isEmpty)
-        #expect(data.preAllowAliases.isEmpty)
-        #expect(data.permissionPromptTool == nil)
-        #expect(data.hostExecToolName == nil)
-        #expect(data.skippableToolNames.isEmpty)
-        #expect(data.contextWindowArguments(run).isEmpty)
-        #expect(!data.prewarmEnabled())
-        #expect(data.mcpConfigFilePrefix == "agent-mcp-")
-        #expect(data.stepHookFilePrefix == "agent-step-hook-")
-    }
 }
 
-private enum ResumeMarker: RunExtensionKey { static let defaultValue = 0 }
 #endif

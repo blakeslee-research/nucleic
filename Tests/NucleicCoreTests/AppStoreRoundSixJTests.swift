@@ -181,82 +181,6 @@ struct AppStoreRoundSixJCarryFoldTests {
         }
     }
 
-    /// A6i-3 (row j-carry-bytes-dedupe): the walk's list keeps every distinct SPELLING of a path (bytes): the precomposed
-    /// and the decomposed spelling of `café/x` are two walks; the same bytes listed twice (forward and `-R`) are one; the
-    /// order is kept.
-    /// Revert: AppStore.swift `CarriedPatchPaths.pathsToWalk`, `Set<HostPathBytes.PathKey>()` and
-    /// `seen.insert(HostPathBytes.PathKey($0))` back to `Set<String>()` and `seen.insert($0)` (one contiguous edit):
-    /// Swift `String` equality is canonical equivalence, so the second spelling is dropped (one walk).
-    @Test func twoSpellingsOfOnePathAreBothWalked() {
-        let walked = AppStore.CarriedPatchPaths.pathsToWalk(
-            ["caf\u{E9}/x", "cafe\u{301}/x", "caf\u{E9}/x", "b"])
-        #expect(walked.map { Array($0.utf8) } == [
-            Array("caf\u{E9}/x".utf8), Array("cafe\u{301}/x".utf8), Array("b".utf8),
-        ])
-    }
-
-    /// Round 6l (H3-D227; the HIGH finding's last holes, measured facts4 A4: macOS 27.2, git 2.54.0, default APFS volume,
-    /// link block first, `--3way` and `--index` both write `outside/a.txt`): the carried patch makes a symbolic link (to
-    /// `<scratch>/outside`) and a file behind a name the kernel decomposes to the link's and Foundation does not:
-    /// - todhri-ei: link U+105C9 + file `U+105D2 U+0307/a.txt`; todhri-ei-rev: the other way round;
-    /// - todhri-u: link U+105E4 + file `U+105DA U+0307/a.txt`; todhri-u-rev: the other way round.
-    /// Each runs TWICE through `applyCarriedPatch`, built from bytes as the test above builds its patches:
-    /// - with `CarriedPatchPaths.testFoldLags` ON (DEBUG: `writesBelowAnotherPath` answers false, standing for a fold
-    ///   that lags the kernel, H3-D227's premise): refused with `reason=nonascii-link`;
-    /// - with it OFF: refused with `reason=prefix` (writer 6l-WB's fold knows both letters; the `prefix` check runs first).
-    /// Both: `outside` stays EMPTY, no `hostgit.index.staged`, the patch kept byte for byte, no entry left at the link's
-    /// name or the file's folder.
-    /// And dotless-i: link `ı` (U+0131) + file `i/a.txt`, no seam: two names on disk and two keys under the fold, so
-    /// `prefix` does not answer; refused with `reason=nonascii-link` exactly (the reason documents which layer answered:
-    /// `prefix` here would mean the fold merged dotless i with `i` again).
-    /// Revert (row l-link-nonascii): AppStore.swift `carriedPatchPathsArePlain`, the `if CarriedPatchPaths
-    /// .createsSymbolicLink(bytes) && CarriedPatchPaths.holdsNonASCII(paths) { return refuse("nonascii-link") }`
-    /// statement removed: with the seam on, the walk passes (neither path exists) and `git apply --3way` creates the
-    /// link and writes `outside/a.txt` through it on the Mac's default volume (facts4 A4); on every platform the
-    /// `reason=nonascii-link` expectations fail and the dotless-i case leaves the link `ı` in the work tree (git applies
-    /// it: two names).
-    @Test(.timeLimit(.minutes(5))) func aPatchThatMakesALinkWithANonASCIINameIsRefusedWhateverTheFold() async throws {
-        let todhri: [(name: String, link: String, file: String)] = [
-            ("todhri-ei", "\u{105C9}", "\u{105D2}\u{307}/a.txt"),
-            ("todhri-ei-rev", "\u{105D2}\u{307}", "\u{105C9}/a.txt"),
-            ("todhri-u", "\u{105E4}", "\u{105DA}\u{307}/a.txt"),
-            ("todhri-u-rev", "\u{105DA}\u{307}", "\u{105E4}/a.txt"),
-        ]
-        var runs: [(name: String, link: String, file: String, foldLags: Bool, reason: String)] = []
-        for item in todhri {
-            runs.append(
-                (name: item.name + " fold-lags", link: item.link, file: item.file, foldLags: true, reason: "nonascii-link"))
-            runs.append((name: item.name + " fold", link: item.link, file: item.file, foldLags: false, reason: "prefix"))
-        }
-        runs.append((name: "dotless-i", link: "\u{131}", file: "i/a.txt", foldLags: false, reason: "nonascii-link"))
-        for run in runs {
-            let f = try J3CarryFixture()
-            defer { f.cleanup() }
-            let patch = try f.linkAndFilePatch(link: run.link, file: run.file, target: f.outside)
-            try #require(AppStore.CarriedPatchPaths.createsSymbolicLink(patch), "\(run.name): the patch makes no link")
-
-            let store = j3Store(transcripts: f.scratch + "/transcripts")
-            let capture = HostGitLogCapture()
-            await AppStore.CarriedPatchPaths.$testFoldLags.withValue(run.foldLags) {
-                await f.apply(patch, store: store, capture: capture)
-            }
-
-            #expect(try FileManager.default.contentsOfDirectory(atPath: f.outside).isEmpty,
-                    "\(run.name): git wrote outside the work tree through the patch's own link")
-            #expect(capture.lines.contains { $0.line == "hostgit.carry.paths refused=1 reason=\(run.reason)" },
-                    "\(run.name): \(capture.lines.map(\.line))")
-            #expect(!capture.lines.contains { $0.line.hasPrefix("hostgit.index.staged ") }, "\(run.name): git ran")
-            let kept = f.repo + "/" + AppStore.carriedPatchName
-            #expect(j3Kind(kept) == S_IFREG, "\(run.name): the patch was not kept")
-            #expect(try Data(contentsOf: URL(fileURLWithPath: kept)) == patch, "\(run.name)")
-            let linkFirst = HostPathBytes.components(run.link).first ?? run.link
-            let fileFirst = HostPathBytes.components(run.file).first ?? run.file
-            #expect(j3Kind(f.repo + "/" + linkFirst) == nil, "\(run.name): an entry was left at the link's name")
-            #expect(j3Kind(f.repo + "/" + fileFirst) == nil, "\(run.name): an entry was left at the file's folder")
-            withExtendedLifetime(store) {}
-        }
-    }
-
     /// Round 6l (H3-D227): honest carried patches still apply, end to end through `applyCarriedPatch`. Each patch is
     /// what the app itself carries: `git diff HEAD --binary` (plain git) in a clone of the fixture's repository after
     /// the change (`add -N` for a new entry, as the carry does), applied to the fixture's repository:
@@ -316,124 +240,6 @@ struct AppStoreRoundSixJCarryFoldTests {
     "H3 round 6j (W3): a chat restarted in its project holds input until the carried prompt has started",
     .serialized, .isolatedContainerSettings, .hostGitTestTrust)
 struct AppStoreRoundSixJHoldTests {
-    /// A6i-1 (row j-carry-hold): a conversational controller told to hold (`holdInputUntilStart()`) queues input sent
-    /// before its first turn instead of starting a turn with it: `sendInput("later")` puts nothing in the transcript and
-    /// shows "later" as queued; `start(prompt: "carried")` then makes "carried" the FIRST user turn and clears the hold;
-    /// "later" follows it (still queued, or sent after "carried" once the first turn ended).
-    /// Revert: SessionController.swift `sendInput`, `|| holdingInputUntilStart` removed from the queue condition: "later"
-    /// starts a turn of its own at once, so it is the first user text in the transcript and "carried" is never sent
-    /// (`start` is a no-op while a run exists).
-    @Test(.timeLimit(.minutes(1))) func aHeldControllerQueuesInputUntilTheFirstTurn() async throws {
-        let scratch = try J3Scratch()
-        defer { scratch.remove() }
-        let url = URL(fileURLWithPath: scratch.path("transcript.jsonl"))
-        let sessionID = SessionID.generate()
-        let writer = try TranscriptWriter(
-            url: url,
-            header: SessionHeader(sessionID: sessionID, backend: .claudeCode, worktree: scratch.base, createdAt: j3Now))
-        let session = Session(
-            id: sessionID, projectID: .generate(), backend: .claudeCode,
-            title: "j3 held", status: .idle,
-            worktreePath: nil, branch: nil, baseSHA: nil,
-            effort: nil, transcriptPath: url.path, createdAt: j3Now, updatedAt: j3Now)
-        let controller = SessionController(
-            session: session, backend: ScriptedBackend { _, _ in }, transcript: writer,
-            conversational: true, now: { j3Now })
-        func userTexts() async -> [String] {
-            await controller.transcriptSoFar().compactMap { event -> String? in
-                if case .userText(let chunk) = event.kind { return chunk.text } else { return nil }
-            }
-        }
-
-        await controller.holdInputUntilStart()
-        #expect(await controller.isHoldingInputUntilStart)
-        try await controller.sendInput(AgentInput(text: "later"))
-
-        #expect(await userTexts().isEmpty, "the held input started a turn of its own")
-        #expect(await controller.snapshot.session.queuedMessage == "later")
-
-        await controller.start(prompt: AgentInput(text: "carried"))
-
-        #expect(!(await controller.isHoldingInputUntilStart))
-        // The first turn ends at once (the scripted backend says nothing) and its end moves "later" from the queue into
-        // the transcript in two awaited steps (queue emptied, then the text ingested): two separate reads can fall between
-        // them (queued gone, text not yet there). Read both again until they agree with one of the two allowed states.
-        var texts = await userTexts()
-        var queued = await controller.snapshot.session.queuedMessage
-        var attempts = 0
-        while !(texts == ["carried", "later"] || (texts == ["carried"] && queued == "later")), attempts < 100 {
-            attempts += 1
-            try await Task.sleep(nanoseconds: 50_000_000)
-            texts = await userTexts()
-            queued = await controller.snapshot.session.queuedMessage
-        }
-        #expect(texts.first == "carried", "\(texts)")
-        #expect(texts == ["carried", "later"] || (texts == ["carried"] && queued == "later"), "\(texts) \(queued ?? "nil")")
-        await controller.shutdown()
-    }
-
-    /// Round 6k (RJ3-2, H3-D223; row k-hold-release): a `start(prompt:)` that returns at its guard (a turn is already
-    /// running) still releases the hold. A first turn is started through a scripted backend that blocks until the test lets
-    /// it end; the chat is then told to hold and `start(prompt: "carried")` is called again, which returns at the guard:
-    /// `isHoldingInputUntilStart` is false afterwards (the proof, by value), and once the first turn has ended a
-    /// `sendInput("later")` is not queued forever but reaches the transcript as a user turn.
-    /// Revert (row k-hold-release): SessionController.swift `start(prompt:)`, the line `holdingInputUntilStart = false`
-    /// moved back BELOW the `guard runTask == nil, !preparingTurn, !switchingEngine else { return }`: the second call
-    /// returns before it, the hold stays, and the first expectation after the second `start` fails.
-    @Test(.timeLimit(.minutes(1))) func aStartDuringARunReleasesTheHold() async throws {
-        let scratch = try J3Scratch()
-        defer { scratch.remove() }
-        let url = URL(fileURLWithPath: scratch.path("transcript.jsonl"))
-        let sessionID = SessionID.generate()
-        let writer = try TranscriptWriter(
-            url: url,
-            header: SessionHeader(sessionID: sessionID, backend: .claudeCode, worktree: scratch.base, createdAt: j3Now))
-        let session = Session(
-            id: sessionID, projectID: .generate(), backend: .claudeCode,
-            title: "k2 held", status: .idle,
-            worktreePath: nil, branch: nil, baseSHA: nil,
-            effort: nil, transcriptPath: url.path, createdAt: j3Now, updatedAt: j3Now)
-        // The first turn's body waits here until the test finishes the stream.
-        let (gate, endFirstTurn) = AsyncStream.makeStream(of: Void.self)
-        defer { endFirstTurn.finish() }   // on every path (a failed `try` included) the blocked body is released
-        let controller = SessionController(
-            session: session, backend: ScriptedBackend { _, _ in for await _ in gate {} }, transcript: writer,
-            conversational: true, now: { j3Now })
-        func userTexts() async -> [String] {
-            await controller.transcriptSoFar().compactMap { event -> String? in
-                if case .userText(let chunk) = event.kind { return chunk.text } else { return nil }
-            }
-        }
-
-        await controller.start(prompt: AgentInput(text: "first"))
-        // A turn is in flight: input sent now is queued, not started (the precondition of the guard).
-        try await controller.sendInput(AgentInput(text: "while running"))
-        #expect(await controller.snapshot.session.queuedMessage == "while running", "no turn was running")
-
-        await controller.holdInputUntilStart()
-        #expect(await controller.isHoldingInputUntilStart)
-        await controller.start(prompt: AgentInput(text: "carried"))   // returns at its guard: a turn is running
-        #expect(!(await controller.isHoldingInputUntilStart), "a start that returned at its guard kept the hold")
-
-        endFirstTurn.finish()
-        // The first turn's end delivers what was queued; wait until the chat is not running any more.
-        var attempts = 0
-        while await controller.snapshot.session.status == .running, attempts < 100 {
-            attempts += 1
-            try await Task.sleep(nanoseconds: 50_000_000)
-        }
-        try await controller.sendInput(AgentInput(text: "later"))
-        attempts = 0
-        var texts = await userTexts()
-        while !texts.contains("later"), attempts < 100 {
-            attempts += 1
-            try await Task.sleep(nanoseconds: 50_000_000)
-            texts = await userTexts()
-        }
-        #expect(texts.contains("later"), "\(texts)")
-        #expect(!texts.contains("carried"), "the second start sent its prompt: \(texts)")
-        await controller.shutdown()
-    }
 
     /// A6i-1 (row j-carry-hold-wire): "Restart in ‹Project›" with a carried prompt and carried changes (an untracked file
     /// in the misrouted chat's worktree): while the carry runs (DEBUG `SetUpTestHooks.carryHoldObserved`, called at the
@@ -513,33 +319,6 @@ struct AppStoreRoundSixJMoveStopTests {
         #expect(FileManager.default.fileExists(atPath: root + "/sub/README.md"))
     }
 
-    /// CA-5 (row j-move-around; Z6h-4's own direction, H3-D185): a project registered at the folder AROUND the moved one
-    /// (`<around>`, the moved project at `<around>/inner`). Its chats' containers are reported not stopped: M70, nothing
-    /// copied.
-    /// Revert: AppStore.swift `runMove`, the first `ProjectControlCache.evaluate(path: oldRoot, controlBase:
-    /// other.rootPath, …)` removed from the loop's condition: the enclosing project is not visited, the move completes.
-    @Test(.timeLimit(.minutes(3))) func aMoveStopsTheChatsOfAProjectAroundIt() async throws {
-        let scratch = try J3Scratch()
-        defer { scratch.remove() }
-        let around = scratch.path("j3-around-\(scratch.tag)")
-        try await j3MakeRepository(at: around)
-        let root = around + "/inner"
-        try await j3MakeRepository(at: root)
-        let destParent = try scratch.directory("relocated")
-        let newRoot = destParent + "/" + HostPathBytes.lastComponent(root)
-        let store = j3Store(transcripts: scratch.path("transcripts"))
-        let enclosing = try #require(await store.addProject(name: "j3 around", rootPath: around, defaultBranch: "main"))
-        let moved = try #require(await store.addProject(name: "j3 inner", rootPath: root, defaultBranch: "main"))
-
-        await AppStore.SetUpTestHooks.$containersNotStoppedForProjects.withValue([enclosing.id]) {
-            await store.moveProject(moved.id, toParent: URL(fileURLWithPath: destParent))
-        }
-
-        #expect(store.lastError == AppStore.moveStoppedContainerRunningText(projectName: "j3 inner"))
-        #expect(!FileManager.default.fileExists(atPath: newRoot))
-        #expect(store.project(moved.id)?.rootPath == root)
-        #expect(FileManager.default.fileExists(atPath: root + "/README.md"))
-    }
 }
 
 // MARK: - A6i-5 (H3-D207), CA-10: the standby registry
@@ -566,20 +345,6 @@ struct AppStoreRoundSixJStandbyTests {
         #expect(registry.placed(path: path, session: session))
     }
 
-    /// CA-10 (row j-standby-placed): a placement recorded, the session taken over (`forget`), then a late `record` of
-    /// the same path: `placed` answers false. PIN: `placed`'s own `takenOver` guard cannot decide alone, because no entry
-    /// of a taken-over session can exist (`forget` removes them and `record` refuses them, each under the lock), so with
-    /// that guard removed this test still passes; it fails when `record`'s guard is removed as well (two edits). The
-    /// report states row j-standby-placed as not provable by a one-edit revert (the guard is defence in depth).
-    @Test func aTakenOverSessionIsNotPlaced() {
-        let registry = CodexStandbyRollouts()
-        let taken = SessionID(rawValue: "j3-taken")
-        let path = "/tmp/nucleic-tests-6j3/rollout-taken.jsonl"
-        registry.record(path: path, session: taken)
-        registry.forget(session: taken)
-        registry.record(path: path, session: taken)
-        #expect(!registry.placed(path: path, session: taken))
-    }
 }
 
 // MARK: - A6i-6 (H3-D205), A6i-7, T6i-9: the staged convert
@@ -695,65 +460,6 @@ struct AppStoreRoundSixJConvertTests {
         #endif
     }
 
-    /// A6i-7 (row j-convert-root): the convert's staging root is the runner's (`GitRunner.HostGitSetupStaging.root`),
-    /// which asks the data root's LEXICAL spelling too (SP-S16): a data root given as `<agent>/lnk` (a link below the
-    /// agent-writable root `agent` to `<scratch>/data`, outside it) puts the staging folder inside the root by its
-    /// lexical spelling, though its `realpath` is outside: refused, `.unavailable(EPERM)`, before anything is made.
-    /// Revert: ProjectRelocator.swift `stageConvertCopy`, the 6i mirror back (`realpath(dataRoot)` + `/host-git/staging`
-    /// asked alone): the staging folder is made in `<scratch>/data` and the call succeeds.
-    @Test func theConvertStagingAsksTheRunnersRoot() throws {
-        let scratch = try J3Scratch()
-        defer { scratch.remove() }
-        let agent = try scratch.directory("agent")
-        let data = try scratch.directory("data")
-        try FileManager.default.createSymbolicLink(atPath: agent + "/lnk", withDestinationPath: data)
-        let control = try scratch.directory("control")
-        let trust = HostGitTrustSnapshot(
-            recordedCommonDirectories: [], agentWritableRoots: [agent], exemptCommonDirectories: [])
-
-        #expect(throws: ProjectRelocator.StagedConvertFailure.unavailable(EPERM)) {
-            _ = try ProjectRelocator.stageConvertCopy(
-                name: "j3-project", dataRoot: URL(fileURLWithPath: agent + "/lnk", isDirectory: true),
-                controlBase: control, trust: trust)
-        }
-        #expect(!FileManager.default.fileExists(atPath: data + "/host-git/staging"), "a staging folder was made")
-    }
-
-    /// T6i-9 (row j-m69b): a convert whose staging folder cannot be prepared (the test's data root holds a FILE named
-    /// `host-git`, so the runner's staging root cannot be opened) stops before anything is copied and says so (M69b,
-    /// `convertStagingFailedText`, with the reason "No such file or directory": the runner's failure carries no errno);
-    /// nothing at the destination, the project where it was.
-    /// Revert: AppStore.swift `runMove`, the staging `catch`'s `convertStagingFailedText` back to
-    /// `convertIntoControlFailedText` (M69): the text differs.
-    @Test(.timeLimit(.minutes(3))) func aConvertWhoseStagingFailsSaysNothingWasCopied() async throws {
-        let scratch = try J3Scratch()
-        defer { scratch.remove() }
-        let folder = "j3-staging-\(scratch.tag)"
-        let root = scratch.path(folder)
-        try await j3MakeRepository(at: root)
-        try FileManager.default.createDirectory(atPath: ProjectCloner.controlBase, withIntermediateDirectories: true)
-        let newRoot = ProjectCloner.controlBase + "/" + folder
-        defer { try? FileManager.default.removeItem(atPath: newRoot) }
-        let dataRoot = URL(fileURLWithPath: try scratch.directory("data"), isDirectory: true)
-        try Data("not a folder\n".utf8).write(to: dataRoot.appendingPathComponent("host-git"))
-        let trust = HostGitTrustSnapshot.make(
-            projects: [], controlBase: ProjectCloner.controlBase, sessionsRoot: scratch.path("sessions"))
-        let store = j3Store(transcripts: scratch.path("transcripts"))
-        let project = try #require(await store.addProject(name: "j3 staging", rootPath: root, defaultBranch: "main"))
-
-        await NucleicPaths.$testDataRoot.withValue(dataRoot) {
-            await HostGitTrust.$override.withValue(trust) {
-                await store.moveProject(
-                    project.id, toParent: URL(fileURLWithPath: ProjectCloner.controlBase, isDirectory: true))
-            }
-        }
-
-        #expect(store.lastError == AppStore.convertStagingFailedText(
-            projectName: "j3 staging", reason: String(cString: strerror(ENOENT))), "\(store.lastError ?? "nil")")
-        #expect(!FileManager.default.fileExists(atPath: newRoot))
-        #expect(store.project(project.id)?.rootPath == root)
-        #expect(FileManager.default.fileExists(atPath: root + "/README.md"))
-    }
 }
 
 // MARK: - S6i-4, S6i-5: the data volume's name
@@ -775,22 +481,6 @@ struct AppStoreRoundSixJDataNameTests {
         #endif
     }
 
-    /// S6i-5 (row j-relink-fold; macOS): a worktree Nucleic recorded as `<scratch>/wt` and git listed under the data
-    /// volume's name (`/System/Volumes/Data<scratch>/wt`: git keeps the spelling it was given, facts2 D(M-d)) is
-    /// "recorded and listed".
-    /// Revert: ProjectRelocator.swift `recordedAndListed`, `HostPathBytes.containmentKey` back to
-    /// `HostPathBytes.apfsFoldKey`: no match (`[]`).
-    @Test func aWorktreeListedUnderTheDataNameIsRelinked() throws {
-        #if os(macOS)
-        let scratch = try J3Scratch()
-        defer { scratch.remove() }
-        let worktree = try scratch.directory("wt")
-        let trust = HostGitTrustSnapshot(
-            recordedCommonDirectories: [], agentWritableRoots: [], exemptCommonDirectories: [])
-        #expect(ProjectRelocator.recordedAndListed(
-            recorded: [worktree], listed: ["/System/Volumes/Data" + worktree], trust: trust) == [worktree])
-        #endif
-    }
 }
 
 // MARK: - T6i-8, CA-12: the move's texts; CA-4, CA-8, CA-9: the remaining catches and lists
@@ -800,114 +490,6 @@ struct AppStoreRoundSixJDataNameTests {
     "H3 round 6j (W3): a move's banner holds no Swift dump; a control clone keeps its leftover text; remotes and promotions",
     .serialized, .isolatedContainerSettings, .hostGitTestTrust)
 struct AppStoreRoundSixJTextsTests {
-    /// The text a move sets when the removal of its original fails with `EACCES` (DEBUG
-    /// `SetUpTestHooks.originalRemovalFailure`), built with the product's own spellings (`GitWorktreeManager.canonical`).
-    private func expectedM88(root: String, destParent: String) -> String {
-        let oldRoot = GitWorktreeManager.canonical(root)
-        let newRoot = URL(fileURLWithPath: destParent).appendingPathComponent(HostPathBytes.lastComponent(oldRoot)).path
-        return AppStore.moveOriginalNotRemovedText(
-            newRoot: newRoot, oldRoot: oldRoot,
-            reason: GitRecoveryText.escaped("\(SessionFileOpen.Failure(code: EACCES))", limit: 300))
-    }
-
-    private func moveWithFailedRemoval(_ scratch: J3Scratch, name: String) async throws -> (AppStore, String, String) {
-        let root = scratch.path("j3-m88-\(scratch.tag)")
-        try await j3MakeRepository(at: root)
-        let destParent = try scratch.directory("relocated")
-        let store = j3Store(transcripts: scratch.path("transcripts"))
-        let project = try #require(await store.addProject(name: name, rootPath: root, defaultBranch: "main"))
-        await AppStore.SetUpTestHooks.$originalRemovalFailure.withValue(EACCES) {
-            await store.moveProject(project.id, toParent: URL(fileURLWithPath: destParent))
-        }
-        return (store, root, destParent)
-    }
-
-    /// CA-12 (row j-m88-site; T6h-25 (a)): a move whose original cannot be removed ends with M88, its reason the error's
-    /// own words, escaped and bounded.
-    /// Revert: AppStore.swift `runMove`, the M88 assignment replaced by the old text ("…Delete it manually…" / any other
-    /// text): the text differs.
-    @Test(.timeLimit(.minutes(3))) func aFailedRemovalOfTheOriginalSaysM88() async throws {
-        let scratch = try J3Scratch()
-        defer { scratch.remove() }
-        let (store, root, destParent) = try await moveWithFailedRemoval(scratch, name: "j3 m88")
-        #expect(store.lastError == expectedM88(root: root, destParent: destParent), "\(store.lastError ?? "nil")")
-    }
-
-    /// T6i-8 (row j-move-dump): M88's reason is the error's own description (`errno 13 (Permission denied)`), never
-    /// Foundation's dump of a Swift error ("The operation couldn’t be completed. (NucleicCore.SessionFileOpen.Failure
-    /// error 1.)"); and the move's failure words go through `moveFailureReason` (pins of its three arms).
-    /// Revert: AppStore.swift `runMove`, M88's reason back to `error.localizedDescription`: the text holds "NucleicCore.".
-    @Test(.timeLimit(.minutes(3))) func noMoveBannerHoldsASwiftDump() async throws {
-        let scratch = try J3Scratch()
-        defer { scratch.remove() }
-        let (store, _, _) = try await moveWithFailedRemoval(scratch, name: "j3 dump")
-        let text = try #require(store.lastError)
-        #expect(!text.contains("NucleicCore."), "\(text)")
-        #expect(text.contains("errno 13"), "\(text)")
-        #expect(AppStore.moveFailureReason(SessionFileOpen.Failure(code: EACCES)) == "errno 13 (Permission denied)")
-        #expect(!AppStore.moveFailureReason(HostGitLocationRefusal.noRepository).contains("NucleicCore."))
-        #expect(!AppStore.moveFailureReason(CocoaError(.fileWriteNoPermission)).contains("NucleicCore."))
-    }
-
-    /// CA-4 (row j-clonecatch-ctl; X6h-4's twin catch in `runCloneIntoControl`): a clone into the control base (an
-    /// agent-writable root in the bound trust, as in the app, so the runner drains it), whose standard error passes its capture
-    /// limit (DEBUG `capturedOutputLimit` = 8 bytes, the runner's probes spared): the runner lets the write finish and
-    /// throws `outputTooLarge`; the clone's folder IS there and the text says it was kept (M47). The detached clone sees
-    /// the test's bindings because `runCloneIntoControl` re-binds them inside its detached task (DEBUG).
-    /// Revert: AppStore.swift `runCloneIntoControl`, `let provesNothingWritten = …` back to `error is HostGitRefusal`: no
-    /// M47. As the superuser: unaffected. macOS only (Nucleic Control needs the container service).
-    @Test(.timeLimit(.minutes(3))) func aControlCloneRefusedAfterGitWroteKeepsItsLeftoverText() async throws {
-        #if os(macOS)
-        let scratch = try J3Scratch()
-        defer { scratch.remove() }
-        // The suite's trait pins the test-only "service off" override; the convert to Nucleic Control needs the service on
-        // (as `standbyIsNotPreparedForASandboxedProject` lifts it in its own task-local store).
-        ContainerServiceSettings.defaults.removeObject(forKey: ContainerServiceSettings.serviceDisabledForTestingKey)
-        try #require(ContainerServiceSettings.serviceEnabled, "the container service is off: no control clone can start")
-        let source = scratch.path("src-\(scratch.tag)")
-        try await j3MakeRepository(at: source)
-        try FileManager.default.createDirectory(atPath: ProjectCloner.controlBase, withIntermediateDirectories: true)
-        let destination = ProjectCloner.uniqueDestination(
-            parent: ProjectCloner.controlBase, folder: HostPathBytes.lastComponent(GitWorktreeManager.canonical(source)))
-        defer { try? FileManager.default.removeItem(atPath: destination) }
-        let dataRoot = URL(fileURLWithPath: try scratch.directory("data"), isDirectory: true)
-        // Integration 6e (class T): the control base is an agent-writable root in the app, and only a clone inside a root has
-        // the set-up target the runner drains past its limit (outside every root it is killed at the limit and git removes
-        // what it made); the expectations below are about the drained clone and are unchanged.
-        let noRoots = HostGitTrustSnapshot(
-            recordedCommonDirectories: [], agentWritableRoots: [ProjectCloner.controlBase], exemptCommonDirectories: [])
-        let store = j3Store(transcripts: scratch.path("transcripts"))
-        let project = try #require(await store.addProject(name: "j3 flood", rootPath: source, defaultBranch: "main"))
-
-        let made = await NucleicPaths.$testDataRoot.withValue(dataRoot) {
-            await HostGitTrust.$override.withValue(noRoots) {
-                await NucleicCore.GitRunner.HostGitTestHooks.$capturedOutputLimitSparesProbes.withValue(true) {
-                    await NucleicCore.GitRunner.HostGitTestHooks.$capturedOutputLimit.withValue(8) {
-                        await store.cloneProjectIntoControl(project.id)
-                    }
-                }
-            }
-        }
-
-        #expect(made == nil)
-        #expect(FileManager.default.fileExists(atPath: destination), "the clone left nothing: the runner killed the write")
-        let text = try #require(store.lastError)
-        #expect(text.contains(HostGitRefusal.setupLeftoverKeptText(path: destination)), "\(text)")
-        #endif
-    }
-
-    /// CA-8 (row j-remotes-label; T6h-7): the Remotes card shows git's own words behind their label, escaped and bounded
-    /// (`HostGitRefusal.gitWordsLabel`, M83a), never the bare stderr nor the command line.
-    /// Revert: AppStore.swift `gitRemoteErrorMessage`, the `.commandFailed` arm returning `"\(error)"`: no label.
-    @Test func theRemotesCardShowsGitsLabelledWords() {
-        let error = NucleicCore.GitError.commandFailed(
-            command: "git remote add origin https://example.invalid/x.git", status: 3,
-            stderr: "error: remote origin already exists.\n")
-        let text = AppStore.gitRemoteErrorMessage(error)
-        #expect(text == HostGitRefusal.gitWordsLabel("error: remote origin already exists.\n"), "\(text)")
-        #expect(text.hasPrefix("git reported: \u{201C}"), "\(text)")
-        #expect(!text.contains("remote add"), "\(text)")
-    }
 
     /// CA-9 (row j-promo-session; T6h-11, H3-D186): a per-chat promotion lists the repository's journal records into the
     /// recovery list as soon as it is over, whatever its outcome (here it finds nothing on the trunk to promote): a

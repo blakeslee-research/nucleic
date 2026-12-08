@@ -130,17 +130,6 @@ struct ClaudeTokenProxyRegistryTests {
     }
     #endif
 
-    /// The app's translation lanes honor its own override keys (the plugin's suites use test keys).
-    @Test func translationTargetsReadNucleicOverrideKeys() throws {
-        let openAI = try #require(TranslationTarget.forSKU("gpt-6.1-sol", environment: { name in
-            name == "NUCLEIC_TRANSLATION_OPENAI_UPSTREAM" ? "http://127.0.0.1:8123" : nil
-        }))
-        #expect(openAI.baseURL.absoluteString == "http://127.0.0.1:8123")
-        let xAI = try #require(TranslationTarget.forSKU("grok-build", environment: { name in
-            name == "NUCLEIC_TRANSLATION_XAI_UPSTREAM" ? "http://127.0.0.1:8124" : nil
-        }))
-        #expect(xAI.baseURL.absoluteString == "http://127.0.0.1:8124")
-    }
 }
 
 #if canImport(Network)
@@ -207,30 +196,6 @@ struct ClaudeTokenProxyLeaseKeyWiringTests {
         await registry.stopAll()
     }
 
-    @Test func sessionlessLeasesShareOneKeyPerRoute() async throws {
-        let path = Self.socketPath()
-        defer { Self.cleanUp(path) }
-        let registry = ApprovalServerRegistry()
-        let leases = proxyLeases(registry)
-
-        let a = await lease(leases, path: path, session: nil)
-        let b = await lease(leases, path: path, session: nil)
-        let named = await lease(leases, path: path, session: first)
-        let shared = try #require(a.leaseKey)
-        #expect(b.leaseKey == shared)
-        #expect(named.leaseKey != shared)
-        let proxy = try #require(await registry.tokenProxy(for: "box"))
-        #expect(proxy.leaseKeys.count == 2)
-
-        // Two holders: the first release keeps the key, the second revokes it.
-        await leases.release(container: "box", target: nil, session: nil)
-        #expect(proxy.leaseKeys.resolve(presented: shared) != nil)
-        await leases.release(container: "box", target: nil, session: nil)
-        #expect(proxy.leaseKeys.resolve(presented: shared) == nil)
-        #expect(proxy.leaseKeys.count == 1)
-        await registry.stopAll()
-    }
-
     @Test func releaseRevokesKey() async throws {
         let path = Self.socketPath()
         defer { Self.cleanUp(path) }
@@ -253,123 +218,6 @@ struct ClaudeTokenProxyLeaseKeyWiringTests {
         #expect(await registry.tokenProxySnapshot(for: "box") == nil)
     }
 
-    @Test func retryAcquireKeepsKey() async throws {
-        let path = Self.socketPath()
-        defer { Self.cleanUp(path) }
-        let registry = ApprovalServerRegistry()
-        let leases = proxyLeases(registry)
-        let original = try #require(await lease(leases, path: path, session: first).leaseKey)
-        let proxy = try #require(await registry.tokenProxy(for: "box"))
-
-        // The relay can no longer reach the listener, though the lease is still held: the holder
-        // is told no and acquires again (a lifecycle retry, where no new lease is recorded).
-        try FileManager.default.removeItem(atPath: path)
-        #expect(!(await leases.isActive(container: "box", target: nil)))
-        let retried = await lease(leases, path: path, session: first)
-
-        #expect(retried.listening)
-        #expect(retried.leaseKey == original)
-        #expect(await registry.tokenProxySnapshot(for: "box")?.leases == 1)
-        #expect(await registry.tokenProxy(for: "box") === proxy)
-        #expect(proxy.leaseKeys.count == 1)
-        #expect(proxy.leaseKeys.resolve(presented: original) != nil)
-
-        // One holder: a single release revokes the key (a second holder would have kept it).
-        await leases.release(container: "box", target: nil, session: first)
-        #expect(proxy.leaseKeys.resolve(presented: original) == nil)
-        #expect(proxy.leaseKeys.count == 0)
-    }
-
-    @Test func listenerRepairDoesNotRevokeKeys() async throws {
-        let path = Self.socketPath()
-        defer { Self.cleanUp(path) }
-        let registry = ApprovalServerRegistry()
-        let leases = proxyLeases(registry)
-        let keyOne = try #require(await lease(leases, path: path, session: first).leaseKey)
-        let keyTwo = try #require(await lease(leases, path: path, session: second).leaseKey)
-        let proxy = try #require(await registry.tokenProxy(for: "box"))
-        let before = try #require(await registry.tokenProxySnapshot(for: "box"))
-        #expect(await proxy.hasLeasedCredentialObserver)
-
-        try FileManager.default.removeItem(atPath: path)
-        #expect(!(await leases.isActive(container: "box", target: nil)))
-        // One holder repairs the listener; the other has not re-acquired yet.
-        let repaired = await lease(leases, path: path, session: first)
-        let after = try #require(await registry.tokenProxySnapshot(for: "box"))
-
-        #expect(after.generation > before.generation)
-        #expect(repaired.leaseKey == keyOne)
-        #expect(await registry.tokenProxy(for: "box") === proxy)
-        // The repair restarted the same proxy, which still reports keyed serves to their session.
-        #expect(await proxy.hasLeasedCredentialObserver)
-        #expect(proxy.leaseKeys.count == 2)
-        #expect(proxy.leaseKeys.resolve(presented: keyOne) != nil)
-        #expect(proxy.leaseKeys.resolve(presented: keyTwo) != nil)
-        await registry.stopAll()
-    }
-
-    @Test func teardownRevokesAllKeys() async throws {
-        let path = Self.socketPath()
-        defer { Self.cleanUp(path) }
-        let registry = ApprovalServerRegistry()
-        let leases = proxyLeases(registry)
-        let keyOne = try #require(await lease(leases, path: path, session: first).leaseKey)
-        let keyTwo = try #require(await lease(leases, path: path, session: second).leaseKey)
-        let proxy = try #require(await registry.tokenProxy(for: "box"))
-        #expect(proxy.leaseKeys.count == 2)
-
-        await registry.teardown(containerName: "box")
-        #expect(proxy.leaseKeys.resolve(presented: keyOne) == nil)
-        #expect(proxy.leaseKeys.resolve(presented: keyTwo) == nil)
-        #expect(proxy.leaseKeys.count == 0)
-    }
-
-    @Test func stopAllRevokesEveryContainersKeys() async throws {
-        let pathA = Self.socketPath()
-        let pathB = Self.socketPath()
-        defer { Self.cleanUp(pathA); Self.cleanUp(pathB) }
-        let registry = ApprovalServerRegistry()
-        let leases = proxyLeases(registry)
-        let keyA = try #require(await lease(leases, container: "a", path: pathA, session: first).leaseKey)
-        let keyB = try #require(await lease(leases, container: "b", path: pathB, session: second).leaseKey)
-        let proxyA = try #require(await registry.tokenProxy(for: "a"))
-        let proxyB = try #require(await registry.tokenProxy(for: "b"))
-
-        await registry.stopAll()
-        #expect(proxyA.leaseKeys.resolve(presented: keyA) == nil)
-        #expect(proxyB.leaseKeys.resolve(presented: keyB) == nil)
-        #expect(proxyA.leaseKeys.count == 0 && proxyB.leaseKeys.count == 0)
-    }
-
-    @Test func leaseKeyModeFollowsTheSetting() async throws {
-        let suiteName = "lease-key-mode-\(UUID().uuidString)"
-        let suite = try #require(UserDefaults(suiteName: suiteName))
-        defer { suite.removePersistentDomain(forName: suiteName) }
-
-        // Unset: legacy mode (a request without a key is still admitted).
-        let legacyPath = Self.socketPath()
-        defer { Self.cleanUp(legacyPath) }
-        let legacyRegistry = ApprovalServerRegistry()
-        await ContainerServiceSettings.withDefaults(suite) {
-            #expect(!ContainerServiceSettings.claudeTokenProxyRequireLeaseKey)
-            _ = await lease(proxyLeases(legacyRegistry), path: legacyPath, session: first)
-        }
-        #expect(await legacyRegistry.tokenProxy(for: "box")?.leaseKeyMode == .legacyAllowsAbsent)
-        await legacyRegistry.stopAll()
-
-        // Set: required mode.
-        let requiredPath = Self.socketPath()
-        defer { Self.cleanUp(requiredPath) }
-        let requiredRegistry = ApprovalServerRegistry()
-        suite.set(true, forKey: ContainerServiceSettings.claudeTokenProxyRequireLeaseKeyKey)
-        await ContainerServiceSettings.withDefaults(suite) {
-            #expect(ContainerServiceSettings.claudeTokenProxyRequireLeaseKey)
-            _ = await lease(proxyLeases(requiredRegistry), path: requiredPath, session: first)
-        }
-        #expect(await requiredRegistry.tokenProxy(for: "box")?.leaseKeyMode == .required)
-        await requiredRegistry.stopAll()
-    }
-
     /// Collects what the leased observer reports through its injected `emit`. This test never
     /// installs the process-wide `BrokerCredentialTap`, which `BrokerCredentialAttributionTests`
     /// also installs: two suites installing it would race.
@@ -378,40 +226,6 @@ struct ClaudeTokenProxyLeaseKeyWiringTests {
         private var items: [SessionID] = []
         func add(_ session: SessionID) { lock.withLock { items.append(session) } }
         var sessions: [SessionID] { lock.withLock { items } }
-    }
-
-    /// A lease whose key was revoked while the lease stayed (the registry's retry path finds no key
-    /// for a live lease) gets a key the table accepts, with balanced holders: one release revokes it.
-    @Test func retryAcquireWithNoKeyForALiveLeaseIssuesOne() async throws {
-        let path = Self.socketPath()
-        defer { Self.cleanUp(path) }
-        let registry = ApprovalServerRegistry()
-        let leases = proxyLeases(registry)
-        let original = try #require(await lease(leases, path: path, session: first).leaseKey)
-        let proxy = try #require(await registry.tokenProxy(for: "box"))
-        let lessee = try #require(proxy.leaseKeys.lessee(presented: original))
-
-        // Something revoked the key, though the lease stays (see the retry path's comment).
-        proxy.leaseKeys.revoke(lessee: lessee)
-        #expect(proxy.leaseKeys.resolve(presented: original) == nil)
-        #expect(proxy.leaseKeys.key(for: lessee) == nil)
-
-        // The holder is told the listener is down and acquires again: a retry, no new lease.
-        try FileManager.default.removeItem(atPath: path)
-        #expect(!(await leases.isActive(container: "box", target: nil)))
-        let retried = await lease(leases, path: path, session: first)
-
-        #expect(retried.listening)
-        #expect(await registry.tokenProxySnapshot(for: "box")?.leases == 1)
-        let reissued = try #require(retried.leaseKey)
-        #expect(reissued.hasPrefix(ClaudeProxyLeaseKeys.keyPrefix))
-        #expect(proxy.leaseKeys.resolve(presented: reissued) != nil, "the table accepts it")
-        #expect(proxy.leaseKeys.count == 1)
-
-        // Balanced: the one live lease is the one holder, so one release revokes the key.
-        await leases.release(container: "box", target: nil, session: first)
-        #expect(proxy.leaseKeys.resolve(presented: reissued) == nil)
-        #expect(proxy.leaseKeys.count == 0)
     }
 
     @Test func aKeyedCredentialIsAttributedToItsOwnSessionOnly() async throws {

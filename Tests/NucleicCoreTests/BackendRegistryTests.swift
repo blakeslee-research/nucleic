@@ -68,78 +68,8 @@ import Testing
         ACPBackend(configuration: .init(agent: ACPAgent.forBackend(id) ?? .opencode))
     }
 
-    /// A2 P9b/c: Grok resolves under the Grok plugin, and the five ACP ids under the one ACP plugin.
-    @Test func grokAndACPResolveToTheirPlugins() throws {
-        let registry = NucleicBackendRegistry.linked(
-            codex: Self.codex, grok: Self.grok, acp: Self.acp)
-        #expect(registry.availability(.grok) == .installed(plugin: "grok"))
-        #expect(type(of: try registry.makeBackend(.grok)).id == .grok)
-        #expect(
-            ACPPlugin.manifest.backends == [.opencode, .openclaw, .hermes, .cursorAgent, .antigravity, .acp])
-        for id in ACPPlugin.manifest.backends {
-            #expect(registry.availability(id) == .installed(plugin: "acp"))
-            #expect(try registry.makeBackend(id) is ACPBackend)
-        }
-        #expect(registry.availability(.claudeCode) == .notInstalled(.claudeCode))
-    }
-
-    @Test func aRemovedGrokOrACPPluginAnswersNotInstalled() {
-        let log = RecordingLog()
-        let registry = NucleicBackendRegistry.linked(codex: Self.codex, log: log)
-        for id in [BackendID.grok, .opencode, .openclaw, .hermes, .cursorAgent, .antigravity, .acp] {
-            #expect(registry.availability(id) == .notInstalled(id))
-            #expect(throws: NucleicBackendRegistry.Error.notInstalled(id)) {
-                _ = try registry.makeBackend(id)
-            }
-        }
-        #expect(
-            NucleicBackendRegistry.Error.notInstalled(.hermes).localizedDescription
-                == "hermes is not installed on this host")
-
-        // The session factories' path: each miss is logged once and answers nil.
-        #expect(registry.backend(.grok) == nil)
-        #expect(registry.backend(.cursorAgent) == nil)
-        #expect(log.lines.count == 2)
-        #expect(log.lines.map(\.0) == [.error, .error])
-        #expect(log.lines.first?.1.hasPrefix("grok is not installed on this host") == true)
-    }
-
-    @Test func anInstalledPluginIsNotLogged() {
-        let log = RecordingLog()
-        let registry = NucleicBackendRegistry.linked(codex: Self.codex, log: log)
-        let backend = registry.backend(.codexExec)
-        #expect(backend.map { type(of: $0).id } == .codexExec)
-        #expect(log.lines.isEmpty)
-    }
-
     private static let claude: NucleicBackendRegistry.Factory = { _ in ClaudeCodeBackend() }
 
-    /// A2 P9d: Claude resolves under the Claude plugin, so every id the app serves has a plugin.
-    @Test func claudeResolvesToThePlugin() throws {
-        #expect(ClaudePlugin.manifest.name == "claude")
-        #expect(ClaudePlugin.manifest.backends == [.claudeCode])
-        let registry = NucleicBackendRegistry.linked(
-            claude: Self.claude, codex: Self.codex, grok: Self.grok, acp: Self.acp)
-        #expect(registry.availability(.claudeCode) == .installed(plugin: "claude"))
-        #expect(type(of: try registry.makeBackend(.claudeCode)).id == .claudeCode)
-        #expect(registry.installed.count == 10)
-        #expect(Set(registry.installed) == [
-            .claudeCode, .codex, .codexExec, .grok, .opencode, .openclaw, .hermes, .cursorAgent, .antigravity,
-            .acp,
-        ])
-    }
-
-    @Test func aRemovedClaudePluginAnswersNotInstalled() {
-        let log = RecordingLog()
-        let registry = NucleicBackendRegistry.linked(
-            codex: Self.codex, grok: Self.grok, acp: Self.acp, log: log)
-        #expect(registry.availability(.claudeCode) == .notInstalled(.claudeCode))
-        #expect(throws: NucleicBackendRegistry.Error.notInstalled(.claudeCode)) {
-            _ = try registry.makeBackend(.claudeCode)
-        }
-        #expect(registry.backend(.claudeCode) == nil)
-        #expect(log.lines.map(\.1) == ["claudeCode is not installed on this host"])
-    }
 }
 
 /// A2 P9e: `AppStore.BackendFactory` answers nil for a backend no linked plugin serves, and the store

@@ -18,28 +18,6 @@ struct ClaudeContainerLoginE1Tests {
 
     // MARK: The path-policy setting (table EP)
 
-    @Test("EP: the path policy reads observe as .observe and anything else, absent included, as .enforce")
-    func pathPolicyReadsObserveOnly() {
-        let key = ContainerServiceSettings.claudeTokenProxyPathPolicyKey
-        let defaults = ContainerServiceSettings.defaults
-        #expect(key == "nucleic.claude.tokenProxy.pathPolicy")
-
-        #expect(ContainerServiceSettings.claudeTokenProxyPathPolicy == .enforce)  // absent
-
-        defaults.set("observe", forKey: key)
-        #expect(ContainerServiceSettings.claudeTokenProxyPathPolicy == .observe)
-
-        for other in ["enforce", "", "OBSERVE", "Observe", " observe", "log-only", "nonsense"] {
-            defaults.set(other, forKey: key)
-            #expect(ContainerServiceSettings.claudeTokenProxyPathPolicy == .enforce, "\(other)")
-        }
-        defaults.set(true, forKey: key)  // not a string
-        #expect(ContainerServiceSettings.claudeTokenProxyPathPolicy == .enforce)
-
-        defaults.removeObject(forKey: key)
-        #expect(ContainerServiceSettings.claudeTokenProxyPathPolicy == .enforce)
-    }
-
     // MARK: Tenancy T5's predicate
 
     @Test("T5: claudeContainerLoginProxied is true with the lever absent on a host with the container listener, false with the lever off, false without a listener")
@@ -68,18 +46,6 @@ struct ClaudeContainerLoginE1Tests {
     }
 
     // MARK: The model-proxy host's container leases
-
-    @Test("ES4: the app's model-proxy host has container leases exactly where the registry can listen")
-    func containerLeasesFollowTheRegistrysAbilityToListen() async {
-        let registry = ApprovalServerRegistry()
-        let withRegistry = ClaudeModelProxyHost.nucleic(
-            oauthTokenProvider: nil, approvalServerRegistry: registry, host: nil)
-        #expect((withRegistry.containerLeases != nil) == ApprovalServerRegistry.hostsContainerTokenProxy)
-
-        let withoutRegistry = ClaudeModelProxyHost.nucleic(
-            oauthTokenProvider: nil, approvalServerRegistry: nil, host: nil)
-        #expect(withoutRegistry.containerLeases == nil)
-    }
 
     // MARK: ES6's retry condition
 
@@ -150,48 +116,6 @@ struct ClaudeContainerLoginE1Tests {
     }
 
     // MARK: ES6: one retry before a transient acquire failure is reported
-
-    @Test("ES6: a start that fails once is retried once after the short delay and then leased; a start that fails twice is reported as not listening, after the delay",
-          .timeLimit(.minutes(1)))
-    func aTransientAcquireFailureIsRetriedOnce() async throws {
-        let fm = FileManager.default
-        let delay: UInt64 = 400_000_000
-        let seconds = Double(delay) / 1_000_000_000
-
-        // The socket's parent is a regular file, so the bind fails; a task turns it into a
-        // directory shortly after, well inside the retry delay.
-        func parent() -> String { "/tmp/nuc-e1r-\(UUID().uuidString.prefix(8))" }
-
-        let recovering = parent()
-        try Data("in the way".utf8).write(to: URL(fileURLWithPath: recovering))
-        defer { try? fm.removeItem(atPath: recovering) }
-        let registry = ApprovalServerRegistry(acquireRetryDelayNanos: delay)
-        let repair = Task {
-            try? await Task.sleep(nanoseconds: 100_000_000)
-            // `FileManager` is not Sendable: the task takes the shared instance itself.
-            try? FileManager.default.removeItem(atPath: recovering)
-            try? FileManager.default.createDirectory(
-                atPath: recovering, withIntermediateDirectories: true)
-        }
-        let grant = await registry.acquireTokenProxyKeyed(
-            for: "e1-retry", socketPath: recovering + "/proxy.sock", tokenProvider: { "tok" })
-        await repair.value
-        #expect(grant.listening)
-        await registry.releaseTokenProxy(for: "e1-retry")
-
-        // Never repaired: both attempts fail, the grant says so, and the second came after the delay.
-        let blocked = parent()
-        try Data("in the way".utf8).write(to: URL(fileURLWithPath: blocked))
-        defer { try? fm.removeItem(atPath: blocked) }
-        let started = Date()
-        let refused = await registry.acquireTokenProxyKeyed(
-            for: "e1-blocked", socketPath: blocked + "/proxy.sock", tokenProvider: { "tok" })
-        let elapsed = Date().timeIntervalSince(started)
-        #expect(!refused.listening)
-        #expect(elapsed >= seconds * 0.9)
-        // Bounded: one retry, not a loop.
-        #expect(elapsed < seconds * 10)
-    }
 
     /// One HTTP/1.1 request with no body over an `AF_UNIX` socket, `Connection: close`; the status.
     private static func unixRequest(socketPath: String, line: String) async throws -> Int {

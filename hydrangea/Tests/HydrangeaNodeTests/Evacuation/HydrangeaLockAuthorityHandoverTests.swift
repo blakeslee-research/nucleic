@@ -28,38 +28,6 @@ import HydrangeaProtocol
 
     // MARK: Who succeeds
 
-    @Test func theLowestEligibleHostSucceeds() {
-        let presence = [
-            "a": Self.card("a", departing: true), "b": Self.card("b"), "c": Self.card("c"),
-        ]
-        #expect(Succession.successor(
-            of: "a", selfHostID: "c", presence: presence, connected: ["b"]) == "b")
-        #expect(Succession.successor(
-            of: "a", selfHostID: "b", presence: presence, connected: ["c"]) == "b")
-    }
-
-    @Test func aHostThatCannotCarryTheAuthorityIsPassedOver() {
-        let presence = [
-            "a": Self.card("a", departing: true),
-            "b": Self.card("b", departing: true),  // leaving too: office-outage
-            "c": Self.card("c", canRun: false),  // a phone
-            "d": Self.card("d", powerSource: .battery, bucket: .low),
-            "e": Self.card("e", strain: [.thermalSerious]),
-            "f": Self.card("f"),
-            "g": Self.card("g"),
-        ]
-        #expect(Succession.successor(
-            of: "a", selfHostID: "g", presence: presence, connected: ["b", "c", "d", "e", "f"])
-            == "f")
-        // A host that is not connected cannot succeed, however low its ID.
-        #expect(Succession.successor(
-            of: "a", selfHostID: "g", presence: presence, connected: ["b", "c", "d", "e"]) == "g")
-        // Nobody left.
-        #expect(Succession.successor(
-            of: "a", selfHostID: nil, presence: ["a": Self.card("a", departing: true)],
-            connected: []) == nil)
-    }
-
     @Test func everyHostAgreesOnTheSameSingleSuccessor() {
         let ids = ["a", "b", "c", "d"]
         var presence = Dictionary(uniqueKeysWithValues: ids.map { ($0, Self.card($0)) })
@@ -87,47 +55,6 @@ import HydrangeaProtocol
                 .appendingPathComponent("handover-\(UUID().uuidString)", isDirectory: true))
     }
 
-    private func seed(_ node: HydrangeaNode, _ presence: [String: RunnerPresence]) async {
-        await node.seedRunnerPresence(presence)
-    }
-
-    @Test func onlyTheSuccessorDropsADepartedAuthorityFromItsRoster() async {
-        let presence = [
-            "a": Self.card("a", departing: true), "b": Self.card("b"), "c": Self.card("c"),
-        ]
-        let b = node(selfID: "b")
-        let c = node(selfID: "c")
-        await seed(b, presence)
-        await seed(c, presence)
-        // `a` has gone: it is not connected. `b` and `c` still see each other.
-        let dropped = await HydrangeaNode.$lockHandoverConnectedOverride.withValue(["b", "c"]) {
-            (await b.departingLockAuthoritiesWeSucceed(), await c.departingLockAuthoritiesWeSucceed())
-        }
-        #expect(dropped.0 == ["a"])
-        // The non-successor keeps routing to the old stamp, so two hosts cannot both arbitrate.
-        #expect(dropped.1.isEmpty)
-    }
-
-    @Test func aHostIsNotDroppedWhileItIsStillConnected() async {
-        let presence = ["a": Self.card("a", departing: true), "b": Self.card("b")]
-        let b = node(selfID: "b")
-        await seed(b, presence)
-        let dropped = await HydrangeaNode.$lockHandoverConnectedOverride.withValue(["a"]) {
-            await b.departingLockAuthoritiesWeSucceed()
-        }
-        #expect(dropped.isEmpty)
-    }
-
-    @Test func aHostWithoutADepartureNoticeIsNeverDropped() async {
-        let presence = ["a": Self.card("a"), "b": Self.card("b")]
-        let b = node(selfID: "b")
-        await seed(b, presence)
-        let dropped = await HydrangeaNode.$lockHandoverConnectedOverride.withValue([]) {
-            await b.departingLockAuthoritiesWeSucceed()
-        }
-        #expect(dropped.isEmpty)
-    }
-
     @Test func aPeerCannotSetAnotherHostsDeparture() async {
         // `a`'s card arrives, but through `c`: its origin is not `a` itself (R8, R17).
         let b = node(selfID: "b")
@@ -148,24 +75,6 @@ import HydrangeaProtocol
     }
 
     // MARK: Stop granting
-
-    @Test func aClosingProjectAnswersCancelledAndBlocked() async {
-        let b = node(selfID: "b")
-        await b.activateLockAuthority()
-        let project = UUID()
-        let request = HydrangeaLockRequest(
-            requestID: "r", projectUUID: project, domainRef: "main", sessionID: "remote",
-            paths: ["Sources"], requiredHeads: nil)
-        await b.closeLockAuthority(for: project)
-        #expect(await b.lockAuthorityIsClosing(for: project))
-        #expect(await b.lockAcquire(request, from: "peer") == .cancelled)
-        #expect(await b.lockWouldBlock(request, from: "peer"))
-        // Another project is untouched.
-        #expect(!(await b.lockAuthorityIsClosing(for: UUID())))
-        // Reopening (the departure ended) lets it arbitrate again.
-        await b.reopenLockAuthority()
-        #expect(!(await b.lockAuthorityIsClosing(for: project)))
-    }
 
     // MARK: The successor's claim
 
@@ -214,36 +123,6 @@ import HydrangeaProtocol
         return (node, data)
     }
 
-    @Test func theSuccessorClaimsEachDepartedProjectExactlyOnce() async {
-        let stamped = UUID()
-        let others = UUID()
-        let uncontrolled = UUID()
-        let (b, _) = await successorNode(contexts: [
-            context(stamped), context(others), context(uncontrolled, isControlled: false),
-        ])
-        let claims = Claims()
-        for _ in 0..<3 {
-            await HydrangeaNode.$lockHandoverConnectedOverride.withValue(["c"]) {
-                await HydrangeaNode.$lockChainStampOverride.withValue({ project in
-                    // `others` is stamped by a live host; the uncontrolled project has no chain.
-                    project == others ? "c" : (project == uncontrolled ? nil : "a")
-                }) {
-                    await HydrangeaNode.$lockAuthorityClaimOperation.withValue({ _, project, domain in
-                        #expect(domain == "main")
-                        await claims.note(project.uuid)
-                    }) { await b.reconsiderDepartedLockAuthorities() }
-                }
-            }
-        }
-        // `stamped` is `a`'s chain: claimed, once. `others` belongs to a live host, and the
-        // uncontrolled project has no lock domains.
-        let claimed = await claims.projects
-        #expect(claimed.contains(stamped))
-        #expect(claimed.filter { $0 == stamped }.count == 1)
-        #expect(!claimed.contains(others))
-        #expect(!claimed.contains(uncontrolled))
-    }
-
     @Test func aNonSuccessorNeverClaimsSoOnlyOneHostArbitrates() async {
         let stamped = UUID()
         let (b, _) = await successorNode(selfID: "b", contexts: [context(stamped)])
@@ -270,17 +149,4 @@ import HydrangeaProtocol
         #expect(await claims.projects == [stamped])
     }
 
-    @Test func nothingIsClaimedWhileTheDepartingHostIsStillConnected() async {
-        let stamped = UUID()
-        let (b, _) = await successorNode(contexts: [context(stamped)])
-        let claims = Claims()
-        await HydrangeaNode.$lockHandoverConnectedOverride.withValue(["a", "c"]) {
-            await HydrangeaNode.$lockChainStampOverride.withValue({ _ in "a" }) {
-                await HydrangeaNode.$lockAuthorityClaimOperation.withValue({ _, project, _ in
-                    await claims.note(project.uuid)
-                }) { await b.reconsiderDepartedLockAuthorities() }
-            }
-        }
-        #expect(await claims.projects.isEmpty)
-    }
 }

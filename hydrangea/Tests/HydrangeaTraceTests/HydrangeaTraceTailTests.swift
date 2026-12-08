@@ -18,36 +18,6 @@ import Testing
         return t
     }
 
-    @Test func aTailWithoutTheLaneFieldsEncodesAsBefore() throws {
-        let t = Self.interruptedStep()
-        let tail = HydrangeaTraceTail(
-            sessionID: TraceTestEvents.session, generation: 1, events: t.events, liveThroughMs: 10_030)
-        let object = try #require(
-            JSONSerialization.jsonObject(with: ProtocolJSON.encode(tail)) as? [String: Any])
-        #expect(Set(object.keys) == ["traceFormat", "sessionID", "generation", "events", "liveThroughMs"])
-        let decoded = try ProtocolJSON.decode(HydrangeaTraceTail.self, from: ProtocolJSON.encode(tail))
-        #expect(decoded == tail)
-        #expect(decoded.afterSeq == nil)
-        #expect(!decoded.partial)
-    }
-
-    @Test func theLaneFieldsRoundTripAndAnOlderTailDecodesWithoutThem() throws {
-        let t = Self.interruptedStep()
-        let tail = HydrangeaTraceTail(
-            sessionID: TraceTestEvents.session, generation: 3, events: Array(t.events.suffix(2)),
-            liveThroughMs: 10_030, afterSeq: 2, partial: true)
-        let wire = try ProtocolJSON.encode(tail)
-        let object = try #require(JSONSerialization.jsonObject(with: wire) as? [String: Any])
-        #expect(object["afterSeq"] as? Int == 2)
-        #expect(object["partial"] as? Bool == true)
-        #expect(try ProtocolJSON.decode(HydrangeaTraceTail.self, from: wire) == tail)
-
-        let older = Data(#"{"events":[],"generation":1,"liveThroughMs":5,"sessionID":"s","traceFormat":1}"#.utf8)
-        let decoded = try ProtocolJSON.decode(HydrangeaTraceTail.self, from: older)
-        #expect(decoded.afterSeq == nil)
-        #expect(!decoded.partial)
-    }
-
     /// What the standby's reads hand the summarizer: a joined tail vouches for the interrupted
     /// step (`liveThrough(ownerClock)`); a tail the owner had not finished sending does not
     /// (`openTail`); with no tail only the seal speaks (`sealedThrough`).

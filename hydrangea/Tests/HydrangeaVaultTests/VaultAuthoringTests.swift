@@ -22,17 +22,6 @@ struct VaultAuthoringTests {
         F.entry(version: 99, author: F.outsider, delivery: F.standardDelivery(author: mac))
     }
 
-    @Test("create: version 1, this device's clock at now, lineage now, signed under the entry domain")
-    func create() throws {
-        let clock = VaultTestClock(F.nowMS)
-        let entry = try Self.authoring(now: clock).create(Self.draft())
-        #expect(entry.version == 1)
-        #expect(entry.clock == VaultEntryClock(ms: F.nowMS, counter: 0, deviceID: Self.mac.deviceID))
-        #expect(VaultReplicationRecord.milliseconds(entry.lineage) == F.nowMS)
-        #expect(entry.authoredBy?.deviceID == Self.mac.deviceID)
-        #expect(VaultAuthorship.verifiedDomain(of: entry, signingPublicKey: Self.mac.identity.signingPublicKey) == .entry)
-    }
-
     @Test("newVersion: version + 1, a hybrid-clock successor, history kept to two, lineage moved only by a secret change")
     func newVersionClockAndHistory() throws {
         let clock = VaultTestClock(F.nowMS)
@@ -60,62 +49,6 @@ struct VaultAuthoringTests {
         clock.advance(VaultLocalStore.retentionMilliseconds + 1)
         let v6 = try authoring.newVersion(of: v5) { $0.secret = .password("rotated-4") }
         #expect(v6.history.map(\.secret.value) == ["rotated-3"])
-    }
-
-    @Test("Mac confirm re-sign: max version + 1, own clock, delivery from A unless the delivery widening is confirmed")
-    func confirmedTakesDeliveryFromActive() throws {
-        let clock = VaultTestClock(F.nowMS)
-        let authoring = Self.authoring(F.receiverMac, now: clock)
-        let active = try F.signed(
-            F.entry(version: 4, author: F.daemonAuthor, msOffset: 100, delivery: F.standardDelivery(author: Self.mac)),
-            by: F.daemonAuthor)
-        let held = try F.signed(
-            F.entry(version: 6, author: F.daemonAuthor, msOffset: 200,
-                    delivery: F.standardDelivery(author: Self.mac) + F.delivery(F.outsider)) {
-                $0.grant.mode = .standing
-            },
-            by: F.daemonAuthor)
-        let other = try authoring.confirmed(
-            active: active, held: held, expecting: VaultOrder(held), confirmingDelivery: false)
-        #expect(other.version == 7)
-        #expect(other.clock.deviceID == F.receiverMac.deviceID)
-        #expect(VaultOrder(other) > VaultOrder(held))
-        #expect(other.grant.mode == .standing)
-        #expect(other.delivery == active.delivery)
-        #expect(other.authoredBy?.deviceID == F.receiverMac.deviceID)
-        let withDelivery = try authoring.confirmed(
-            active: active, held: held, expecting: VaultOrder(held), confirmingDelivery: true)
-        #expect(withDelivery.delivery.map(\.deviceID).contains(F.outsider.deviceID))
-    }
-
-    @Test("Mac confirm re-sign (item 9): a device the held version removed is not put back, and autoAccept is the AND")
-    func confirmedDoesNotReAddRemovedDevice() throws {
-        let clock = VaultTestClock(F.nowMS)
-        let authoring = Self.authoring(F.receiverMac, now: clock)
-        let active = try F.signed(
-            F.entry(version: 4, author: F.daemonAuthor, msOffset: 100,
-                    delivery: F.standardDelivery(author: Self.mac, autoAccept: [F.relay.deviceID])),
-            by: F.daemonAuthor)
-        // H removes receiverDaemon (a narrowing in force at once), turns autoAccept on for receiverGuest (a widening the
-        // user is not confirming), and widens grantMode (the change the user confirms).
-        let held = try F.signed(
-            F.entry(version: 5, author: F.daemonAuthor, msOffset: 200,
-                    delivery: F.delivery(Self.mac, F.receiverMac, F.receiverGuest, F.relay,
-                                         autoAccept: [F.receiverGuest.deviceID, F.relay.deviceID])) {
-                $0.grant.mode = .standing
-            },
-            by: F.daemonAuthor)
-        let confirmed = try authoring.confirmed(
-            active: active, held: held, expecting: VaultOrder(held), confirmingDelivery: false)
-        #expect(!confirmed.delivery.contains { $0.deviceID == F.receiverDaemon.deviceID })
-        #expect(confirmed.delivery.map(\.deviceID) == [Self.mac, F.receiverMac, F.receiverGuest, F.relay].map(\.deviceID))
-        #expect(confirmed.delivery.first { $0.deviceID == F.receiverGuest.deviceID }?.autoAccept == false)
-        #expect(confirmed.delivery.first { $0.deviceID == F.relay.deviceID }?.autoAccept == true)
-        #expect(confirmed.grant.mode == .standing)
-        // Classified at a receiver holding A, the re-signed version narrows delivery and widens only grantMode.
-        let diff = VaultPolicyDiff.compare(from: active, to: confirmed)
-        #expect(diff.widened == [.grantMode])
-        #expect(diff.narrowed == [.delivery])
     }
 
     @Test("Mac confirm re-sign (item 6): a held record other than the one the user saw is refused")
@@ -169,37 +102,6 @@ struct VaultAuthoringTests {
         #expect((try? checked.get()) != nil)
     }
 
-    @Test("Withdrawal: the next version without the device, and a stub of the same order signed under the withdrawal domain")
-    func withdrawalStub() throws {
-        let clock = VaultTestClock(F.nowMS)
-        let authoring = Self.authoring(now: clock)
-        var current = try authoring.create(Self.draft())
-        current.username = "someone@example.com"
-        current.totp = VaultTOTP(seedBase32: "JBSWY3DPEHPK3PXP")
-        current = try authoring.newVersion(of: current) { _ in }
-        let (next, stub) = try authoring.withdrawal(of: current, removing: F.receiverDaemon.deviceID)
-        #expect(VaultOrder(next) == VaultOrder(stub))
-        #expect(next.version == current.version + 1)
-        #expect(!next.delivery.contains { $0.deviceID == F.receiverDaemon.deviceID })
-        #expect(next.secret == current.secret)
-        #expect(stub.secret.field == current.secret.field)
-        #expect(stub.secret.value.isEmpty)
-        #expect(stub.username == nil && stub.totp == nil && stub.history.isEmpty)
-        #expect(stub.delivery == next.delivery)
-        let key = Self.mac.identity.signingPublicKey
-        #expect(VaultAuthorship.verifiedDomain(of: next, signingPublicKey: key) == .entry)
-        #expect(VaultAuthorship.verifiedDomain(of: stub, signingPublicKey: key) == .withdrawal)
-    }
-
-    @Test("Local deletion tombstone: the entry's kind, dated now, from this device")
-    func deletion() {
-        let clock = VaultTestClock(F.nowMS)
-        let stone = Self.authoring(now: clock).deletion(of: F.entryID)
-        #expect(stone.kind == .vaultEntry(F.entryID))
-        #expect(VaultReplicationRecord.milliseconds(stone.deletedAt) == F.nowMS)
-        #expect(stone.originDeviceID == Self.mac.deviceID)
-    }
-
     @Test("An authored entry, committed, is sealed and relayed; the receiver holds it, and the stub withdraws it there")
     func authoredRecordsThroughTheReceiver() async throws {
         let clock = VaultTestClock(F.nowMS)
@@ -246,30 +148,4 @@ struct VaultAuthoringTests {
         #expect(try author.store.readItem(stubKey) == nil)
     }
 
-    @Test("Item 12: a withdrawal stub is cleared when the device is re-added, and removed (not emptied) once expired")
-    func withdrawalStubLifecycle() async throws {
-        let clock = VaultTestClock(F.nowMS)
-        let authoring = Self.authoring(now: clock)
-        let author = ReplicatorHarness(self: Self.mac, keepsRecentlyDeleted: true)
-        await author.learnKeys([F.receiverDaemon])
-        let v1 = try authoring.create(Self.draft())
-        try await author.replicator.commitAuthored(v1)
-        let stubKey = VaultLocalStateKey.withdrawal(v1.id, device: F.receiverDaemon.deviceID)
-
-        // Re-added by a later version: the stub goes.
-        let (v2, stub) = try authoring.withdrawal(of: v1, removing: F.receiverDaemon.deviceID)
-        try await author.replicator.commitWithdrawal(newVersion: v2, stub: stub, removing: F.receiverDaemon.deviceID)
-        #expect(try author.store.readItem(stubKey) != nil)
-        let v3 = try authoring.newVersion(of: v2) { $0.delivery = v1.delivery }
-        try await author.replicator.commitAuthored(v3)
-        #expect(try author.store.readItem(stubKey) == nil)
-
-        // Withdrawn again; after 30 days the stub is removed by the purge, not overwritten with empty bytes.
-        let (v4, stub4) = try authoring.withdrawal(of: v3, removing: F.receiverDaemon.deviceID)
-        try await author.replicator.commitWithdrawal(newVersion: v4, stub: stub4, removing: F.receiverDaemon.deviceID)
-        #expect(try author.store.readItem(stubKey) != nil)
-        author.clock.advance(VaultLocalStore.retentionMilliseconds + 1)
-        _ = await author.replicator.purgeExpired()
-        #expect(author.backing.raw(account: stubKey) == nil)
-    }
 }

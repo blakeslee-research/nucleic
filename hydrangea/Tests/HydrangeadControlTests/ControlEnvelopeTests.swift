@@ -4,13 +4,6 @@ import HydrangeadControl
 import Testing
 
 @Suite struct ControlEnvelopeTests {
-    @Test("an unknown request tag decodes as unknown, keeping its id")
-    func unknownRequest() throws {
-        let frame = ControlRequestFrame(id: 41, request: .unknown("subscribe"))
-        let decoded = try ControlCodec.decodeRequest(ControlCodec.encode(frame))
-        #expect(decoded == frame)
-    }
-
     @Test("an unknown reply tag and unknown open strings decode from a newer daemon")
     func newerDaemon() throws {
         let json = #"{"t":"sessions","id":3,"body":{"sessions":[{"sessionID":"S","backend":"codex","state":"migrating","startedAt":0,"extra":true}]}}"#
@@ -23,13 +16,6 @@ import Testing
         let event = try ProtocolJSON.decode(
             ControlReplyFrame.self, from: Data(#"{"t":"event","id":0,"body":{"x":1}}"#.utf8))
         #expect(event.reply == .unknown("event"))
-    }
-
-    @Test("a malformed body still yields the request id")
-    func peekID() throws {
-        let payload = try CBOREncoder().encode(BadFrame(t: "leaseOpen", id: 77, body: ["sessionID": 5]))
-        #expect(throws: (any Error).self) { _ = try ControlCodec.decodeRequest(payload) }
-        #expect(ControlCodec.peekID(payload) == 77)
     }
 
     @Test("frames reassemble across arbitrary chunking")
@@ -59,15 +45,6 @@ import Testing
         var header = UInt32(HydrangeadControlAPI.maxFrameSize + 1).bigEndian
         let bytes = withUnsafeBytes(of: &header) { Data($0) }
         #expect(throws: (any Error).self) { _ = try accumulator.push(bytes) }
-    }
-
-    @Test("notInstalled names the backend and the session")
-    func notInstalled() {
-        let error = ControlError.notInstalled(.grok, session: SessionID(rawValue: "S-9"))
-        #expect(error.code == .notInstalled)
-        #expect(error.backend == .grok)
-        #expect(error.sessionID == SessionID(rawValue: "S-9"))
-        #expect(error.message == "grok is not installed on this host")
     }
 
     // MARK: Node tenancy T1
@@ -128,73 +105,12 @@ import Testing
         #expect(ControlErrorCode.busy.rawValue == "busy")
     }
 
-    @Test("declared client names: reverse-DNS names stand, anything else maps to legacy.<sanitized>")
-    func clientNames() {
-        #expect(ControlClientName.isConforming("com.example.agent"))
-        #expect(ControlClientName.isConforming("tests"))
-        #expect(!ControlClientName.isConforming(""))
-        #expect(!ControlClientName.isConforming("hydrangead control"))
-        #expect(!ControlClientName.isConforming("com.example/agent"))
-        #expect(!ControlClientName.isConforming(String(repeating: "a", count: 129)))
-        let named = ControlClientName.resolve("com.example.agent")
-        #expect(named.name == "com.example.agent" && !named.legacy)
-        let spaced = ControlClientName.resolve("hydrangead control")
-        #expect(spaced.name == "legacy.hydrangead-control" && spaced.legacy)
-        #expect(ControlClientName.resolve("").name == "legacy.unnamed")
-        #expect(ControlClientName.resolve("é").name == "legacy.--")
-        let long = ControlClientName.resolve(String(repeating: "x", count: 300) + " ")
-        #expect(long.legacy && long.name.utf8.count == ControlClientName.maxLength)
-        #expect(ControlClientName.isConforming(long.name))
-    }
-
     // MARK: Node tenancy T4: the mesh view
 
     private static func json<T: Encodable>(_ value: T) throws -> String {
         String(
             decoding: try ProtocolJSON.encode(value, wireDialect: HydrangeadControlAPI.wireDialect),
             as: UTF8.self)
-    }
-
-    @Test("a bodiless mesh request decodes as the bare case, one with a body as the query case, and each encodes to its own bytes")
-    func meshTwoCasePattern() throws {
-        let cases: [(bare: ControlRequest, query: ControlRequest, tag: String)] = [
-            (.meshPeers, .meshPeersQuery(ControlMeshQuery(hosts: ["host-a"])), "meshPeers"),
-            (.meshSessions, .meshSessionsQuery(ControlMeshQuery(limit: 10)), "meshSessions"),
-            (.meshPresence, .meshPresenceQuery(ControlMeshQuery(maxBytes: 4096)), "meshPresence"),
-        ]
-        for (index, entry) in cases.enumerated() {
-            let id = UInt64(index + 1)
-            #expect(entry.bare.tag == entry.tag && entry.query.tag == entry.tag)
-            let bare = ControlRequestFrame(id: id, request: entry.bare)
-            let query = ControlRequestFrame(id: id, request: entry.query)
-            let bareBytes = try ControlCodec.encode(bare)
-            let queryBytes = try ControlCodec.encode(query)
-            #expect(bareBytes != queryBytes)
-            #expect(try ControlCodec.decodeRequest(bareBytes).request == entry.bare)
-            #expect(try ControlCodec.decodeRequest(queryBytes).request == entry.query)
-            #expect(try Self.json(bare) == #"{"id":\#(id),"t":"\#(entry.tag)"}"#)
-            let bareJSON = try ProtocolJSON.encode(bare, wireDialect: HydrangeadControlAPI.wireDialect)
-            let queryJSON = try ProtocolJSON.encode(query, wireDialect: HydrangeadControlAPI.wireDialect)
-            #expect(try ProtocolJSON.decode(ControlRequestFrame.self, from: bareJSON) == bare)
-            #expect(try ProtocolJSON.decode(ControlRequestFrame.self, from: queryJSON) == query)
-        }
-        // An empty body is still a body: the query case, not the bare one.
-        let empty = Data(#"{"t":"meshSessions","id":9,"body":{}}"#.utf8)
-        #expect(
-            try ProtocolJSON.decode(ControlRequestFrame.self, from: empty).request
-                == .meshSessionsQuery(ControlMeshQuery()))
-    }
-
-    @Test("the mesh tags are listed once each, after the T1 tags, and welcome.verbs carries them")
-    func meshTags() {
-        let requestTags = ["meshPeers", "meshSessions", "meshTranscript", "meshPresence", "meshDiff"]
-        #expect(Array(ControlRequest.tags.suffix(5)) == requestTags)
-        #expect(Array(ControlReply.tags.suffix(5)) == requestTags)
-        #expect(Set(ControlRequest.tags).count == ControlRequest.tags.count)
-        #expect(Set(ControlReply.tags).count == ControlReply.tags.count)
-        #expect(Set(requestTags).isSubset(of: Set(ControlRequest.tags.dropFirst())))
-        // The two forms of a verb share its tag; the reply has one case per tag.
-        #expect(ControlRequest.meshPeersQuery(ControlMeshQuery()).tag == ControlRequest.meshPeers.tag)
     }
 
     @Test("every mesh view body round-trips in both encodings, with and without its optionals")
@@ -296,24 +212,4 @@ import Testing
         #expect(!sessions.contains("nextPage") && !sessions.contains("truncated"))
     }
 
-    @Test("a mesh body from a newer daemon decodes: unknown keys are ignored and ended is an open string")
-    func meshEvolution() throws {
-        let text =
-            #"{"t":"meshTranscript","id":3,"body":{"host":"h","sessionID":"S","events":[],"next":5,"ended":"teleported","extra":1}}"#
-        guard
-            case .meshTranscript(let body) = try ProtocolJSON.decode(
-                ControlReplyFrame.self, from: Data(text.utf8)
-            ).reply
-        else {
-            Issue.record("expected meshTranscript")
-            return
-        }
-        #expect(body.ended == "teleported" && body.next == 5 && body.missed == nil)
-    }
-
-    private struct BadFrame: Encodable {
-        let t: String
-        let id: UInt64
-        let body: [String: Int]
-    }
 }

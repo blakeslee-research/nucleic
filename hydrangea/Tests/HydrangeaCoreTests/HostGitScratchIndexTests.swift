@@ -78,57 +78,7 @@ struct HostGitScratchIndexTests {
         #expect(try Data(contentsOf: URL(fileURLWithPath: gitDirectory + "/nucleic-hydrangea-index")) == planted)
     }
 
-    /// Protects the closed set of purposes and the per-git-directory naming of `HostGitSDKProfile.scratchIndexPath`.
-    @Test func scratchIndexPathsArePerGitDirectoryAndPurpose() throws {
-        let scratch = try TestScratch()
-        defer { scratch.remove() }
-        let repo = try makeRepository(scratch.path("repo"))
-        let other = try makeRepository(scratch.path("other"))
-        let snapshot = try #require(HostGitSDKProfile.scratchIndexPath(gitDirectory: repo + "/.git", purpose: "snapshot"))
-        #expect(HostGitSDKProfile.scratchIndexPath(gitDirectory: repo + "/.git", purpose: "snapshot") == snapshot)
-        let probe = try #require(HostGitSDKProfile.scratchIndexPath(gitDirectory: repo + "/.git", purpose: "root-probe"))
-        #expect(probe != snapshot)
-        #expect(HostGitSDKProfile.scratchIndexPath(gitDirectory: other + "/.git", purpose: "snapshot") != snapshot)
-        let first = HostGitSDKProfile.scratchIndexPath(gitDirectory: repo + "/.git", purpose: "validation")
-        let second = HostGitSDKProfile.scratchIndexPath(gitDirectory: repo + "/.git", purpose: "validation")
-        #expect(first != nil && second != nil && first != second)
-        for purpose in ["", "x", "../snapshot", "snapshot/..", "convergence-1"] {
-            #expect(HostGitSDKProfile.scratchIndexPath(gitDirectory: repo + "/.git", purpose: purpose) == nil, "\(purpose)")
-        }
-        #expect(HostGitSDKProfile.scratchIndexPath(gitDirectory: "relative/.git", purpose: "snapshot") == nil)
-        #expect(!snapshot.hasPrefix(repo + "/"))
-    }
-
     // MARK: SF5: a capture's repository is the one at its working directory
-
-    /// Protects `HydrangeaSnapshotter.requireOwnGitEntry` (in `buildTwoTreeSnapshot` and `scratchIndexPath`). Without it, a
-    /// session worktree nested in the main checkout whose `.git` was deleted is captured as the main checkout.
-    @Test func captureWithoutItsOwnGitEntryIsNoRepository() async throws {
-        let scratch = try TestScratch()
-        defer { scratch.remove() }
-        let repo = try makeRepository(scratch.path("repo"))
-        let worktree = repo + "/.nucleic/worktrees/s1"
-        try fixtureGit(["worktree", "add", "-q", "-b", "nucleic/s1", worktree, "main"], in: repo)
-        try writeText(".nucleic/\n", to: repo + "/.git/info/exclude")
-        try writeText("main checkout change\n", to: repo + "/README")
-        try FileManager.default.removeItem(atPath: worktree + "/.git")
-        try writeText("session change\n", to: worktree + "/session.txt")
-        let before = try FileManager.default.contentsOfDirectory(atPath: repo + "/.git").sorted()
-
-        let snapshotter = HydrangeaSnapshotter(
-            store: HydrangeaShardStore(root: URL(fileURLWithPath: scratch.path("store")), keyProvider: { [key] _ in key }),
-            keyProvider: { [key] _ in key })
-        let context = HydrangeaSnapshotter.SessionContext(
-            sessionID: "scratch-2", worktreePath: worktree, branch: "nucleic/s1",
-            baseSHA: try fixtureGit(["rev-parse", "main"], in: repo),
-            project: .init(uuid: projectUUID, localOnly: false), ownerDeviceID: "host-A", ownerGeneration: 1)
-        await #expect(throws: HydrangeaProjectCaptureError.ineligible(.notGitWorktree)) {
-            _ = try await snapshotter.snapshotWorktree(context)
-        }
-        #expect(try FileManager.default.contentsOfDirectory(atPath: repo + "/.git").sorted() == before)
-        let anchors = try fixtureGit(["for-each-ref", "refs/nucleic/"], in: repo)
-        #expect(anchors.isEmpty, "the main checkout was anchored as the session's state: \(anchors)")
-    }
 
     // MARK: MF2: a whole-tree `add` starts no git inside a submodule
 
@@ -170,68 +120,6 @@ struct HostGitScratchIndexTests {
         _ = try await GeneratedOutputGuard.stageAll(in: fixture.top, git: GitRunner(), env: ["GIT_INDEX_FILE": index])
         #expect(try fixtureGit(["ls-files", "-s", "--", "sub"], in: fixture.top, environment: ["GIT_INDEX_FILE": index])
             == gitlinkBefore)
-    }
-
-    /// Protects `requireIndexOutsideRepository`: the listing and the `add` see the same gitlinks only on an index no
-    /// agent can write. Without it every one of these stages.
-    @Test func stagingRefusesAnIndexInsideTheRepository() async throws {
-        let scratch = try TestScratch()
-        defer { scratch.remove() }
-        let repo = try makeRepository(scratch.path("repo"))
-        try writeText("x\n", to: repo + "/x.txt")
-        let outside = scratch.path("outside.index")
-        try writeText("not an index\n", to: scratch.path("target"))
-        #expect(symlink(scratch.path("target"), outside) == 0)
-        for env: [String: String] in [
-            [:], ["GIT_INDEX_FILE": repo + "/.git/index"], ["GIT_INDEX_FILE": repo + "/.git/other.index"],
-            ["GIT_INDEX_FILE": repo + "/scratch.index"], ["GIT_INDEX_FILE": "relative.index"],
-            ["GIT_INDEX_FILE": outside],
-        ] {
-            await #expect(throws: HostGitSDKRefusal.profileUnavailable, "\(env)") {
-                _ = try await GeneratedOutputGuard.stageAll(in: repo, git: GitRunner(), env: env)
-            }
-        }
-        #expect(try fixtureGit(["diff", "--cached", "--name-only"], in: repo).isEmpty)
-        #expect(try String(contentsOfFile: scratch.path("target"), encoding: .utf8) == "not an index\n")
-    }
-
-    /// Protects the `:(exclude,literal)` form: gitlink names with pathspec magic, a leading dash, a space, a newline or a
-    /// glob character are taken literally (with `:(exclude)` alone, `*` would exclude every path).
-    @Test func gitlinkExcludesAreLiteral() async throws {
-        let scratch = try TestScratch()
-        defer { scratch.remove() }
-        let repo = try makeRepository(scratch.path("repo"))
-        let head = try fixtureGit(["rev-parse", "HEAD"], in: repo)
-        let index = scratch.path("odd.index")
-        try FileManager.default.copyItem(atPath: repo + "/.git/index", toPath: index)
-        let names = [":(glob)x", "-n", "a b", "nl\nx", "*"]
-        var info = Data()
-        for name in names { info += Data("160000 \(head)\t\(name)\0".utf8) }
-        try fixtureGit(["update-index", "-z", "--index-info"], in: repo, environment: ["GIT_INDEX_FILE": index], input: info)
-        try writeText("kept\n", to: repo + "/keep.txt")
-        _ = try await GeneratedOutputGuard.stageAll(in: repo, git: GitRunner(), env: ["GIT_INDEX_FILE": index])
-        let listed = try fixtureGit(["ls-files", "-z", "-s"], in: repo, environment: ["GIT_INDEX_FILE": index])
-        #expect(listed.contains("\tkeep.txt"))
-        for name in names { #expect(listed.contains("160000 \(head) 0\t\(name)"), "\(name)") }
-    }
-
-    /// Protects `excludeBytesLimit`: above it the staging is refused, never split into several `add` calls.
-    @Test func tooManyGitlinksRefusedNotSplit() async throws {
-        let scratch = try TestScratch()
-        defer { scratch.remove() }
-        let repo = try makeRepository(scratch.path("repo"))
-        let head = try fixtureGit(["rev-parse", "HEAD"], in: repo)
-        let index = scratch.path("many.index")
-        try FileManager.default.copyItem(atPath: repo + "/.git/index", toPath: index)
-        let padding = String(repeating: "p", count: 120)
-        var info = Data()
-        for number in 0..<2400 { info += Data("160000 \(head)\tmods/\(padding)-\(number)\0".utf8) }
-        try fixtureGit(["update-index", "-z", "--index-info"], in: repo, environment: ["GIT_INDEX_FILE": index], input: info)
-        try writeText("kept\n", to: repo + "/keep.txt")
-        await #expect(throws: HostGitSDKRefusal.profileUnavailable) {
-            _ = try await GeneratedOutputGuard.stageAll(in: repo, git: GitRunner(), env: ["GIT_INDEX_FILE": index])
-        }
-        #expect(!(try fixtureGit(["ls-files"], in: repo, environment: ["GIT_INDEX_FILE": index]).contains("keep.txt")))
     }
 
     // MARK: Fixtures

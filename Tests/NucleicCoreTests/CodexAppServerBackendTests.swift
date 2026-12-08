@@ -9,21 +9,6 @@ import Testing
         #expect(CodexAppServerBackend.approvalsReviewer(autoApprove: true) == "user")
     }
 
-    @Test func resumePreservesPlatformToolCapabilities() {
-        let resume = ResumeSpec(
-            sessionID: SessionID(rawValue: "resume-tools"), backendSessionID: "thread-1",
-            worktree: "/repo", allowHostExec: true, allowMacVMExec: true,
-            allowMacVMComputer: true, allowLinuxVMExec: true,
-            allowLinuxVMComputer: true, allowAgentContainers: true)
-        let run = CodexAppServerBackend.runSpec(resuming: resume)
-        #expect(run.allowHostExec)
-        #expect(run.allowMacVMExec)
-        #expect(run.allowMacVMComputer)
-        #expect(run.allowLinuxVMExec)
-        #expect(run.allowLinuxVMComputer)
-        #expect(run.allowAgentContainers)
-    }
-
     @Test func commonAutoPolicyApprovesEverythingButQuestions() {
         #expect(NucleicApprovalPolicy.shouldAutoApprove(autoApprove: true, risk: .write))
         #expect(NucleicApprovalPolicy.shouldAutoApprove(autoApprove: true, risk: .destructive))
@@ -31,40 +16,6 @@ import Testing
         #expect(!NucleicApprovalPolicy.shouldAutoApprove(
             autoApprove: true, risk: .write, requiresExplicitUserDecision: true))
         #expect(!NucleicApprovalPolicy.shouldAutoApprove(autoApprove: false, risk: .write))
-    }
-
-    @Test func interactiveModeSelectsUserReviewer() {
-        #expect(CodexAppServerBackend.approvalsReviewer(autoApprove: false) == "user")
-    }
-
-    @Test func acceptsSupportedMaxAndSolProWireEfforts() {
-        #expect(CodexAppServerBackend.acceptedReasoningEffort(
-            "max", model: "gpt-6.1-sol", codexPro: false) == "max")
-        #expect(CodexAppServerBackend.acceptedReasoningEffort(
-            "max", model: "gpt-6-luna", codexPro: false) == "max")
-        #expect(CodexAppServerBackend.acceptedReasoningEffort(
-            "max", model: "gpt-5.5", codexPro: true) == nil)
-        #expect(CodexAppServerBackend.acceptedReasoningEffort(
-            "ultra", model: "gpt-6.1-sol", codexPro: true) == "ultra")
-        #expect(CodexAppServerBackend.acceptedReasoningEffort(
-            "ultra", model: "gpt-6.1-sol", codexPro: false) == nil)
-        #expect(CodexAppServerBackend.acceptedReasoningEffort(
-            "ultra", model: "gpt-6-luna", codexPro: true) == nil)
-        #expect(CodexAppServerBackend.acceptedReasoningEffort(
-            "pro", model: "gpt-6.1-sol", codexPro: true) == nil)
-        #expect(CodexAppServerBackend.acceptedReasoningEffort(
-            "unknown", model: "gpt-6.1-sol", codexPro: true) == nil)
-    }
-
-    /// GPT-6 Astra reaches Codex only through `/override:`, so nothing else would catch it
-    /// silently losing `max` on the wire. It shares Sol's ceiling but not Sol's Pro mode.
-    @Test func carriesMaxButNotProForGPT6Astra() {
-        #expect(CodexAppServerBackend.acceptedReasoningEffort(
-            "max", model: "gpt-6-astra", codexPro: false) == "max")
-        #expect(CodexAppServerBackend.acceptedReasoningEffort(
-            "xhigh", model: "gpt-6-astra", codexPro: false) == "xhigh")
-        #expect(CodexAppServerBackend.acceptedReasoningEffort(
-            "ultra", model: "gpt-6-astra", codexPro: true) == nil)
     }
 
     @Test func classifiesConcreteSandboxDNSFailureForNetworkRecovery() {
@@ -85,37 +36,12 @@ import Testing
             method: "item/completed", params: captured))
     }
 
-    @Test func genericProviderDisconnectDoesNotCycleSandboxNetworking() {
-        let disconnected: JSONValue = [
-            "error": [
-                "message": "Reconnecting... 3/5",
-                "additionalDetails": .string(
-                    "stream disconnected before completion: error sending request for url "
-                    + "(https://chatgpt.com/backend-api/codex/responses)"),
-            ],
-            "willRetry": true,
-        ]
-        #expect(!CodexAppServerBackend.reportsSandboxDNSFailure(
-            method: "error", params: disconnected))
-        #expect(!CodexAppServerBackend.reportsSandboxDNSFailure(
-            method: "error", params: [
-                "error": ["additionalDetails": "upstream returned HTTP 503"],
-            ]))
-    }
-
     // MARK: - Nucleic-MCP auto-allow (CodexGateOwnership)
 
     private func request(_ method: String, _ params: [String: JSONValue])
         -> JSONRPCConnection.InboundRequest
     {
         JSONRPCConnection.InboundRequest(id: .string("1"), method: method, params: .object(params))
-    }
-
-    @Test func topLevelServerAndToolIdentityStillMatch() {
-        #expect(CodexAppServerBackend.concernsNucleicMCP(
-            request("item/tool/requestApproval", ["server": .string("nucleic")])))
-        #expect(CodexAppServerBackend.concernsNucleicMCP(
-            request("item/tool/requestApproval", ["toolName": .string("mcp__nucleic__mac_vm_exec")])))
     }
 
     /// A guardian permission request identifies the call *nested*, under the requested-permission

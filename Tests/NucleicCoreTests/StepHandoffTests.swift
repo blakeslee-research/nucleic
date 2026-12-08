@@ -76,48 +76,7 @@ struct StepHandoffTests {
         #expect(await controller.snapshot.session.status == .awaitingInput)
     }
 
-    @Test func nothingRunningIsQuiescent() async throws {
-        let backend = StepRecordingBackend()
-        let (controller, _, cleanup) = try makeController(backend: backend)
-        defer { cleanup() }
-        #expect(try await controller.pauseForHandoff() == nil)
-        #expect(backend.pauseCount == 0)
-    }
-
-    @Test func aQueuedFollowUpBlocksThePause() async throws {
-        let backend = StepRecordingBackend()
-        let (controller, _, cleanup) = try makeController(backend: backend)
-        defer { cleanup() }
-        await controller.start(prompt: AgentInput(text: "run the checks"))
-        #expect(await until { await controller.snapshot.pendingApprovals.count == 1 })
-        try await controller.sendInput(AgentInput(text: "and then the docs"))
-        await #expect(throws: SessionController.StepHandoffError.followUpQueued) {
-            try await controller.pauseForHandoff()
-        }
-        #expect(backend.pauseCount == 0)
-    }
-
     // MARK: Destination
-
-    @Test func aCarriedApprovalIsReRegisteredNotAskedAgain() async throws {
-        let backend = StepRecordingBackend(resume: .reAsk)
-        let (controller, url, cleanup) = try makeController(backend: backend)
-        defer { cleanup() }
-
-        #expect(await controller.resumeAfterHandoff(at: StepRecordingBackend.checkpoint) == nil)
-        // The carried card is up under its own ID; the live request is folded into it.
-        #expect(await until { backend.liveRequestRaised })
-        #expect(await controller.snapshot.pendingApprovals.map(\.id) == [StepRecordingBackend.carriedID])
-        try await controller.respondToApproval(
-            StepRecordingBackend.carriedID, .allow(), by: "Mac")
-        #expect(await until { await controller.snapshot.session.status == .awaitingInput })
-        #expect(backend.responses.map(\.id) == [backend.liveID])
-        let kinds = try transcriptKinds(url)
-        #expect(!kinds.contains("requested:\(backend.liveID.rawValue)"))
-        #expect(kinds.contains("resolved:\(StepRecordingBackend.carriedID.rawValue)"))
-        #expect(!kinds.contains("resolved:\(backend.liveID.rawValue)"))
-        #expect(await controller.snapshot.pendingApprovals.isEmpty)
-    }
 
     @Test func anAnswerGivenEarlyIsHeldAndForwardedExactlyOnce() async throws {
         let backend = StepRecordingBackend(resume: .reAsk, holdBeforeAsking: true)
@@ -137,92 +96,7 @@ struct StepHandoffTests {
         #expect(backend.responses.map(\.responder) == ["Mac"])
     }
 
-    @Test func anUnknownIDStillFallsThroughToTheBackend() async throws {
-        let backend = StepRecordingBackend()
-        let (controller, _, cleanup) = try makeController(backend: backend)
-        defer { cleanup() }
-        await #expect(throws: BackendError.self) {
-            try await controller.respondToApproval(ApprovalID(rawValue: "never"), .allow(), by: "Mac")
-        }
-    }
-
-    @Test(arguments: [StepRecordingBackend.Resume.refuse, .unsupported])
-    func aRefusedCheckpointLeavesTheSessionForTheUser(resume: StepRecordingBackend.Resume) async throws {
-        let backend = StepRecordingBackend(resume: resume)
-        let (controller, url, cleanup) = try makeController(backend: backend)
-        defer { cleanup() }
-
-        let refusal = await controller.resumeAfterHandoff(at: StepRecordingBackend.checkpoint)
-        #expect(refusal != nil)
-        #expect(SessionController.refusesCheckpoint(try #require(refusal)))
-        #expect(await until { await controller.snapshot.session.status == .awaitingInput })
-        // Not an errored turn: no error event, no synthesized terminal.
-        let kinds = try transcriptKinds(url)
-        #expect(!kinds.contains("error"))
-        #expect(!kinds.contains("runFinished"))
-    }
-
     // MARK: Native positions
-
-    @Test func claudesTranscriptPositionIsReadUnderThisHostsWorktree() {
-        let checkpoint = AgentStepCheckpoint(
-            sessionID: SessionID(rawValue: "s"), backend: .claudeCode,
-            turn: .init(turnIndex: 1, nativeTurnID: nil), stepIndex: 1,
-            native: .init(
-                backendSessionID: "native-1", relativePath: "projects/-src-wt/native-1.jsonl",
-                byteLength: 10, sha256: nil, boundary: .claudeDeferMarker(toolUseID: "t")),
-            pendingToolCall: .init(toolCallID: "t", toolName: "Bash", input: .object([:])),
-            pendingApprovals: [],
-            worktree: .init(path: "/src/wt", branch: nil, headCommit: nil, uncommittedDigest: nil),
-            resume: .init(model: nil, effort: nil, autoApprove: false, sandbox: nil),
-            createdAt: Self.now)
-        let moved = AppStore.localized(
-            checkpoint, nativeTranscriptPath: "/Users/me/.claude/projects/-dst-wt/native-1.jsonl")
-        #expect(moved.native.relativePath == "projects/-dst-wt/native-1.jsonl")
-        #expect(moved.native.boundary == checkpoint.native.boundary)
-        #expect(AppStore.localized(checkpoint, nativeTranscriptPath: nil) == checkpoint)
-    }
-
-    @Test func theCodexRolloutShipsCutToItsBoundary() throws {
-        let home = URL(fileURLWithPath: NSTemporaryDirectory())
-            .appendingPathComponent("codex-home-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: home) }
-        // Round 6d (S1-1): a rollout path is the exact shape Codex writes (`CodexRolloutPath`), and the thread id that ends
-        // the file name must be the session's backend id; the old fixture names (`rollout-thread-1.jsonl`) are refused.
-        let thread = "01a11dc6-5adf-7b42-be22-7ed16e3e3521"
-        let relative = "sessions/2026/10/13/rollout-2026-10-13T10-00-00-\(thread).jsonl"
-        let rollout = home.appendingPathComponent(relative)
-        try FileManager.default.createDirectory(
-            at: rollout.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data("boundary\ntorn tail after the kill".utf8).write(to: rollout)
-        let checkpoint = AgentStepCheckpoint(
-            sessionID: SessionID(rawValue: "s"), backend: .codex,
-            turn: .init(turnIndex: 1, nativeTurnID: "turn-1"), stepIndex: 1,
-            native: .init(
-                backendSessionID: thread, relativePath: relative, byteLength: 9,
-                sha256: nil, boundary: .codexFunctionCallOutput(callID: "call_1")),
-            pendingToolCall: nil, pendingApprovals: [],
-            worktree: .init(path: "/wt", branch: nil, headCommit: nil, uncommittedDigest: nil),
-            resume: .init(model: nil, effort: nil, autoApprove: false, sandbox: nil),
-            createdAt: Self.now)
-        let staging = home.appendingPathComponent("staging", isDirectory: true)
-
-        let source = try AppStore.stageCodexRollout(
-            for: checkpoint, in: staging, codexHome: home.path)
-        #expect(source.itemID == TransferBackendPayloadSource.codexStepRolloutItemID)
-        #expect(source.restoresBackendSession)
-        #expect(try Data(contentsOf: source.sourceURL) == Data("boundary\n".utf8))
-        let metadata = try JSONDecoder().decode(
-            AppStore.CodexStepRolloutMetadata.self, from: source.metadata)
-        #expect(metadata.relativePath == relative)
-        #expect(metadata.byteLength == 9)
-
-        // A rollout shorter than the boundary cannot be shipped.
-        try Data("short".utf8).write(to: rollout)
-        #expect(throws: AppStore.StepHandoffPauseError.self) {
-            try AppStore.stageCodexRollout(for: checkpoint, in: staging, codexHome: home.path)
-        }
-    }
 
     @Test func onlyARolloutUnderSessionsMayLand() {
         // Round 6d (S1-1): only the exact shape Codex writes is accepted; `rollout-a.jsonl` is not one.

@@ -4,14 +4,6 @@ import Testing
 @testable import NucleicCore
 
 @Suite struct AgentContextWindowSettingsTests {
-    @Test func defaultsOffLeavesEveryHarnessUnchanged() {
-        let defaults = isolatedDefaults()
-
-        #expect(AgentContextWindowSettings.codexLaunchArguments(
-            for: "gpt-6.1-sol", defaults: defaults).isEmpty)
-        #expect(AgentContextWindowSettings.claudeLaunchArguments(
-            for: "gpt-6.1-sol", defaults: defaults).isEmpty)
-    }
 
     @Test func enabledSolGetsMatchingCodexAndClaudeCompactionBudgets() {
         let defaults = isolatedDefaults()

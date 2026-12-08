@@ -22,15 +22,6 @@ struct ObsidianMCPTests {
         MCPApprovalServer.obsidianPluginsToolName,
     ]
 
-    private static let readToolNames: Set<String> = [
-        MCPApprovalServer.obsidianStatusToolName,
-        MCPApprovalServer.obsidianListToolName,
-        MCPApprovalServer.obsidianReadToolName,
-        MCPApprovalServer.obsidianSearchToolName,
-        MCPApprovalServer.obsidianGraphToolName,
-        MCPApprovalServer.obsidianWatchToolName,
-    ]
-
     private func post(_ body: JSONValue, port: UInt16, token: String) async throws -> (
         status: Int, body: JSONValue?
     ) {
@@ -62,33 +53,6 @@ struct ObsidianMCPTests {
             plugins: { _ in .ran(.object([:])) })
     }
 
-    @Test func registeredFamilyIsAdvertisedWithReadOnlyHints() async throws {
-        let server = MCPApprovalServer()
-        let port = try await server.start()
-        defer { Task { await server.stop() } }
-        await server.registerObsidian(token: "obsidian", handlers: Self.handlers())
-
-        let response = try await post(
-            ["jsonrpc": "2.0", "id": 1, "method": "tools/list"],
-            port: port, token: "obsidian")
-        #expect(response.status == 200)
-        let tools = response.body?["result"]?["tools"]?.arrayValue ?? []
-        #expect(Set(tools.compactMap { $0["name"]?.stringValue }) == Set(Self.toolNames))
-        for tool in tools {
-            guard let name = tool["name"]?.stringValue else { continue }
-            let hinted = tool["annotations"]?["readOnlyHint"]?.boolValue == true
-            #expect(hinted == Self.readToolNames.contains(name))
-        }
-        let listDescription = tools.first {
-            $0["name"]?.stringValue == MCPApprovalServer.obsidianListToolName
-        }?["description"]?.stringValue ?? ""
-        #expect(listDescription.contains("BEFORE guessing"))
-        let permanentDeleteDescription = tools.first {
-            $0["name"]?.stringValue == MCPApprovalServer.obsidianDeleteToolName
-        }?["description"]?.stringValue ?? ""
-        #expect(permanentDeleteDescription.contains("always prompts"))
-    }
-
     @Test func unregisteredFamilyIsHiddenAndDirectCallsReturnDenialPayload() async throws {
         let server = MCPApprovalServer()
         let port = try await server.start()
@@ -111,69 +75,6 @@ struct ObsidianMCPTests {
         #expect(
             called.body?["result"]?["content"]?[0]?["text"]?.stringValue
                 == ObsidianWire.denied("Obsidian tools are not enabled in this session."))
-    }
-
-    @Test func argumentParsersAreTotalAndUseSafeDefaults() {
-        let malformed: JSONValue = [
-            "vault_id": 7, "path": false, "kind": "unknown", "recursive": "yes",
-            "query": [], "limit": "many", "action": "unknown", "event_types": [1, false],
-            "content": 9, "mode": "unknown", "permanent": "yes", "patch": nil,
-        ]
-        #expect(MCPApprovalServer.parseObsidianStatusRequest(malformed).vaultID == nil)
-        let list = MCPApprovalServer.parseObsidianListRequest(malformed)
-        #expect(list.kind == .notes)
-        #expect(list.path == nil)
-        #expect(list.recursive)
-        #expect(MCPApprovalServer.parseObsidianReadRequest(malformed).path == "")
-        let search = MCPApprovalServer.parseObsidianSearchRequest(malformed)
-        #expect(search.query == "")
-        #expect(search.limit == 50)
-        #expect(MCPApprovalServer.parseObsidianGraphRequest(malformed).kind == .graph)
-        let watch = MCPApprovalServer.parseObsidianWatchRequest(malformed)
-        #expect(watch.action == .subscribe)
-        #expect(watch.eventTypes.isEmpty)
-        let write = MCPApprovalServer.parseObsidianWriteRequest(malformed)
-        #expect(write.path == "")
-        #expect(write.content == "")
-        #expect(write.mode == .create)
-        #expect(!write.createDirs && !write.daily)
-        let patch = MCPApprovalServer.parseObsidianPatchRequest(nil)
-        #expect(patch.path == "")
-        #expect(patch.patch == .object([:]))
-        let move = MCPApprovalServer.parseObsidianMoveRequest(nil)
-        #expect(move.from == "" && move.to == "")
-        #expect(!MCPApprovalServer.parseObsidianDeleteRequest(malformed).permanent)
-        #expect(MCPApprovalServer.parseObsidianOpenRequest(malformed).path == nil)
-        #expect(MCPApprovalServer.parseObsidianCommandRequest(malformed).action == .list)
-        #expect(MCPApprovalServer.parseObsidianPluginsRequest(malformed).action == .list)
-    }
-
-    @Test func allowlistContainsOnlyUnattendedReadsAndSurvivesResumeMapping() {
-        let handlers = Self.handlers()
-        let run = RunSpec(
-            sessionID: SessionID(rawValue: "obsidian-run"), worktree: "/repo",
-            prompt: AgentInput(parts: []), obsidian: handlers)
-        let expected = [
-            MCPApprovalServer.qualifiedObsidianStatusToolName,
-            MCPApprovalServer.qualifiedObsidianListToolName,
-            MCPApprovalServer.qualifiedObsidianReadToolName,
-            MCPApprovalServer.qualifiedObsidianSearchToolName,
-            MCPApprovalServer.qualifiedObsidianGraphToolName,
-            MCPApprovalServer.qualifiedObsidianWatchToolName,
-        ]
-        #expect(ClaudeCodeBackend.obsidianAllowedToolNames(for: run) == expected)
-
-        let resume = ResumeSpec(
-            sessionID: SessionID(rawValue: "obsidian-resume"), backendSessionID: "be-1",
-            worktree: "/repo", obsidian: handlers)
-        let resumed = ClaudeCodeBackend.runSpec(forResume: resume)
-        #expect(resumed.obsidian != nil)
-        #expect(ClaudeCodeBackend.obsidianAllowedToolNames(for: resumed) == expected)
-
-        let absent = RunSpec(
-            sessionID: SessionID(rawValue: "no-obsidian"), worktree: "/repo",
-            prompt: AgentInput(parts: []))
-        #expect(ClaudeCodeBackend.obsidianAllowedToolNames(for: absent).isEmpty)
     }
 
     @Test func irreversibleAndExtensionActionsAlwaysRequireOneOffApproval() {

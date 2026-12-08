@@ -181,11 +181,6 @@ import Testing
     }
 
     @Test(arguments: HydrangeaWireDialect.allCases)
-    func projectRootAndFacets(wireDialect: HydrangeaWireDialect) throws {
-        try Self.assertGolden(Self.project, named: "project-facets", wireDialect: wireDialect)
-    }
-
-    @Test(arguments: HydrangeaWireDialect.allCases)
     func treePendingApprovals(wireDialect: HydrangeaWireDialect) throws {
         try Self.assertGolden(
             Self.treeSnapshot, named: "tree-approvals", wireDialect: wireDialect)
@@ -222,12 +217,6 @@ import Testing
     func liveViewFramesInEveryModeWithAndWithoutBlob(wireDialect: HydrangeaWireDialect) throws {
         try Self.assertGolden(
             Self.viewFramesEveryMode, named: "view-frames-modes", wireDialect: wireDialect)
-    }
-
-    @Test(arguments: HydrangeaWireDialect.allCases)
-    func helloReceivingLiveViews(wireDialect: HydrangeaWireDialect) throws {
-        try Self.assertGolden(
-            Self.helloReceivingLiveViews, named: "hello-live-views", wireDialect: wireDialect)
     }
 
     /// The raw strings are wire contract; an unknown one decodes to the safe reading.

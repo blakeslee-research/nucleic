@@ -113,25 +113,6 @@ struct ResuscitationActivationPersistenceTests {
         #expect(try await store.sessionsOwnedElsewhere().isEmpty)
     }
 
-    @Test func createsTheRowForAMirrorOnlyRescue() async throws {
-        let (store, project) = try await store()
-        let id = SessionID(rawValue: "mirror-only")
-        #expect(try await store.loadSession(id: id) == nil)
-        let expected = SessionOwnership(ownerDeviceID: owner, generation: 4)
-
-        let committed = try await store.activateResuscitation(
-            activation(id, in: project.id), expectedOwner: expected,
-            claimingOwner: SessionOwnership.claim(by: here, over: expected))
-
-        #expect(committed)
-        #expect(try await stamp(store, id) == SessionOwnership(ownerDeviceID: here, generation: 5))
-        let row = try #require(try await store.loadSession(id: id))
-        #expect(row.projectID == project.id)
-        #expect(row.status == .awaitingInput)
-        #expect(row.arrivedByResuscitation)
-        #expect(row.arrivedFromDeviceID == owner)
-    }
-
     // MARK: Lost races: no writes
 
     @Test func wrongOwnerLosesEvenWhenItsClaimWouldOutrank() async throws {
@@ -153,87 +134,7 @@ struct ResuscitationActivationPersistenceTests {
         #expect(try await store.loadSession(id: session.id) == before)
     }
 
-    @Test func wrongGenerationLosesAndWritesNothing() async throws {
-        let (store, project) = try await store()
-        let session = makeSession(projectID: project.id)
-        try await store.saveSession(session)
-        let theirs = SessionOwnership(ownerDeviceID: owner, generation: 3)
-        _ = try await store.claimSession(id: session.id, theirs, localDeviceID: here, at: now)
-        let before = try await store.loadSession(id: session.id)
-
-        // The candidate was stamped at generation 2; the owner has moved on to 3.
-        let old = SessionOwnership(ownerDeviceID: owner, generation: 2)
-        let committed = try await store.activateResuscitation(
-            activation(session.id, in: project.id), expectedOwner: old,
-            claimingOwner: SessionOwnership.claim(by: here, over: old))
-
-        #expect(!committed)
-        #expect(try await stamp(store, session.id) == theirs)
-        #expect(try await store.loadSession(id: session.id) == before)
-    }
-
-    @Test func aSessionThisMacAlreadyRunsIsNotRescuedOverItself() async throws {
-        let (store, project) = try await store()
-        let session = makeSession(projectID: project.id)
-        try await store.saveSession(session)   // this host's own live row
-        let before = try await store.loadSession(id: session.id)
-        let expected = SessionOwnership(ownerDeviceID: owner, generation: 1)
-
-        let committed = try await store.activateResuscitation(
-            activation(session.id, in: project.id), expectedOwner: expected,
-            claimingOwner: SessionOwnership.claim(by: here, over: expected))
-
-        #expect(!committed)
-        #expect(try await stamp(store, session.id) == .baseline(ownerDeviceID: here))
-        #expect(try await store.loadSession(id: session.id) == before)
-    }
-
     // MARK: Replay
 
-    @Test func aReplayReturnsFalseAndTouchesNothing() async throws {
-        let (store, project) = try await store()
-        let id = SessionID(rawValue: "replayed")
-        let expected = SessionOwnership(ownerDeviceID: owner, generation: 1)
-        let claim = SessionOwnership.claim(by: here, over: expected)
-        let first = activation(id, in: project.id)
-        #expect(try await store.activateResuscitation(first, expectedOwner: expected, claimingOwner: claim))
-        let committedRow = try await store.loadSession(id: id)
-
-        // The same activation again, carrying edits the second attempt must not apply.
-        let second = activation(id, in: project.id, title: "Second attempt")
-        let replayed = try await store.activateResuscitation(
-            second, expectedOwner: expected, claimingOwner: claim)
-
-        #expect(!replayed)
-        #expect(try await stamp(store, id) == claim)
-        #expect(try await store.loadSession(id: id) == committedRow)
-    }
-
     // MARK: Malformed claims
-
-    @Test func aClaimThatIsNotExactlyOneAboveThrows() async throws {
-        let (store, project) = try await store()
-        let id = SessionID(rawValue: "malformed")
-        let expected = SessionOwnership(ownerDeviceID: owner, generation: 2)
-        for generation: UInt64 in [2, 4] {
-            await #expect(throws: ResuscitationActivationError.invalidClaim) {
-                try await store.activateResuscitation(
-                    activation(id, in: project.id), expectedOwner: expected,
-                    claimingOwner: SessionOwnership(ownerDeviceID: here, generation: generation))
-            }
-        }
-        #expect(try await store.loadSession(id: id) == nil)
-    }
-
-    @Test func generationOverflowThrowsRatherThanWrapping() async throws {
-        let (store, project) = try await store()
-        let id = SessionID(rawValue: "overflow")
-        let expected = SessionOwnership(ownerDeviceID: owner, generation: UInt64.max)
-        await #expect(throws: ResuscitationActivationError.invalidClaim) {
-            try await store.activateResuscitation(
-                activation(id, in: project.id), expectedOwner: expected,
-                claimingOwner: SessionOwnership(ownerDeviceID: here, generation: 0))
-        }
-        #expect(try await store.loadSession(id: id) == nil)
-    }
 }

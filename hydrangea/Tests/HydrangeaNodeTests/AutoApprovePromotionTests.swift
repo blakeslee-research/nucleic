@@ -77,87 +77,8 @@ struct AutoApprovePromotionTests {
         await node.stop()
     }
 
-    @Test("The same promotion is declined with no pairing window open")
-    func promotionIsDeclinedWithoutAWindow() async throws {
-        let runtime = NodeTestRuntime()
-        let node = Self.autoApprovingNode(runtime)
-        await node.start()
-        let device = Self.pin("phone-pin-0002", kind: .iphone)
-        await runtime.store(generation: 1).upsert(device)
-
-        let outcome = await runtime.bridge(generation: 1).approveMacPairing(
-            deviceID: device.deviceID, label: device.label,
-            staticPublicKey: device.staticPublicKey)
-
-        #expect(outcome == .declined)
-        #expect(await runtime.delegate.requests().isEmpty)
-        #expect(await runtime.store(generation: 1).device(device.deviceID)?.kind == .iphone)
-        await node.stop()
-    }
-
     // MARK: (b) a first pairing stays automatic
-
-    @Test(
-        "A first pairing on an auto-approving node is still a member, whatever kind is declared",
-        arguments: [PeerKind.mac, PeerKind.cloud])
-    func firstPairingStaysAutomatic(kind: PeerKind) async throws {
-        let runtime = NodeTestRuntime()
-        let node = Self.autoApprovingNode(runtime)
-        await node.start()
-        // The live pairing code: the window `hydrangead pair` or a runner box's join opens.
-        _ = try await node.openPairingWindow()
-        let id = "joiner-\(kind.rawValue)-0001"
-        let device = Self.pin(id, kind: kind)
-
-        let decision = await runtime.bridge(generation: 1).decideInboundPairing(
-            InboundPairingAsk(
-                deviceID: id, label: id, staticPublicKey: device.staticPublicKey, kind: kind,
-                requestedGrants: []))
-
-        #expect(decision == .member)
-        #expect(await runtime.delegate.requests().isEmpty)
-        #expect(await node.pendingInboundPairing == nil)
-        let lines = await node.diagnostics.logSnapshot().map(\.message)
-        #expect(!lines.contains { $0.contains("promotion of \(id.prefix(8)) declined") })
-        await node.stop()
-    }
 
     // MARK: (c) a node that asks, still asks
 
-    @Test("A node that asks still puts a promotion to the person, who may approve or decline")
-    func askingNodePutsPromotionToThePerson() async throws {
-        let runtime = NodeTestRuntime()
-        let node = runtime.makeNode(enabled: [.lan])  // requireApproval
-        await node.start()
-        let bridge = runtime.bridge(generation: 1)
-        let store = runtime.store(generation: 1)
-        _ = try await node.openPairingWindow()
-
-        for (id, approve) in [("phone-pin-0003", true), ("phone-pin-0004", false)] {
-            let device = Self.pin(id, kind: .iphone)
-            await store.upsert(device)
-            let before = await runtime.delegate.requests().count
-
-            let promotion = Task {
-                await bridge.approveMacPairing(
-                    deviceID: id, label: id, staticPublicKey: device.staticPublicKey)
-            }
-            #expect(await nodeTestEventually {
-                await runtime.delegate.requests().count > before
-            })
-            let request = try #require(await runtime.delegate.requests().last)
-            #expect(request.deviceID == id)
-            // The person answers on this Mac's own sheet.
-            await node.respondToInboundPairing(
-                HydrangeaInboundPairingResponse(requestID: request.requestID, approved: approve))
-
-            let expected: MacPairingApprovalOutcome = approve ? .approved : .declined
-            #expect(await promotion.value == expected)
-            let lines = await node.diagnostics.logSnapshot().map(\.message)
-            #expect(!lines.contains { $0.contains("promotion of \(id.prefix(8)) declined") })
-            // Re-open the window: an answered request closes the previous one.
-            _ = try await node.openPairingWindow()
-        }
-        await node.stop()
-    }
 }

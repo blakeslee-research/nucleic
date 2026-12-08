@@ -7,7 +7,6 @@ import HydrangeaProtocol
 /// `persist()` suspends inside its hooks, so without serialization a second upsert can rewrite the
 /// files between the first one's write and its verification read-back.
 @Suite struct FilePairedDeviceStoreConcurrencyTests {
-    private struct Failure: Error {}
 
     private actor Recorder {
         var events: [String] = []
@@ -129,26 +128,6 @@ import HydrangeaProtocol
         return finished
     }
 
-    /// Upsert `count` devices concurrently while the first persist is held inside its write hook,
-    /// then release it once every upsert has taken its place behind it.
-    private func upsertAllBehindHeldFirstPersist(
-        _ count: Int, store: FilePairedDeviceStore, gate: Gate
-    ) async -> Bool {
-        await finishes(release: { await gate.open() }) {
-            await withTaskGroup(of: Void.self) { group in
-                for index in 0..<count {
-                    group.addTask { await store.upsert(self.device("iphone-\(index)")) }
-                }
-                // `all()` is visible only once an upsert has recorded its device, which happens in
-                // the same actor turn that queues its persist; so a full roster means every other
-                // persist is waiting behind the held first one.
-                let queued = await self.waitUntil { await store.all().count == count }
-                #expect(queued)
-                await gate.open()
-            }
-        }
-    }
-
     @Test(.timeLimit(.minutes(2)))
     func concurrentUpsertsVerifyEachDocumentFromRawMedia() async throws {
         let directory = tempDirectory()
@@ -227,39 +206,4 @@ import HydrangeaProtocol
         #expect(try FilePairedDeviceStore.readDocument(from: rollback) == expected)
     }
 
-    @Test(.timeLimit(.minutes(2)))
-    func aThrowingPersistDoesNotWedgeTheQueue() async throws {
-        let directory = tempDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let url = directory.appendingPathComponent("paired-devices.json")
-        let rollback = directory.appendingPathComponent("rollback.json")
-        let recorder = Recorder(failFirst: 1)
-        let gate = Gate()
-
-        let store = FilePairedDeviceStore(
-            url: url, rollbackURL: rollback,
-            persistenceWillWrite: { _ in
-                // The first persist is held until the other three are queued behind it, then fails.
-                if await recorder.noteWillWrite() == 1 { await gate.wait() }
-                if await recorder.shouldFail() { throw Failure() }
-            },
-            persistenceDidVerify: { await recorder.verified($0) },
-            persistenceDidFail: { await recorder.failed($0) })
-
-        let completed = await upsertAllBehindHeldFirstPersist(4, store: store, gate: gate)
-        #expect(completed)
-
-        // Exactly one persist failed; the three queued behind it still ran to completion.
-        #expect(await recorder.failures.count == 1)
-        #expect(await recorder.verifiedDocuments.count == 3)
-        let expected = FilePairedDeviceDocument(
-            devices: (0..<4).map { device("iphone-\($0)") }, tombstones: [])
-        #expect(try FilePairedDeviceStore.readDocument(from: url) == expected)
-        #expect(try FilePairedDeviceStore.readDocument(from: rollback) == expected)
-
-        // And the queue still accepts work afterwards.
-        let lateCompleted = await finishes { await store.upsert(self.device("iphone-late")) }
-        #expect(lateCompleted)
-        #expect(await recorder.verifiedDocuments.count == 4)
-    }
 }

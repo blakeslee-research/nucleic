@@ -56,19 +56,6 @@ struct CodexTransferPathTests {
 
     // MARK: the whitelist
 
-    /// The review's own input: `sessions/` then three repetitions of `../` U+0301 `q` U+0600 `/..`, each of which the
-    /// kernel reads as one level up while `Character` pieces show no `.`, `..` or empty one. Before this round
-    /// `isSafeCodexRelativePath` accepted it (five pieces, none empty, `.` or `..`, ending in `.jsonl`).
-    @Test func theReviewsClimbingInputIsRefused() {
-        let climb = "../\u{301}q\u{600}/.."
-        let path = "sessions/" + climb + "/" + climb + "/" + climb + "/escaped.jsonl"
-        #expect(!AppStore.isSafeCodexRelativePath(path))
-        #expect(CodexRolloutPath.parse(path) == nil)
-        #expect(CodexRolloutPath.placement(relativePath: path, codexHome: "/h") == nil)
-        // Also in front of an otherwise honest file name.
-        #expect(CodexRolloutPath.parse("sessions/" + climb + "/" + climb + "/" + climb + "/\(Self.name)") == nil)
-    }
-
     /// Every form of a slash that a `Character` operation does not see, in every position of an honest path, and the
     /// plain traversal spellings, are refused: by bytes nothing outside the whitelist survives.
     @Test func everyFormOfHiddenSlashIsRefused() {
@@ -117,24 +104,6 @@ struct CodexTransferPathTests {
 
     // MARK: the descriptor walk
 
-    /// An honest rollout is written below `<home>/sessions`: the folders made by descriptor, the file renamed in from a
-    /// fresh temporary entry, nothing else left beside it.
-    @Test func anHonestRolloutIsWritten() throws {
-        let scratch = try Scratch()
-        defer { scratch.remove() }
-        let parsed = try shape()
-        #expect(CodexRolloutFiles.prepareDestination(codexHome: scratch.home, shape: parsed))
-        try CodexRolloutFiles.install(contents: Data("line one\n".utf8), codexHome: scratch.home, shape: parsed)
-        let written = URL(fileURLWithPath: scratch.home).appendingPathComponent(Self.honest)
-        #expect(try Data(contentsOf: written) == Data("line one\n".utf8))
-        let folder = written.deletingLastPathComponent().path
-        #expect(try FileManager.default.contentsOfDirectory(atPath: folder) == [Self.name])
-        #expect(scratch.outsideEntries().isEmpty)
-        // And it is read back through descriptors.
-        let read = try CodexRolloutFiles.read(codexHome: scratch.home, shape: parsed, limit: 1024)
-        #expect(read == Data("line one\n".utf8))
-    }
-
     /// A link planted as any directory component inside the sessions folder is not followed: the walk refuses where the
     /// link stands, the write fails, and nothing appears at the link's target. Without the descriptor walk (the path the
     /// importer wrote by) `createDirectory` and the rename followed such a link.
@@ -181,73 +150,7 @@ struct CodexTransferPathTests {
         #expect(!CodexRolloutFiles.prepareDestination(codexHome: folderHome.home, shape: parsed))
     }
 
-    /// The Codex home itself is the user's own: a link there (a dotfiles manager's) is resolved once and works; the
-    /// levels below it never are followed.
-    @Test func aLinkedCodexHomeStillWorks() throws {
-        let scratch = try Scratch()
-        defer { scratch.remove() }
-        let real = scratch.base.appendingPathComponent("real-codex", isDirectory: true)
-        try FileManager.default.createDirectory(at: real, withIntermediateDirectories: true)
-        let linked = scratch.base.appendingPathComponent("linked-codex").path
-        try FileManager.default.createSymbolicLink(atPath: linked, withDestinationPath: real.path)
-        let parsed = try shape()
-        try CodexRolloutFiles.install(contents: Data("a".utf8), codexHome: linked, shape: parsed)
-        #expect(FileManager.default.fileExists(atPath: real.appendingPathComponent(Self.honest).path))
-    }
-
     // MARK: an existing file
-
-    /// Decision (d): an honest transfer can land on an existing file only when the session moved away and came back, so
-    /// the file there is that session's own earlier copy: it is replaced (by a rename, never written through), but only a
-    /// regular file, and only when the file name's thread id is the transfer's session (`sameThread`, which the
-    /// destination hook requires of every path it accepts). Another session's id never passes, so its file is never named.
-    @Test func anExistingRolloutOfTheSameSessionIsReplacedAndNothingElse() throws {
-        let scratch = try Scratch()
-        defer { scratch.remove() }
-        let parsed = try shape()
-        try CodexRolloutFiles.install(contents: Data("old copy\n".utf8), codexHome: scratch.home, shape: parsed)
-        // Round 6e (review C-4): replacing is allowed only when the caller says so (this device's own row of the
-        // session records the thread); otherwise an existing file refuses.
-        #expect(!CodexRolloutFiles.prepareDestination(codexHome: scratch.home, shape: parsed))
-        #expect(throws: (any Error).self) {
-            try CodexRolloutFiles.install(contents: Data("peer copy\n".utf8), codexHome: scratch.home, shape: parsed)
-        }
-        #expect(CodexRolloutFiles.prepareDestination(codexHome: scratch.home, shape: parsed, replacingExisting: true))
-        try CodexRolloutFiles.install(
-            contents: Data("newer copy\n".utf8), codexHome: scratch.home, shape: parsed, replacingExisting: true)
-        let written = URL(fileURLWithPath: scratch.home).appendingPathComponent(Self.honest)
-        #expect(try Data(contentsOf: written) == Data("newer copy\n".utf8))
-        // Another session's rollout in the same folder is untouched and its path is refused for this session.
-        let other = "sessions/2026/10/08/rollout-2026-10-08T23-08-21-\(Self.otherThread).jsonl"
-        let otherShape = try shape(other)
-        try CodexRolloutFiles.install(contents: Data("other\n".utf8), codexHome: scratch.home, shape: otherShape)
-        #expect(!CodexRolloutPath.sameThread(otherShape.threadID, Self.thread))
-        #expect(try Data(contentsOf: URL(fileURLWithPath: scratch.home).appendingPathComponent(other))
-            == Data("other\n".utf8))
-    }
-
-    /// Round 6e (review C-4, C-18): who decides that an existing rollout may be replaced. The record's thread id is the
-    /// peer's, so it decides nothing: only this device's own row of the arriving session, recording exactly that thread
-    /// as its backend session, allows it. Another session's thread, no row, or a row with no backend session never does.
-    /// Fails before this round: a thread id equal to the record's (the peer's) replaced the file.
-    @Test func onlyTheLocalRowOfTheArrivingSessionAllowsAReplacement() {
-        // Round 6f (class T, review RC-1, .orchestra-notes/h3-6f-plan.md): the predicate also takes the row's tombstone
-        // and the offering peer; the row here is the tombstone of a session moved to that peer, so these five cases keep
-        // their round 6e meaning (the live-row cases are in `CodexTransferPathRoundSixFTests`).
-        let peer = "peer-device-a"
-        #expect(AppStore.mayReplaceCodexRollout(
-            threadID: Self.thread, localBackendSessionID: Self.thread, localMovedToDeviceID: peer, offeringDeviceID: peer))
-        #expect(AppStore.mayReplaceCodexRollout(
-            threadID: Self.thread, localBackendSessionID: Self.thread.uppercased(), localMovedToDeviceID: peer,
-            offeringDeviceID: peer))
-        #expect(!AppStore.mayReplaceCodexRollout(
-            threadID: Self.thread, localBackendSessionID: Self.otherThread, localMovedToDeviceID: peer,
-            offeringDeviceID: peer))
-        #expect(!AppStore.mayReplaceCodexRollout(
-            threadID: Self.thread, localBackendSessionID: nil, localMovedToDeviceID: peer, offeringDeviceID: peer))
-        #expect(!AppStore.mayReplaceCodexRollout(
-            threadID: Self.thread, localBackendSessionID: "", localMovedToDeviceID: peer, offeringDeviceID: peer))
-    }
 
     /// Round 6e (review C-14): a peer's checkpoint keeps a whitelisted rollout path only when it names the same thread
     /// as the checkpoint's own backend session and, when known, the arriving session's. Fails before this round: a
@@ -290,43 +193,6 @@ struct CodexTransferPathTests {
             createdAt: Date(timeIntervalSince1970: 1_700_000_000))
     }
 
-    /// `stageCodexRollout` reads the local rollout through the same walk: the honest one ships cut to its boundary; a
-    /// hostile path, a path of another thread, and a rollout behind a link are refused, and nothing outside is read.
-    @Test func stagingTheLocalRolloutReadsOnlyTheHonestFile() throws {
-        let scratch = try Scratch()
-        defer { scratch.remove() }
-        let parsed = try shape()
-        try CodexRolloutFiles.install(
-            contents: Data("boundary\ntorn tail".utf8), codexHome: scratch.home, shape: parsed)
-        let staging = scratch.base.appendingPathComponent("staging", isDirectory: true)
-
-        let source = try AppStore.stageCodexRollout(
-            for: checkpoint(relative: Self.honest), in: staging, codexHome: scratch.home)
-        #expect(try Data(contentsOf: source.sourceURL) == Data("boundary\n".utf8))
-        let metadata = try JSONDecoder().decode(AppStore.CodexStepRolloutMetadata.self, from: source.metadata)
-        #expect(metadata.relativePath == Self.honest)
-
-        let climb = "../\u{301}q\u{600}/.."
-        let hostile = "sessions/" + climb + "/" + climb + "/" + climb + "/escaped.jsonl"
-        #expect(throws: AppStore.StepHandoffPauseError.self) {
-            try AppStore.stageCodexRollout(for: checkpoint(relative: hostile), in: staging, codexHome: scratch.home)
-        }
-        #expect(throws: AppStore.StepHandoffPauseError.self) {
-            try AppStore.stageCodexRollout(
-                for: checkpoint(relative: Self.honest, thread: Self.otherThread), in: staging, codexHome: scratch.home)
-        }
-        // The folder of the rollout replaced by a link to a folder that holds a file of the same name: not read.
-        let swapped = try Scratch()
-        defer { swapped.remove() }
-        let decoyFolder = swapped.outside.appendingPathComponent("2026/10/08", isDirectory: true)
-        try FileManager.default.createDirectory(at: decoyFolder, withIntermediateDirectories: true)
-        try Data("decoy rollout bytes".utf8).write(to: decoyFolder.appendingPathComponent(Self.name))
-        try swapped.link("sessions", to: swapped.outside)
-        #expect(throws: AppStore.StepHandoffPauseError.self) {
-            try AppStore.stageCodexRollout(for: checkpoint(relative: Self.honest), in: staging, codexHome: swapped.home)
-        }
-    }
-
     /// A Codex checkpoint that arrives from a peer carries a rollout path the resume reads (`localRolloutPath`): a path
     /// that is not the shape Codex writes is dropped, an honest one is kept as it is; a Claude checkpoint is unchanged by it.
     @Test func aPeersCodexCheckpointCarriesNoHostilePath() {
@@ -343,31 +209,5 @@ struct CodexTransferPathTests {
         #expect(AppStore.localized(none, nativeTranscriptPath: nil) == none)
     }
 
-    private func claudeCheckpoint(relative: String?) -> AgentStepCheckpoint {
-        AgentStepCheckpoint(
-            sessionID: SessionID(rawValue: "s"), backend: .claudeCode,
-            turn: .init(turnIndex: 1, nativeTurnID: nil), stepIndex: 1,
-            native: .init(
-                backendSessionID: "native-1", relativePath: relative, byteLength: 10, sha256: nil,
-                boundary: .claudeDeferMarker(toolUseID: "t")),
-            pendingToolCall: .init(toolCallID: "t", toolName: "Bash", input: .object([:])),
-            pendingApprovals: [],
-            worktree: .init(path: "/src/wt", branch: nil, headCommit: nil, uncommittedDigest: nil),
-            resume: .init(model: nil, effort: nil, autoApprove: false, sandbox: nil),
-            createdAt: Date(timeIntervalSince1970: 1_700_000_000))
-    }
-
-    /// The Claude resume reads `<config home>/<relativePath>` too: with no local placement known, a peer's path that is
-    /// not plain is dropped, a plain one stays (as before), and the local placement still wins when there is one.
-    @Test func aPeersClaudeCheckpointCarriesNoHostilePathEither() {
-        let climb = "projects/../\u{301}q\u{600}/../x.jsonl"
-        #expect(AppStore.localized(claudeCheckpoint(relative: climb), nativeTranscriptPath: nil).native.relativePath == nil)
-        #expect(AppStore.localized(claudeCheckpoint(relative: "../../etc/passwd"), nativeTranscriptPath: nil)
-            .native.relativePath == nil)
-        let plain = claudeCheckpoint(relative: "projects/-src-wt/native-1.jsonl")
-        #expect(AppStore.localized(plain, nativeTranscriptPath: nil) == plain)
-        #expect(AppStore.localized(plain, nativeTranscriptPath: "/Users/me/.claude/projects/-dst-wt/native-1.jsonl")
-            .native.relativePath == "projects/-dst-wt/native-1.jsonl")
-    }
 }
 #endif

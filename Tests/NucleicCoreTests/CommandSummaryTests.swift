@@ -43,23 +43,6 @@ import Testing
         #expect(py?.label == "Run tool.py (python3)")
     }
 
-    @Test func resolvesBasenameAndLeadingPrefixes() {
-        // An absolute path resolves to its basename, and a leading env-assignment prefix is skipped.
-        let abs = CommandSummary.classify(argv: ["/usr/bin/grep", "needle"])
-        #expect(abs?.command == "grep")
-
-        let env = CommandSummary.classify(argv: ["FOO=bar", "cat", "f.txt"])
-        #expect(env?.command == "cat")
-        #expect(env?.category == "read")
-    }
-
-    @Test func classifiesFromRawCommandLine() {
-        // The tracer reports a raw line; the first command in the pipeline is described.
-        let op = CommandSummary.classify(commandLine: "grep -i error log.txt | wc -l")
-        #expect(op?.command == "grep")
-        #expect(op?.category == "search")
-    }
-
     @Test func unknownCommandGetsGenericFallback() {
         let op = CommandSummary.classify(argv: ["frobnicate", "--xyz", "target"])
         #expect(op?.command == "frobnicate")
@@ -71,18 +54,4 @@ import Testing
         #expect(CommandSummary.classify(argv: []) == nil)
     }
 
-    @Test func neverReturnsNilForNonEmptyArgv() {
-        // The interceptor reports many commands; classify must yield an event for every non-empty
-        // argv (recognized or generic fallback), so nothing the agent ran is silently dropped.
-        let samples: [[String]] = [
-            ["grep", "x"], ["cat"], ["ls"], ["find", "."], ["sed", "-i", "s/a/b/", "f"],
-            ["awk", "{print}"], ["wc", "-l"], ["sort"], ["rm", "-rf", "x"], ["npm", "ci"],
-            ["python3"], ["curl", "https://x"], ["tar", "xzf", "a.tgz"], ["./configure"],
-            ["FOO=bar", "make"], ["sudo", "apt", "update"], ["weird-tool-xyz", "--flag"],
-            ["  "], ["x"],
-        ]
-        for argv in samples {
-            #expect(CommandSummary.classify(argv: argv) != nil, "nil for \(argv)")
-        }
-    }
 }

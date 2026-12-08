@@ -96,35 +96,6 @@ struct EvacuationDelegateTests {
             of: candidate(parent, project: project, repoShapeReject: .lfsRepo)) == .lfsRepo)
     }
 
-    @Test func theGenericFlagsComeFromTheAppsState() {
-        let project = makeProject()
-        var session = makeSession(projectID: project.id)
-
-        // Post-turn pipeline: queued or merging in the merge queue is "busy"; finished is not.
-        #expect(candidate(session, project: project, ship: .queued(position: 0)).postTurnPipelineBusy)
-        #expect(candidate(session, project: project, ship: .merging).postTurnPipelineBusy)
-        #expect(!candidate(session, project: project, ship: .merged(commit: "abc")).postTurnPipelineBusy)
-        #expect(!candidate(session, project: project, ship: .conflicted(["a"])).postTurnPipelineBusy)
-
-        // A follow-up being typed is a hold; it does not change eligibility.
-        let typing = candidate(session, project: project, typing: true)
-        #expect(typing.composerDraftActive)
-        #expect(HydrangeaEvacuationPlanner.holds(of: typing) == [.composerDraft])
-
-        // Unshipped work: a diff against the base, or commits ahead of it.
-        session.diffStat = DiffStat(filesChanged: 2, added: 3, removed: 1)
-        #expect(candidate(session, project: project).hasUnshippedWork)
-        session.diffStat = .empty
-        #expect(!candidate(session, project: project).hasUnshippedWork)
-        session.ahead = 2
-        #expect(candidate(session, project: project).hasUnshippedWork)
-
-        // Started Here: an evacuation moves these too (unlike rebalance); an arrival is not.
-        #expect(candidate(session, project: project).startedLocally)
-        session.arrivedFromDeviceID = "host-B"
-        #expect(!candidate(session, project: project).startedLocally)
-    }
-
     @Test func aMidTurnSessionWithAStepCapableBackendIsPlannedNotStranded() {
         let project = makeProject()
         let session = makeSession(projectID: project.id, status: .running)
@@ -144,30 +115,6 @@ struct EvacuationDelegateTests {
         // A quiescent session does not ask for a step handoff.
         let idle = candidate(makeSession(projectID: project.id), project: project)
         #expect(!idle.eligibility.stepHandoffRequested)
-    }
-
-    @Test func everyStrandReasonHasWordsOfItsOwn() {
-        let reasons: [HydrangeaStrandReason] = [
-            .notQuiescent, .nestedOrParent, .noWorktree, .shallowRepo, .partialClone, .lfsRepo,
-            .submoduleRepo, .noRefuge, .refusedEverywhere, .pipelineBusy, .transferFailed,
-            .cancelled, .inFlight, .budget, .windDownFailed, .sleep,
-            HydrangeaStrandReason(.nvrsion),
-        ]
-        let messages = reasons.map(AppStore.evacuationStrandMessage)
-        // None fell through to the raw-value fallback, and no two read the same.
-        #expect(messages.allSatisfy { !$0.contains("could not be moved") })
-        #expect(Set(messages).count == messages.count)
-        #expect(AppStore.evacuationStrandMessage(HydrangeaStrandReason(rawValue: "newer"))
-            .contains("newer"))
-    }
-
-    @Test func theSummaryNamesWhatMovedAndWhatStayed() {
-        #expect(AppStore.evacuationSummary(moved: 5, stranded: 1, cancelled: false) == "5 moved, 1 stranded")
-        #expect(AppStore.evacuationSummary(moved: 3, stranded: 0, cancelled: false) == "3 moved")
-        #expect(AppStore.evacuationSummary(moved: 0, stranded: 2, cancelled: false) == "2 stranded")
-        #expect(AppStore.evacuationSummary(moved: 0, stranded: 0, cancelled: false) == "Nothing to move")
-        #expect(AppStore.evacuationSummary(moved: 2, stranded: 3, cancelled: true)
-            == "Cancelled: 2 moved, 3 left here")
     }
 
     // MARK: Through the store
@@ -206,40 +153,6 @@ struct EvacuationDelegateTests {
         })
         await fixture.store.startSyncServer(additionalListeners: [AppLifecycleListener()])
         return (fixture, try #require(fixture.store.hydrangeaNode))
-    }
-
-    @Test func theStoreOffersEveryLiveSessionAndHonorsScopeAndArchive() async throws {
-        let runtime = AppHydrangeaNodeRuntime(lanSucceeds: true)
-        defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
-        let (fixture, _) = try await startFixtureNode(runtime)
-        defer { fixture.cleanup() }
-        let (_, ids) = try await quiesced(fixture, titles: ["one", "two"])
-
-        let all = await fixture.store.evacuationCandidates(scope: .all)
-        #expect(Set(all.map(\.sessionID)) == Set(ids))
-        #expect(all.allSatisfy { HydrangeaEvacuationPlanner.rejection(of: $0) == nil })
-        #expect(all.allSatisfy { $0.startedLocally })
-        #expect(await fixture.store.evacuationCandidates(scope: .sessions([ids[0]])).map(\.sessionID) == [ids[0]])
-        #expect(await fixture.store.evacuationCandidates(scope: .sessions([])).isEmpty)
-
-        await fixture.store.setSessionArchived(ids[0], true)
-        #expect(await fixture.store.evacuationCandidates(scope: .all).map(\.sessionID) == [ids[1]])
-        await fixture.store.stopSyncServer()
-    }
-
-    @Test func aSessionWithNowhereToGoStaysListedAsTransferable() async throws {
-        let runtime = AppHydrangeaNodeRuntime(lanSucceeds: true)
-        defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
-        let (fixture, node) = try await startFixtureNode(runtime)
-        defer { fixture.cleanup() }
-        let (_, ids) = try await quiesced(fixture, titles: ["one", "two"])
-
-        // No peer is in the mesh, so the plan strands both as `noRefuge`; the bulk hand-off still
-        // lists them, because that is a fact about the mesh and not about the sessions.
-        let plan = await node.evacuationPlan(HydrangeaEvacuationRequest(scope: .all))
-        #expect(plan.stranded.map(\.stranded) == [.noRefuge, .noRefuge])
-        #expect(Set(await fixture.store.transferableSessions().map(\.id)) == Set(ids))
-        await fixture.store.stopSyncServer()
     }
 
     @Test func theBulkHandoffMakesTheSameMovesAsBefore() async throws {

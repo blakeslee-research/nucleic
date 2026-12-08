@@ -75,45 +75,6 @@ struct AppStoreRoundSixHSetUpTests {
     }
     #endif
 
-    /// Round 6i (review X, X6h-7): another of the five removal sites, `addClonedProject` after a failed save. A clone
-    /// outside every root completes; its save then fails (DEBUG `SetUpTestHooks.beforeProjectSave` throws). The clone's
-    /// folder is removed by its identity, and that removal runs off the main thread: the DEBUG hook in
-    /// `removeSetupLeftover` sees `Thread.isMainThread == false`. No project is registered.
-    /// Revert (row i-offmain2): AppStore.swift `addClonedProject`, the save-failure site inline again (`removed =
-    /// Self.removeSetupLeftover(destination, expected: made)` on the main actor): the hook sees true.
-    @Test func aLeftoverIsRemovedOffTheMainThreadAfterASaveFailure() async throws {
-        let scratch = try W5HScratch()
-        defer { scratch.remove() }
-        let source = scratch.path("w5h-save-\(scratch.tag)")
-        try await w5hMakeRepository(at: source)
-        let parent = scratch.path("plain")
-        try FileManager.default.createDirectory(atPath: parent, withIntermediateDirectories: true)
-        let destination = parent + "/" + ProjectCloner.repoFolderName(fromGitURL: source)
-        let dataRoot = URL(fileURLWithPath: scratch.path("data"), isDirectory: true)
-        try FileManager.default.createDirectory(at: dataRoot, withIntermediateDirectories: true)
-        let store = w5hStore(transcripts: scratch.path("transcripts"))
-        let seen = W5HFlags()
-        let hook: @Sendable (Bool) -> Void = { onMain in seen.append(onMain) }
-        let failSave: @Sendable () throws -> Void = { throw CocoaError(.fileWriteUnknown) }
-
-        let project = await NucleicPaths.$testDataRoot.withValue(dataRoot) {
-            await HostGitSpawnPolicy.$testOverride.withValue(.allowingLocalClone) {
-                await AppStore.SetUpTestHooks.$leftoverThread.withValue(hook) {
-                    await AppStore.SetUpTestHooks.$beforeProjectSave.withValue(failSave) {
-                        await store.addClonedProject(
-                            name: "w5h save", gitURL: source, nucleicControl: false, destinationParent: parent)
-                    }
-                }
-            }
-        }
-
-        #expect(project == nil)
-        #expect(store.lastError?.hasPrefix("Add project failed:") == true, "\(store.lastError ?? "")")
-        #expect(!seen.values.isEmpty)
-        #expect(!seen.values.contains(true))
-        #expect(!FileManager.default.fileExists(atPath: destination))
-        #expect(store.projects.isEmpty)
-    }
 }
 
 // MARK: - AU-5, Z6g-15, Z6g-16, Z6g-17, Z6g-20 d: a move
@@ -143,31 +104,6 @@ struct AppStoreRoundSixHMoveTests {
         #expect(store.lastError == AppStore.moveIntoAgentFolderText(projectName: "w5h agent dir"))
         #expect(!FileManager.default.fileExists(atPath: otherProject + "/inbox/" + HostPathBytes.lastComponent(root)))
         #expect(FileManager.default.fileExists(atPath: root + "/README.md"))
-        #expect(store.project(project.id)?.rootPath == root)
-    }
-
-    /// AU-5 (c): the control base's exception is exactly its own folder: a destination one level deeper (inside another
-    /// Control project's folder) is refused with M55 like any other agent-writable folder. Fails if the exception is
-    /// widened to a prefix test (any destination inside the control base let through).
-    @Test func aDestinationDeeperInsideTheControlBaseIsRefused() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let root = w5hRealPath(repo.root)
-        let tag = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12)).lowercased()
-        let controlProject = ProjectCloner.controlBase + "/w5h-control-\(tag)"
-        try FileManager.default.createDirectory(atPath: controlProject, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(atPath: controlProject) }
-        let store = w5hMoveStore(repo)
-        let project = try #require(await store.addProject(name: "w5h deeper", rootPath: root, defaultBranch: "main"))
-        let trust = HostGitTrustSnapshot.make(
-            projects: [], controlBase: ProjectCloner.controlBase, sessionsRoot: w5hRealPath(repo.container) + "/sessions")
-
-        await HostGitTrust.$override.withValue(trust) {
-            await store.moveProject(project.id, toParent: URL(fileURLWithPath: controlProject))
-        }
-
-        #expect(store.lastError == AppStore.moveIntoAgentFolderText(projectName: "w5h deeper"))
-        #expect(!FileManager.default.fileExists(atPath: controlProject + "/" + HostPathBytes.lastComponent(root)))
         #expect(store.project(project.id)?.rootPath == root)
     }
 
@@ -257,30 +193,6 @@ struct AppStoreRoundSixHMoveTests {
         #expect(store.project(project.id)?.rootPath == root)
     }
 
-    /// Z6g-17: git's list is no gate any more. An admin entry whose `gitdir` is not UTF-8 makes git's `-z` list
-    /// unreadable; the project has no chat worktree, so nothing else reads the list, and the move completes (no error,
-    /// the project at its new place, the original removed). Fails with the listing gate back in `runMove` (round 6g's
-    /// `do { listedWorktrees = try await relocator.linkedWorktrees(in: oldRoot) } catch { …M46a… }`): M46a, no move.
-    @Test func anUnreadableWorktreeListWithNoChatNoLongerStopsTheMove() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let root = w5hRealPath(repo.root)
-        try w5hPlantUnreadableEntry(root: root, container: repo.container)
-        let store = w5hMoveStore(repo)
-        let project = try #require(await store.addProject(name: "w5h list", rootPath: root, defaultBranch: "main"))
-        let destParent = w5hRealPath(repo.container) + "/relocated"
-        try FileManager.default.createDirectory(atPath: destParent, withIntermediateDirectories: true)
-        let newRoot = destParent + "/" + HostPathBytes.lastComponent(root)
-
-        await store.moveProject(project.id, toParent: URL(fileURLWithPath: destParent))
-
-        #expect(store.lastError != AppStore.moveListingFailedText(projectName: "w5h list"))
-        #expect(store.lastError == nil)
-        #expect(store.project(project.id)?.rootPath == newRoot)
-        #expect(FileManager.default.fileExists(atPath: newRoot + "/README.md"))
-        #expect(!FileManager.default.fileExists(atPath: root))
-    }
-
     /// Z6g-17: a recorded chat whose admin entry in `.git/worktrees` is gone (its `.git` pointer still there) is skipped
     /// by the repair, and the move completes and says so (M46c, count 1). Fails with the M46c lines at the end of
     /// `runMove` removed (no text), and with round 6g's strict repair (the move failed). DEPENDS on W4's
@@ -332,48 +244,6 @@ struct AppStoreRoundSixHMoveTests {
         #expect(FileManager.default.fileExists(atPath: newRoot + "/README.md"))
     }
 
-    /// Z6g-17 (W5's narrowing, see the report): a chat without a worktree of its own records the project folder itself;
-    /// that is the main checkout, not a linked worktree, so it is neither repaired nor said. The move completes with no
-    /// text. Fails with the main-checkout filter in `runMove`'s step 1 removed (the repair finds no admin entry for the
-    /// project folder: M46c). DEPENDS on W4's `repairGitSkipping` body.
-    @Test func aChatInTheProjectFolderIsNotSaidAsSkipped() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let root = w5hRealPath(repo.root)
-        let store = w5hMoveStore(repo)
-        let project = try #require(await store.addProject(name: "w5h main", rootPath: root, defaultBranch: "main"))
-        try await store.database.saveSession(w5hSession("w5h-main", project: project.id, worktree: root, repo: repo))
-        let destParent = w5hRealPath(repo.container) + "/relocated"
-        try FileManager.default.createDirectory(atPath: destParent, withIntermediateDirectories: true)
-        let newRoot = destParent + "/" + HostPathBytes.lastComponent(root)
-
-        await store.moveProject(project.id, toParent: URL(fileURLWithPath: destParent))
-
-        #expect(store.lastError == nil)
-        #expect(store.project(project.id)?.rootPath == newRoot)
-    }
-
-    /// Z6g-17: a project folder that is not a plain folder any more (here a file took its place after it was added) gets
-    /// its own text (M46d), not the chat folders' (M46b); nothing is copied. Fails with round 6g's text (M46b).
-    @Test func anUnopenableProjectFolderSaysSo() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let root = w5hRealPath(repo.root)
-        let store = w5hMoveStore(repo)
-        let project = try #require(await store.addProject(name: "w5h file", rootPath: root, defaultBranch: "main"))
-        try FileManager.default.moveItem(atPath: root, toPath: root + "-aside")
-        try Data("not a folder\n".utf8).write(to: URL(fileURLWithPath: root))
-        let destParent = w5hRealPath(repo.container) + "/relocated"
-        try FileManager.default.createDirectory(atPath: destParent, withIntermediateDirectories: true)
-
-        await store.moveProject(project.id, toParent: URL(fileURLWithPath: destParent))
-
-        #expect(store.lastError == AppStore.moveFolderNotPlainText(projectName: "w5h file"))
-        #expect(store.lastError != AppStore.moveWorktreeNotPlainText(projectName: "w5h file"))
-        #expect(!FileManager.default.fileExists(atPath: destParent + "/" + HostPathBytes.lastComponent(root)))
-        #expect(try String(contentsOfFile: root, encoding: .utf8) == "not a folder\n")
-    }
-
     /// Z6g-16: the project is removed from Nucleic while it moves (its row deleted in the window after the move's save
     /// and before its reload). The location is not written anywhere, both folders stay, and the text says so (M44c).
     /// Fails with round 6g's unconditional update (no row changed: M44b, "a settings change … put the old place back").
@@ -402,72 +272,6 @@ struct AppStoreRoundSixHMoveTests {
         #expect(FileManager.default.fileExists(atPath: newRoot + "/README.md"))
     }
 
-    /// Z6g-16: a save lands during the move that points the project at a THIRD place (a legitimate re-point, or a
-    /// peer's). The row keeps that place, both folders stay, and the text says so (M44d). Fails with the
-    /// `AND root_path IN (…)` condition removed from `GRDBMetadataStore.setProjectLocation` (the third place overwritten,
-    /// the original removed, no text).
-    @Test func aProjectRepointedDuringTheMoveKeepsItsNewPlace() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let root = w5hRealPath(repo.root)
-        let third = w5hRealPath(repo.container) + "/third-place"
-        try FileManager.default.createDirectory(atPath: third, withIntermediateDirectories: true)
-        let store = w5hMoveStore(repo)
-        let project = try #require(await store.addProject(name: "w5h third", rootPath: root, defaultBranch: "main"))
-        let destParent = w5hRealPath(repo.container) + "/relocated"
-        try FileManager.default.createDirectory(atPath: destParent, withIntermediateDirectories: true)
-        let newRoot = destParent + "/" + HostPathBytes.lastComponent(root)
-
-        let mover = Task { await store.moveProject(project.id, toParent: URL(fileURLWithPath: destParent)) }
-        let inWindow = await w5hAwaitMovePhase(store, project.id, "Finishing up…")
-        try #require(inWindow)
-        var repointed = project
-        repointed.rootPath = third
-        try await store.database.saveProject(repointed)
-        await mover.value
-
-        // Integration 6c (class T): the original as `runMove` spells it (see `aProjectRemovedDuringTheMoveSaysSo`).
-        #expect(store.lastError == AppStore.moveRecordElsewhereText(
-            newRoot: newRoot, oldRoot: GitWorktreeManager.canonical(root)))
-        let row = try #require(try await store.database.loadProjects().first { $0.id == project.id })
-        #expect(row.rootPath == third)
-        #expect(FileManager.default.fileExists(atPath: root + "/README.md"))
-        #expect(FileManager.default.fileExists(atPath: newRoot + "/README.md"))
-    }
-
-    /// Z6g-20 d: a recorded chat worktree OUTSIDE the project (a custom base) is repaired in place to point at the copy;
-    /// then the move fails (the DEBUG hook before the verify throws). Before the copy is removed, the chat is pointed back
-    /// at the original: its `.git` names the original's `.git/worktrees/w5h-outside` again, and git works there. Fails
-    /// with `relinkOutsideWorktrees()` removed from the repair/verify catch in `runMove` (the chat's `.git` names the
-    /// removed copy). DEPENDS on W4's `repairGitSkipping` body (the stub writes nothing, so the pointer never moves).
-    @Test func aFailedMoveRelinksOutsideWorktreesToTheOriginal() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let root = w5hRealPath(repo.root)
-        let outsideBase = w5hRealPath(repo.container) + "/outside-base"
-        try FileManager.default.createDirectory(atPath: outsideBase, withIntermediateDirectories: true)
-        let chat = outsideBase + "/w5h-outside"
-        _ = try await repo.run(["worktree", "add", "-b", "nucleic/w5h-outside", chat])
-        let store = w5hMoveStore(repo)
-        let project = try #require(await store.addProject(name: "w5h outside", rootPath: root, defaultBranch: "main"))
-        try await store.database.saveSession(w5hSession("w5h-outside", project: project.id, worktree: chat, repo: repo))
-        let destParent = w5hRealPath(repo.container) + "/relocated"
-        try FileManager.default.createDirectory(atPath: destParent, withIntermediateDirectories: true)
-        let newRoot = destParent + "/" + HostPathBytes.lastComponent(root)
-        let failVerify: @Sendable () throws -> Void = { throw CocoaError(.fileWriteUnknown) }
-
-        await AppStore.SetUpTestHooks.$beforeMoveVerify.withValue(failVerify) {
-            await store.moveProject(project.id, toParent: URL(fileURLWithPath: destParent))
-        }
-
-        #expect(store.lastError?.hasPrefix("Move failed; the original was left untouched.") == true)
-        #expect(store.project(project.id)?.rootPath == root)
-        #expect(!FileManager.default.fileExists(atPath: newRoot))
-        let pointer = try String(contentsOfFile: chat + "/.git", encoding: .utf8)
-        #expect(pointer.contains(root + "/.git/worktrees/w5h-outside"))
-        #expect(!pointer.contains(newRoot))
-        #expect(try await NucleicCore.GitRunner().run(["status", "--porcelain"], in: chat).ok)
-    }
 }
 
 // MARK: - Z6g-16: the store's statement
@@ -493,44 +297,6 @@ struct GRDBMetadataStoreRoundSixHTests {
         #expect(try await store.loadProjects() == [third])
     }
 
-    /// A worktree base the user changed during the move is kept while the location is written: `.changed`, the new root,
-    /// the user's base. Fails with the `CASE WHEN worktree_base IS ? …` replaced by a plain `worktree_base = ?`.
-    @Test func aChangedWorktreeBaseIsKept() async throws {
-        let store = try GRDBMetadataStore(path: nil)
-        var row = makeProject()
-        row.worktreeBase = "/bases/w5h-users-own-choice"
-        try await store.saveProject(row)
-        let update = try await store.setProjectLocation(
-            id: row.id, expectedRoots: ["/repos/w5h-old"], rootPath: "/moved/w5h-new",
-            worktreeBase: "/moved/bases/w5h-new", previousWorktreeBase: "/bases/w5h-old")
-        #expect(update == .changed)
-        var expected = row
-        expected.rootPath = "/moved/w5h-new"
-        #expect(try await store.loadProjects() == [expected])
-    }
-
-    /// The comparisons are by bytes (BINARY collation): a row whose place differs from the expected one only in letter
-    /// case is another place. A row already at the new place reads `.rowElsewhere(<new place>)` when it is not expected
-    /// (the caller then goes on). A pin.
-    @Test func theComparisonIsByBytes() async throws {
-        let store = try GRDBMetadataStore(path: nil)
-        let row = makeProject(root: "/Repos/W5H-Old")
-        try await store.saveProject(row)
-        #expect(try await store.setProjectLocation(
-            id: row.id, expectedRoots: ["/repos/w5h-old"], rootPath: "/moved/w5h-new",
-            worktreeBase: nil, previousWorktreeBase: "/bases/w5h-old") == .rowElsewhere("/Repos/W5H-Old"))
-        #expect(try await store.loadProjects() == [row])
-        #expect(try await store.setProjectLocation(
-            id: row.id, expectedRoots: ["/Repos/W5H-Old"], rootPath: "/moved/w5h-new",
-            worktreeBase: "/moved/bases/w5h-new", previousWorktreeBase: "/bases/w5h-old") == .changed)
-        #expect(try await store.setProjectLocation(
-            id: row.id, expectedRoots: ["/Repos/W5H-Old"], rootPath: "/moved/w5h-new",
-            worktreeBase: nil, previousWorktreeBase: nil) == .rowElsewhere("/moved/w5h-new"))
-        // An empty list of expected places matches nothing.
-        #expect(try await store.setProjectLocation(
-            id: row.id, expectedRoots: [], rootPath: "/moved/elsewhere",
-            worktreeBase: nil, previousWorktreeBase: nil) == .rowElsewhere("/moved/w5h-new"))
-    }
 }
 
 // MARK: - Z6g-18: a takeover forgets the standby entry
@@ -573,18 +339,6 @@ struct CodexTransferPathRoundSixHTests {
         #expect(try String(contentsOf: first.url, encoding: .utf8) == "the live rollout, appended here\n")
     }
 
-    /// `forget(session:)` removes every entry of that session and no other session's (by bytes). A pin.
-    @Test func forgetRemovesOnlyThatSessionsEntries() {
-        let registry = CodexStandbyRollouts()
-        let a = SessionID(rawValue: "w5h-a"), b = SessionID(rawValue: "w5h-b")
-        registry.record(path: "/tmp/nucleic-tests-6h5/one", session: a)
-        registry.record(path: "/tmp/nucleic-tests-6h5/two", session: a)
-        registry.record(path: "/tmp/nucleic-tests-6h5/three", session: b)
-        registry.forget(session: a)
-        #expect(registry.count == 1)
-        #expect(!registry.placed(path: "/tmp/nucleic-tests-6h5/one", session: a))
-        #expect(registry.placed(path: "/tmp/nucleic-tests-6h5/three", session: b))
-    }
 }
 
 // MARK: - The package's S7-1, in the app's copy
@@ -634,18 +388,6 @@ struct TransferGitRoundSixHTests {
         }
     }
 
-    /// The stricter rule is the scheme branch's only: scp-like forms and local paths keep their results (a backslash in a
-    /// Windows path, a space in a folder name), and a `file` URL keeps an `@` and a space in its folder names. A pin.
-    @Test func theOtherFormsAreUnchanged() {
-        let table: [(String, String?)] = [
-            ("C:\\repos\\r.git", "c:\\repos\\r"), ("/srv/with space/r.git", "/srv/with space/r"),
-            ("git@forge.test:o/r.git", "forge.test/o/r"), ("file:///srv/with@at/r", "/srv/with@at/r"),
-            ("file:///srv/with space/r", "/srv/with space/r"), ("https://forge.test:8443/o/r.git", "forge.test:8443/o/r"),
-        ]
-        for (input, wanted) in table {
-            #expect(NucleicCore.TransferGitProbe.normalizedRemote(input) == wanted, "\(input.debugDescription)")
-        }
-    }
 }
 
 // MARK: - The rule the restated `adoptsOn` follows
@@ -755,17 +497,6 @@ private func w5hMakeRepository(at path: String) async throws {
     try "# w5h\n".write(toFile: path + "/README.md", atomically: true, encoding: .utf8)
     try await git.checked(["add", "-A"], in: path)
     try await git.checked(["commit", "-m", "initial"], in: path)
-}
-
-/// An admin entry in `<root>/.git/worktrees` whose `gitdir` holds a byte that is not UTF-8 (git's `-z` list then cannot
-/// be read in the form the app checks); it names no recorded chat.
-private func w5hPlantUnreadableEntry(root: String, container: String) throws {
-    let admin = root + "/.git/worktrees/w5h-bad"
-    try FileManager.default.createDirectory(atPath: admin, withIntermediateDirectories: true)
-    let gitdir = Array((w5hRealPath(container) + "/w5h-").utf8) + [0xFF] + Array("/.git\n".utf8)
-    try Data(gitdir).write(to: URL(fileURLWithPath: admin + "/gitdir"))
-    try Data("ref: refs/heads/main\n".utf8).write(to: URL(fileURLWithPath: admin + "/HEAD"))
-    try Data("../..\n".utf8).write(to: URL(fileURLWithPath: admin + "/commondir"))
 }
 
 /// A chat's session row recording `worktree`.

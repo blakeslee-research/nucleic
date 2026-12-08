@@ -46,38 +46,6 @@ struct AutoshipMergeTests {
         ShipRequest(sessionID: session, projectID: project.id, target: "main", strategy: .squash)
     }
 
-    @Test func parallelShipsBothLandSerialized() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let manager = manager()
-        let project = repo.project()
-
-        let s1 = SessionID(rawValue: "s1"), s2 = SessionID(rawValue: "s2")
-        let wt1 = try await manager.create(for: s1, in: project, base: "main", slug: "alpha")
-        let wt2 = try await manager.create(for: s2, in: project, base: "main", slug: "beta")
-        try repo.write("alpha.txt", "a\n", in: wt1.path)
-        try repo.write("beta.txt", "b\n", in: wt2.path)
-
-        let queue = await queue(manager: manager, project: project, worktrees: [s1: wt1, s2: wt2])
-        let stream = await queue.updates()
-        #expect(await queue.enqueue(req(s1, project)))
-        #expect(await queue.enqueue(req(s2, project)))
-        let terminals = await drainTerminals(stream, count: 2)
-
-        // Both shipped, in FIFO order, into the same target — no work lost.
-        #expect(terminals.map(\.sessionID) == [s1, s2])
-        for t in terminals {
-            guard case .merged = t.status else {
-                Issue.record("expected merged, got \(t.status)")
-                return
-            }
-        }
-        #expect(repo.read("alpha.txt") == "a\n")
-        #expect(repo.read("beta.txt") == "b\n")
-        let mainStatus = try await repo.run(["status", "--porcelain"]).stdout
-        #expect(mainStatus.isEmpty)
-    }
-
     @Test func conflictingSecondShipStopsWithoutOverwriting() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }

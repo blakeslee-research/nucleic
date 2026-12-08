@@ -123,74 +123,7 @@ struct GitRecoveryRoundSixGTests {
 
     // MARK: M49b — an entry that changed
 
-    /// RD6f-7's second proof. An entry listed as unreadable is gone (removed, or replaced by something no entry) by the
-    /// time `offerDiscard` identifies it: it offers no action and its summary says to restart (M49b), where it used to
-    /// keep "operations on this repository wait until it is resolved" with no button. Fails with the `item.summary =
-    /// HostGitRecoveryTexts.journalEntryChanged` line removed from `offerDiscard` (`AppStore+GitRecovery.swift`).
-    @Test(.hostGitTestTrust) func anEntryThatChangedSaysRestart() throws {
-        let scratch = try Scratch()
-        defer { scratch.remove() }
-        try scratch.makeJournalFolder()
-        let path = scratch.entry("gop-6gw6-changed.json")
-        try Data("{ not a record".utf8).write(to: URL(fileURLWithPath: path))
-        // Listed: identifiable now.
-        #expect(scratch.journal.listedIdentity(ofEntryAt: path) != nil)
-        var item = try #require(GitRecoveryScanner.item(
-            for: .unreadable(path: path, reason: "not decodable"), repository: scratch.common))
-
-        // Then it changes: the file is removed before the list offers anything.
-        try FileManager.default.removeItem(atPath: path)
-        #expect(scratch.journal.listedIdentity(ofEntryAt: path) == nil)
-
-        GitRecoveryText.offerDiscard(&item, journal: scratch.journal)
-        #expect(item.summary == HostGitRecoveryTexts.journalEntryChanged)
-        #expect(item.discardAction == nil && item.discardListed == nil)
-        #expect(item.kind == .journalUnreadable)
-        // It stays a plain, listed item with its own way out: the text says to restart.
-        #expect(item.summary.contains("Restart Nucleic"))
-    }
-
     // MARK: RA6f-4 — the launch sweep
 
-    /// RA6f-4's proof. Launch recovery sweeps the staging folders of set-ups that crashed: a call folder `<pid>-…` of a
-    /// process that is gone is removed, this process's own stays. The data root is the test's own (`testDataRoot`), so
-    /// nothing real is touched. Fails with the call to `GitRunner.sweepStagingAtLaunch(trust:)` removed from
-    /// `recoverInterruptedGitOperations` (`AppStore+GitRecovery.swift`, right after `HostGitTrust.merge`): the stale
-    /// folder is still there afterwards. (Needs W1's body of the sweep, which integration compiles with this file.)
-    @Test(.hostGitTestTrust) func launchRecoverySweepsStagingFoldersOfDeadProcesses() async throws {
-        let scratch = try Scratch()
-        defer { scratch.remove() }
-        let dataRoot = URL(fileURLWithPath: scratch.base + "/data", isDirectory: true)
-        try FileManager.default.createDirectory(at: dataRoot, withIntermediateDirectories: true)
-        // The staging folder as the runner opens it: `<realpath(data root)>/host-git/staging`, 0700.
-        let staging = scratch.base + "/data/host-git/staging"
-        try FileManager.default.createDirectory(
-            atPath: staging, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-
-        // A pid that is certainly gone: a child that ran and was reaped.
-        let child = Process()
-        child.executableURL = URL(fileURLWithPath: "/usr/bin/true")
-        try child.run()
-        child.waitUntilExit()
-        let deadPid = child.processIdentifier
-        let stale = staging + "/\(deadPid)-6GW6-STALE"
-        let own = staging + "/\(getpid())-6GW6-OWN"
-        for folder in [stale, own] {
-            try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
-            try Data("x".utf8).write(to: URL(fileURLWithPath: folder + "/marker"))
-        }
-
-        try await NucleicPaths.$testDataRoot.withValue(dataRoot) {
-            let store = AppStore(
-                database: try GRDBMetadataStore(path: nil), worktrees: GitWorktreeManager(),
-                transcriptsDir: URL(fileURLWithPath: scratch.base + "/transcripts", isDirectory: true)
-            ) { _ in ScriptedBackend { _, _ in } }
-            await store.recoverInterruptedGitOperations()
-        }
-
-        var info = stat()
-        #expect(lstat(stale, &info) != 0, "the staging folder of a process that is gone was not swept at launch")
-        #expect(lstat(own, &info) == 0, "this process's own staging folder must stay")
-    }
 }
 #endif

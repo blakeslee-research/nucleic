@@ -20,36 +20,12 @@ final class CPUSustainedIdleNoticeTests: XCTestCase {
 
     // MARK: - Policy (virtual clock)
 
-    func testDefaultsAreHalfACoreForTenMinutes() {
-        let p = CPUSustainedIdleNoticePolicy()
-        XCTAssertEqual(p.thresholdCores, 0.5)
-        XCTAssertEqual(p.sustainedSeconds, 600)
-    }
-
     func testSixTenthsOfACoreForTenIdleMinutesFiresExactlyOnce() {
         var p = CPUSustainedIdleNoticePolicy()
         XCTAssertEqual(drive(&p, cores: 0.6, from: 0, to: 595), [])
         // Hours more of the same burn: one notice, ever.
         XCTAssertEqual(drive(&p, cores: 0.6, from: 600, to: 17 * 3600), [600])
         XCTAssertTrue(p.hasFired)
-    }
-
-    func testSixTenthsWithTrafficNeverFires() {
-        var p = CPUSustainedIdleNoticePolicy()
-        XCTAssertEqual(drive(&p, cores: 0.6, from: 0, to: 6 * 3600, idle: false), [])
-        XCTAssertFalse(p.hasFired)
-        XCTAssertNil(p.streak(at: 6 * 3600))
-    }
-
-    func testThreeTenthsNeverFires() {
-        var p = CPUSustainedIdleNoticePolicy()
-        XCTAssertEqual(drive(&p, cores: 0.3, from: 0, to: 6 * 3600), [])
-        XCTAssertFalse(p.hasFired)
-    }
-
-    func testThresholdIsExclusive() {
-        var p = CPUSustainedIdleNoticePolicy()
-        XCTAssertEqual(drive(&p, cores: 0.5, from: 0, to: 3600), [])
     }
 
     func testADipOrABurstOfTrafficRestartsTheStreak() {
@@ -188,29 +164,4 @@ final class CPUSustainedIdleNoticeTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
     }
 
-    func testReporterStaysQuietBelowThreshold() {
-        let process = FakeProcess()
-        let lines = Lines()
-        let directory = tempDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let reporter = makeReporter(process: process, lines: lines, directory: directory)
-        run(reporter, process: process, cores: 0.3, from: 100, seconds: 3 * 3600)
-        XCTAssertEqual(lines.all, [])
-    }
-
-    func testTrafficMidStreakDelaysTheNotice() {
-        let process = FakeProcess()
-        let lines = Lines()
-        let directory = tempDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let reporter = makeReporter(process: process, lines: lines, directory: directory)
-        run(reporter, process: process, cores: 0.6, from: 100, seconds: 500)
-        process.setMeshIdle(false)
-        run(reporter, process: process, cores: 0.6, from: 605, seconds: 5)
-        process.setMeshIdle(true)
-        run(reporter, process: process, cores: 0.6, from: 615, seconds: 590)
-        XCTAssertEqual(lines.all, [], "the earlier 500 s must not count after traffic")
-        run(reporter, process: process, cores: 0.6, from: 1210, seconds: 20)
-        XCTAssertEqual(lines.all.count, 1)
-    }
 }

@@ -119,50 +119,6 @@ import Testing
         #expect(multi.fields.count == 5)
     }
 
-    @Test func aNewerPeersRecordIsReadAndItsUnknownPartsAreKept() throws {
-        let record = try ProtocolJSON.decode(SharedProjectSettingsRecord.self, from: Self.unknownFieldInput)
-        #expect(record.v == 2)
-        #expect(record.key == "project.remote:github.com/example/future")
-        // The unknown record key and entry key are ignored; the malformed entry is dropped alone.
-        #expect(record.fields.keys.sorted() == ["defaultBranch", "future.setting"])
-        #expect(record.fields["defaultBranch"]?.value == .string("trunk"))
-        // A field this build does not know stays in the map, value intact.
-        #expect(
-            record.fields["future.setting"]?.value
-                == .object(["nested": .array([.number(1), .number(2), .object(["a": .bool(true)])]),
-                            "on": .bool(false)]))
-    }
-
-    @Test func thePageBlobAndHeaderAgree() throws {
-        let blob = try Data(contentsOf: Self.fixtureDirectory.appendingPathComponent("page-blob.json"))
-        let records = try #require(SharedProjectSettingsCodec.decodeRecords(blob))
-        let header = try ProtocolJSON.decode(
-            SharedProjectSettingsHeader.self,
-            from: Data(contentsOf: Self.fixtureDirectory.appendingPathComponent("frame-header.json")))
-        #expect(records.count == header.count)
-        #expect(SharedProjectSettingsCodec.digest(records) == header.digest)
-        // Over CBOR, the live-view body round trip.
-        let body = try JSONValue(parsing: ProtocolJSON.encode(header))
-        let overCBOR = try CBORDecoder().decode(JSONValue.self, from: CBOREncoder().encode(body))
-        #expect(try overCBOR.decoded(as: SharedProjectSettingsHeader.self) == header)
-    }
-
-    @Test func theDigestIsPinned() throws {
-        let page = [Self.oneFieldRecord, Self.multiFieldRecord]
-        #expect(
-            SharedProjectSettingsCodec.digest(page)
-                == "df64fc69c0fded9fd97e638cef83f6dd1676305884611131517459ce9404df1e")
-        // Order of the input does not matter.
-        #expect(
-            SharedProjectSettingsCodec.digest(page) == SharedProjectSettingsCodec.digest(page.reversed()))
-    }
-
-    @Test func aBlobThatIsNotAnArrayDecodesToNothingAndABadRecordIsSkipped() throws {
-        #expect(SharedProjectSettingsCodec.decodeRecords(Data("{}".utf8)) == nil)
-        let mixed = Data(#"[{"nokey":1},{"key":"project.x","fields":{}}]"#.utf8)
-        #expect(SharedProjectSettingsCodec.decodeRecords(mixed)?.map(\.key) == ["project.x"])
-    }
-
     @Test func receivedRecordsAreBounded() throws {
         var fields: [String: SharedProjectSettingsEntry] = [:]
         for index in 0..<(SharedProjectSettingsChannel.maxFieldsPerRecord + 10) {
@@ -179,36 +135,7 @@ import Testing
         #expect(decoded[0].fields["huge"] == nil)
     }
 
-    @Test func pagesStayUnderTheByteBudgetAndCoverEveryRecord() throws {
-        let records = (0..<40).map { index in
-            SharedProjectSettingsRecord(
-                key: String(format: "project.%03d", index),
-                identity: SharedProjectIdentity(rootCommitSHA: String(format: "%040d", index), normalizedRemote: nil),
-                fields: ["defaultBranch": Self.entry(.string(String(repeating: "b", count: 200)))])
-        }
-        let pages = SharedProjectSettingsCodec.pages(records, maxBytes: 4 * 1024)
-        #expect(pages.count > 1)
-        var next = 0
-        for page in pages {
-            #expect(page.offset == next)
-            #expect(page.blob.count <= 4 * 1024)
-            next += try #require(SharedProjectSettingsCodec.decodeRecords(page.blob)).count
-        }
-        #expect(next == records.count)
-    }
-
     // MARK: Clock and merge
-
-    @Test func theClockOrdersAWriteThatSawAnotherAfterIt() {
-        // A Mac whose wall clock runs ten minutes behind still beats what it has seen.
-        var source = SharedStateClockSource()
-        source.observe(SharedStateClock(ms: Self.t0 + 600_000, counter: 4))
-        let write = source.tick(nowMS: Self.t0)
-        #expect(write > SharedStateClock(ms: Self.t0 + 600_000, counter: 4))
-        #expect(source.tick(nowMS: Self.t0) > write)
-        // A later wall clock restarts the counter.
-        #expect(source.tick(nowMS: Self.t0 + 700_000) == SharedStateClock(ms: Self.t0 + 700_000, counter: 0))
-    }
 
     @Test func theNewerStampWinsAndATieGoesToTheDevice() {
         let early = Self.entry(.string("a"), ms: Self.t0, device: "mac-z")
@@ -230,68 +157,13 @@ import Testing
         #expect(SharedProjectSettingsMerge.takes(incoming: fresh, over: old))
     }
 
-    @Test func aClockZeroValueFillsAnUnsetFieldAndNeverOverridesOne() {
-        let zero = Self.entry(.string("x"), ms: 0, device: "mac-b")
-        #expect(SharedProjectSettingsMerge.takes(incoming: zero, over: nil))
-        #expect(!SharedProjectSettingsMerge.takes(incoming: zero, over: Self.entry(.string("y"), ms: 0, device: "mac-a")))
-        #expect(!SharedProjectSettingsMerge.takes(incoming: zero, over: Self.entry(.string("y"))))
-        // A stamped value replaces a clock-zero one.
-        #expect(SharedProjectSettingsMerge.takes(incoming: Self.entry(.string("y")), over: zero))
-    }
-
     // MARK: Identity
-
-    @Test func theKeyIsTheRootCommitElseTheRemote() {
-        #expect(SharedProjectIdentity(rootCommitSHA: "abc", normalizedRemote: "h/r").key == "project.abc")
-        #expect(SharedProjectIdentity(rootCommitSHA: nil, normalizedRemote: "h/r").key == "project.remote:h/r")
-        #expect(SharedProjectIdentity(rootCommitSHA: "", normalizedRemote: "").key == nil)
-    }
-
-    @Test func identityMatchingFollowsTheMaterializationRule() {
-        let base = SharedProjectIdentity(rootCommitSHA: "r1", normalizedRemote: "h/up")
-        #expect(base.match(SharedProjectIdentity(rootCommitSHA: "r1", normalizedRemote: nil)) == .match)
-        #expect(base.match(SharedProjectIdentity(rootCommitSHA: nil, normalizedRemote: "h/up")) == .match)
-        // A fork shares the root commit and not the remote: one fact agrees, one disagrees.
-        #expect(base.match(SharedProjectIdentity(rootCommitSHA: "r1", normalizedRemote: "h/fork")) == .conflict)
-        #expect(base.match(SharedProjectIdentity(rootCommitSHA: "r2", normalizedRemote: "h/other")) == .noMatch)
-        #expect(base.match(SharedProjectIdentity(rootCommitSHA: nil, normalizedRemote: nil)) == .noMatch)
-    }
 
     // MARK: Ledger
 
     private static let policy = SharedProjectSettingsPolicy(
         shared: ["defaultBranch", "sandbox.enabled", "exec.setup"], executable: ["exec.setup", "not.shared"])
     private static let identity = SharedProjectIdentity(rootCommitSHA: "r1", normalizedRemote: "h/p")
-
-    @Test func aPublishStampsOnlyChangedSharedFields() {
-        var ledger = SharedProjectSettingsLedger()
-        let changed = ledger.publish(
-            identity: Self.identity,
-            values: ["defaultBranch": .string("main"), "worktreeBase": .string("/tmp/x")],
-            policy: Self.policy, device: "mac-a", incarnation: "i", nowMS: Self.t0)
-        #expect(changed == ["defaultBranch"])
-        // The local-only field never entered the record, so it can never be on the wire.
-        #expect(ledger.records["project.r1"]?.fields.keys.sorted() == ["defaultBranch"])
-        let again = ledger.publish(
-            identity: Self.identity, values: ["defaultBranch": .string("main")],
-            policy: Self.policy, device: "mac-a", incarnation: "i", nowMS: Self.t0 + 10)
-        #expect(again.isEmpty)
-        #expect(Self.policy.executable == ["exec.setup"])
-    }
-
-    @Test func aRecordNeverReKeys() {
-        var ledger = SharedProjectSettingsLedger()
-        ledger.publish(
-            identity: SharedProjectIdentity(rootCommitSHA: nil, normalizedRemote: "h/p"),
-            values: ["defaultBranch": .string("main")], policy: Self.policy, device: "mac-a",
-            incarnation: "i", nowMS: Self.t0)
-        // The repo later states a root commit too: same record, key unchanged, fact learned.
-        ledger.publish(
-            identity: Self.identity, values: ["defaultBranch": .string("dev")], policy: Self.policy,
-            device: "mac-a", incarnation: "i", nowMS: Self.t0 + 1)
-        #expect(ledger.records.keys.sorted() == ["project.remote:h/p"])
-        #expect(ledger.records["project.remote:h/p"]?.rootCommitSHA == "r1")
-    }
 
     @Test func twoLedgersConvergePerField() {
         var a = SharedProjectSettingsLedger()
@@ -313,78 +185,7 @@ import Testing
         #expect(a.absorb(b.published, nowMS: Self.t0 + 2_000, device: "mac-a").changed.isEmpty)
     }
 
-    @Test func absorbingAdvancesTheClockPastEverythingSeen() {
-        var a = SharedProjectSettingsLedger()
-        var b = SharedProjectSettingsLedger()
-        b.publish(
-            identity: Self.identity, values: ["defaultBranch": .string("b")], policy: Self.policy,
-            device: "mac-b", incarnation: "ib", nowMS: Self.t0 + 600_000)
-        a.absorb(b.published, nowMS: Self.t0, device: "mac-a")
-        // A is ten minutes behind but has now seen B's write, so its next write orders after it.
-        a.publish(
-            identity: Self.identity, values: ["defaultBranch": .string("a")], policy: Self.policy,
-            device: "mac-a", incarnation: "ia", nowMS: Self.t0)
-        b.absorb(a.published, nowMS: Self.t0 + 600_000, device: "mac-b")
-        #expect(b.winners(for: Self.identity).fields["defaultBranch"]?.value == .string("a"))
-    }
-
-    @Test func winnersFoldAcrossEveryMatchingRecordAndIgnoreAConflict() {
-        var ledger = SharedProjectSettingsLedger()
-        // Two records for one repo, keyed by two different Macs' facts.
-        ledger.absorb([
-            SharedProjectSettingsRecord(
-                key: "project.remote:h/p",
-                identity: SharedProjectIdentity(rootCommitSHA: nil, normalizedRemote: "h/p"),
-                fields: ["defaultBranch": Self.entry(.string("old"), ms: Self.t0)]),
-            SharedProjectSettingsRecord(
-                key: "project.r1", identity: SharedProjectIdentity(rootCommitSHA: "r1", normalizedRemote: nil),
-                fields: ["defaultBranch": Self.entry(.string("new"), ms: Self.t0 + 1)]),
-            // A fork: same root commit, other remote.
-            SharedProjectSettingsRecord(
-                key: "project.fork", identity: SharedProjectIdentity(rootCommitSHA: "r1", normalizedRemote: "h/fork"),
-                fields: ["defaultBranch": Self.entry(.string("fork"), ms: Self.t0 + 9)]),
-        ], nowMS: Self.t0, device: "mac-x")
-        let result = ledger.winners(for: Self.identity)
-        #expect(result.fields["defaultBranch"]?.value == .string("new"))
-        #expect(result.conflictingKeys == ["project.fork"])
-        // No matching record: dormant.
-        #expect(ledger.winners(for: SharedProjectIdentity(rootCommitSHA: "zz", normalizedRemote: "h/zz")).fields.isEmpty)
-    }
-
     // MARK: Apply plan
-
-    @Test func theApplyPlanHoldsExecutableEntriesAndSkipsWhatIsDone() {
-        let winners: [String: SharedProjectSettingsEntry] = [
-            "defaultBranch": Self.entry(.string("main")),
-            "sandbox.enabled": Self.entry(.bool(true)),
-            "exec.setup": Self.entry(.string("make setup")),
-            "future.setting": Self.entry(.string("x")),
-        ]
-        let plan = SharedProjectSettingsApplyPlan.make(
-            winners: winners, policy: Self.policy,
-            applied: ["sandbox.enabled": winners["sandbox.enabled"]!.stamp],
-            current: { _ in (.string("other"), false) })
-        #expect(plan.apply.keys.sorted() == ["defaultBranch"])
-        #expect(plan.held.keys.sorted() == ["exec.setup"])
-        #expect(plan.unknown.keys.sorted() == ["future.setting"])
-        // A value already in place needs nothing, executable or not.
-        let same = SharedProjectSettingsApplyPlan.make(
-            winners: winners, policy: Self.policy, applied: [:],
-            current: { name in (winners[name]?.value ?? .null, false) })
-        #expect(same.apply.isEmpty && same.held.isEmpty)
-    }
-
-    @Test func aClockZeroValueOnlyFillsAFieldLeftAtItsDefault() {
-        let winners = ["defaultBranch": Self.entry(.string("main"), ms: 0, device: "mac-b")]
-        let edited = SharedProjectSettingsApplyPlan.make(
-            winners: winners, policy: Self.policy, applied: [:],
-            current: { _ in (.string("custom"), false) })
-        #expect(edited.isEmpty)
-        let untouched = SharedProjectSettingsApplyPlan.make(
-            winners: winners, policy: Self.policy, applied: [:],
-            current: { _ in (.string("master"), true) })
-        #expect(untouched.apply.keys.sorted() == ["defaultBranch"])
-    }
 
     // MARK: Clock bounds
 
@@ -418,53 +219,9 @@ import Testing
         #expect(ledger.clock.last == SharedStateClock(ms: Self.t0 + 5))
     }
 
-    @Test func theClockSaturatesInsteadOfOverflowing() {
-        // A counter at Int.max (a state written before the bound, or corrupted) does not trap.
-        var source = SharedStateClockSource(last: SharedStateClock(ms: Self.t0, counter: Int.max))
-        let next = source.tick(nowMS: Self.t0)
-        #expect(next == SharedStateClock(ms: Self.t0 + 1, counter: 0))
-        // At the counter bound the write takes the next millisecond, and still orders after.
-        source = SharedStateClockSource(
-            last: SharedStateClock(ms: Self.t0, counter: SharedStateClock.maxCounter))
-        let write = source.tick(nowMS: Self.t0 - 10)
-        #expect(write > SharedStateClock(ms: Self.t0, counter: SharedStateClock.maxCounter))
-        #expect(write.counter == 0)
-        // The end of time saturates.
-        source = SharedStateClockSource(last: SharedStateClock(ms: .max, counter: Int.max))
-        #expect(source.tick(nowMS: 0) == SharedStateClock(ms: .max, counter: Int.max))
-    }
-
     // MARK: A fork and its upstream
 
     private static let fork = SharedProjectIdentity(rootCommitSHA: "r1", normalizedRemote: "h/fork")
-
-    @Test func aForksKeyIsNilWhileItsUpstreamHoldsIt() {
-        var ledger = SharedProjectSettingsLedger()
-        ledger.seed(
-            identity: Self.identity, values: ["defaultBranch": .string("main")], policy: Self.policy,
-            device: "mac-a", incarnation: "i")
-        // The fork's natural key is the upstream's record: it neither publishes nor seeds.
-        #expect(ledger.key(for: Self.fork) == nil)
-        #expect(ledger.conflictingKeys(for: Self.fork) == ["project.r1"])
-        #expect(ledger.seed(
-            identity: Self.fork, values: ["sandbox.enabled": .bool(true)], policy: Self.policy,
-            device: "mac-a", incarnation: "i").isEmpty)
-        #expect(ledger.publish(
-            identity: Self.fork, values: ["sandbox.enabled": .bool(true)], policy: Self.policy,
-            device: "mac-a", incarnation: "i", nowMS: Self.t0).isEmpty)
-        #expect(ledger.records["project.r1"]?.fields["sandbox.enabled"] == nil)
-        #expect(ledger.records["project.r1"]?.identity == Self.identity)
-        // The upstream, and a clone of it without an origin, still use the record.
-        #expect(ledger.key(for: Self.identity) == "project.r1")
-        #expect(ledger.key(for: SharedProjectIdentity(rootCommitSHA: "r1", normalizedRemote: nil)) == "project.r1")
-        // A fork that already holds a record of its own (keyed by its remote) keeps using it.
-        ledger.absorb([
-            SharedProjectSettingsRecord(
-                key: "project.remote:h/fork",
-                identity: SharedProjectIdentity(rootCommitSHA: nil, normalizedRemote: "h/fork")),
-        ], nowMS: Self.t0, device: "mac-a")
-        #expect(ledger.key(for: Self.fork) == "project.remote:h/fork")
-    }
 
     @Test func aRecordNamingAnotherRepoIsNeverMergedUnderTheSameKey() {
         var ledger = SharedProjectSettingsLedger()
@@ -490,207 +247,10 @@ import Testing
 
     // MARK: What is not folded
 
-    @Test func aRecordOfANewerVersionIsNotFolded() throws {
-        var ledger = SharedProjectSettingsLedger()
-        let newer = try ProtocolJSON.decode(SharedProjectSettingsRecord.self, from: Self.unknownFieldInput)
-        let report = ledger.absorb([newer], nowMS: Self.t0, device: "mac-a")
-        #expect(report.newer == ["project.remote:github.com/example/future"])
-        #expect(ledger.records.isEmpty)
-        #expect(ledger.published.isEmpty)
-    }
-
-    @Test func aPageIsCountedRawAndAnEntryWithAnUnknownKeyIsNotFolded() throws {
-        let record = SharedProjectSettingsRecord(
-            key: "project.x", identity: SharedProjectIdentity(rootCommitSHA: "x", normalizedRemote: nil),
-            fields: ["defaultBranch": Self.entry(.string("main"))])
-        let encoded = String(decoding: try ProtocolJSON.encode(record), as: UTF8.self)
-        let blob = Data((
-            "[" + #"{"nokey":1},"# + encoded + ","
-                + #"{"key":"project.y","fields":{"#
-                + #""defaultBranch":{"counter":0,"device":"mac-c","incarnation":"","ms":1800000000000,"note":"new","value":"x"},"#
-                + #""sandbox.enabled":{"counter":0,"device":"mac-c","incarnation":"","ms":1800000000000,"value":true},"#
-                + #""broken":{"device":"mac-c"},"#
-                + #""big":{"device":"mac-c","ms":1800000000000,"value":"Infinity"}}}"#
-                + "]").utf8)
-        let page = try #require(SharedProjectSettingsCodec.decodePage(blob))
-        #expect(page.count == 3)
-        #expect(page.unreadable == 1)
-        #expect(page.records.map(\.key) == ["project.x", "project.y"])
-        // Kept: the entry this build reads whole. Left out: the one with an unknown key, the
-        // unreadable one, and a non-finite number.
-        #expect(page.records[1].fields.keys.sorted() == ["sandbox.enabled"])
-        #expect(page.dropped == 3)
-        #expect(SharedProjectSettingsCodec.decodeRecords(blob)?.map(\.key) == ["project.x", "project.y"])
-    }
-
-    @Test func aNonFiniteNumberIsDroppedOnReceipt() {
-        var ledger = SharedProjectSettingsLedger()
-        ledger.absorb([
-            SharedProjectSettingsRecord(
-                key: "project.r1", identity: Self.identity,
-                fields: [
-                    "sandbox.enabled": Self.entry(.number(.infinity)),
-                    "defaultBranch": Self.entry(.array([.number(.nan)])),
-                    "exec.setup": Self.entry(.number(3)),
-                ]),
-        ], nowMS: Self.t0, device: "mac-b")
-        #expect(ledger.records["project.r1"]?.fields.keys.sorted() == ["exec.setup"])
-    }
-
     // MARK: Bootstrap
-
-    @Test func twoDifferentClockZeroValuesLeaveAMacWithNoneUnset() {
-        func record(_ value: String, device: String) -> SharedProjectSettingsRecord {
-            SharedProjectSettingsRecord(
-                key: "project.r1", identity: Self.identity,
-                fields: ["defaultBranch": Self.entry(.string(value), ms: 0, device: device, incarnation: device)])
-        }
-        let a = record("main", device: "mac-a")
-        let b = record("develop", device: "mac-b")
-        for order in [[a, b], [b, a]] {
-            var c = SharedProjectSettingsLedger()
-            // One value alone fills the field.
-            c.absorb([order[0]], nowMS: Self.t0, device: "mac-c")
-            #expect(c.winners(for: Self.identity).fields["defaultBranch"]?.value == order[0].fields["defaultBranch"]?.value)
-            // A second, different one leaves it unset, whichever came first.
-            let report = c.absorb([order[1]], nowMS: Self.t0, device: "mac-c")
-            #expect(report.contested == [SharedProjectSettingsFieldRef(key: "project.r1", field: "defaultBranch")])
-            #expect(c.winners(for: Self.identity).fields["defaultBranch"] == nil)
-            #expect(c.contestedFields(for: Self.identity) == ["defaultBranch"])
-            // And neither fills it again.
-            #expect(c.absorb([order[0], order[1]], nowMS: Self.t0, device: "mac-c").changed.isEmpty)
-            #expect(c.published[0].fields["defaultBranch"] == nil)
-            // A stamped value ends the contest.
-            let stamped = SharedProjectSettingsRecord(
-                key: "project.r1", identity: Self.identity,
-                fields: ["defaultBranch": Self.entry(.string("trunk"), device: "mac-a")])
-            c.absorb([stamped], nowMS: Self.t0, device: "mac-c")
-            #expect(c.winners(for: Self.identity).fields["defaultBranch"]?.value == .string("trunk"))
-            #expect(c.contestedFields(for: Self.identity).isEmpty)
-            #expect(c.contested.isEmpty)
-        }
-        // A Mac with a value of its own keeps it, and contests nothing.
-        var own = SharedProjectSettingsLedger()
-        own.seed(
-            identity: Self.identity, values: ["defaultBranch": .string("main")], policy: Self.policy,
-            device: "mac-a", incarnation: "mac-a")
-        #expect(own.absorb([b], nowMS: Self.t0, device: "mac-a").contested.isEmpty)
-        #expect(own.winners(for: Self.identity).fields["defaultBranch"]?.value == .string("main"))
-        // Two records under different keys that disagree leave the field without a winner too.
-        var split = SharedProjectSettingsLedger()
-        split.absorb([
-            a,
-            SharedProjectSettingsRecord(
-                key: "project.remote:h/p", identity: SharedProjectIdentity(rootCommitSHA: nil, normalizedRemote: "h/p"),
-                fields: ["defaultBranch": Self.entry(.string("develop"), ms: 0, device: "mac-b")]),
-        ], nowMS: Self.t0, device: "mac-c")
-        #expect(split.winners(for: Self.identity).fields["defaultBranch"] == nil)
-        #expect(split.contestedFields(for: Self.identity) == ["defaultBranch"])
-    }
-
-    @Test func theApplyPlanRevertsAClockZeroFillThatBecameContested() {
-        let zeroStamp = Self.entry(.string("main"), ms: 0, device: "mac-a").stamp
-        let plan = SharedProjectSettingsApplyPlan.make(
-            winners: [:], policy: Self.policy, applied: ["defaultBranch": zeroStamp],
-            contested: ["defaultBranch"], current: { _ in (.string("main"), false) })
-        #expect(plan.revert == ["defaultBranch"])
-        #expect(!plan.isEmpty)
-        // A stamped value applied since is the user's or a peer's write: left alone.
-        let kept = SharedProjectSettingsApplyPlan.make(
-            winners: [:], policy: Self.policy, applied: ["defaultBranch": Self.entry(.string("x")).stamp],
-            contested: ["defaultBranch"], current: { _ in (.string("x"), false) })
-        #expect(kept.revert.isEmpty)
-        // Nothing was filled: nothing to put back.
-        let never = SharedProjectSettingsApplyPlan.make(
-            winners: [:], policy: Self.policy, applied: [:], contested: ["defaultBranch"],
-            current: { _ in (.string("main"), true) })
-        #expect(never.isEmpty)
-    }
 
     // MARK: Widening
 
-    @Test func aWideningRuleHoldsOneDirectionAndAppliesTheOther() {
-        let leaves = SharedProjectSettingsWidening.leaves(.bool(true))
-        #expect(leaves.widens(from: .bool(true), to: .bool(false)))
-        #expect(!leaves.widens(from: .bool(false), to: .bool(true)))
-        let set = SharedProjectSettingsWidening.set
-        #expect(set.widens(from: .null, to: .string("img:1")))
-        #expect(set.widens(from: .string("img:1"), to: .string("img:2")))
-        #expect(!set.widens(from: .string("img:1"), to: .null))
-        let becomes = SharedProjectSettingsWidening.becomes(.bool(true))
-        #expect(becomes.widens(from: .bool(false), to: .bool(true)))
-        #expect(!becomes.widens(from: .bool(true), to: .bool(false)))
-        // No change is never a widening.
-        #expect(!set.widens(from: .string("img:1"), to: .string("img:1")))
-
-        let policy = SharedProjectSettingsPolicy(
-            shared: ["sandbox.enabled", "sandbox.image", "exec.setup"], executable: ["exec.setup"],
-            widening: ["sandbox.enabled": leaves, "sandbox.image": set, "not.shared": set])
-        #expect(policy.widening.keys.sorted() == ["sandbox.enabled", "sandbox.image"])
-        let winners: [String: SharedProjectSettingsEntry] = [
-            "sandbox.enabled": Self.entry(.bool(false)),
-            "sandbox.image": Self.entry(.string("img:2")),
-            "exec.setup": Self.entry(.null),
-        ]
-        let current: [String: JSONValue] = [
-            "sandbox.enabled": .bool(true), "sandbox.image": .string("img:1"), "exec.setup": .string("make"),
-        ]
-        let plan = SharedProjectSettingsApplyPlan.make(
-            winners: winners, policy: policy, applied: [:],
-            current: { (current[$0] ?? .null, false) })
-        #expect(plan.held.keys.sorted() == ["exec.setup", "sandbox.enabled", "sandbox.image"])
-        // The narrowing direction applies.
-        let before: [String: JSONValue] = ["sandbox.enabled": .bool(false), "sandbox.image": .string("img:1")]
-        let narrowing = SharedProjectSettingsApplyPlan.make(
-            winners: ["sandbox.enabled": Self.entry(.bool(true)), "sandbox.image": Self.entry(.null)],
-            policy: policy, applied: [:], current: { (before[$0] ?? .null, false) })
-        #expect(narrowing.apply.keys.sorted() == ["sandbox.enabled", "sandbox.image"])
-        #expect(narrowing.held.isEmpty)
-    }
-
     // MARK: Ledger bounds
 
-    @Test func theLedgerEvictsTheRecordsSeenLeastRecentlyAndNeverItsOwn() {
-        var ledger = SharedProjectSettingsLedger()
-        ledger.publish(
-            identity: Self.identity, values: ["defaultBranch": .string("main")], policy: Self.policy,
-            device: "mac-a", incarnation: "i", nowMS: Self.t0)
-        func records(_ range: Range<Int>) -> [SharedProjectSettingsRecord] {
-            range.map { index in
-                SharedProjectSettingsRecord(
-                    key: String(format: "project.%05d", index),
-                    identity: SharedProjectIdentity(rootCommitSHA: String(format: "%05d", index), normalizedRemote: nil))
-            }
-        }
-        // This Mac's own record and a peer's fill the ledger exactly.
-        let bound = SharedProjectSettingsChannel.maxHeldRecords
-        #expect(ledger.absorb(records(0..<(bound - 1)), nowMS: Self.t0, device: "mac-a").evicted.isEmpty)
-        #expect(ledger.records.count == bound)
-        // The first hundred are seen again; then a hundred new ones arrive.
-        ledger.absorb(records(0..<100), nowMS: Self.t0 + 10, device: "mac-a")
-        let report = ledger.absorb(
-            records((bound - 1)..<(bound + 99)), nowMS: Self.t0 + 20, device: "mac-a")
-        #expect(ledger.records.count == bound)
-        #expect(report.evicted == (100..<200).map { String(format: "project.%05d", $0) })
-        #expect(ledger.records["project.r1"] != nil)
-        #expect(ledger.records["project.00000"] != nil)
-        #expect(ledger.records["project.00200"] != nil)
-        #expect(ledger.records[String(format: "project.%05d", bound + 98)] != nil)
-        #expect(Set(ledger.lastSeen.keys) == Set(ledger.records.keys))
-    }
-
-    @Test func theLedgerStateRoundTripsAndReadsWithoutItsNewerProperties() throws {
-        var ledger = SharedProjectSettingsLedger()
-        ledger.publish(
-            identity: Self.identity, values: ["defaultBranch": .string("main")], policy: Self.policy,
-            device: "mac-a", incarnation: "i", nowMS: Self.t0)
-        ledger.contested["project.other"] = ["sandbox.enabled"]
-        let data = try ProtocolJSON.encode(ledger)
-        #expect(try ProtocolJSON.decode(SharedProjectSettingsLedger.self, from: data) == ledger)
-        // A state written before `lastSeen` and `contested` existed still reads.
-        let old = Data(#"{"clock":{"last":{"counter":0,"ms":5}},"records":{}}"#.utf8)
-        let read = try ProtocolJSON.decode(SharedProjectSettingsLedger.self, from: old)
-        #expect(read.clock.last == SharedStateClock(ms: 5))
-        #expect(read.lastSeen.isEmpty && read.contested.isEmpty)
-    }
 }

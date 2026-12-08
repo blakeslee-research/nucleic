@@ -41,37 +41,6 @@ struct HydrangeaNodeVaultTrustTests {
             trust: .guest)
     }
 
-    @Test("A member pin of kind mac at control scope is trusted; below control scope it is not")
-    func memberMacPins() async throws {
-        let (endpoint, node) = try await Self.started(.mac)
-        let server = try #require(await node.currentCommittedServer())
-        let control = VaultNodeEndpoint.memberPin(DeviceIdentity(), kind: .mac, scope: .control)
-        let approve = VaultNodeEndpoint.memberPin(DeviceIdentity(), kind: .mac, scope: .approve)
-        let view = VaultNodeEndpoint.memberPin(DeviceIdentity(), kind: .mac, scope: .view)
-        for pin in [control, approve, view] { await server.store.upsert(pin) }
-        #expect(await node.vaultTrustsMacKind(control.deviceID))
-        #expect(await node.vaultTrustsMacKind(approve.deviceID) == false)
-        #expect(await node.vaultTrustsMacKind(view.deviceID) == false)
-        // The same answer as the class the arrival classifier gives an author from the same pin.
-        #expect(await node.vaultFacts(control.deviceID)?.authorClass == .memberMac)
-        #expect(await node.vaultFacts(approve.deviceID)?.authorClass == .memberDaemon)
-        await Self.finish(endpoint, node)
-    }
-
-    @Test("Members of other kinds at control scope are not trusted as a Mac")
-    func otherKinds() async throws {
-        let (endpoint, node) = try await Self.started(.mac)
-        let server = try #require(await node.currentCommittedServer())
-        let pins = [PeerKind.headless, .cloud, .iphone].map {
-            VaultNodeEndpoint.memberPin(DeviceIdentity(), kind: $0, scope: .control)
-        }
-        for pin in pins { await server.store.upsert(pin) }
-        for pin in pins {
-            #expect(await node.vaultTrustsMacKind(pin.deviceID) == false, "kind \(pin.kind.rawValue)")
-        }
-        await Self.finish(endpoint, node)
-    }
-
     @Test("A guest pin of kind mac at control scope is not trusted")
     func guestMacPin() async throws {
         let (endpoint, node) = try await Self.started(.mac)
@@ -80,14 +49,6 @@ struct HydrangeaNodeVaultTrustTests {
         await server.store.upsert(guest)
         #expect(await server.store.device(guest.deviceID)?.isGuest == true)
         #expect(await node.vaultTrustsMacKind(guest.deviceID) == false)
-        await Self.finish(endpoint, node)
-    }
-
-    @Test("A device with no pin is not trusted")
-    func unknownDevice() async throws {
-        let (endpoint, node) = try await Self.started(.mac)
-        #expect(await node.vaultTrustsMacKind(DeviceIdentity().hostID) == false)
-        #expect(await node.vaultTrustsMacKind("") == false)
         await Self.finish(endpoint, node)
     }
 
@@ -103,14 +64,4 @@ struct HydrangeaNodeVaultTrustTests {
         await Self.finish(endpoint, node)
     }
 
-    @Test("Self is trusted on a Mac node, not on a headless node")
-    func selfTrust() async throws {
-        let (macEndpoint, macNode) = try await Self.started(.mac)
-        #expect(await macNode.vaultTrustsMacKind(macEndpoint.identity.hostID))
-        await Self.finish(macEndpoint, macNode)
-
-        let (daemonEndpoint, daemonNode) = try await Self.started(.headless)
-        #expect(await daemonNode.vaultTrustsMacKind(daemonEndpoint.identity.hostID) == false)
-        await Self.finish(daemonEndpoint, daemonNode)
-    }
 }

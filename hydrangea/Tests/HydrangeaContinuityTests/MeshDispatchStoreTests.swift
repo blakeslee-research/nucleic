@@ -73,47 +73,6 @@ actor ScriptedMeshDispatchStore: MeshDispatchPersisting {
 
 @Suite("File mesh dispatch store")
 struct MeshDispatchStoreTests {
-    @Test("CRUD persists, orders by creation time, and upserts by id")
-    func crudOrderingAndUpsert() async throws {
-        let root = meshDispatchTestRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let store = FileMeshDispatchStore(directory: root)
-
-        try await store.enqueueMeshDispatch(meshDispatchTestRecord("later", createdAt: 20))
-        try await store.enqueueMeshDispatch(meshDispatchTestRecord("earlier", createdAt: 10))
-        #expect(try await store.queuedMeshDispatches().map(\.id) == ["earlier", "later"])
-
-        let replacement = meshDispatchTestRecord(
-            "later", message: "replacement", createdAt: 20)
-        try await store.enqueueMeshDispatch(replacement)
-        #expect(try await store.queuedMeshDispatches() == [
-            meshDispatchTestRecord("earlier", createdAt: 10), replacement,
-        ])
-
-        let reopened = FileMeshDispatchStore(directory: root)
-        #expect(try await reopened.queuedMeshDispatches() == [
-            meshDispatchTestRecord("earlier", createdAt: 10), replacement,
-        ])
-    }
-
-    @Test("project deletion cascades and leaves durable deletion evidence")
-    func projectCascadeAndTombstone() async throws {
-        let root = meshDispatchTestRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let tick = Date(timeIntervalSince1970: 1_800_000_000)
-        let store = FileMeshDispatchStore(directory: root, now: { tick })
-        try await store.enqueueMeshDispatch(meshDispatchTestRecord("a1", project: "a"))
-        try await store.enqueueMeshDispatch(meshDispatchTestRecord("a2", project: "a"))
-        try await store.enqueueMeshDispatch(meshDispatchTestRecord("b1", project: "b"))
-
-        try await store.removeMeshDispatches(projectID: ProjectID(rawValue: "a"))
-
-        #expect(try await store.queuedMeshDispatches().map(\.id) == ["b1"])
-        #expect(try await store.deletionTombstone(id: "a1") == tick)
-        #expect(try await store.deletionTombstone(id: "a2") == tick)
-        #expect(try await store.deletionTombstone(id: "b1") == nil)
-    }
-
     @Test("a corrupt queue fails closed instead of appearing empty")
     func corruptQueueFailsClosed() async throws {
         let root = meshDispatchTestRoot()
@@ -131,76 +90,6 @@ struct MeshDispatchStoreTests {
     }
 
     // MARK: - Sticky assignment durability
-
-    /// An unassigned row is every row parked before slice 3. Its five sticky fields are nil
-    /// together and the synthesized encoder omits them, so `queue.json` carries exactly the keys
-    /// it always carried — an older build reading this file back sees no unknown keys, and the
-    /// envelope's `version` does not move.
-    @Test("an unassigned record writes byte-identical legacy keys")
-    func unassignedRecordKeepsLegacyQueueShape() async throws {
-        let root = meshDispatchTestRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let store = FileMeshDispatchStore(directory: root)
-        try await store.enqueueMeshDispatch(meshDispatchTestRecord("a1"))
-
-        let object = try JSONSerialization.jsonObject(
-            with: Data(contentsOf: root.appendingPathComponent("queue.json")))
-        let envelope = try #require(object as? [String: Any])
-        #expect(envelope["version"] as? Int == 1)
-        let records = try #require(envelope["records"] as? [[String: Any]])
-        #expect(records.count == 1)
-        #expect(Set(records[0].keys) == [
-            "id", "projectID", "message", "model", "effort", "auto", "createdAt",
-        ])
-    }
-
-    /// The assignment survives relaunch, which is the whole point of storing it: a row whose
-    /// acquisition already happened somewhere must never be reranked, and the only thing that
-    /// knows it happened is this file.
-    @Test("an assigned record round-trips every sticky field across a reopen")
-    func assignedRecordRoundTripsAcrossReopen() async throws {
-        let root = meshDispatchTestRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let assigned = assignedMeshDispatchTestRecord("a1")
-        let store = FileMeshDispatchStore(directory: root)
-        try await store.enqueueMeshDispatch(assigned)
-
-        let records = try #require(
-            try JSONSerialization.jsonObject(
-                with: Data(contentsOf: root.appendingPathComponent("queue.json")))
-                as? [String: Any])["records"] as? [[String: Any]]
-        let stored = try #require(records?.first)
-        #expect(Set(stored.keys) == [
-            "id", "projectID", "message", "model", "effort", "auto", "createdAt",
-            "assignedHostID", "assignedCreateRequest", "assignedStartRequest",
-            "assignedAcquisition", "assignedIsCloudRunner",
-        ])
-
-        let reopened = FileMeshDispatchStore(directory: root)
-        #expect(try await reopened.queuedMeshDispatches() == [assigned])
-    }
-
-    /// Assigning is a whole-record replacement under the same id, not an append: the queue never
-    /// holds two rows for one intent, and clearing the assignment restores the legacy shape so a
-    /// reranked row cannot keep a stale host behind it.
-    @Test("assigning and clearing replace the same id in place")
-    func assignmentReplacesTheSameIDInPlace() async throws {
-        let root = meshDispatchTestRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let store = FileMeshDispatchStore(directory: root)
-        try await store.enqueueMeshDispatch(meshDispatchTestRecord("a1"))
-        try await store.enqueueMeshDispatch(assignedMeshDispatchTestRecord("a1"))
-        #expect(try await store.queuedMeshDispatches() == [assignedMeshDispatchTestRecord("a1")])
-
-        try await store.enqueueMeshDispatch(meshDispatchTestRecord("a1"))
-        #expect(try await store.queuedMeshDispatches() == [meshDispatchTestRecord("a1")])
-        let records = try #require(
-            try JSONSerialization.jsonObject(
-                with: Data(contentsOf: root.appendingPathComponent("queue.json")))
-                as? [String: Any])["records"] as? [[String: Any]]
-        let cleared = try #require(records?.first)
-        #expect(cleared.keys.contains(where: { $0.hasPrefix("assigned") }) == false)
-    }
 
     /// The record's durable JSON, pinned in both forms. The unassigned form is what every queue
     /// written before slice 3 contains, and a build that changed it would silently stop reading

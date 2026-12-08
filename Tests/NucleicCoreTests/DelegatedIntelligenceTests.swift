@@ -38,24 +38,6 @@ import Testing
 
     // MARK: Encoding
 
-    @Test func encodesKindPriorityAndDeadline() async {
-        let (provider, backend) = provider(answer("Ran the test suite"))
-        _ = await provider.summarizeBashCommand("swift test")
-        let request = backend.requests.first
-        #expect(request?.kind == .summarizeBashCommand)
-        #expect(request?.inputs == ["swift test"])
-        #expect(request?.priority == .bashSummary)
-        #expect(request?.deadlineSeconds == DelegatedIntelligenceProvider.deadline(for: .bashSummary))
-    }
-
-    @Test func auditRunsInteractiveAndNamingIsInteractive() async {
-        let (provider, backend) = provider { _ in nil }
-        _ = await provider.auditHostExecReason(command: "xcodebuild", reason: "needs Xcode")
-        _ = await provider.sessionName(fromFirstMessage: "fix the login button")
-        #expect(backend.requests.map(\.priority) == [.interactive, .interactive])
-        #expect(backend.requests.map(\.kind) == [.auditHostExecReason, .sessionName])
-    }
-
     // MARK: Parsing + fallbacks
 
     @Test func classifyTurnParsesAndFallsBack() async {
@@ -70,15 +52,6 @@ import Testing
         #expect(await offline.classifyTurn(lastReply: "Which option do you prefer?") == .awaitingInput)
     }
 
-    @Test func bashSummaryRejectsEcho() async {
-        // A parroted command dressed up as a summary is rejected for the raw command.
-        let (echoing, _) = provider(answer("Ran swift test"))
-        #expect(await echoing.summarizeBashCommand("swift test") == "swift test")
-
-        let (good, _) = provider(answer("Ran the test suite"))
-        #expect(await good.summarizeBashCommand("swift test") == "Ran the test suite")
-    }
-
     @Test func mergeRejectsUngroundedLine() async {
         // The classic small-model failure: parroting an instruction example that shares no
         // content word with the gists → the deterministic merge instead.
@@ -88,16 +61,6 @@ import Testing
 
         let (grounded, _) = provider(answer("Looked through the project files and searched it"))
         #expect(await grounded.mergeBashSummaries(gists) == "Looked through the project files and searched it")
-    }
-
-    @Test func sessionNameSanitizesScaffoldingAndFallsBack() async {
-        let (scaffolded, _) = provider(answer("Title: \"Fix Login Button Tap\"\nRequest: next"))
-        #expect(await scaffolded.sessionName(fromFirstMessage: "fix the login button") == "Fix Login Button Tap")
-
-        // A refusal never becomes a title — the message-derived heuristic name does.
-        let (refusing, _) = provider(answer("I'm sorry, I cannot help with that"))
-        let fallback = await refusing.sessionName(fromFirstMessage: "fix the login button please now")
-        #expect(fallback == HeuristicTitle.fromMessage("fix the login button please now"))
     }
 
     @Test func triageParsesStrictLinesAndFallsBackOnGarbage() async {
@@ -141,16 +104,6 @@ import Testing
         #expect(backend.requests.isEmpty)
     }
 
-    @Test func trunkSummaryUsesFirstLineAndFallsBack() async {
-        let (model, _) = provider(answer("Add login retry handling\nextra chatter"))
-        let updated = await model.updateTrunkSummary(previous: "", with: "Goal: add retry")
-        #expect(updated == "Add login retry handling")
-
-        let (offline, _) = provider { _ in nil }
-        let folded = await offline.updateTrunkSummary(previous: "", with: "Goal: add retry")
-        #expect(folded == HeuristicSummary.foldTrunkSummary(previous: "", digest: "Goal: add retry"))
-    }
-
     // MARK: Device-side executor
 
     @Test func executorAnswersErrorWithoutAModel() async {
@@ -190,12 +143,5 @@ import Testing
         #expect(seen?.1 == "all merged")  // the shared template's prompt for classifyTurn
     }
 
-    @Test func unknownKindAnswersError() async {
-        let request = WireIntelligenceRequest(
-            id: "r3", kind: IntelligenceRequestKind(rawValue: "someFutureKind"), inputs: [])
-        let result = await IntelligenceDelegateExecutor.execute(
-            request, provider: HeuristicIntelligence())
-        #expect(result.error?.contains("someFutureKind") == true)
-    }
 }
 

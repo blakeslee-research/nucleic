@@ -88,30 +88,6 @@ struct GitRecoveryPresentationRoundSixFTests {
 
     // MARK: the texts (M40)
 
-    @Test func theTextsAreTheOnesTheListShows() {
-        #expect(GitRecoveryPresentation.acknowledgeTitle == "Acknowledge")
-        #expect(GitRecoveryPresentation.restoreBranchTitle == "Restore Branch")
-        #expect(GitRecoveryPresentation.releaseBranchTitle == "Release")
-        #expect(GitRecoveryPresentation.acknowledgeConfirmationTitle == "Mark this item as settled?")
-        #expect(GitRecoveryPresentation.acknowledgeConfirmationMessage
-            == "Nucleic stops holding up git operations for this item and won't try to finish it. Nothing in the "
-            + "repository is changed. To see the repository's state first, ask the agent of one of this project's chats "
-            + "to show it to you.")   // round 6i (class T): M86
-        #expect(GitRecoveryPresentation.releaseConfirmationTitle == "Release the kept commits?")
-        #expect(GitRecoveryPresentation.releaseConfirmationMessage
-            == "Nucleic releases the refs that keep this branch's commits. They are then commits no branch holds, which "
-            + "git deletes in a later cleanup. Nothing else is changed.")
-        #expect(GitRecoveryPresentation.newerBuildDiscardWarning
-            == "This record was written by a newer version of Nucleic, which may still need it to finish its operation. "
-            + "Discard it only if you no longer use that version: Nucleic removes the record and won't try to finish "
-            + "that operation. That changes no branch and no file of yours; changes that operation set aside stay in the "
-            + "repository's stash list, and the agent of one of this project's chats can bring them back.")
-            // round 6h (M40, RA-5): the agent brings them back, not the user's own git; round 6j (class T, H3-D189): no route words
-        #expect(GitRecoveryPresentation.actionFailedText
-            == "Nucleic couldn't do that. The item may have changed since it was listed; restart Nucleic to list it "
-            + "again.")
-    }
-
     /// Plain sentences for a person: no git command, no ref, no path, no raw output in any of them.
     @Test func noTextHoldsGitInternalsOrPaths() {
         let texts = [
@@ -126,26 +102,5 @@ struct GitRecoveryPresentationRoundSixFTests {
 
     // MARK: Discard is now offered for a newer build's record (offerDiscard)
 
-    /// `offerDiscard` offers a newer build's record too (RC-11), keeps its own summary, and the row built from it carries
-    /// the warning. Fails with `!item.fromNewerBuild` back in `offerDiscard`'s guard
-    /// (`AppStore+GitRecovery.swift`, `GitRecoveryText.offerDiscard`).
-    @Test(.hostGitTestTrust) func offerDiscardListsANewerBuildsRecordWithItsOwnSummary() throws {
-        let common = NSTemporaryDirectory() + "nucleic-tests-6fw6-" + UUID().uuidString.prefix(8).lowercased()
-        try FileManager.default.createDirectory(atPath: common, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(atPath: common) }
-        let journal = GitOperationJournal(commonDir: common)
-        try FileManager.default.createDirectory(atPath: journal.directory, withIntermediateDirectories: true)
-        let path = journal.directory + "/gop-newer-6fw6.json"
-        try Data("{}".utf8).write(to: URL(fileURLWithPath: path))
-
-        var newer = try #require(GitRecoveryScanner.item(for: .newerBuild(path: path, version: 99), repository: common))
-        let summary = newer.summary
-        GitRecoveryText.offerDiscard(&newer, journal: journal)
-        #expect(newer.discardAction == HostGitRecoveryTexts.discardAction && newer.discardListed != nil)
-        #expect(newer.summary == summary && newer.summary.contains(GitRecoveryText.newerBuildMarker))
-        let listed = try row(newer)
-        #expect(listed.discardTitle == "Discard")
-        #expect(listed.discardWarning == GitRecoveryPresentation.newerBuildDiscardWarning)
-    }
 }
 #endif

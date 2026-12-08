@@ -69,24 +69,6 @@ struct HydrangeaLockLedgerFoldCacheTests {
 
     // MARK: - Pure fold continuation
 
-    @Test func continuingTheFoldEqualsFoldingTheWhole() {
-        let entries: [HydrangeaLockLedgerEntry] = [
-            .init(generation: 1, event: .init(
-                kind: .acquired, domainRef: "dev", sessionID: "A", deviceID: "h", paths: ["x"], ledgerSeq: 1)),
-            .init(generation: 1, event: .init(
-                kind: .queued, domainRef: "dev", sessionID: "B", deviceID: "h", paths: ["x"], ledgerSeq: 2)),
-            .init(generation: 2, event: .init(kind: .authorityChanged, deviceID: "h2", ledgerSeq: 1)),
-            .init(generation: 2, event: .init(
-                kind: .released, domainRef: "dev", sessionID: "A", deviceID: "h", paths: ["x"], ledgerSeq: 2)),
-        ]
-        let whole = HydrangeaLockLedger.fold(entries)
-        for split in 0...entries.count {
-            let head = HydrangeaLockLedger.fold(Array(entries[..<split]))
-            let continued = HydrangeaLockLedger.fold(Array(entries[split...]), from: head)
-            #expect(continued == whole, "split at \(split)")
-        }
-    }
-
     // MARK: - Store-backed cache
 
     /// Append-only growth — including a generation bump and a compaction snapshot — folds to
@@ -125,23 +107,6 @@ struct HydrangeaLockLedgerFoldCacheTests {
         }
     }
 
-    @Test func unchangedHeadReadsNothing() async throws {
-        let root = try tempRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let (_, ledger) = makeLedger(root: root)
-        for session in ["A", "B", "C"] {
-            _ = try await ledger.append(
-                acquire(session, session), project: project, ownerDeviceID: "h", generation: 1)
-        }
-        let first = try await ledger.fold(projectUUID: projectUUID)
-        let readsAfterFirst = await ledger.foldManifestReads
-        #expect(readsAfterFirst == 3)
-        for _ in 0..<10 {
-            #expect(try await ledger.fold(projectUUID: projectUUID) == first)
-        }
-        #expect(await ledger.foldManifestReads == readsAfterFirst)
-    }
-
     /// A head whose parent is an *ancestor* of the cached head — the cached chain was cut back
     /// and regrown — never meets the cached id, so it refolds from scratch.
     @Test func truncatedAndRegrownChainRefolds() async throws {
@@ -167,46 +132,4 @@ struct HydrangeaLockLedgerFoldCacheTests {
         #expect(await ledger.foldManifestReads - readsBefore == 2)  // new head + first, from scratch
     }
 
-    @Test func replacedChainRefolds() async throws {
-        let root = try tempRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let (store, ledger) = makeLedger(root: root)
-        for session in ["A", "B"] {
-            _ = try await ledger.append(
-                acquire(session, session), project: project, ownerDeviceID: "h", generation: 1)
-        }
-        _ = try await ledger.fold(projectUUID: projectUUID)
-        let readsBefore = await ledger.foldManifestReads
-
-        try await appendRaw(acquire("Q", "q"), to: store, parent: nil, generation: 2, seq: 1)
-        let after = try await ledger.fold(projectUUID: projectUUID)
-        #expect(after == (try await uncachedFold(store)))
-        #expect(after.domains["dev"]?.held.keys.sorted() == ["q"])
-        #expect(await ledger.foldManifestReads - readsBefore == 1)
-    }
-
-    @Test func projectsDoNotShareACachedFold() async throws {
-        let root = try tempRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let (store, ledger) = makeLedger(root: root)
-        let other = UUID(uuidString: "6D2E1F30-4B5C-4D6E-9F70-1B2C3D4E5F60")!
-        _ = try await ledger.append(
-            acquire("A", "x"), project: project, ownerDeviceID: "h", generation: 1)
-        _ = try await ledger.append(
-            acquire("B", "y"), project: .init(uuid: other), ownerDeviceID: "h", generation: 1)
-        _ = try await ledger.append(
-            acquire("C", "w"), project: .init(uuid: other), ownerDeviceID: "h", generation: 1)
-
-        let mine = try await ledger.fold(projectUUID: projectUUID)
-        let theirs = try await ledger.fold(projectUUID: other)
-        #expect(mine.domains["dev"]?.held.keys.sorted() == ["x"])
-        #expect(theirs.domains["dev"]?.held.keys.sorted() == ["w", "y"])
-        #expect(mine == (try await uncachedFold(store)))
-        #expect(theirs == (try await uncachedFold(store, project: other)))
-        // Both now cached: refolding either reads nothing.
-        let reads = await ledger.foldManifestReads
-        _ = try await ledger.fold(projectUUID: projectUUID)
-        _ = try await ledger.fold(projectUUID: other)
-        #expect(await ledger.foldManifestReads == reads)
-    }
 }

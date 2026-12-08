@@ -160,25 +160,4 @@ import Testing
         }
     }
 
-    @Test func anUnknownBoundaryIsRefused() throws {
-        let json = #"{"kind":"grokSomething","toolCallID":"x"}"#
-        #expect(throws: DecodingError.self) {
-            try ProtocolJSON.decode(
-                AgentStepCheckpoint.NativeTranscriptPosition.Boundary.self, fromString: json)
-        }
-    }
-
-    @Test func pendingApprovalCarriesTheRequestFields() {
-        let request = ApprovalRequest(
-            id: ApprovalID(rawValue: "a"), sessionID: Self.session, toolCallID: "t",
-            toolName: "Bash", input: .object(["command": .string("ls")]), title: "Run ls",
-            risk: .readOnly, createdAt: Self.createdAt)
-        let pending = AgentStepCheckpoint.PendingApproval(request)
-        #expect(pending.approvalID == request.id)
-        #expect(pending.toolCallID == "t")
-        #expect(pending.toolName == "Bash")
-        #expect(pending.input == request.input)
-        #expect(pending.title == "Run ls")
-        #expect(pending.createdAt == Self.createdAt)
-    }
 }

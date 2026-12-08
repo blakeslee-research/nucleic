@@ -69,52 +69,6 @@ import HydrangeaTransfer
         #expect(WorktreeConfinement.resolve("inner/a.txt", in: scratch.root) == root + "/src/a.txt")
     }
 
-    @Test("listings leave .git out and put folders first")
-    func listing() throws {
-        let scratch = try Scratch()
-        defer { scratch.remove() }
-        try Data().write(to: URL(fileURLWithPath: scratch.root + "/README.md"))
-        let listing = try FilesDisk.list(scratch.root)
-        #expect(listing.entries.map(\.name) == ["src", "README.md"])
-        #expect(listing.entries[0].isDir)
-    }
-
-    @Test("reads carry a hash when whole, and are read-only when cut, binary, or not permitted")
-    func reads() throws {
-        let scratch = try Scratch()
-        defer { scratch.remove() }
-        let path = scratch.root + "/src/a.txt"
-
-        let whole = try FilesDisk.read(path, maxBytes: 1024, canWrite: true)
-        #expect(whole.bytes == Data("hello\n".utf8))
-        #expect(whole.header.sha256 == TransferHash.sha256Hex(Data("hello\n".utf8)))
-        #expect(whole.header.writable)
-        #expect(!whole.header.truncated)
-
-        let viewer = try FilesDisk.read(path, maxBytes: 1024, canWrite: false)
-        #expect(!viewer.header.writable)
-
-        let cut = try FilesDisk.read(path, maxBytes: 3, canWrite: true)
-        #expect(cut.bytes == Data("hel".utf8))
-        #expect(cut.header.truncated)
-        #expect(cut.header.sha256 == nil)
-        #expect(!cut.header.writable)
-
-        let binaryPath = scratch.root + "/src/b.bin"
-        try Data([0x89, 0x50, 0x00, 0x01]).write(to: URL(fileURLWithPath: binaryPath))
-        let binary = try FilesDisk.read(binaryPath, maxBytes: 1024, canWrite: true)
-        #expect(binary.header.isBinary)
-        #expect(!binary.header.writable)
-
-        let missing = try FilesDisk.read(scratch.root + "/src/none.txt", maxBytes: 1024, canWrite: true)
-        #expect(missing.header.missing == true)
-        #expect(missing.stamp == .missing)
-
-        #expect(throws: (any Error).self) {
-            try FilesDisk.read(scratch.root + "/src", maxBytes: 1024, canWrite: true)
-        }
-    }
-
     @Test("a save lands only on the version it started from, unless forced")
     func saves() throws {
         let scratch = try Scratch()

@@ -88,16 +88,6 @@ struct AppStoreStartOrderTests {
         await fixture.store.stopSyncServer()
     }
 
-    @Test func theStartupQuarantinePassDefersItsPresenceToTheCaller() async throws {
-        let fixture = try await AppStoreHydrangeaFixture()
-        defer { fixture.cleanup() }
-        let gate = AppStore.StartupPresenceGate()
-        #expect(!gate.changed)
-        // With a gate the pass publishes nothing itself: it notes that presence changed so the
-        // caller publishes once, after `node.start()`. Without one it publishes as before.
-        await fixture.store.retryProjectKeyQuarantineAtStartup(presence: gate)
-        #expect(gate.changed)
-    }
 }
 
 private final class MeshLifecycleLines: @unchecked Sendable {

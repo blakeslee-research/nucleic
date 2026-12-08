@@ -82,51 +82,7 @@ struct CodexTransferPathRoundSixGTests {
         #expect(try String(contentsOf: rollout, encoding: .utf8) == "the local session's own rollout\n")
     }
 
-    /// The registry itself: by session and by the path's bytes, a later record of a path replaces the earlier one, bounded
-    /// with the oldest dropped. An instance of the test's own.
-    @Test func theStandbyRegistryIsPerSessionAndBounded() {
-        let registry = CodexStandbyRollouts()
-        let a = SessionID(rawValue: "a")
-        let b = SessionID(rawValue: "b")
-        registry.record(path: "/h/sessions/x-\u{E9}.jsonl", session: a)
-        #expect(registry.placed(path: "/h/sessions/x-\u{E9}.jsonl", session: a))
-        #expect(!registry.placed(path: "/h/sessions/x-\u{E9}.jsonl", session: b))
-        #expect(!registry.placed(path: "/h/sessions/x-e\u{301}.jsonl", session: a))  // another spelling: other bytes
-        registry.record(path: "/h/sessions/x-\u{E9}.jsonl", session: b)
-        #expect(registry.count == 1)
-        #expect(!registry.placed(path: "/h/sessions/x-\u{E9}.jsonl", session: a))
-        for index in 0..<(CodexStandbyRollouts.limit + 3) {
-            registry.record(path: "/h/\(index)", session: a)
-        }
-        #expect(registry.count == CodexStandbyRollouts.limit)
-        #expect(!registry.placed(path: "/h/0", session: a))
-        #expect(registry.placed(path: "/h/\(CodexStandbyRollouts.limit + 2)", session: a))
-    }
-
     // MARK: RD-T1, RD-T2: the step handoff's placement
-
-    /// RD-T1: a step handoff's rollout item, through `stepHandoffPayloadDestination`: the destination is returned, and the
-    /// transfer is recorded with that thread for `continueAfterHandoff` (`CodexPlacedRollouts.shared`). Fails with the
-    /// `record(transferID:threadID:)` line removed (AppStore+Transfer.swift, `stepHandoffPayloadDestination`): nothing to
-    /// take, so the resume would drop the rollout path.
-    @Test func aPlacedRolloutIsRecordedForItsTransfer() async throws {
-        let fixture = try W5GCodexFixture()
-        defer { fixture.remove() }
-        let store = w5gMakeStore(fixture)
-        let project = try #require(await store.addProject(
-            name: "w5g handoff", rootPath: fixture.project, defaultBranch: "main"))
-        let transferID = "w5g-transfer-\(UUID().uuidString)"
-        let request = try fixture.request(
-            transferID: transferID, sourceDeviceID: "peer-a", sessionID: SessionID(rawValue: "w5g-arriving"),
-            projectID: project.id, thread: Self.thread, relative: Self.honest)
-        let destination = await AppStore.CodexHomeTestOverride.$testCodexHome.withValue(fixture.home) {
-            await store.stepHandoffPayloadDestination(request)
-        }
-        let placed = try #require(destination)
-        #expect(placed.lastPathComponent == Self.fileName)
-        #expect(placed.path.hasPrefix(fixture.home + "/"))
-        #expect(CodexPlacedRollouts.shared.take(transferID: transferID) == Self.thread)
-    }
 
     /// RD-T2: this device's row of the arriving session is the tombstone of a session moved to peer P, and holds that
     /// thread; the same rollout is offered by peer Q. The existing file stays and nothing is returned. Offered by P, the

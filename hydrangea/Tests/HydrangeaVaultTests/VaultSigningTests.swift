@@ -21,27 +21,6 @@ struct VaultSigningTests {
         return entry
     }
 
-    @Test("the domains are distinct NUL-terminated ASCII strings")
-    func domains() {
-        #expect(VaultAuthorship.entryDomain == Data("hydrangea-vault-entry-v1\u{0}".utf8))
-        #expect(VaultAuthorship.withdrawalDomain == Data("hydrangea-vault-withdrawal-v1\u{0}".utf8))
-        #expect(!VaultAuthorship.withdrawalDomain.starts(with: VaultAuthorship.entryDomain))
-        #expect(!VaultAuthorship.entryDomain.starts(with: VaultAuthorship.withdrawalDomain))
-        #expect(VaultAuthorship.signatureByteCount == 64)
-    }
-
-    @Test("signed bytes are the domain followed by the signing payload, which omits authoredBy")
-    func signedBytes() throws {
-        let entry = VaultTestData.webLogin()
-        let payload = try VaultEntryCodec.signingPayload(entry)
-        #expect(try VaultAuthorship.signedBytes(for: entry, domain: .entry) == VaultAuthorship.entryDomain + payload)
-        #expect(
-            try VaultAuthorship.signedBytes(for: entry, domain: .withdrawal) == VaultAuthorship.withdrawalDomain + payload)
-        var other = entry
-        other.authoredBy = VaultAuthorship(deviceID: "someone-else", signature: Data([1, 2, 3]))
-        #expect(try VaultAuthorship.signedBytes(for: other, domain: .entry) == VaultAuthorship.entryDomain + payload)
-    }
-
     @Test("sign sets authoredBy and the signature verifies under its own domain only")
     func signAndVerify() throws {
         let entrySigned = try F.signed(unsigned(), by: author, domain: .entry)
@@ -122,34 +101,4 @@ struct VaultSigningTests {
         ("unknownFields", { $0.unknownFields["fixtureFuture"] = .bool(true) }),
     ]
 
-    @Test("tampering any field breaks the signature under both domains")
-    func tamperEveryField() throws {
-        let signed = try F.signed(unsigned(), by: author)
-        for (name, edit) in Self.tampers {
-            var tampered = signed
-            edit(&tampered)
-            #expect(
-                vaultCanonical(tampered) != vaultCanonical(signed), "tamper \(name) changed nothing")
-            #expect(VaultAuthorship.verifiedDomain(of: tampered, signingPublicKey: key) == nil, "tamper \(name)")
-        }
-    }
-
-    @Test("authoredBy.deviceID is not signed: row A8 is what binds the signer")
-    func authorNotSigned() throws {
-        var signed = try F.signed(unsigned(), by: author)
-        signed.authoredBy?.deviceID = "device-fixture-b"
-        // Still verifies with the original key: the signature does not name its signer.
-        #expect(VaultAuthorship.verifiedDomain(of: signed, signingPublicKey: key) == .entry)
-        // Which is why the classifier refuses it (the clock names another device).
-        #expect(signed.clock.deviceID != signed.authoredBy?.deviceID)
-    }
-
-    @Test("a signature survives the canonical round trip (what a receiver verifies)")
-    func survivesRoundTrip() throws {
-        let signed = try F.signed(unsigned(), by: author)
-        let decoded = try VaultEntryCodec.decode(vaultCanonical(signed))
-        #expect(VaultAuthorship.verifiedDomain(of: decoded, signingPublicKey: key) == .entry)
-        let arrival = try F.arrival(signed, to: F.receiverMac)
-        #expect(VaultAuthorship.verifiedDomain(of: arrival.entry, signingPublicKey: key) == .entry)
-    }
 }

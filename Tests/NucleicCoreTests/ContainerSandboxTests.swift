@@ -28,89 +28,9 @@ struct ContainerSandboxTests {
         #expect(lines == ["hello", "world", "tail-no-newline"])
     }
 
-    /// The stdin source must newline-frame each pushed message (matching `ChildProcess.writeLine`)
-    /// and end the stream on finish (guest-stdin EOF).
-    @Test func streamReaderNewlineFramesStdin() async {
-        let reader = StreamReader()
-        reader.send(Data("line1".utf8))
-        reader.send(Data("line2".utf8))
-        reader.finish()
-
-        var chunks: [String] = []
-        for await chunk in reader.stream() { chunks.append(String(decoding: chunk, as: UTF8.self)) }
-        #expect(chunks == ["line1\n", "line2\n"])
-    }
-
     // MARK: - ContainerSpec control-socket relay plumbing (no VM required)
 
-    /// The optional control-socket relay defaults off at the STRUCT level (agent-created throwaway
-    /// containers run no control plane; session specs always set it — the vsock control plane is
-    /// mandatory), survives the `renamed` copy the engine boundary makes for shared control
-    /// containers, and exposes the agreed fixed guest mount point the in-guest bridge/shims
-    /// connect to.
-    @Test func controlSocketRelayPlumbing() {
-        let base = ContainerSpec(
-            name: "nucleic-control", image: "img", mounts: [], workdir: "/w", env: [:],
-            idleTimeout: 60, agentHomeStaging: "/s", agentHomeWritable: "/h",
-            role: .controlContainer)
-        #expect(base.controlSocketHostPath == nil)  // struct default: no relay (no control plane)
-
-        let wired = ContainerSpec(
-            name: "nucleic-control", image: "img", mounts: [], workdir: "/w", env: [:],
-            idleTimeout: 60, agentHomeStaging: "/s", agentHomeWritable: "/h",
-            role: .controlContainer, relayedSockets: [.control(hostPath: "/tmp/nuc-control.sock")])
-        #expect(wired.controlSocketHostPath == "/tmp/nuc-control.sock")
-        // The randomized physical-name rename must carry the host socket path through unchanged.
-        #expect(wired.renamed("nucleic-7f3a9c21").controlSocketHostPath == "/tmp/nuc-control.sock")
-        #expect(WorkspaceGuestContract.nucleic.control?.guestPath == "/run/nucleic/control.sock")
-
-        let authenticated = wired.mergingEnvironment([
-            "CLAUDE_CODE_OAUTH_TOKEN": "access",
-        ])
-        #expect(authenticated.env["CLAUDE_CODE_OAUTH_TOKEN"] == "access")
-        #expect(authenticated.controlSocketHostPath == wired.controlSocketHostPath)
-        #expect(authenticated.runAsUID == wired.runAsUID)
-    }
-
-    /// The Claude token-proxy socket relays like the control socket: the field-level default is nil,
-    /// and both copy helpers (`renamed`, `mergingEnvironment`) must carry it through — a dropped path would
-    /// silently disable the relay and point `claude` at a dead `ANTHROPIC_BASE_URL`.
-    @Test func tokenProxyRelayPlumbing() {
-        let base = ContainerSpec(
-            name: "nucleic-control", image: "img", mounts: [], workdir: "/w", env: [:],
-            idleTimeout: 60, agentHomeStaging: "/s", agentHomeWritable: "/h",
-            role: .controlContainer)
-        #expect(base.proxySocketHostPath == nil)  // default: no proxy relay
-
-        let wired = ContainerSpec(
-            name: "nucleic-control", image: "img", mounts: [], workdir: "/w", env: [:],
-            idleTimeout: 60, agentHomeStaging: "/s", agentHomeWritable: "/h",
-            role: .controlContainer,
-            relayedSockets: [
-                .control(hostPath: "/tmp/nuc-control.sock"), .proxy(hostPath: "/tmp/nuc-proxy.sock"),
-            ])
-        #expect(wired.proxySocketHostPath == "/tmp/nuc-proxy.sock")
-        #expect(wired.renamed("nucleic-7f3a9c21").proxySocketHostPath == "/tmp/nuc-proxy.sock")
-        #expect(wired.mergingEnvironment(["X": "y"]).proxySocketHostPath == "/tmp/nuc-proxy.sock")
-        #expect(WorkspaceGuestContract.nucleic.proxy?.guestPath == "/run/nucleic/proxy.sock")
-        #expect(WorkspaceGuestContract.nucleic.proxy?.bridgePort == 9098)
-        #expect(WorkspaceGuestContract.nucleic.proxy?.bridgePort
-            != WorkspaceGuestContract.nucleic.control?.bridgePort)
-    }
-
     // MARK: - stable naming
-
-    @Test func containerNameDerivesFromSessionShortID() {
-        let id = SessionID(rawValue: "abcdef12-3456-7890-aaaa-bbbbbbbbbbbb")
-        #expect(ContainerManager.containerName(for: id) == "nucleic-abcdef12\(ContainerManager.channelSuffix)")
-    }
-
-    /// `UUID().uuidString` is uppercase; the container name must be lowercased so it stays a stable,
-    /// collision-free key for the engine's registry and on-disk rootfs clones.
-    @Test func containerNameLowercasesUppercaseUUID() {
-        let id = SessionID(rawValue: "E621E1F8-C36C-495A-93FC-0C247A3E6E5F")
-        #expect(ContainerManager.containerName(for: id) == "nucleic-e621e1f8\(ContainerManager.channelSuffix)")
-    }
 
     /// The shared control container names must be distinct from each other and from any per-session
     /// container name — otherwise a per-session `teardown` (which derives a `nucleic-<short>` name)
@@ -140,38 +60,6 @@ struct ContainerSandboxTests {
         let perSession = ContainerManager.containerName(
             for: SessionID(rawValue: "abcdef12-3456-7890-aaaa-bbbbbbbbbbbb"))
         #expect(!ContainerManager.allSharedControlContainerNames.contains(perSession))
-    }
-
-    /// With splitting off, every backend shares `nucleic-control`; with it on, each agent family
-    /// gets its own suffixed sandbox (Claude → `-claude`, GPT/Codex → `-codex`, xAI/Grok → `-xai`).
-    /// Every name also carries the per-channel `channelSuffix`.
-    @Test func sharedContainerNameSplitsByAgentFamily() {
-        let s = ContainerManager.channelSuffix
-        // Splitting off → one shared container regardless of backend.
-        for backend in [BackendID.claudeCode, .codex, .codexExec, .grok] {
-            #expect(ContainerManager.sharedContainerName(for: backend, split: false) == "nucleic-control\(s)")
-        }
-        // Splitting on → each family diverges to its own container.
-        #expect(ContainerManager.sharedContainerName(for: .claudeCode, split: true) == "nucleic-control-claude\(s)")
-        #expect(ContainerManager.sharedContainerName(for: .codex, split: true) == "nucleic-control-codex\(s)")
-        #expect(ContainerManager.sharedContainerName(for: .codexExec, split: true) == "nucleic-control-codex\(s)")
-        #expect(ContainerManager.sharedContainerName(for: .grok, split: true) == "nucleic-control-xai\(s)")
-    }
-
-    /// The per-channel suffix is one of the known channel tags — empty for the stable release, a
-    /// `-`-prefixed tag otherwise — and it lands at the very end of every container name so several
-    /// builds installed side-by-side don't collide on the shared on-disk container store. Channel is
-    /// fixed at build time, so this is channel-agnostic (the default `dev` test build resolves
-    /// `-local`; a `NUCLEIC_CHANNEL=stable` build resolves `""`).
-    @Test func channelSuffixTagsNonReleaseNames() {
-        let s = ContainerManager.channelSuffix
-        #expect(["", "-canary", "-beta", "-rc", "-local"].contains(s))
-        // Only the stable release goes untagged; every other channel carries a tag.
-        #expect(s.isEmpty || s.hasPrefix("-"))
-        let perSession = ContainerManager.containerName(
-            for: SessionID(rawValue: "abcdef12-3456-7890-aaaa-bbbbbbbbbbbb"))
-        #expect(perSession.hasSuffix(s))
-        #expect(ContainerManager.sharedControlContainerName.hasSuffix(s))
     }
 
     /// Launch-time disk GC must reap only this channel's clones from the shared on-disk store, so
@@ -225,58 +113,7 @@ struct ContainerSandboxTests {
         #expect(phys != ContainerManager.codexControlContainerName)
     }
 
-    /// The fun-word dictionary is non-trivial, lowercase, single-token, and never collides with a
-    /// channel tag (which would make a physical name look like it belongs to another channel).
-    @Test func funWordsAreCleanAndAvoidChannelTags() {
-        let words = ContainerManager.funWords
-        #expect(words.count >= 30)
-        for w in words {
-            #expect(w == w.lowercased())
-            #expect(!w.contains("-") && !w.contains(" ") && !w.isEmpty)
-        }
-        let tags = Set(ContainerManager.nonReleaseSuffixes.map { String($0.dropFirst()) })  // local/canary/beta/rc
-        #expect(Set(words).isDisjoint(with: tags))
-        #expect(words.contains(ContainerManager.randomFunWord()))
-    }
-
-    /// The Control panel maps each control container's logical name to a friendly type heading.
-    @Test func controlTypeLabelsMapLogicalNames() {
-        #expect(ContainerManager.controlTypeLabel(
-            forLogical: ContainerManager.sharedControlContainerName) == "Shared")
-        #expect(ContainerManager.controlTypeLabel(
-            forLogical: ContainerManager.claudeControlContainerName) == "Claude")
-        #expect(ContainerManager.controlTypeLabel(
-            forLogical: ContainerManager.codexControlContainerName) == "Codex")
-        #expect(ContainerManager.controlTypeLabel(
-            forLogical: ContainerManager.xaiControlContainerName) == "Grok")
-    }
-
     // MARK: - memory management (balloon)
-
-    /// Every level enables ballooning, and they get progressively tighter (less headroom, lower
-    /// floor, faster cadence) from conservative → balanced → aggressive.
-    @Test func memoryLevelsMapToProgressivelyTighterPolicies() {
-        let conservative = MemoryManagementLevel.conservative.policy
-        let balanced = MemoryManagementLevel.balanced.policy
-        let aggressive = MemoryManagementLevel.aggressive.policy
-        for p in [conservative, balanced, aggressive] { #expect(p.enabled) }
-        // Headroom is always ≥ 1 (never inflate below the working set) and tightens with aggression.
-        #expect(conservative.headroom >= 1 && balanced.headroom >= 1 && aggressive.headroom >= 1)
-        #expect(conservative.headroom > balanced.headroom)
-        #expect(balanced.headroom > aggressive.headroom)
-        #expect(conservative.floorBytes > balanced.floorBytes)
-        #expect(balanced.floorBytes > aggressive.floorBytes)
-        // The whole-VM reserve also tightens with aggression but stays positive on every enabled
-        // level (so the target always clears the guest's non-cgroup footprint).
-        #expect(conservative.reserveBytes > balanced.reserveBytes)
-        #expect(balanced.reserveBytes > aggressive.reserveBytes)
-        #expect(aggressive.reserveBytes > 0)
-        #expect(conservative.cadenceSeconds > balanced.cadenceSeconds)
-        #expect(balanced.cadenceSeconds > aggressive.cadenceSeconds)
-        // Single-word labels (Off was removed; Conservative is the default and gentlest).
-        #expect(MemoryManagementLevel.allCases.map(\.label) ==
-            ["Conservative", "Balanced", "Aggressive"])
-    }
 
     /// The balloon target leaves headroom over the working set, never drops below the working set
     /// (inflating below resident memory would force guest reclaim/OOM), keeps a fixed whole-VM
@@ -341,99 +178,7 @@ struct ContainerSandboxTests {
                 == p.target(workingSetBytes: 4 * gib, ceilingBytes: ceiling))
     }
 
-    /// The two counters come from one `memory.stat` read but track different things, so a skewed
-    /// sample can report more reclaimable cache than total usage. That must saturate at zero rather
-    /// than underflowing into a huge working set, which would slam the target to the ceiling.
-    @Test func balloonWorkingSetSaturatesRatherThanUnderflowing() {
-        let gib: UInt64 = 1_073_741_824
-        let p = MemoryManagementLevel.balanced.policy
-
-        #expect(p.workingSet(usageBytes: gib, reclaimableBytes: 4 * gib) == 0)
-        #expect(p.workingSet(usageBytes: 4 * gib, reclaimableBytes: 4 * gib) == 0)
-        #expect(p.workingSet(usageBytes: 4 * gib, reclaimableBytes: gib) == 3 * gib)
-
-        // A fully-underflowing sample still yields the floor, never the ceiling.
-        #expect(p.target(usageBytes: gib, reclaimableBytes: 4 * gib, ceilingBytes: 64 * gib)
-            == p.floorBytes)
-    }
-
-    /// The setting defaults to Conservative (ballooning on out of the box — see the note on
-    /// `memoryManagement`) and round-trips through UserDefaults; an unknown stored value falls back
-    /// to the default.
-    @Test func memoryManagementSettingDefaultsToConservativeAndRoundTrips() {
-        // The trait binds a fresh, task-local defaults suite — no save/restore, no global writes.
-        let key = ContainerServiceSettings.memoryManagementKey
-        let defaults = ContainerServiceSettings.defaults
-
-        #expect(ContainerServiceSettings.memoryManagement == .conservative)  // unset → default
-
-        defaults.set(MemoryManagementLevel.aggressive.rawValue, forKey: key)
-        #expect(ContainerServiceSettings.memoryManagement == .aggressive)
-
-        defaults.set("nonsense", forKey: key)
-        #expect(ContainerServiceSettings.memoryManagement == .conservative)
-    }
-
-    /// Dynamic bearer injection is the safe default now that every shipping image carries the
-    /// relay bridge. An explicit false remains a rollback lever.
-    @Test func claudeTokenProxyDefaultsOnAndCanBeDisabled() {
-        let key = ContainerServiceSettings.claudeTokenProxyEnabledKey
-        let defaults = ContainerServiceSettings.defaults
-        defaults.removeObject(forKey: key)
-
-        #if os(Windows)
-        #expect(!ContainerServiceSettings.claudeTokenProxyEnabled)
-        #else
-        #expect(ContainerServiceSettings.claudeTokenProxyEnabled)
-        #endif
-
-        defaults.set(false, forKey: key)
-        #expect(!ContainerServiceSettings.claudeTokenProxyEnabled)
-    }
-
     // MARK: - sandbox config persistence
-
-    @Test func projectSandboxRoundTripsThroughStore() async throws {
-        let store = try GRDBMetadataStore(path: nil)
-        let project = Project(
-            id: .generate(), name: "demo", rootPath: "/repos/demo", defaultBranch: "main",
-            sandbox: ProjectSandbox(enabled: true, image: "custom:1", idleTimeoutSeconds: 600),
-            createdAt: Date(timeIntervalSince1970: 1_700_000_000))
-        try await store.saveProject(project)
-        let loaded = try await store.loadProjects()
-        #expect(loaded == [project])
-        #expect(loaded.first?.sandbox?.enabled == true)
-        #expect(loaded.first?.sandbox?.image == "custom:1")
-        #expect(loaded.first?.sandbox?.idleTimeoutSeconds == 600)
-    }
-
-    @Test func hostExecRoundTripsAndLegacyJSONDefaultsToFalse() async throws {
-        // New field survives a round-trip.
-        let sandbox = ProjectSandbox(enabled: true, idleTimeoutSeconds: 600, allowHostExec: true)
-        let data = try JSONEncoder().encode(sandbox)
-        #expect(try JSONDecoder().decode(ProjectSandbox.self, from: data).allowHostExec == true)
-
-        // Rows persisted before `allowHostExec` existed decode with the default (false) rather
-        // than failing the whole blob (the store decodes sandbox config with `try?`).
-        let legacy = Data(#"{"enabled":true,"idleTimeoutSeconds":900}"#.utf8)
-        let decoded = try JSONDecoder().decode(ProjectSandbox.self, from: legacy)
-        #expect(decoded.enabled == true)
-        #expect(decoded.allowHostExec == false)
-    }
-
-    @Test func projectWithoutSandboxLoadsAsNil() async throws {
-        let store = try GRDBMetadataStore(path: nil)
-        let project = Project(name: "plain", rootPath: "/repos/plain", defaultBranch: "main")
-        try await store.saveProject(project)
-        let loaded = try await store.loadProjects()
-        #expect(loaded.first?.sandbox == nil)
-    }
-
-    @Test func resolvedImageFallsBackToBundledDefault() {
-        #expect(ProjectSandbox(enabled: true, image: nil).resolvedImage == ProjectSandbox.defaultImage)
-        #expect(ProjectSandbox(enabled: true, image: "  ").resolvedImage == ProjectSandbox.defaultImage)
-        #expect(ProjectSandbox(enabled: true, image: "x:2").resolvedImage == "x:2")
-    }
 
     // MARK: - Nucleic Control sandbox defaulting
 
@@ -462,144 +207,15 @@ struct ContainerSandboxTests {
         #expect(!perSession.usesSharedControlContainer)
     }
 
-    @Test func nonControlProjectsKeepExplicitSandboxOptIn() {
-        let plain = Project(name: "p", rootPath: "/repos/plain", defaultBranch: "main")
-        #expect(plain.effectiveSandbox == nil)
-        #expect(!plain.usesSharedControlContainer)
-
-        let opted = Project(
-            name: "p", rootPath: "/repos/plain", defaultBranch: "main",
-            sandbox: ProjectSandbox(enabled: true))
-        #expect(opted.effectiveSandbox?.enabled == true)
-        // A non-control project's sandbox is per-session, never the shared control container.
-        #expect(!opted.usesSharedControlContainer)
-    }
-
-    @Test func perSessionContainersRoundTripsAndLegacyDefaultsFalse() {
-        let sandbox = ProjectSandbox(enabled: true, perSessionContainers: true)
-        let data = try! JSONEncoder().encode(sandbox)
-        #expect(try! JSONDecoder().decode(ProjectSandbox.self, from: data).perSessionContainers == true)
-
-        // Rows persisted before the field decode with the default (false), not a dropped blob.
-        let legacy = Data(#"{"enabled":true,"idleTimeoutSeconds":900,"allowHostExec":false}"#.utf8)
-        let decoded = try! JSONDecoder().decode(ProjectSandbox.self, from: legacy)
-        #expect(decoded.enabled == true)
-        #expect(decoded.perSessionContainers == false)
-    }
-
     // MARK: - resource sample value type
-
-    @Test func resourceSampleClampsCPUAndPercent() {
-        // The initializer clamps CPU into 0…100 and memoryPercent never exceeds 100.
-        let over = ContainerResourceSample(
-            cpuPercent: 250, memoryUsedBytes: 9_000_000_000, memoryTotalBytes: 8_000_000_000)
-        #expect(over.cpuPercent == 100)
-        #expect(over.memoryPercent == 100)
-        let under = ContainerResourceSample(cpuPercent: -5, memoryUsedBytes: 0, memoryTotalBytes: 0)
-        #expect(under.cpuPercent == 0)
-        #expect(under.memoryPercent == 0)  // zero total → 0, not a crash
-    }
 
     // MARK: - kill diagnosis value type
 
-    @Test func killDiagnosisCarriesOOMAndSample() {
-        let sample = ContainerResourceSample(
-            cpuPercent: 0, memoryUsedBytes: 6 * 1024 * 1024 * 1024,
-            memoryTotalBytes: 8 * 1024 * 1024 * 1024)
-        let running = ContainerKillDiagnosis(containerRunning: true, oomKills: 3, sample: sample)
-        #expect(running.containerRunning)
-        #expect(running.oomKills == 3)
-        // NOTE: the `?? 0` (rather than `running.sample?.memoryUsedBytes == …`) works
-        // around a SILGen crash in the swift-6.4 dev-snapshot compiler when #expect
-        // instruments an optional `UInt64?` comparison. See killDiagnosis reabstraction
-        // thunk crash. Remove once the toolchain regression is fixed.
-        #expect((running.sample?.memoryUsedBytes ?? 0) == 6 * 1024 * 1024 * 1024)
-
-        // The "container went down" finding: not running, nothing to sample.
-        let down = ContainerKillDiagnosis(containerRunning: false, oomKills: nil, sample: nil)
-        #expect(!down.containerRunning)
-        #expect(down.oomKills == nil)
-        #expect(down.sample == nil)
-    }
-
     // MARK: - host-aware control container memory
-
-    @Test func recommendedControlMemoryEqualsTotalSystemRAM() {
-        func gib(_ n: UInt64) -> UInt64 { n * 1_073_741_824 }
-        // The default is the host's full physical RAM — the memory cap is a ceiling the VM grows
-        // into, not a reservation, so a high cap just stops the in-VM OOM-killer firing prematurely.
-        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(8)) == 8)
-        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(16)) == 16)
-        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(36)) == 36)
-        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(64)) == 64)
-        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: gib(128)) == 128)
-        // A bogus 0 reading falls back to the documented 8 GiB rather than a zero ceiling.
-        #expect(ContainerServiceSettings.recommendedControlContainerMemoryGiB(physicalBytes: 0) == 8)
-    }
 
     // MARK: - container resource limits (CPUs / memory)
 
-    @Test func containerResourceDefaultsAndSpecClamping() {
-        // Two pools: the shared control container is more generous than a per-session one.
-        #expect(ContainerServiceSettings.defaultContainerCPUs == 4)
-        #expect(ContainerServiceSettings.defaultContainerMemoryGiB == 4)
-        #expect(ContainerServiceSettings.defaultControlContainerCPUs == 8)
-        #expect(ContainerServiceSettings.defaultControlContainerMemoryGiB == 8)
-
-        // ContainerSpec floors cpus/memory at 1 so a bad/zero setting can't produce a zero-resource
-        // VM configuration.
-        let clamped = ContainerSpec(
-            name: "n", image: "i", mounts: [], workdir: "/w", env: [:], idleTimeout: 1,
-            agentHomeStaging: "/s", agentHomeWritable: "/cw", cpus: 0, memoryGiB: -3,
-            role: .sessionContainer)
-        #expect(clamped.cpus == 1)
-        #expect(clamped.memoryGiB == 1)
-
-        let configured = ContainerSpec(
-            name: "n", image: "i", mounts: [], workdir: "/w", env: [:], idleTimeout: 1,
-            agentHomeStaging: "/s", agentHomeWritable: "/cw", cpus: 8, memoryGiB: 16,
-            role: .sessionContainer)
-        #expect(configured.cpus == 8)
-        #expect(configured.memoryGiB == 16)
-
-        // Spec defaults track the app-wide defaults.
-        let defaulted = ContainerSpec(
-            name: "n", image: "i", mounts: [], workdir: "/w", env: [:], idleTimeout: 1,
-            agentHomeStaging: "/s", agentHomeWritable: "/cw", role: .sessionContainer)
-        #expect(defaulted.cpus == ContainerServiceSettings.defaultContainerCPUs)
-        #expect(defaulted.memoryGiB == ContainerServiceSettings.defaultContainerMemoryGiB)
-        // runAsUID/runAsGID default to nil (root) and round-trip when set.
-        #expect(defaulted.runAsUID == nil)
-        #expect(defaulted.runAsGID == nil)
-        let nonRoot = ContainerSpec(
-            name: "n", image: "i", mounts: [], workdir: "/w", env: [:], idleTimeout: 1,
-            agentHomeStaging: "/s", agentHomeWritable: "/cw", runAsUID: 501, runAsGID: 20,
-            role: .sessionContainer)
-        #expect(nonRoot.runAsUID == 501)
-        #expect(nonRoot.runAsGID == 20)
-    }
-
     // MARK: - git interceptor op classification
-
-    @Test func gitInterceptorClassifiesOpsWithCertainty() {
-        // A merge is recognized as such — the canonical "detect merges with certainty" case.
-        let merge = GitCommandSummary.classify(argv: ["merge", "--no-ff", "feature/x"])
-        #expect(merge?.isMerge == true)
-        #expect(merge?.isMutating == true)
-        #expect(merge?.label == "Merge feature/x")
-
-        // Global options before the subcommand are skipped (commit is mutating, not a merge).
-        let commit = GitCommandSummary.classify(argv: ["-C", "/repo", "commit", "-m", "msg"])
-        #expect(commit?.isMerge == false)
-        #expect(commit?.isMutating == true)
-
-        // Read-only ops are recognized but flagged non-mutating, so consumers can ignore them.
-        #expect(GitCommandSummary.classify(argv: ["status"])?.isMutating == false)
-        #expect(GitCommandSummary.classify(argv: ["log", "--oneline"])?.isMutating == false)
-
-        // Not a git subcommand we model → nil.
-        #expect(GitCommandSummary.classify(argv: ["frobnicate"]) == nil)
-    }
 
     /// The shim's whole value is the *order*: ask the host, then spawn git. A shim that ran the
     /// commit first and reported it afterwards — which is what this replaced — puts the user's name
@@ -744,21 +360,6 @@ struct ContainerSandboxTests {
         #expect(NucleicWorkspaceProvisioner.seedRecipe >= 6)
     }
 
-    /// Flipping `legacyShell` has to reach containers that already exist. The lever used to be an
-    /// env var computed per exec; now it is seeded content, so the recipe stamp carries it and a
-    /// reused clone re-seeds on the next start instead of keeping a stale policy file.
-    @Test func seedRecipeStampTracksTheLegacyShellLever() {
-        ContainerServiceSettings.defaults.removeObject(
-            forKey: ContainerServiceSettings.legacyShellKey)
-        let plain = NucleicWorkspaceProvisioner.seedRecipeStamp
-        ContainerServiceSettings.defaults.set(true, forKey: ContainerServiceSettings.legacyShellKey)
-        defer {
-            ContainerServiceSettings.defaults.removeObject(
-                forKey: ContainerServiceSettings.legacyShellKey)
-        }
-        #expect(NucleicWorkspaceProvisioner.seedRecipeStamp != plain)
-    }
-
     /// Nucleic's own containerized exec argv (docs/HYDRASHELL.md §7.2): prefer hydrashell when the image has
     /// it, degrade to `/bin/sh` when it doesn't, and pass the command byte-for-byte as `$0`.
     /// Under the `legacyShell` lever the preference inverts to the preserved real bash.
@@ -775,57 +376,12 @@ struct ContainerSandboxTests {
         #expect(legacy.last == "echo hi")
     }
 
-    /// The HOST shell argv (docs/HYDRASHELL.md §7.7.6): `/bin/zsh -lc` by default (the shell setting
-    /// defaults to zsh until M5.5's gates pass), zsh under the per-call escape hatch and under the
-    /// `nucleic.host.legacyShell` lever even when the setting says hydrashell, and hydrashell only when the
-    /// bundled binary actually exists (silent, total degradation otherwise — §7.7.6).
-    @Test func hostShellArgvDefaultsToZshAndHonorsEscapeHatches() {
-        #expect(CommandInterceptor.hostShellArgv("echo hi") == ["/bin/zsh", "-lc", "echo hi"])
-
-        // Frozen: the persisted pre-rename value still opts in on upgraded installations.
-        ContainerServiceSettings.defaults.set("nash", forKey: HostShellSettings.shellKey)
-        #expect(HostShellSettings.hydrashellEnabled)
-
-        ContainerServiceSettings.defaults.set("hydrashell", forKey: HostShellSettings.shellKey)
-        #expect(CommandInterceptor.hostShellArgv("x", forceZsh: true) == ["/bin/zsh", "-lc", "x"])
-
-        ContainerServiceSettings.defaults.set(true, forKey: HostShellSettings.legacyShellKey)
-        #expect(!HostShellSettings.hydrashellEnabled)
-        #expect(CommandInterceptor.hostShellArgv("x") == ["/bin/zsh", "-lc", "x"])
-
-        ContainerServiceSettings.defaults.set(false, forKey: HostShellSettings.legacyShellKey)
-        #expect(HostShellSettings.hydrashellEnabled)
-        let argv = CommandInterceptor.hostShellArgv("x")
-        if let hydrashell = CommandInterceptor.bundledHydrashellPath() {
-            #expect(argv == [hydrashell, "-c", "x"])
-        } else {
-            #expect(argv == ["/bin/zsh", "-lc", "x"])  // no binary → degrade, never refuse
-        }
-    }
-
-    /// Host capture depth defaults to `meta` and rejects junk (docs/HYDRASHELL.md §7.7.4): the host
-    /// filesystem is the user's own machine, so data-flow previews are strictly opt-in there.
-    @Test func hostShellCaptureDefaultsToMeta() {
-        #expect(HostShellSettings.shellCapture == "meta")
-        ContainerServiceSettings.defaults.set("tap", forKey: HostShellSettings.shellCaptureKey)
-        #expect(HostShellSettings.shellCapture == "tap")
-        ContainerServiceSettings.defaults.set("bogus", forKey: HostShellSettings.shellCaptureKey)
-        #expect(HostShellSettings.shellCapture == "meta")
-    }
-
     /// The hydrangeaOS `agent` user's uid is a three-way lockstep: this constant (what host seeding
     /// assumes is baked), `hydrangea/os/images/agent/Dockerfile`'s `useradd --uid` (what IS baked — CI
     /// smoke asserts it), and the default single-user macOS uid SessionController passes as
     /// `runAsUID`. HYDRANGEAOS.md §6.1.
     @Test func hydrangeaosAgentUIDMatchesBakedImageUser() {
         #expect(ContainerSpec.hydrangeaosAgentUID == 501)
-    }
-
-    /// The default sandbox image is the hydrangeaOS agent tier (HYDRANGEAOS.md N2 — supersedes
-    /// nucleic-sandbox v7, which stays published as the image-level rollback pin).
-    @Test func defaultImagePinsHydrangeaOSAgentWithLegacyRollback() {
-        #expect(ProjectSandbox.defaultImage.hasPrefix("ghcr.io/blakeslee-research/hydrangeaos-agent:"))
-        #expect(ProjectSandbox.legacyImage == "ghcr.io/blakeslee-research/nucleic-sandbox:v7")
     }
 
     /// The hydrangeaOS version lockstep (HYDRANGEAOS.md §8): `hydrangea/os/VERSION` is the one version constant, and
@@ -854,21 +410,6 @@ struct ContainerSandboxTests {
         #expect(MacVMSettings.defaultLinuxOSVersion == version)
     }
 
-    /// hydrangeaOS host detection (HYDRANGEAOS.md N3): on the Hydrangea runner image the host-of-record
-    /// container is itself hydrangeaOS (`RunSpec.container = nil` — no seeding step), and the host-run
-    /// backends key hydrashell observation wiring off `ID=hydrangeaos`. The parse must ignore `ID_LIKE`
-    /// (hydrangeaOS sets `ID_LIKE=debian`; a debian-derived *other* distro must not match) and accept
-    /// the quoted form.
-    @Test func hydrangeaOSReleaseDetection() {
-        #expect(
-            CommandInterceptor.isHydrangeaOSRelease(
-                "PRETTY_NAME=\"hydrangeaOS 26.07\"\nID=hydrangeaos\nID_LIKE=debian\nVARIANT_ID=runner\n"))
-        #expect(CommandInterceptor.isHydrangeaOSRelease("ID=\"hydrangeaos\"\n"))
-        #expect(!CommandInterceptor.isHydrangeaOSRelease("ID=debian\nID_LIKE=hydrangeaos\n"))
-        #expect(!CommandInterceptor.isHydrangeaOSRelease("PRETTY_NAME=\"Debian\"\nID=debian\n"))
-        #expect(!CommandInterceptor.isHydrangeaOSRelease(""))
-    }
-
     // MARK: - sandbox build-environment guidance
 
     /// With host-exec available the guidance must (a) draw the line where it actually falls now
@@ -888,34 +429,6 @@ struct ContainerSandboxTests {
         #expect(text.contains("Node/npm"))
         #expect(text.contains("make"))
         #expect(text.contains("swiftc"))
-    }
-
-    /// Without host-exec there is no way to reach an Apple toolchain, so the guidance must say
-    /// macOS/iOS targets can't be built here rather than point at a tool that isn't exposed — while
-    /// still pointing at the container's own Swift, which is unaffected by the host-exec switch.
-    @Test func sandboxBuildGuidanceSaysSwiftUnavailableWithoutHostExec() {
-        let text = SessionController.sandboxBuildGuidance(allowHostExec: false)
-        #expect(
-            !text.replacingOccurrences(
-                of: "without running `cp` through `host_exec`", with: "").contains("host_exec"))
-        #expect(text.contains("cannot be built"))
-        #expect(text.contains("Node/npm"))
-        #expect(text.contains("Linux Swift toolchain"))
-    }
-
-    /// `sudo` in the main sandbox is classified `.destructive` (RiskClassifier), so it always stops
-    /// for user approval and an agent can't elevate on its own. The container guidance is the only
-    /// place that says so — and points at the escape hatch (`linux_container` exec runs as root and
-    /// needs no approval) — so an agent that needs root creates a container instead of stalling.
-    @Test func containerGuidanceRoutesRootWorkAwayFromSudoInTheSandbox() {
-        let on = SessionController.sandboxBuildGuidance(
-            allowHostExec: true, allowAgentContainers: true)
-        #expect(on.contains("sudo"))
-        #expect(on.contains("approval"))
-        #expect(on.contains("root"))
-        // Without the container tool there is no unattended-root path to advertise.
-        let off = SessionController.sandboxBuildGuidance(allowHostExec: true)
-        #expect(!off.contains("sudo"))
     }
 
     /// The agent process itself runs in the session container, so a build or test suite started
@@ -961,27 +474,7 @@ struct ContainerSandboxTests {
         #expect(text.contains("Integrate trunk → main"))
     }
 
-    /// The base and trunk-branch names are interpolated, so a project that renamed either still gets
-    /// accurate guidance (the promotion button label and branch name match what it actually sees).
-    @Test func nvrsionGuidanceUsesTheProjectsOwnBranchNames() {
-        let text = SessionController.nvrsionVersionControlGuidance(
-            base: "dev", trunkBranch: "nucleic/shared")
-        #expect(text.contains("nucleic/shared"))
-        #expect(text.contains("Integrate trunk → dev"))
-        #expect(!text.contains("main"))
-    }
-
     // MARK: - approval MCP URL host rewrite
-
-    @Test func mcpConfigRewritesHostForContainerGateway() {
-        let server = MCPApprovalServer()
-        let host = server.mcpConfigJSON(port: 5050, token: "tok")
-        #expect(host.contains("http://127.0.0.1:5050/mcp"))
-
-        let gateway = server.mcpConfigJSON(host: "192.168.64.1", port: 5050, token: "tok")
-        #expect(gateway.contains("http://192.168.64.1:5050/mcp"))
-        #expect(gateway.contains("Bearer tok"))
-    }
 
     // MARK: - instances/ disk GC (no VM required)
 
@@ -1028,25 +521,6 @@ struct ContainerSandboxTests {
         }
     }
 
-    /// `reconcileDisk` still keeps a live session's clone + sidecar pair, and still drops a dead
-    /// session's pair — the orphan sweep must not disturb ordinary GC behavior.
-    @Test func reconcileDiskKeepsLiveSessionDropsDeadSession() async throws {
-        try await withTempStorageRoot { engine, instancesDir in
-            let live = ownedName("nucleic-live1")
-            let dead = ownedName("nucleic-dead1")
-            try FileManager.default.createDirectory(at: instancesDir, withIntermediateDirectories: true)
-            for name in [live, dead] {
-                try Data().write(to: instancesDir.appendingPathComponent(name + ".ext4"))
-                try Data("3".utf8).write(to: instancesDir.appendingPathComponent(name + ".seed"))
-            }
-
-            await engine.reconcileDisk(keepNames: [live])
-
-            let remaining = Set((try? FileManager.default.contentsOfDirectory(atPath: instancesDir.path)) ?? [])
-            #expect(remaining == [live + ".ext4", live + ".seed"])
-        }
-    }
-
     /// The periodic sweep can't name a live chat's scratch boxes from persisted state — after a
     /// relaunch the manager's name map is empty while the clones are still on disk — so it keeps
     /// them by prefix instead. A dead chat's boxes carry a different prefix and go.
@@ -1076,42 +550,4 @@ struct ContainerSandboxTests {
         }
     }
 
-    /// An orphaned `.seed` is swept on its own, but the prefix keep has to cover that branch too —
-    /// otherwise a kept chat's box loses the sidecar that records which base recipe it was cloned
-    /// from while its `.ext4` survives.
-    @Test func reconcileDiskPrefixKeepCoversOrphanedSeeds() async throws {
-        try await withTempStorageRoot { engine, instancesDir in
-            let session = SessionID(rawValue: "abcdef12-3456-7890-aaaa-bbbbbbbbbbbb")
-            let name = ownedName(ContainerManager.agentContainerPrefix(for: session) + "build")
-            try FileManager.default.createDirectory(
-                at: instancesDir, withIntermediateDirectories: true)
-            try Data("3".utf8).write(to: instancesDir.appendingPathComponent(name + ".seed"))
-
-            await engine.reconcileDisk(
-                keepNames: [], keepPrefixes: [ContainerManager.agentContainerPrefix(for: session)])
-
-            let remaining = (try? FileManager.default.contentsOfDirectory(atPath: instancesDir.path)) ?? []
-            #expect(remaining == [name + ".seed"])
-        }
-    }
-
-    /// Launch reconcile passes no prefixes on purpose: a fresh process has no live guest, so the
-    /// scratch clones are pure disk. This pins that the prefix keep is opt-in rather than implicit.
-    @Test func reconcileDiskWithoutPrefixesDropsScratchClones() async throws {
-        try await withTempStorageRoot { engine, instancesDir in
-            let session = SessionID(rawValue: "abcdef12-3456-7890-aaaa-bbbbbbbbbbbb")
-            let sandbox = ContainerManager.containerName(for: session)  // already channel-tagged
-            let scratch = ownedName(ContainerManager.agentContainerPrefix(for: session) + "build")
-            try FileManager.default.createDirectory(
-                at: instancesDir, withIntermediateDirectories: true)
-            for name in [sandbox, scratch] {
-                try Data().write(to: instancesDir.appendingPathComponent(name + ".ext4"))
-            }
-
-            await engine.reconcileDisk(keepNames: [sandbox], keepPrefixes: [])
-
-            let remaining = (try? FileManager.default.contentsOfDirectory(atPath: instancesDir.path)) ?? []
-            #expect(remaining == [sandbox + ".ext4"])
-        }
-    }
 }

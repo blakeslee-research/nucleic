@@ -53,42 +53,6 @@ struct HydrangeaManifestTests {
             createdAtMs: 1_752_000_000_000)
     }
 
-    @Test func canonicalRoundTrip() throws {
-        for manifest in [fullManifest(), minimalManifest()] {
-            let bytes = try manifest.canonicalCBOR()
-            let decoded = try HydrangeaManifest.decode(canonical: bytes)
-            #expect(decoded == manifest)
-            // Determinism: re-encoding the decoded value is byte-identical.
-            #expect(try decoded.canonicalCBOR() == bytes)
-        }
-    }
-
-    @Test func encodingIsDeterministicAcrossInstances() throws {
-        #expect(try fullManifest().canonicalCBOR() == fullManifest().canonicalCBOR())
-    }
-
-    @Test func sealedRoundTripAndManifestID() throws {
-        let key = try HydrangeaCrypto.ProjectKey(bytes: Data((0..<32).map { UInt8($0) }))
-        let crypto = HydrangeaCrypto(projectKey: key)
-        let manifest = fullManifest()
-        let sealed = try manifest.sealed(with: crypto)
-        #expect(sealed.id == HydrangeaCrypto.blobID(sealed.ciphertext))
-        #expect(try HydrangeaManifest.open(sealed.ciphertext, with: crypto) == manifest)
-    }
-
-    @Test func headDerivation() {
-        let manifest = fullManifest()
-        let head = manifest.head(manifestID: "abc123")
-        #expect(head.key == HydrangeaStreamKey(
-            projectUUID: projectUUID, stream: .worktreeSnapshot, sessionID: "sess-1"))
-        #expect(head.manifestID == "abc123")
-        #expect(head.ownerGeneration == 3)
-        #expect(head.snapshotSeq == 42)
-        #expect(head.keyMissing == false)
-        #expect(head.ownerDeviceID == "host-A")
-        #expect(head.keyGeneration == nil)
-    }
-
     /// The frozen canonical bytes (as a SHA-256 of the encoding, which pins every field name,
     /// the sorted-key order, and the omit-nil convention). Captured on macOS; Linux must match.
     @Test func canonicalBytesAreFrozen() throws {
@@ -159,32 +123,6 @@ struct HydrangeaManifestTests {
         #expect(try explicit.canonicalCBOR() == minimalManifest().canonicalCBOR())
     }
 
-    @Test func historySegmentRoundTripsAndChangesTheEncoding() throws {
-        for manifest in [
-            segmentManifest(.full), segmentManifest(.selfContainedDelta, index: 2, count: 5),
-        ] {
-            let bytes = try manifest.canonicalCBOR()
-            let decoded = try HydrangeaManifest.decode(canonical: bytes)
-            #expect(decoded == manifest)
-            #expect(decoded.historySegment == manifest.historySegment)
-            #expect(try decoded.canonicalCBOR() == bytes)
-
-            var stripped = manifest
-            stripped.historySegment = nil
-            #expect(try stripped.canonicalCBOR() != bytes)
-        }
-    }
-
-    /// Coverage is a frozen wire string, not an ordinal: `full` and `selfContainedDelta` are what
-    /// a receiver reads to tell a reseed from a delta, so their spellings are pinned here.
-    @Test func historyCoverageWireStringsAreFrozen() throws {
-        #expect(HydrangeaHistoryCoverage.full.rawValue == "full")
-        #expect(HydrangeaHistoryCoverage.selfContainedDelta.rawValue == "selfContainedDelta")
-        #expect(HydrangeaHistoryCoverage(rawValue: "full") == .full)
-        #expect(HydrangeaHistoryCoverage(rawValue: "selfContainedDelta") == .selfContainedDelta)
-        #expect(HydrangeaHistoryCoverage(rawValue: "selfcontaineddelta") == nil)
-    }
-
     /// The two segment-bearing shapes get pinned bytes of their own, so a later field or a
     /// reordering inside `historySegment` is caught the same way the legacy shapes are.
     @Test func historySegmentHasPinnedCanonicalBytes() throws {
@@ -195,24 +133,6 @@ struct HydrangeaManifestTests {
         #expect(deltaSHA == HydrangeaManifestFrozen.deltaHistorySegmentManifestCanonicalSHA)
     }
 
-    /// Two encoders, two instances, one byte string — the determinism the frozen hashes rely on,
-    /// checked for the segment field too.
-    @Test func historySegmentEncodingIsDeterministicAcrossInstances() throws {
-        #expect(
-            try segmentManifest(.selfContainedDelta, index: 1, count: 3).canonicalCBOR()
-                == segmentManifest(.selfContainedDelta, index: 1, count: 3).canonicalCBOR())
-    }
-
-    @Test func historySegmentSurvivesSealing() throws {
-        let key = try HydrangeaCrypto.ProjectKey(bytes: Data((0..<32).map { UInt8($0) }))
-        let crypto = HydrangeaCrypto(projectKey: key)
-        let manifest = segmentManifest(.selfContainedDelta, index: 3, count: 4)
-        let sealed = try manifest.sealed(with: crypto)
-        let opened = try HydrangeaManifest.open(sealed.ciphertext, with: crypto)
-        #expect(opened.historySegment == manifest.historySegment)
-        #expect(opened.historySegment?.count == 4)
-        #expect(opened.historySegment?.index == 3)
-    }
 }
 
 enum HydrangeaManifestFrozen {

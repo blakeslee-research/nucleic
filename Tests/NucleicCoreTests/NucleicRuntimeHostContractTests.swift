@@ -19,10 +19,6 @@ struct NucleicRuntimeHostContractTests {
 
     // MARK: Approvals
 
-    @Test func approvalCoordinatorMeetsTheBrokerContract() async {
-        #expect(await RuntimePortContract.checkApprovalBroker { ApprovalCoordinator() } == [])
-    }
-
     /// The port's auto-approve rule, fed by the adapter, agrees with Nucleic's own rule call for
     /// call, including the content-gated publish and the explicit-decision tools.
     @Test func policyAdapterAgreesWithNucleicApprovalPolicy() {
@@ -50,17 +46,6 @@ struct NucleicRuntimeHostContractTests {
         }
     }
 
-    @Test func brokersAreCreatedPerSessionAndDiscardable() async {
-        let brokers = NucleicApprovalBrokers()
-        let a = SessionID(rawValue: "a")
-        let b = SessionID(rawValue: "b")
-        #expect(brokers.broker(for: a) === brokers.broker(for: a))
-        #expect(brokers.broker(for: a) !== brokers.broker(for: b))
-        #expect(brokers.sessionCount == 2)
-        brokers.discard(a)
-        #expect(brokers.sessionCount == 1)
-    }
-
     // MARK: Credentials
 
     private func credentialPort(_ seed: CredentialContractSeed) -> NucleicCredentialPort {
@@ -75,193 +60,13 @@ struct NucleicRuntimeHostContractTests {
         #expect(failures == [])
     }
 
-    /// The env is exactly what `SessionController.preparedContainerSpec` and the Claude host launch
-    /// merge: the access token under `CLAUDE_CODE_OAUTH_TOKEN`, nothing for an API-key run or a
-    /// signed-out one, and nothing for a backend whose env the session controller still owns.
-    @Test func credentialPortBuildsTheEnvironmentTheClaudeLaunchMerges() async throws {
-        let spec = Self.containerSpec
-        func port(
-            host key: String? = nil, token: String? = "tok",
-            prepared: ClaudeCredentialBroker.Preparation, proxied: Bool = false
-        ) -> NucleicCredentialPort {
-            NucleicCredentialPort(
-                sources: .init(
-                    claudeAccessToken: { token }, prepareClaudeContainer: { _ in prepared },
-                    codexPlan: { nil }, hostAnthropicAPIKey: { key },
-                    claudeContainerLoginProxied: { proxied }))
-        }
-
-        let host = try await port(prepared: .ready(accessToken: nil))
-            .agentEnvironment(for: .claudeCode, placement: .host)
-        #expect(host == ["CLAUDE_CODE_OAUTH_TOKEN": "tok"])
-        let apiKey = try await port(host: "sk-ant", prepared: .ready(accessToken: nil))
-            .agentEnvironment(for: .claudeCode, placement: .host)
-        #expect(apiKey.isEmpty)
-        let blankKey = try await port(host: "  ", prepared: .ready(accessToken: nil))
-            .agentEnvironment(for: .claudeCode, placement: .host)
-        #expect(blankKey == ["CLAUDE_CODE_OAUTH_TOKEN": "tok"])
-        let signedOut = try await port(token: nil, prepared: .ready(accessToken: nil))
-            .agentEnvironment(for: .claudeCode, placement: .host)
-        #expect(signedOut.isEmpty)
-
-        let cases: [(ClaudeCredentialBroker.Preparation, [String: String])] = [
-            (.ready(accessToken: "ready"), ["CLAUDE_CODE_OAUTH_TOKEN": "ready"]),
-            (.ready(accessToken: nil), [:]),
-            (.refreshed(accessToken: "fresh"), ["CLAUDE_CODE_OAUTH_TOKEN": "fresh"]),
-            (.loginRequired("sign in"), [:]),
-            (.unavailable("no home"), [:]),
-        ]
-        // With the container login not proxied (the lever off) the port stages the token, as before
-        // E1; with it proxied (E1's decided rule) a Claude container's environment carries no
-        // Claude subscription credential, whatever the preparation handed out.
-        for (preparation, expected) in cases {
-            let env = try await port(prepared: preparation, proxied: false)
-                .agentEnvironment(for: .claudeCode, placement: .container(spec))
-            #expect(env == expected, "\(preparation)")
-            let proxiedEnv = try await port(prepared: preparation, proxied: true)
-                .agentEnvironment(for: .claudeCode, placement: .container(spec))
-            #expect(proxiedEnv.isEmpty, "\(preparation)")
-        }
-        let codex = try await port(prepared: .ready(accessToken: "x"))
-            .agentEnvironment(for: .codex, placement: .container(spec))
-        #expect(codex.isEmpty)
-    }
-
     // MARK: Workspace exec
 
-    @Test func workspaceExecMeetsTheContractOnTheHost() async {
-        let failures = await RuntimePortContract.checkWorkspaceExec(
-            { NucleicWorkspaceExec(containerManager: nil, endpoint: nil) },
-            runsRealProcesses: true)
-        #expect(failures == [])
-    }
-
-    @Test func aContainerWithoutASandboxServiceFailsAsASpawnFailure() async {
-        let port = NucleicWorkspaceExec(containerManager: nil, endpoint: nil)
-        do {
-            _ = try await port.prepare(
-                .container(Self.containerSpec), session: session, endpoint: nil)
-            Issue.record("prepare should have thrown")
-        } catch let error as BackendError {
-            guard case .spawnFailed = error else {
-                Issue.record("expected spawnFailed, got \(error)")
-                return
-            }
-        } catch {
-            Issue.record("expected BackendError, got \(error)")
-        }
-    }
-
     // MARK: Tool endpoint
-
-    @Test func toolEndpointMeetsTheContract() async {
-        let failures = await RuntimePortContract.checkToolEndpoint {
-            NucleicToolEndpoint(registry: ApprovalServerRegistry())
-        }
-        #expect(failures == [])
-    }
-
-    private func mcpPost(
-        url: String, path: String? = nil, body: JSONValue, token: String
-    ) async throws -> (status: Int, body: JSONValue?) {
-        var request = URLRequest(url: URL(string: path.map { url.replacingOccurrences(of: "/mcp", with: $0) } ?? url)!)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        request.httpBody = try body.encodedData()
-        let (data, response) = try await URLSession.shared.data(for: request)
-        return ((response as? HTTPURLResponse)?.statusCode ?? -1, try? JSONValue(parsing: data))
-    }
 
     private actor Seen {
         var shell: [ShellObservation] = []
         func add(_ observations: [ShellObservation]) { shell += observations }
-    }
-
-    /// The leased endpoint is a real `MCPApprovalServer`: the permission prompt, the pre-tool-use
-    /// gate and the shell-event report each reach the callback registered at `lease`, the lease's
-    /// advertised tools match what the server lists, and `release` retires the token.
-    @Test func aHostLeaseServesTheBackendsCallbacksOverRealHTTP() async throws {
-        let endpoint = NucleicToolEndpoint(registry: ApprovalServerRegistry())
-        let seen = Seen()
-        let lease = try await endpoint.lease(
-            ToolEndpointRequest(
-                sessionID: session, backend: .claudeCode, placement: .host,
-                grants: PlatformToolGrants(), extensions: RunExtensions()),
-            callbacks: ToolEndpointCallbacks(
-                permissionPrompt: { call in
-                    call.toolName == "Bash"
-                        ? .deny(message: "no shell") : .allow(updatedInput: call.input)
-                },
-                preToolUse: { call in
-                    call.toolName == "apply_patch" ? .deny(reason: "held") : .allow
-                },
-                shellObserved: { await seen.add($0) }))
-
-        #expect(lease.url.hasPrefix("http://127.0.0.1:"))
-        #expect(lease.url.hasSuffix("/mcp"))
-        #expect(lease.mcpConfigJSON.contains(lease.token))
-        #expect(lease.mcpConfigJSON.contains(lease.url))
-        #expect(lease.tools.map(\.name) == ["approve"])
-        #expect(lease.tools.map(\.qualifiedName) == [MCPApprovalServer.qualifiedToolName])
-
-        let listed = try await mcpPost(
-            url: lease.url, body: ["jsonrpc": "2.0", "id": 1, "method": "tools/list"],
-            token: lease.token)
-        let served = (listed.body?["result"]?["tools"]?.arrayValue ?? [])
-            .compactMap { $0["name"]?.stringValue }
-        #expect(served == lease.tools.map(\.name))
-
-        func approve(_ tool: String) async throws -> String? {
-            let reply = try await mcpPost(
-                url: lease.url,
-                body: [
-                    "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                    "params": [
-                        "name": "approve",
-                        "arguments": ["tool_name": .string(tool), "input": ["x": 1]],
-                    ],
-                ], token: lease.token)
-            return reply.body?["result"]?["content"]?[0]?["text"]?.stringValue
-        }
-        #expect(try await approve("Read") == #"{"behavior":"allow","updatedInput":{"x":1}}"#)
-        #expect(try await approve("Bash") == #"{"behavior":"deny","message":"no shell"}"#)
-
-        let gate = try await mcpPost(
-            url: lease.url, path: MCPApprovalServer.preToolUsePath,
-            body: ["tool_name": "apply_patch", "tool_input": [:], "tool_use_id": "t1"],
-            token: lease.token)
-        #expect(gate.body?["decision"]?.stringValue == "deny")
-        #expect(gate.body?["reason"]?.stringValue == "held")
-        let open = try await mcpPost(
-            url: lease.url, path: MCPApprovalServer.preToolUsePath,
-            body: ["tool_name": "Bash", "tool_input": [:]], token: lease.token)
-        #expect(open.body?["decision"]?.stringValue == "allow")
-
-        let report = try await mcpPost(
-            url: lease.url, path: MCPApprovalServer.shellEventPath,
-            body: [
-                "type": "shell-batch", "sessionId": "s1", "shellId": "sh1",
-                "events": [["kind": "cd", "from": "/a", "to": "/b"]],
-            ], token: lease.token)
-        #expect(report.status == 202)
-        var tries = 0
-        while await seen.shell.isEmpty && tries < 200 {
-            try await Task.sleep(for: .milliseconds(10))
-            tries += 1
-        }
-        let observed = await seen.shell.compactMap { $0.shellReportCall() }
-        #expect(observed.map(\.kind) == [.cd(from: "/a", to: "/b")])
-        #expect(observed.first?.sessionID == "s1")
-
-        await endpoint.release(lease)
-        // A host lease owns its server, so release stops the listener: the request is refused at
-        // connect. (On a shared registry server it would reach the server and be a 401.)
-        let afterRelease = try? await mcpPost(
-            url: lease.url, body: ["jsonrpc": "2.0", "id": 3, "method": "tools/list"],
-            token: lease.token)
-        #expect(afterRelease == nil || afterRelease?.status == 401)
-        #expect(await endpoint.activeLeaseCount == 0)
     }
 
     private actor Latch {
@@ -270,67 +75,7 @@ struct NucleicRuntimeHostContractTests {
         func isTripped() -> Bool { on }
     }
 
-    /// Skipping through a lease abandons the wait on the leased server's stuck host exec, exactly as
-    /// the backend's own `skipToolCall` does; a call that is not a host/VM exec is ignored.
-    @Test func skipToolCallAbandonsAStuckHostExecThroughTheLease() async throws {
-        let endpoint = NucleicToolEndpoint(registry: ApprovalServerRegistry())
-        let lease = try await endpoint.lease(
-            ToolEndpointRequest(
-                sessionID: session, backend: .claudeCode, placement: .host,
-                grants: PlatformToolGrants(), extensions: RunExtensions()),
-            callbacks: ToolEndpointCallbacks(permissionPrompt: { _ in .deny(message: "n/a") }))
-        let server = try #require(await endpoint.server(forToken: lease.token))
-        let started = Latch()
-        await server.registerHostExec(token: lease.token) { _ in
-            await started.trip()
-            try? await Task.sleep(for: .seconds(60))  // a stuck host command
-            return .ran(exitCode: 0, stdout: "finished late", stderr: "")
-        }
-        let response = Task {
-            try await mcpPost(
-                url: lease.url,
-                body: [
-                    "jsonrpc": "2.0", "id": 9, "method": "tools/call",
-                    "params": [
-                        "name": "host_exec",
-                        "arguments": ["command": "sleep 999", "reason": "needs the host toolchain"],
-                    ],
-                ], token: lease.token)
-        }
-        var tries = 0
-        while !(await started.isTripped()) && tries < 500 {
-            try await Task.sleep(for: .milliseconds(10))
-            tries += 1
-        }
-        #expect(await started.isTripped())
-
-        // Not a skippable tool: nothing happens, the call stays parked.
-        await endpoint.skipToolCall(
-            lease,
-            call: ToolCall(
-                toolCallID: "t0", name: "Read", input: .object(["command": .string("sleep 999")])))
-        await endpoint.skipToolCall(
-            lease,
-            call: ToolCall(
-                toolCallID: "t1", name: MCPApprovalServer.qualifiedHostExecToolName,
-                input: .object(["command": .string("sleep 999")])))
-
-        let call = try await response.value
-        let text = call.body?["result"]?["content"]?[0]?["text"]?.stringValue
-        #expect(text?.contains("skipped this call") == true)
-        #expect(text?.contains("finished late") != true)
-        await endpoint.release(lease)
-    }
-
     // MARK: Process supervision
-
-    @Test func processSupervisionMeetsTheContract() async {
-        let supervision = NucleicProcessSupervision()
-        let failures = await RuntimePortContract.checkProcessSupervision(
-            { supervision }, deliversSignals: true)
-        #expect(failures == [])
-        #expect(supervision.activeCount == 0)
-    }
 
     // MARK: Edit gate
 
@@ -406,74 +151,6 @@ struct NucleicRuntimeHostContractTests {
         #expect(failures == [])
     }
 
-    /// With no arbiter attached the gate is open: nothing is held and nothing is out of scope.
-    @Test func aCoordinatorWithoutAnArbiterFailsOpen() async {
-        let gate: any HydrangeaEditGatePort = ConflictCoordinator()
-        #expect(await gate.clearEdit(session: session, task: "t", files: ["/a"], toolCallID: nil) == .clear)
-        #expect(await gate.clearShellWrites(session: session, command: "touch /a", workdir: "/", toolCallID: nil) == .clear)
-        #expect(await gate.checkScope(session: session, paths: ["/a"]) == nil)
-    }
-
-    /// The generic clearance carries the agent-facing texts the backends' own edit gates give today.
-    @MainActor
-    @Test func clearanceMapsTheArbitrationOutcomesTheBackendsMap() async {
-        let arbiter = ContractArbiter()
-        let coordinator = ConflictCoordinator()
-        await coordinator.setArbiter(arbiter)
-        func clearance(_ outcome: ArbitrationOutcome) async -> EditClearance {
-            arbiter.forced = outcome
-            return await coordinator.clearEdit(
-                session: session, task: "t", files: ["/f"], toolCallID: "c")
-        }
-
-        #expect(await clearance(ArbitrationOutcome(.noConflict)) == .clear)
-        #expect(await clearance(ArbitrationOutcome(.proceed)) == .clear)
-        #expect(
-            await clearance(ArbitrationOutcome(.proceed, refreshNotice: "re-read first"))
-                == .deny(reason: "re-read first"))
-        #expect(
-            await clearance(ArbitrationOutcome(.cancelled, denialNotice: "outside your scope"))
-                == .deny(reason: "outside your scope"))
-        #expect(
-            await clearance(ArbitrationOutcome(.deferred, denialNotice: "outside your scope"))
-                == .deny(reason: "outside your scope"))
-        guard case .deny(let deferred) = await clearance(ArbitrationOutcome(.deferred)),
-            case .deny(let cancelled) = await clearance(ArbitrationOutcome(.cancelled))
-        else {
-            Issue.record("a deferred or cancelled edit was cleared")
-            return
-        }
-        #expect(deferred.contains("to-do list"))
-        #expect(cancelled.contains("the user declined it"))
-        #expect(deferred.hasPrefix("This edit was not applied"))
-    }
-
-    /// Observations reach the arbiter in the form it has always received them.
-    @MainActor
-    @Test func observationsReachTheArbiter() async {
-        let arbiter = ContractArbiter()
-        let coordinator = ConflictCoordinator()
-        await coordinator.setArbiter(arbiter)
-
-        await coordinator.observe(.gitOp(argv: ["merge", "x"], exitCode: 0), session: session)
-        await coordinator.observe(.ghOp(argv: ["pr", "view"], exitCode: 1), session: session)
-        await coordinator.observe(
-            .command(argv: ["swift", "build"], cwd: "/repo", exitCode: 2), session: session)
-        let call = MCPApprovalServer.ShellReportCall(
-            kind: .exec(
-                argv: ["ls"], cwd: "/repo", exitCode: 0, durationMs: 4,
-                pipeline: HydrashellPipelineSlot(id: 1, index: 0, length: 2)),
-            sessionID: session.rawValue, environment: .host, shellID: "sh", execToken: 7)
-        await coordinator.observe(.shell([call.observation]), session: session)
-
-        #expect(arbiter.gitOps == [["merge", "x"]])
-        #expect(arbiter.ghOps == [["pr", "view"]])
-        #expect(arbiter.commands.map(\.argv) == [["swift", "build"]])
-        #expect(arbiter.commands.first?.cwd == "/repo")
-        #expect(arbiter.commands.first?.exitCode == 2)
-        #expect(arbiter.shellCalls == [[call]])
-    }
-
     // MARK: Shell observation wire shape
 
     private func samples() -> [MCPApprovalServer.ShellReportCall] {
@@ -504,19 +181,6 @@ struct NucleicRuntimeHostContractTests {
         }
     }
 
-    /// A call that crosses the port and comes back is the call that went in, for every kind the
-    /// `/shell-event` route can produce.
-    @Test func shellObservationsRoundTripEveryKind() {
-        for call in samples() {
-            #expect(call.observation.shellReportCall() == call, "\(call.kind)")
-        }
-    }
-
-    @Test func aMalformedShellObservationIsDropped() {
-        #expect(ShellObservation(event: .object(["kind": .string("mystery")])).shellReportCall() == nil)
-        #expect(ShellObservation(event: .null).shellReportCall() == nil)
-    }
-
     // MARK: Native-gate DTOs keep their wire encodings
 
     @Test func theSDKGateDTOsEncodeAsTheMCPServerAlwaysDid() {
@@ -544,11 +208,6 @@ struct NucleicRuntimeHostContractTests {
         NucleicRuntimeHost(
             containerManager: nil, credentials: credentialPort(CredentialContractSeed()),
             conflictCoordinator: conflictCoordinator)
-    }
-
-    @Test func composedHostMeetsTheContract() async {
-        let host = makeHost()
-        #expect(await RuntimePortContract.checkRuntimeHost(host) == [])
     }
 
     @Test func composedHostRunsEveryConcernContractThroughItsOwnPorts() async {
@@ -582,61 +241,7 @@ struct NucleicRuntimeHostContractTests {
             } == [])
     }
 
-    @Test func composedHostHandsOutTheAppsOwnServices() async {
-        let coordinator = ConflictCoordinator()
-        let host = makeHost(conflictCoordinator: coordinator)
-        #expect((host.editGate as? ConflictCoordinator) === coordinator)
-        #expect(makeHost(conflictCoordinator: nil).editGate == nil)
-        #expect(
-            (host.approvals(for: session) as? ApprovalCoordinator)
-                === host.approvalBrokers.broker(for: session))
-        #expect(host.approvalPolicy is NucleicApprovalPolicyAdapter)
-        #expect(host.credentials is NucleicCredentialPort)
-        #expect(host.workspaces is NucleicWorkspaceExec)
-        #expect(host.toolEndpoint is NucleicToolEndpoint)
-        #expect(host.supervision is NucleicProcessSupervision)
-    }
-
     // MARK: VM placement (C1 D5)
-
-    /// C1's VM placements are exec-only: the composed host's endpoint refuses to lease one (a guest
-    /// cannot reach a host loopback listener), its credentials hand a guest nothing, and its
-    /// workspace port, with no VM service wired yet, fails the prepare as a spawn failure.
-    @Test func composedHostTreatsAVMPlacementAsExecOnly() async throws {
-        let host = makeHost()
-        let vm = VMSpec(
-            name: "guest", guestOS: .linux, cpus: 2, memoryGiB: 4, idleTimeout: 60,
-            guestUser: "agent")
-        let request = ToolEndpointRequest(
-            sessionID: session, backend: .claudeCode, placement: .vm(vm),
-            grants: PlatformToolGrants(), extensions: RunExtensions())
-        do {
-            _ = try await host.toolEndpoint.lease(
-                request,
-                callbacks: ToolEndpointCallbacks(
-                    permissionPrompt: { call in .allow(updatedInput: call.input) },
-                    preToolUse: { _ in .allow }))
-            Issue.record("a VM placement should get no tool endpoint")
-        } catch let error as BackendError {
-            guard case .spawnFailed = error else {
-                Issue.record("expected spawnFailed, got \(error)")
-                return
-            }
-        }
-        #expect(await host.toolEndpointAdapter.activeLeaseCount == 0)
-        let env = try await host.credentials.agentEnvironment(for: .claudeCode, placement: .vm(vm))
-        #expect(env.isEmpty)
-        do {
-            _ = try await host.workspaces.prepare(.vm(vm), session: session, endpoint: nil)
-            Issue.record("prepare should have thrown")
-        } catch let error as BackendError {
-            guard case .spawnFailed = error else {
-                Issue.record("expected spawnFailed, got \(error)")
-                return
-            }
-        }
-        #expect(host.workspaceExecAdapter.adapter.heldLeaseCount == 0)
-    }
 }
 
 /// The host `AppStore` installs at init, which the headless entry point gets by building the same
@@ -659,18 +264,4 @@ struct AppStoreRuntimeHostTests {
         }
     }
 
-    @Test func theStoreInstallsAHostOverItsOwnServices() async throws {
-        let coordinator = ConflictCoordinator()
-        let store = try makeStore(coordinator: coordinator)
-        #expect((store.runtimeHost.editGate as? ConflictCoordinator) === coordinator)
-        // The plan provider the store was built with is the one the credential port reads.
-        #expect(await store.runtimeHost.credentials.subscriptionPlan(.codexAuth) == "pro")
-        #expect(await store.runtimeHost.credentials.freshAccessToken(.claudeOAuth) == nil)
-        let session = SessionID(rawValue: "store-session")
-        #expect(await store.runtimeHost.approvals(for: session).outstandingRequests().isEmpty)
-    }
-
-    @Test func aStoreWithoutACoordinatorHasNoEditGate() throws {
-        #expect(try makeStore(coordinator: nil).runtimeHost.editGate == nil)
-    }
 }

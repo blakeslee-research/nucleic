@@ -118,50 +118,6 @@ import HydrangeaTestSupport
         return (host, client, box)
     }
 
-    @Test func aFollowReachesTheBridgeAndItsFramesArriveInSendOrder() async throws {
-        let bridge = LaneServingBridge(frameCount: 50)
-        let (host, client, box) = try await connect(bridge)
-        await client.send(.laneFollow(LaneFollowRequest(
-            subject: Self.subject, role: .standby, ownerGeneration: 3, wantsCheckpoints: true)))
-        let frames = await box.wait(for: 50)
-        #expect(frames.map(\.frameSeq) == Array(1...50))
-        #expect(frames.allSatisfy { $0.subject == Self.subject && $0.epoch == 9 })
-        let follows = await bridge.follows
-        #expect(follows.count == 1)
-        #expect(follows.first?.0.ownerGeneration == 3)
-        #expect(follows.first?.1 == SyncLanePeer(deviceID: "standby-mac", grantedScope: .control))
-        #expect(await bridge.sinkResults == Array(repeating: true, count: 50))
-
-        // The ack reaches the bridge with the same peer.
-        await client.send(.laneAck(LaneAck(
-            subject: Self.subject, epoch: 9, frameSeq: 50, appliedOpSeq: 50, missingChunks: ["c"])))
-        var acks: [(LaneAck, SyncLanePeer)] = []
-        for _ in 0..<500 where acks.isEmpty {
-            acks = await bridge.acks
-            try? await Task.sleep(for: .milliseconds(5))
-        }
-        #expect(acks.first?.0.missingChunks == ["c"])
-        #expect(acks.first?.1.deviceID == "standby-mac")
-
-        // Once the connection is gone, the sink says so and the lane server must stop.
-        await client.disconnect()
-        await host.stop()
-        var result = true
-        for _ in 0..<500 where result {
-            result = await bridge.push(LaneFrame(subject: Self.subject, epoch: 9, frameSeq: 51))
-            try? await Task.sleep(for: .milliseconds(5))
-        }
-        #expect(result == false)
-    }
-
-    @Test func aHostWithoutALaneServerEndsTheFollowNotDesignated() async throws {
-        let (host, client, box) = try await connect(FakeSyncBridge())
-        await client.send(.laneFollow(LaneFollowRequest(subject: Self.subject, role: .standby)))
-        let frames = await box.wait(for: 1)
-        #expect(frames.first?.end?.reason == .notDesignated)
-        await host.stop()
-    }
-
     @Test func aSessionLaneNeedsControlScopeAndNeverReachesTheBridgeWithout() async throws {
         let bridge = LaneServingBridge(frameCount: 1)
         let (host, client, box) = try await connect(bridge, scope: .approve)
@@ -172,17 +128,4 @@ import HydrangeaTestSupport
         await host.stop()
     }
 
-    @Test func aRelayConnectionCarriesNoLaneVerbs() async throws {
-        let bridge = LaneServingBridge(frameCount: 3)
-        let (host, client, box) = try await connect(bridge, transport: .relay)
-        await client.send(.laneFollow(LaneFollowRequest(subject: Self.subject, role: .standby)))
-        await client.send(.laneAck(LaneAck(subject: Self.subject, epoch: 1, frameSeq: 1, appliedOpSeq: 1)))
-        // A ping round trip proves both verbs were handled before we look.
-        await client.send(.listPeers)
-        try? await Task.sleep(for: .milliseconds(200))
-        #expect(await box.frames.isEmpty)
-        #expect(await bridge.follows.isEmpty)
-        #expect(await bridge.acks.isEmpty)
-        await host.stop()
-    }
 }

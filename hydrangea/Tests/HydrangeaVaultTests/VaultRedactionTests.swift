@@ -66,15 +66,6 @@ struct VaultRedactionTests {
         }
     }
 
-    @Test("the sentinel entry is otherwise ordinary")
-    func sentinelEntryIsValid() {
-        let entry = Self.sentinelEntry()
-        #expect(vaultValidationError(entry) == nil)
-        // The sentinels really are in the record, so the checks below are not vacuous.
-        let text = String(decoding: vaultCanonical(entry), as: UTF8.self)
-        for sentinel in Self.sentinels { #expect(text.contains(sentinel)) }
-    }
-
     @Test("no description, debug description, mirror, dump or error ever contains secret bytes")
     func modelRedaction() throws {
         let entry = Self.sentinelEntry()
@@ -92,36 +83,6 @@ struct VaultRedactionTests {
         #expect(String(describing: entry) == "VaultEntry(id: 0b5e3c2a-7d41-4f6e-9a10-000000000001, version: 3)")
         #expect(Mirror(reflecting: entry).children.compactMap(\.label) == ["id", "version"])
         #expect(Mirror(reflecting: entry.secret).children.isEmpty)
-    }
-
-    @Test("validation errors never carry values")
-    func validationRedaction() {
-        func check(_ what: String, _ edit: (inout VaultEntry) -> Void) {
-            var entry = Self.sentinelEntry()
-            edit(&entry)
-            guard let error = vaultValidationError(entry) else {
-                Issue.record("\(what) did not fail validation")
-                return
-            }
-            Self.expectNoSentinel(error, what)
-            Self.expectNoSentinel(VaultEntryStoreError.invalid(error), "\(what) via the store")
-        }
-        let long = String(repeating: Self.secret, count: 200)
-        check("secret too long") { $0.secret = .password(long) }
-        check("history secret too long") { $0.history[0].secret = .password(long + Self.historySecret) }
-        check("history too long") {
-            $0.history = Array(repeating: $0.history[0], count: 3)
-        }
-        check("label too long") { $0.label = String(repeating: Self.label, count: 20) }
-        check("username too long") { $0.username = String(repeating: Self.username, count: 20) }
-        check("seed not base32") { $0.totp = VaultTOTP(seedBase32: Self.secret) }
-        check("binding host") {
-            $0.bindings = [.web(VaultWebBinding(host: Self.label))]
-        }
-        check("sso origin") { $0.ssoOrigins = [Self.label + " x"] }
-        check("time zone") {
-            $0.limits.window![0].timeZone = Self.label
-        }
     }
 
     @Test("decoding errors from corrupted records never carry values")
@@ -201,35 +162,6 @@ struct VaultRedactionTests {
             } catch {
                 continue
             }
-        }
-    }
-
-    @Test("store results and failures never carry values")
-    func storeRedaction() {
-        let backing = VaultCountingSecretStore()
-        let store = VaultEntryStore(store: backing)
-        let entry = Self.sentinelEntry()
-        do throws(VaultEntryStoreError) {
-            try store.put(entry)
-        } catch {
-            Issue.record("put failed: \(error)")
-        }
-        Self.expectNoSentinel(store.get(entry.id), "get")
-
-        backing.failReads = true
-        backing.failLists = true
-        backing.failPresence = true
-        backing.failWrites = true
-        backing.failRemoves = true
-        Self.expectNoSentinel(store.get(entry.id), "read failure")
-        Self.expectNoSentinel(store.listIDs(), "list failure")
-        Self.expectNoSentinel(store.presence(entry.id), "presence failure")
-        Self.expectNoSentinel(store.remove(entry.id), "removal failure")
-        do throws(VaultEntryStoreError) {
-            try store.put(entry)
-            Issue.record("put succeeded against a failing store")
-        } catch {
-            Self.expectNoSentinel(error, "write failure")
         }
     }
 

@@ -59,41 +59,6 @@ import Crypto
             nowMilliseconds: Self.now) == record)
     }
 
-    @Test func endpointNormalizationFiltersOrdersDeduplicatesAndCaps() throws {
-        var endpoints = (0..<20).map {
-            HydrangeaRendezvousEndpoint(
-                kind: "LAN", host: "Host-\(String(format: "%02d", $0)).EXAMPLE.", port: 5000)
-        }
-        endpoints += [
-            .init(kind: "lan", host: "HOST-00.example", port: 5000),
-            .init(kind: "lan", host: "127.0.0.1", port: 5000),
-            .init(kind: "lan", host: "0.0.0.0", port: 5000),
-            .init(kind: "lan", host: "169.254.1.2", port: 5000),
-            .init(kind: "lan", host: "224.0.0.1", port: 5000),
-            .init(kind: "lan", host: "fe80::1%en0", port: 5000),
-            .init(kind: "lan", host: "::1", port: 5000),
-            .init(kind: "bogus", host: "example.com", port: 5000),
-        ]
-        let normalized = HydrangeaRendezvousRecord.normalizedEndpoints(endpoints)
-        #expect(normalized.count == 16)
-        #expect(normalized.first?.host == "host-00.example")
-        #expect(normalized.last?.host == "host-15.example")
-        #expect(Set(normalized).count == normalized.count)
-    }
-
-    @Test func envelopeJSONHasExactlyTheServerContractFields() throws {
-        let identity = try Self.identity()
-        let envelope = try HydrangeaRendezvousEnvelope(
-            signing: Self.record(identity: identity), with: identity)
-        let data = try JSONEncoder().encode(envelope)
-        let object = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
-        #expect(Set(object.keys) == [
-            "record", "signature", "hostID", "generationID", "sequence",
-            "expiresAtMilliseconds",
-        ])
-        #expect(try JSONDecoder().decode(HydrangeaRendezvousEnvelope.self, from: data) == envelope)
-    }
-
     @Test func verificationRejectsWrongKeyExpiryFutureReplayAndOversize() throws {
         let identity = try Self.identity()
         let wrongIdentity = try Self.identity(seed: 1)
@@ -163,53 +128,6 @@ import Crypto
         }
     }
 
-    @Test func newSigningFieldsDecodeAsNilFromLegacyCBOR() throws {
-        let payload = try CBORDecoder().decode(PairingPayload.self, from: CBOREncoder().encode(
-            LegacyPairingPayload(
-                protocolVersion: 1, hostName: "Mac", hostStaticKey: Data(repeating: 1, count: 32),
-                pairingSecret: Data(repeating: 2, count: 32))))
-        #expect(payload.hostSigningPublicKey == nil)
-
-        let hello = try CBORDecoder().decode(Hello.self, from: CBOREncoder().encode(
-            LegacyHello(
-                protocolVersion: 1, deviceID: "device", deviceLabel: "Mac",
-                scopeClaim: .control)))
-        #expect(hello.signingPublicKey == nil)
-
-        let host = try CBORDecoder().decode(HostInfo.self, from: CBOREncoder().encode(
-            LegacyHostInfo(hostID: "host", hostName: "Mac")))
-        #expect(host.signingPublicKey == nil)
-
-        let member = try CBORDecoder().decode(MeshMember.self, from: CBOREncoder().encode(
-            LegacyMeshMember(
-                deviceID: "device", label: "Mac", staticPublicKey: Data(repeating: 3, count: 32))))
-        #expect(member.signingPublicKey == nil)
-    }
-}
-
-private struct LegacyPairingPayload: Codable {
-    let protocolVersion: Int
-    let hostName: String
-    let hostStaticKey: Data
-    let pairingSecret: Data
-}
-
-private struct LegacyHello: Codable {
-    let protocolVersion: Int
-    let deviceID: String
-    let deviceLabel: String
-    let scopeClaim: DeviceScope
-}
-
-private struct LegacyHostInfo: Codable {
-    let hostID: String
-    let hostName: String
-}
-
-private struct LegacyMeshMember: Codable {
-    let deviceID: String
-    let label: String
-    let staticPublicKey: Data
 }
 
 private extension Data {

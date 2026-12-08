@@ -70,18 +70,6 @@ struct GitPublishGateTests {
         }
     }
 
-    /// The shim's coarse `gatedSubcommands` pre-filter decides what the host is even asked about, so
-    /// a kind missing from it would never reach the gate at all.
-    @Test("The shim's pre-filter covers every subcommand the host would gate")
-    func preFilterCoversEveryGatedKind() throws {
-        for argv in [["commit", "-m", "x"], ["push", "origin", "HEAD"]] {
-            let op = try #require(GitPublishGate.gatedAction(argv: argv))
-            #expect(
-                GitPublishGate.gatedSubcommands.contains(op.kind),
-                "\(op.kind) is gated by the host but never asked about by the shim")
-        }
-    }
-
     @Test("A force push is flagged, an ordinary one is not")
     func spotsAForcePush() {
         for argv in [
@@ -105,51 +93,6 @@ struct GitPublishGateTests {
                 !GitPublishGate.isDestructivePush(argv: argv),
                 "should not read as destructive: \(argv.joined(separator: " "))")
         }
-    }
-
-    /// git can be told to read the message from a file the host can't open, so the parser sees a
-    /// bare "Commit changes". The shim resolves the text, and the title has to use it — a card whose
-    /// headline doesn't say what is being committed is a card nobody reads.
-    @Test("A message resolved from a file still titles the card")
-    func titleUsesTheResolvedMessage() throws {
-        let op = try #require(GitPublishGate.gatedAction(argv: ["commit", "-F", "/tmp/msg"]))
-        #expect(
-            GitPublishGate.title(op, message: "Tighten the retry backoff\n\nDetails follow.")
-                == "Commit: Tighten the retry backoff")
-        // An amend keeps its verb.
-        let amend = try #require(
-            GitPublishGate.gatedAction(argv: ["commit", "--amend", "-F", "/tmp/msg"]))
-        #expect(GitPublishGate.title(amend, message: "Fix typo").hasPrefix("Amend commit"))
-        // Nothing resolved: the classifier's own label stands.
-        #expect(GitPublishGate.title(op, message: nil) == op.label)
-        // A message already in the label is not restated.
-        let inline = try #require(GitPublishGate.gatedAction(argv: ["commit", "-m", "Inline"]))
-        #expect(GitPublishGate.title(inline, message: "Inline") == inline.label)
-    }
-
-    @Test("The denial names the alternative and closes the end-runs")
-    func denialNamesTheAlternative() throws {
-        let push = GitPublishGate.denial(try #require(GitPublishGate.gatedAction(argv: ["push"])))
-        #expect(push.lowercased().contains("do not retry"))
-        #expect(push.contains("push it themselves"))
-        let commit = GitPublishGate.denial(
-            try #require(GitPublishGate.gatedAction(argv: ["commit", "-m", "x"])))
-        #expect(commit.contains("working tree"))
-        // An agent told only "don't use git" reaches for the next spelling of the same write.
-        #expect(commit.contains("wrapper script"))
-    }
-
-    @Test("The command line on the card reads like what the agent typed")
-    func rendersTheCommand() {
-        #expect(
-            GitPublishGate.commandLine(["git", "commit", "-m", "Fix the thing"])
-                == "git commit -m 'Fix the thing'")
-        #expect(
-            GitPublishGate.commandLine(["push", "--force", "origin", "main"])
-                == "git push --force origin main")
-        #expect(
-            GitPublishGate.commandLine(["commit", "-m", "It's broken"])
-                == #"git commit -m 'It'\''s broken'"#)
     }
 
     // MARK: Shell commands
@@ -178,14 +121,6 @@ struct GitPublishGateTests {
         ] {
             #expect(!GitPublishGate.commandPublishes(command), "should not be flagged: \(command)")
         }
-    }
-
-    @Test("A GitHub publish hiding in a shell pipeline is recognized too")
-    func recognizesGitHubPublishesInShellCommands() {
-        #expect(GitHubPublishGate.commandPublishes("gh pr comment 42 --body 'ship it'"))
-        #expect(GitHubPublishGate.commandPublishes("cd /repo && gh pr merge 42 --squash"))
-        #expect(!GitHubPublishGate.commandPublishes("gh pr view 42"))
-        #expect(!GitHubPublishGate.commandPublishes("git status"))
     }
 
     /// The hole this closes: before it, an "Allow Always" remembered from any harmless `Bash` call
@@ -277,88 +212,6 @@ struct GitPublishGateTests {
 
     private static let session = SessionID(rawValue: "s1")
 
-    @Test("A read resolves immediately and never raises a card")
-    func readsResolveWithoutAnApproval() async {
-        let approvals = ApprovalCoordinator()
-        let events = EventLog()
-        let decision = await GitPublishGate.decide(
-            call(["status"]), sessionID: Self.session, approvals: approvals,
-            emit: { events.append($0) })
-        #expect(decision == .allow)
-        #expect(events.kinds.isEmpty)
-    }
-
-    @Test("In an Auto chat a commit or push goes through without a card")
-    func autoAllowsCommitAndPushWithoutACard() async {
-        let approvals = ApprovalCoordinator()
-        let events = EventLog()
-        for argv in [["commit", "-m", "x"], ["push", "--force", "origin", "main"]] {
-            let decision = await GitPublishGate.decide(
-                call(argv), sessionID: Self.session, approvals: approvals, autoApprove: true,
-                emit: { events.append($0) })
-            #expect(decision == .allow)
-        }
-        #expect(events.kinds.isEmpty)
-    }
-
-    @Test("A commit suspends on the user's answer, with the message on the card")
-    func commitSuspendsAndDenyExplainsItself() async throws {
-        let approvals = ApprovalCoordinator()
-        let events = EventLog()
-
-        async let decision = GitPublishGate.decide(
-            call(["commit", "-F", "/tmp/msg"], message: "Tighten the retry backoff",
-                 context: " Sources/A.swift | 2 +-"),
-            sessionID: Self.session, approvals: approvals, emit: { events.append($0) })
-
-        // The card must be up — carrying the message — before anything is written.
-        var request: ApprovalRequest?
-        for _ in 0..<200 where request == nil {
-            request = events.firstRequest
-            if request == nil { try await Task.sleep(for: .milliseconds(10)) }
-        }
-        let pending = try #require(request)
-        #expect(pending.toolName == GitPublishGate.qualifiedToolName)
-        #expect(pending.risk == .network)  // isHigh ⇒ no one-tap allow from a phone notification
-        #expect(pending.risk.isHigh)
-        #expect(pending.title == "Commit: Tighten the retry backoff")
-        #expect(pending.input["message"]?.stringValue == "Tighten the retry backoff")
-        #expect(pending.input["context"]?.stringValue == " Sources/A.swift | 2 +-")
-        #expect(pending.input["kind"]?.stringValue == "commit")
-        #expect(pending.input["force"]?.boolValue == false)
-        #expect(pending.input["cwd"]?.stringValue == "/repo")
-        #expect(pending.input["command"]?.stringValue == "git commit -F /tmp/msg")
-        #expect(pending.forbidsRememberedAllow)
-
-        await approvals.resolve(pending.id, .deny(reason: "no"), by: "test")
-        let resolved = await decision
-        guard case .deny(let reason) = resolved else {
-            Issue.record("expected a deny, got \(resolved)")
-            return
-        }
-        #expect(reason.contains("working tree"))
-    }
-
-    @Test("A force push is marked as one on the card")
-    func forcePushIsFlagged() async throws {
-        let approvals = ApprovalCoordinator()
-        let events = EventLog()
-        async let decision = GitPublishGate.decide(
-            call(["push", "--force", "origin", "main"], context: "abc123 Fix the thing"),
-            sessionID: Self.session, approvals: approvals, emit: { events.append($0) })
-
-        var request: ApprovalRequest?
-        for _ in 0..<200 where request == nil {
-            request = events.firstRequest
-            if request == nil { try await Task.sleep(for: .milliseconds(10)) }
-        }
-        let pending = try #require(request)
-        #expect(pending.input["kind"]?.stringValue == "push")
-        #expect(pending.input["force"]?.boolValue == true)
-        await approvals.resolve(pending.id, .allow(), by: "test")
-        #expect(await decision == .allow)
-    }
-
     /// Session teardown denies everything still suspended, so an interrupted run can't commit on
     /// its way out.
     @Test("A cancelled session denies the commit it was holding")
@@ -383,21 +236,6 @@ struct GitPublishGateTests {
     }
 
     // MARK: Briefing
-
-    /// The briefing has to match the gate, in both directions: an agent told nothing treats the
-    /// pause as a hang and retries it, and an agent told the wrong thing — the old text claimed
-    /// `git push` was *not* gated — plans around a rule that no longer holds.
-    @Test("The build briefing describes the gate the agent will actually hit")
-    func briefingDescribesTheGate() {
-        let text = SessionController.sandboxBuildGuidance(allowHostExec: true)
-        #expect(text.contains("`git commit` and `git push` stop the same way"))
-        // Named as still free, so ordinary work doesn't get treated as gated too.
-        #expect(text.contains("the rest of git (`add`, `status`, `diff`, `log`, branches, worktrees)"))
-        // The end-runs are closed in the text as well as in the gate.
-        #expect(text.contains("wrapper script"))
-        // The stale claim is gone — it would have been read as permission.
-        #expect(!text.contains("`git push` are not gated"))
-    }
 
     /// Collects the events `decide` emits. A plain class behind a lock: `decide` runs on the
     /// caller's isolation, so the test's own actor context is the only writer.

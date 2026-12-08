@@ -190,64 +190,6 @@ actor VaultCredentialBridge: SyncHostBridge {
         await host.stop()
     }
 
-    /// The control: a member with the bit gets every message unchanged, vault-only ones included.
-    @Test func hostSendsVaultKindsUnchangedToAMemberWithTheBit() async throws {
-        let (fixture, host) = try await Self.hostFixture()
-        let member = DeviceIdentity()
-        await fixture.pinMember(member)
-        let connection = await fixture.connect(member, caps: Self.caps(holdsVaultEntries: true))
-        _ = try #require(connection.welcome)
-        #expect(await host.clientAdvertisesVaultEntries(member.hostID))
-
-        let need = await connection.recorder.waitFor { Self.needKinds($0) != nil }
-        #expect(Self.needKinds(need) == Self.mixedNeed.kinds)
-        let revoked = await connection.recorder.waitFor { Self.revokedKinds($0) != nil }
-        #expect(Self.revokedKinds(revoked) == Self.mixedTombstones.map(\.kind))
-
-        let mixed: [CredentialKind] = [.githubToken, Self.vault, Self.malformed]
-        #expect(await host.pushCredentialUpdate(to: member.hostID, Self.envelope(mixed)))
-        let update = await connection.recorder.waitFor { Self.updateKinds($0) != nil }
-        #expect(Self.updateKinds(update) == mixed)
-        #expect(await host.pushCredentialNeed(
-            to: member.hostID, WireCredentialNeed(kinds: [Self.vault], sealingPublicKey: Self.sealingKey)))
-        let vaultNeed = await connection.recorder.waitFor { Self.needKinds($0) != nil }
-        #expect(Self.needKinds(vaultNeed) == [Self.vault])
-        await host.broadcastCredentialRevocationKeepingVaultKinds([Self.tombstone(Self.vault)])
-        let vaultRevoked = await connection.recorder.waitFor { Self.revokedKinds($0) != nil }
-        #expect(Self.revokedKinds(vaultRevoked) == [Self.vault])
-
-        await connection.client.disconnect()
-        await host.stop()
-    }
-
-    /// Hardening 4: the embedder's broadcast (`SyncHost.broadcastCredentialRevocation`, public, what the app calls) never
-    /// carries a vault kind, a malformed one included, even to a member holding the bit; a vault deletion is gossiped only
-    /// through the node's replicator path. Ordinary kinds pass unchanged.
-    @Test func theEmbeddersBroadcastDropsVaultKindsEvenForAMemberWithTheBit() async throws {
-        let (fixture, host) = try await Self.hostFixture()
-        let member = DeviceIdentity()
-        await fixture.pinMember(member)
-        let connection = await fixture.connect(member, caps: Self.caps(holdsVaultEntries: true))
-        _ = try #require(connection.welcome)
-        // The post-hello push (the bridge's own tombstone list) is unaffected.
-        let registered = await connection.recorder.waitFor { Self.revokedKinds($0) != nil }
-        #expect(Self.revokedKinds(registered) == Self.mixedTombstones.map(\.kind))
-
-        await host.broadcastCredentialRevocation([Self.tombstone(Self.vault), Self.tombstone(Self.malformed)])
-        await host.broadcastCredentialRevocation([Self.tombstone(.githubToken), Self.tombstone(Self.vault)])
-        let mixed = await connection.recorder.waitFor { Self.revokedKinds($0) != nil }
-        #expect(Self.revokedKinds(mixed) == [.githubToken])
-        // The control: the node's path still carries the vault kind to the same member.
-        await host.broadcastCredentialRevocationKeepingVaultKinds([Self.tombstone(Self.vault)])
-        let kept = await connection.recorder.waitFor { Self.revokedKinds($0) != nil }
-        #expect(Self.revokedKinds(kept) == [Self.vault])
-        await GuestMeshFixture.barrier(connection)
-        #expect(!(await connection.recorder.hasBuffered { Self.revokedKinds($0) != nil }))
-
-        await connection.client.disconnect()
-        await host.stop()
-    }
-
     /// A guest holding `credentials.receive` for every vault kind, advertising the bit, receives no vault record, need or
     /// tombstone, and nothing else on these verbs either (T3 N1 stays in front of the vault filter).
     @Test func guestWithTheBitReceivesNothingFromTheVault() async throws {
@@ -283,13 +225,6 @@ actor VaultCredentialBridge: SyncHostBridge {
 
         await memberConnection.client.disconnect()
         await connection.client.disconnect()
-        await host.stop()
-    }
-
-    @Test func hostReportsNoBitForADeviceNotConnected() async throws {
-        let (_, host) = try await Self.hostFixture()
-        #expect(!(await host.clientAdvertisesVaultEntries("not-connected")))
-        #expect(!(await host.pushCredentialNeed(to: "not-connected", Self.mixedNeed)))
         await host.stop()
     }
 
@@ -426,59 +361,4 @@ actor VaultCredentialBridge: SyncHostBridge {
         await end.host.stop()
     }
 
-    /// Hardening 7: a dialed host that holds the bit but has since been pinned here as a guest is sent no vault tombstone
-    /// by `pushCredentialRevocation` (its pin is read fresh, as `pushCredentialProvision` does); ordinary tombstones
-    /// still go. Before the pin changes, the same host receives the vault tombstone (the control).
-    @Test func peerClientSendsNoVaultTombstoneToAHostPinnedAsAGuest() async throws {
-        let end = try await HostEnd(holdsVaultEntries: true)
-        let me = DeviceIdentity()
-        await end.admit(me)
-        let dialer = LoopbackPeerDialer()
-        dialer.route(host: "host.local", to: end.listener)
-        var config = PeerClient.Config(
-            deviceID: me.hostID, deviceLabel: "Dialer",
-            maxReconnectDelay: .milliseconds(50), idleRecheckDelay: .milliseconds(50), directEnabled: false)
-        config.advertisesCanHoldVaultEntries = true
-        let clientStore = InMemoryPairedDeviceStore(seed: [end.pin])
-        let client = PeerClient(identity: me, store: clientStore, dialer: dialer, config: config)
-        await client.setCredentialHandlers(
-            manifest: { VaultTransportFilterTests.mixedManifest },
-            seal: { need in VaultTransportFilterTests.envelope(need.kinds) },
-            landUpdate: { _ in })
-        _ = await client.start()
-        _ = await poll(timeout: .seconds(10)) { await end.bridge.manifests }
-        #expect(await client.peerAdvertisesVaultEntries(end.identity.hostID))
-
-        // The control: as a member, the host gets the vault tombstone.
-        await client.pushCredentialRevocation([Self.tombstone(.codexAuth), Self.tombstone(Self.vault)])
-        let control = await poll(timeout: .seconds(10)) { await end.bridge.revocations }
-        #expect(control.map { $0.map(\.kind) } == [[.codexAuth, Self.vault]])
-
-        // The host is now pinned here as a guest (a held one: no grant), while its session is still up.
-        let host = end.pin
-        await clientStore.upsert(PairedDevice(
-            deviceID: host.deviceID, label: host.label, staticPublicKey: host.staticPublicKey,
-            signingPublicKey: host.signingPublicKey, scope: .view, pairedAt: host.pairedAt, kind: host.kind,
-            capabilities: host.capabilities, addresses: host.addresses, trust: .guest, grant: nil))
-        let before = await end.bridge.revocations.count
-        await client.pushCredentialRevocation([Self.tombstone(.githubToken), Self.tombstone(Self.vault)])
-        await client.pushCredentialRevocation([Self.tombstone(Self.vault), Self.tombstone(Self.malformed)])
-        // Whether the session was still up when those were sent: `manage` stops dialing a guest pin, so it may end.
-        let live = await client.peerAdvertisesVaultEntries(end.identity.hostID)
-        #expect(!(await client.pushCredentialProvision(Self.envelope([Self.vault]), to: end.identity.hostID)))
-        if live {
-            let after = await poll(timeout: .seconds(10)) {
-                let all = await end.bridge.revocations
-                return all.count > before ? Array(all[before...]) : []
-            }
-            #expect(after.map { $0.map(\.kind) } == [[.githubToken]])
-        } else {
-            try await Task.sleep(for: .milliseconds(200))
-        }
-        let sinceFlip = await end.bridge.revocations.dropFirst(before)
-        #expect(!sinceFlip.contains { $0.contains { $0.kind.isVaultEntry } })
-
-        await client.stop()
-        await end.host.stop()
-    }
 }

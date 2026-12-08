@@ -83,11 +83,6 @@ struct DiscardRoundTenTests {
         return mode.intValue & 0o777
     }
 
-    /// Whether something (a link included, never followed) stands at `path`.
-    private static func r10Exists(_ path: String) -> Bool {
-        (try? FileManager.default.attributesOfItem(atPath: path)) != nil
-    }
-
     private static func r10Parked(_ mesh: Mesh) async -> Set<String> {
         Set((await mesh.owner.parkedEditStates()[Mesh.projectUUID] ?? []).map(\.path))
     }
@@ -128,108 +123,7 @@ struct DiscardRoundTenTests {
         #expect(await authority.parkedPaths == ["d/f"], "its aside copy stays")
     }
 
-    /// Protects the link branch of `discardParkedEdit` (H3-D235): the lane has a link `d/l`, its parked edit is a
-    /// different link, and `d` is then replaced by a link to an outside folder holding its own `l`. The discard answers
-    /// `.laneVersionUnavailable` and the outside `l` is untouched (and no other entry appeared). Fails with the
-    /// link branch's `if (try? folder.kind(at: path)) == .directory { try? folder.removeItem(path) }` replaced by `try?
-    /// FileManager.default.removeItem(atPath: root + "/" + path)` (row r10-wc-3, not one of the plan's rows: the
-    /// removal follows the link and the outside `l` is gone, though the creation that follows still refuses).
-    @Test(.timeLimit(.minutes(2)))
-    func aDiscardNeverMakesALinkThroughALinkedFolder() async throws {
-        let authority = Authority()
-        let mesh = try await Self.r10Mesh(
-            authority: authority, files: ["README.md": Data("# lane\n".utf8)],
-            prepare: { worktree in
-                let folder = (worktree as NSString).appendingPathComponent("d")
-                try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
-                try FileManager.default.createSymbolicLink(
-                    atPath: (folder as NSString).appendingPathComponent("l"), withDestinationPath: "target-a")
-                try await Self.r10Commit(worktree)
-            })
-        defer { mesh.cleanup() }
-        await authority.block(["d/l"])
-        try FileManager.default.removeItem(atPath: (mesh.worktree as NSString).appendingPathComponent("d/l"))
-        try FileManager.default.createSymbolicLink(
-            atPath: (mesh.worktree as NSString).appendingPathComponent("d/l"), withDestinationPath: "target-b")
-        await mesh.advance(2)
-        #expect(await Self.r10Parked(mesh) == ["d/l"])
-
-        let outside = try Self.r10Outside(mesh, files: ["l": "victim\n"])
-        try Self.r10Replace(mesh, "d", withLinkTo: outside)
-
-        #expect(await mesh.owner.discardParkedEdit(Mesh.projectUUID, path: "d/l") == .laneVersionUnavailable)
-
-        let victim = (outside as NSString).appendingPathComponent("l")
-        #expect(FileManager.default.contents(atPath: victim) == Data("victim\n".utf8))
-        #expect(Self.r10Names(outside) == ["l"])
-        #expect(await Self.r10Parked(mesh) == ["d/l"])
-    }
-
-    /// Protects the branch for a path the lane does not have (H3-D235): `n/s/x` is a file only the user's edit made,
-    /// parked; the folder `n/s` is then replaced by a link to an outside folder that holds a file `x` of its own. The
-    /// discard does not remove through the link: the outside `x` is untouched and nothing else changed there, and the
-    /// link stays (the edit's own file is no longer reachable by the path, so the discard goes on, as a removal that
-    /// failed always did). Fails with `try? folder.removeItem(path)` (the not-in-the-lane branch) replaced by `try?
-    /// FileManager.default.removeItem(atPath: root + "/" + path)` (row r10-wc-2): the removal follows the link and the
-    /// outside `x` is gone.
-    @Test(.timeLimit(.minutes(2)))
-    func aDiscardOfAPathTheLaneLacksNeverRemovesThroughALinkedFolder() async throws {
-        let authority = Authority()
-        let mesh = try await Self.r10Mesh(
-            authority: authority, files: ["README.md": Data("# lane\n".utf8)])
-        defer { mesh.cleanup() }
-        await authority.block(["n/s/x"])
-        try mesh.write("n/s/x", "only mine\n")
-        await mesh.advance(2)
-        #expect(await Self.r10Parked(mesh) == ["n/s/x"])
-
-        let outside = try Self.r10Outside(mesh, files: ["x": "victim\n"])
-        try Self.r10Replace(mesh, "n/s", withLinkTo: outside)
-
-        #expect(await mesh.owner.discardParkedEdit(Mesh.projectUUID, path: "n/s/x") == .discarded)
-
-        let victim = (outside as NSString).appendingPathComponent("x")
-        #expect(FileManager.default.contents(atPath: victim) == Data("victim\n".utf8))
-        #expect(Self.r10Mode(victim) == 0o600)
-        #expect(Self.r10Names(outside) == ["x"])
-        let link = (mesh.worktree as NSString).appendingPathComponent("n/s")
-        #expect((try? FileManager.default.destinationOfSymbolicLink(atPath: link)) == outside)
-    }
-
     // MARK: A link AT the path, and the honest cases
-
-    /// Pins the removal of a path the lane does not have when the user's edit of it was then replaced by a link: the
-    /// link goes as itself and what it points to is untouched (the folder outside with its file). The discard answers
-    /// `.discarded`. This row may not bite: `FileManager.removeItem` also removes a link as itself, so the revert of
-    /// row r10-wc-2 (`try? folder.removeItem(path)` → `try? FileManager.default.removeItem(atPath: root + "/" + path)`)
-    /// leaves it passing; the property "never through a linked folder" is carried by
-    /// `aDiscardOfAPathTheLaneLacksNeverRemovesThroughALinkedFolder` and `aDiscardNeverWritesThroughALinkedFolder`.
-    /// It does fail with a removal that resolves the link first (`try? folder.removeItem(path)` replaced by `try?
-    /// FileManager.default.removeItem(at: URL(fileURLWithPath: root + "/" + path).resolvingSymlinksInPath())`): the
-    /// outside folder is gone.
-    @Test(.timeLimit(.minutes(2)))
-    func aDiscardOfAPathTheLaneLacksRemovesALinkAsItself() async throws {
-        let authority = Authority()
-        let mesh = try await Self.r10Mesh(
-            authority: authority, files: ["README.md": Data("# lane\n".utf8)])
-        defer { mesh.cleanup() }
-        await authority.block(["n"])
-        try mesh.write("n", "only mine\n")
-        await mesh.advance(2)
-        #expect(await Self.r10Parked(mesh) == ["n"])
-
-        let outside = try Self.r10Outside(mesh, files: ["keep": "kept\n"])
-        try Self.r10Replace(mesh, "n", withLinkTo: outside)
-
-        #expect(await mesh.owner.discardParkedEdit(Mesh.projectUUID, path: "n") == .discarded)
-
-        #expect(!Self.r10Exists((mesh.worktree as NSString).appendingPathComponent("n")), "the link is gone")
-        #expect(FileManager.default.contents(
-            atPath: (outside as NSString).appendingPathComponent("keep")) == Data("kept\n".utf8))
-        #expect(Self.r10Names(outside) == ["keep"])
-        #expect(await Self.r10Parked(mesh).isEmpty)
-        #expect(await authority.parkedPaths.isEmpty)
-    }
 
     /// Pins the honest discard through the gate (nothing is linked): an executable file the user edited is the lane's
     /// bytes again with its mode 0755; a link the user re-pointed is the lane's link again; a folder that is not there

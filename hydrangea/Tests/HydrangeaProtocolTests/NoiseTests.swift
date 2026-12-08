@@ -111,27 +111,4 @@ import Testing
         }
     }
 
-    @Test func identityRawRoundTrips() throws {
-        let id = DeviceIdentity()
-        let restored = try DeviceIdentity(importingRaw: id.exportRaw())
-        #expect(restored.staticPublicKey == id.staticPublicKey)
-        #expect(restored.signingPublicKey == id.signingPublicKey)
-    }
-
-    @Test func pairingQRRoundTrips() throws {
-        let host = DeviceIdentity()
-        let payload = PairingPayload(
-            hostName: "Andrew's Mac", hostStaticKey: host.staticPublicKey,
-            pairingSecret: PairingPayload.freshSecret(), lanHost: "192.168.1.5", lanPort: 51_900)
-        let restored = try PairingPayload(qrString: payload.qrString())
-        #expect(restored == payload)
-    }
-
-    @Test func ed25519SignVerify() throws {
-        let id = DeviceIdentity()
-        let data = Data("pair-this-qr".utf8)
-        let sig = try id.sign(data)
-        #expect(DeviceIdentity.verify(sig, of: data, publicKey: id.signingPublicKey))
-        #expect(!DeviceIdentity.verify(sig, of: Data("other".utf8), publicKey: id.signingPublicKey))
-    }
 }

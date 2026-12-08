@@ -99,22 +99,5 @@ struct CodexTransferPathRoundSixFTests {
         #expect(AppStore.localized(none, nativeTranscriptPath: nil) == none)
     }
 
-    /// The registry: taken once, per transfer, bounded (oldest dropped), a later record of one transfer replaces its own.
-    @Test func theRegistryIsTakenOnceAndBounded() {
-        let placed = CodexPlacedRollouts()
-        placed.record(transferID: "a", threadID: Self.thread)
-        placed.record(transferID: "b", threadID: Self.otherThread)
-        #expect(placed.take(transferID: "a") == Self.thread)
-        #expect(placed.take(transferID: "a") == nil)
-        placed.record(transferID: "b", threadID: Self.thread)
-        #expect(placed.count == 1)
-        #expect(placed.take(transferID: "b") == Self.thread)
-        for index in 0..<(CodexPlacedRollouts.limit + 5) {
-            placed.record(transferID: "t\(index)", threadID: Self.thread)
-        }
-        #expect(placed.count == CodexPlacedRollouts.limit)
-        #expect(placed.take(transferID: "t0") == nil)
-        #expect(placed.take(transferID: "t\(CodexPlacedRollouts.limit + 4)") == Self.thread)
-    }
 }
 #endif

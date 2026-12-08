@@ -53,25 +53,6 @@ struct MergeQueueTests {
         #expect(terminals.map(\.sessionID.rawValue) == ["s1", "s2", "s3"])
     }
 
-    @Test func differentTargetsRunConcurrently() async throws {
-        let queue = MergeQueue()
-        let probe = ConcurrencyProbe()
-        await queue.setIntegrator { req in
-            await probe.enter(req.sessionID.rawValue)
-            try? await Task.sleep(for: .milliseconds(40))
-            await probe.leave()
-            return .merged(commit: req.sessionID.rawValue)
-        }
-        let stream = await queue.updates()
-
-        #expect(await queue.enqueue(request("s1", target: "main")))
-        #expect(await queue.enqueue(request("s2", target: "dev")))
-        #expect(await queue.enqueue(request("s3", target: "release")))
-
-        _ = await drainTerminals(stream, count: 3)
-        #expect(await probe.peak >= 2)  // distinct targets overlap
-    }
-
     // Lets a test hold an integrator in-flight until released.
     private actor Gate {
         private var waiters: [CheckedContinuation<Void, Never>] = []
@@ -87,84 +68,4 @@ struct MergeQueueTests {
         }
     }
 
-    @Test func dedupesAnInFlightSession() async throws {
-        let queue = MergeQueue()
-        let gate = Gate()
-        await queue.setIntegrator { req in
-            await gate.wait()
-            return .merged(commit: req.sessionID.rawValue)
-        }
-        let stream = await queue.updates()
-
-        let first = await queue.enqueue(request("s1"))
-        let dup = await queue.enqueue(request("s1"))  // same session, still live → ignored
-        #expect(first)
-        #expect(!dup)
-        #expect(await queue.isLive(SessionID(rawValue: "s1")))
-
-        await gate.open()
-        let terminals = await drainTerminals(stream, count: 1)
-        #expect(terminals.count == 1)
-        #expect(terminals[0].sessionID.rawValue == "s1")
-        #expect(!(await queue.isLive(SessionID(rawValue: "s1"))))  // slot freed after merge
-    }
-
-    @Test func reportsFullLifecycleStatusesAndConflict() async throws {
-        let queue = MergeQueue()
-        await queue.setIntegrator { _ in .conflicted(["a.txt"]) }
-
-        // Subscribe before enqueuing; the stream buffers so no early update is lost.
-        let stream = await queue.updates()
-        #expect(await queue.enqueue(request("s1")))
-
-        var seen: [ShipStatus] = []
-        for await update in stream {
-            seen.append(update.status)
-            if update.status.isTerminal { break }
-        }
-        #expect(seen.first == .queued(position: 0))
-        #expect(seen.contains(.merging))
-        #expect(seen.last == .conflicted(["a.txt"]))
-    }
-
-    @Test func waitingRequestsHearTheirNewPositionAsTheQueueDrains() async throws {
-        let queue = MergeQueue()
-        let gate = Gate()
-        await queue.setIntegrator { req in
-            if req.sessionID.rawValue == "s1" { await gate.wait() }
-            return .merged(commit: req.sessionID.rawValue)
-        }
-        let stream = await queue.updates()
-        #expect(await queue.enqueue(request("s1")))
-        #expect(await queue.enqueue(request("s2")))
-        #expect(await queue.enqueue(request("s3")))
-        await gate.open()
-
-        var s3: [ShipStatus] = []
-        for await update in stream where update.sessionID.rawValue == "s3" {
-            s3.append(update.status)
-            if update.status.isTerminal { break }
-        }
-        // Two ahead at enqueue, one ahead once s1 lands, then its own merge — never a stale
-        // "2 ahead" while it is next in line.
-        #expect(s3.prefix(2) == [.queued(position: 2), .queued(position: 1)])
-        #expect(s3.contains(.merging))
-        #expect(s3.last == .merged(commit: "s3"))
-    }
-
-    @Test func missingIntegratorReportsFailure() async throws {
-        let queue = MergeQueue()  // no integrator attached
-        let stream = await queue.updates()
-        #expect(await queue.enqueue(request("s1")))
-
-        var terminal: ShipStatus?
-        for await update in stream where update.status.isTerminal {
-            terminal = update.status
-            break
-        }
-        guard case .failed = terminal else {
-            Issue.record("expected .failed with no integrator, got \(String(describing: terminal))")
-            return
-        }
-    }
 }

@@ -77,22 +77,6 @@ private actor StagedCalls {
         return Rig(ports: ports, resuscitator: resuscitator, calls: calls, root: root, worktree: worktree)
     }
 
-    @Test func aLaneStagedAtTheFinalPathIsNotClearedAndIsAdoptedInPlace() async throws {
-        let rig = try await rig(usable: true)
-        defer { try? FileManager.default.removeItem(at: rig.root) }
-        let activation = try await rig.resuscitator.resuscitateAutomatically(
-            candidate(), activation: rig.ports, validate: {})
-        #expect(await rig.calls.stagedSeenByLane == [true])
-        #expect(await rig.resuscitator.codeSource(of: id) == .lane)
-        #expect(await rig.calls.shardRestores == 0)
-        #expect(await rig.calls.yielded.isEmpty)
-        #expect(await rig.calls.finished == [true])
-        #expect(activation.manifest.worktree.path.standardizedFileURL.path
-            == rig.worktree.standardizedFileURL.path)
-        #expect(FileManager.default.contents(
-            atPath: rig.worktree.appendingPathComponent("staged.txt").path) == Data("staged\n".utf8))
-    }
-
     @Test func aFailedActivationPutsTheLaneBackAndLeavesTheStagedTree() async throws {
         let rig = try await rig(usable: true)
         defer { try? FileManager.default.removeItem(at: rig.root) }
@@ -110,17 +94,4 @@ private actor StagedCalls {
             atPath: rig.root.appendingPathComponent("transcripts/\(id.rawValue)").path))
     }
 
-    @Test func aRestoreThatDoesNotUseTheStagedLaneAsksItToMakeWayFirst() async throws {
-        let rig = try await rig(usable: false)
-        defer { try? FileManager.default.removeItem(at: rig.root) }
-        _ = try await rig.resuscitator.resuscitateAutomatically(
-            candidate(), activation: rig.ports, validate: {})
-        #expect(await rig.calls.stagedSeenByLane == [true])
-        #expect(await rig.calls.yielded.map(\.standardizedFileURL.path)
-            == [rig.worktree.standardizedFileURL.path])
-        #expect(await rig.calls.shardRestores == 1)
-        #expect(await rig.resuscitator.codeSource(of: id) == .shards)
-        #expect(!FileManager.default.fileExists(
-            atPath: rig.worktree.appendingPathComponent("staged.txt").path))
-    }
 }

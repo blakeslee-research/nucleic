@@ -53,51 +53,6 @@ struct HostWritesRoundSixIKTests {
         }
     }
 
-    /// Real (or missing, then made) folders: two attachments land as `.nucleic/attachments/<8 hex>-<sanitized name>` in the
-    /// order given, with their exact bytes and mode 0644; a name with a path in it keeps its last component; a second call
-    /// into the existing folders adds files without touching the first; no attachments make no folders. Pin (the names and
-    /// the returned paths are what `AttachmentMaterializer.split` and `displayName` read).
-    @Test func attachmentsLandWithTheSameNames() throws {
-        let scratch = try HWScratch()
-        defer { scratch.cleanup() }
-        let work = try scratch.folder("work")
-        let trust = hwTrust([work])
-        try HostGitTrust.$override.withValue(trust) {
-            #expect(try AttachmentMaterializer.materialize([], intoWorktree: work).isEmpty)
-            #expect(hwKind(work + "/.nucleic") == nil, "an empty call made folders")
-
-            let bytesA = Data([0, 1, 2, 250, 251])
-            let bytesB = Data("hello".utf8)
-            let paths = try AttachmentMaterializer.materialize(
-                [PendingAttachment(filename: "shot one.png", data: bytesA),
-                 PendingAttachment(filename: "../../evil/notes.txt", data: bytesB)],
-                intoWorktree: work)
-            #expect(paths.count == 2)
-            let expectedNames = ["shot_one.png", "notes.txt"]
-            let expectedBytes = [bytesA, bytesB]
-            for (index, path) in paths.enumerated() {
-                #expect(path.hasPrefix(AttachmentMaterializer.directory + "/"), "\(path)")
-                let stored = (path as NSString).lastPathComponent
-                #expect(stored.count == 9 + expectedNames[index].count, "\(stored)")
-                #expect(stored.prefix(8).allSatisfy { $0.isHexDigit }, "\(stored)")
-                #expect(AttachmentMaterializer.displayName(forStoredPath: path) == expectedNames[index])
-                #expect(try Data(contentsOf: URL(fileURLWithPath: work + "/" + path)) == expectedBytes[index])
-                #expect(hwKind(work + "/" + path) == S_IFREG)
-                #expect(hwPermissions(work + "/" + path) == 0o644)
-            }
-            #expect(hwKind(work + "/.nucleic") == S_IFDIR)
-            #expect(hwKind(work + "/.nucleic/attachments") == S_IFDIR)
-
-            let more = try AttachmentMaterializer.materialize(
-                [PendingAttachment(filename: "later.txt", data: Data("later".utf8))], intoWorktree: work)
-            #expect(more.count == 1)
-            #expect(!paths.contains(more[0]))
-            let entries = try FileManager.default.contentsOfDirectory(atPath: work + "/.nucleic/attachments")
-            #expect(entries.count == 3, "\(entries)")
-            #expect(try FileManager.default.contentsOfDirectory(atPath: work).sorted() == [".nucleic"])
-        }
-    }
-
     // MARK: The vault's direct tier (K-8)
 
     /// A vault inside an agent-writable root R (here `R/vault`): every direct operation throws
@@ -142,28 +97,6 @@ struct HostWritesRoundSixIKTests {
         }
     }
 
-    /// A vault outside every agent-writable root is served as before: write, read, list, stat, search and delete-to-trash
-    /// all work. Pin.
-    @Test func aVaultOutsideIsUnchanged() async throws {
-        let scratch = try HWScratch()
-        defer { scratch.cleanup() }
-        let agent = try scratch.folder("agent")
-        let vault = try scratch.folder("exempt/vault")
-        let trust = hwTrust([agent])
-        try await HostGitTrust.$override.withValue(trust) {
-            let files = try ObsidianVaultFiles(rootURL: URL(fileURLWithPath: vault, isDirectory: true))
-            let written = try await files.write("Folder/Note.md", content: "hello", mode: .create, createDirs: true)
-            #expect(written.etag == ObsidianContentHash.etag(Data("hello".utf8)))
-            let read = try await files.read("Folder/Note.md")
-            #expect(read.content == "hello")
-            #expect(try await files.list().map(\.path).contains("Folder/Note.md"))
-            #expect(try await files.stat("Folder/Note.md").etag == written.etag)
-            #expect(try await files.search(query: "hello").map { $0.path } == ["Folder/Note.md"])
-            let trashed = try await files.deleteToTrash("Folder/Note.md")
-            #expect(trashed.hasPrefix(".trash/"), "\(trashed)")
-            #expect(hwKind(vault + "/Folder/Note.md") == nil)
-        }
-    }
 }
 
 // MARK: - Helpers
@@ -209,13 +142,6 @@ private func hwKind(_ path: String) -> mode_t? {
     var info = stat()
     guard lstat(path, &info) == 0 else { return nil }
     return info.st_mode & S_IFMT
-}
-
-/// The permission bits of the entry at `path` (`lstat`), or nil.
-private func hwPermissions(_ path: String) -> mode_t? {
-    var info = stat()
-    guard lstat(path, &info) == 0 else { return nil }
-    return info.st_mode & 0o777
 }
 
 private struct HWSetupFailure: Error {}

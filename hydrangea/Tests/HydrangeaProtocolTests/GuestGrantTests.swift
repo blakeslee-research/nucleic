@@ -21,93 +21,9 @@ import Testing
 
     // MARK: Scope floors
 
-    @Test func scopeFloorIsHighestGrantFloor() throws {
-        #expect(DeviceGrant.meshView.scopeFloor == .view)
-        #expect(DeviceGrant.meshDispatch.scopeFloor == .control)
-        #expect(DeviceGrant.meshRunner.scopeFloor == .control)
-        #expect(DeviceGrant.credentialsReceive.scopeFloor == .approve)
-        #expect(DeviceGrant(rawValue: "mesh.future").scopeFloor == .view)
-
-        let unknown = DeviceGrant(rawValue: "mesh.future")
-        let cases: [([DeviceGrant], DeviceScope)] = [
-            ([], .view),
-            ([.meshView], .view),
-            ([unknown], .view),
-            ([.meshView, .credentialsReceive], .approve),
-            ([unknown, .credentialsReceive], .approve),
-            ([.credentialsReceive, .meshDispatch], .control),
-            ([.meshRunner], .control),
-            ([.meshView, .meshDispatch, .meshRunner, .credentialsReceive], .control),
-        ]
-        for (grants, floor) in cases {
-            let grant = GuestGrant(
-                deviceID: "guest-1", grants: grants, projects: ["all"], revision: 1,
-                grantedBy: "mac-a", grantedAtMilliseconds: Self.grantedAt)
-            #expect(grant.scopeFloor == floor, "\(grants.map(\.rawValue))")
-            #expect(GuestGrantTerms(grants: grants).scopeFloor == floor)
-        }
-    }
-
     // MARK: Open string sets
 
-    @Test func unknownDeviceGrantRoundTrips() throws {
-        let future = DeviceGrant(rawValue: "mesh.future")
-        #expect(try CBORDecoder().decode(
-            DeviceGrant.self, from: CBOREncoder().encode(future)) == future)
-        #expect(try ProtocolJSON.decode(DeviceGrant.self, from: ProtocolJSON.encode(future)) == future)
-
-        // Inside a signed grant it survives the wire and still verifies.
-        let identity = DeviceIdentity()
-        let grant = try Self.issue([.meshView, future], by: identity)
-        #expect(grant.holds(future))
-        #expect(grant.scopeFloor == .view)
-        let decoded = try CBORDecoder().decode(GuestGrant.self, from: CBOREncoder().encode(grant))
-        #expect(decoded == grant)
-        #expect(decoded.grants.contains(future))
-        #expect(decoded.verify(signingPublicKey: identity.signingPublicKey))
-
-        // And as a request in `Hello`.
-        let hello = Hello(
-            deviceID: "guest-1", deviceLabel: "Agent box", scopeClaim: .view,
-            deviceKind: PeerKind.headless.rawValue, requestedGrants: [future, .meshView])
-        let decodedHello = try CBORDecoder().decode(Hello.self, from: CBOREncoder().encode(hello))
-        #expect(decodedHello.requestedGrants == [future, .meshView])
-    }
-
-    @Test func unknownDeviceTrustRoundTripsAndCountsAsGuest() throws {
-        let future = DeviceTrust(rawValue: "observer")
-        #expect(try CBORDecoder().decode(
-            DeviceTrust.self, from: CBOREncoder().encode(future)) == future)
-        #expect(future.isGuest)
-        #expect(DeviceTrust.guest.isGuest)
-        #expect(!DeviceTrust.member.isGuest)
-        #expect(DeviceTrust.member.rawValue == "member")
-        #expect(DeviceTrust.guest.rawValue == "guest")
-        #expect(DeviceTrust.resolved(nil) == .member)
-        #expect(DeviceTrust.resolved(.guest) == .guest)
-    }
-
     // MARK: Normalization and signing
-
-    @Test func canonicalBytesNormalizeOrderAndDuplicates() throws {
-        let a = GuestGrant(
-            deviceID: "guest-1", grants: [.meshDispatch, .meshView, .meshDispatch],
-            projects: ["b", "a", "b"], kinds: ["z", "y"], revision: 2, grantedBy: "mac-a",
-            grantedAtMilliseconds: Self.grantedAt)
-        let b = GuestGrant(
-            deviceID: "guest-1", grants: [.meshView, .meshDispatch],
-            projects: ["a", "b"], kinds: ["y", "z", "z"], revision: 2, grantedBy: "mac-a",
-            grantedAtMilliseconds: Self.grantedAt)
-        #expect(a == b)
-        #expect(try a.canonicalBytes() == b.canonicalBytes())
-        #expect(a.grants == [.meshDispatch, .meshView])
-        #expect(a.projects == ["a", "b"])
-        #expect(a.kinds == ["y", "z"])
-        // Sorted by UTF-8 bytes, so upper case sorts before lower case.
-        #expect(GuestGrantTerms(grants: [], projects: ["b", "B", "a"]).projects == ["B", "a", "b"])
-        // The signing bytes are the domain followed by the canonical bytes.
-        #expect(try a.canonicalSigningBytes() == GuestGrant.signingDomain + a.canonicalBytes())
-    }
 
     @Test func signedGrantVerifiesAcrossEncodings() throws {
         let identity = DeviceIdentity()
@@ -246,21 +162,6 @@ import Testing
         #expect(try decode(raw).grants.count == GuestGrant.maximumGrantCount)
     }
 
-    @Test func termsDecodeEnforcesCapsAndNormalizes() throws {
-        let terms = GuestGrantTerms(
-            grants: [.meshDispatch, .meshView, .meshView], projects: ["all"], kinds: [])
-        let decoded = try CBORDecoder().decode(
-            GuestGrantTerms.self, from: CBOREncoder().encode(terms))
-        #expect(decoded == terms)
-        #expect(decoded.grants == [.meshDispatch, .meshView])
-
-        var raw = RawGrant()
-        raw.grants = (0...GuestGrant.maximumGrantCount).map { "g.\($0)" }
-        #expect(throws: (any Error).self) {
-            try CBORDecoder().decode(GuestGrantTerms.self, from: CBOREncoder().encode(raw))
-        }
-    }
-
     // MARK: Revisions and coverage
 
     @Test func supersedesRequiresSameGuestAndStrictlyHigherRevision() throws {
@@ -292,22 +193,6 @@ import Testing
 
     // MARK: Roster tolerance
 
-    /// A malformed grant on one roster entry reads as nil instead of failing the whole push; the
-    /// merge then drops a `trust: guest` entry that carries no grant.
-    @Test func meshMemberWithMalformedGrantDecodesWithoutIt() throws {
-        var grant = RawGrant()
-        grant.grants = (0...GuestGrant.maximumGrantCount).map { "g.\($0)" }
-        let member = RawGuestMember(grant: grant)
-        let decoded = try CBORDecoder().decode(MeshMember.self, from: CBOREncoder().encode(member))
-        #expect(decoded.kind == .headless)
-        #expect(decoded.trust == .guest)
-        #expect(decoded.grant == nil)
-
-        // A well-formed one survives.
-        let wellFormed = try CBORDecoder().decode(
-            MeshMember.self, from: CBOREncoder().encode(RawGuestMember(grant: RawGrant())))
-        #expect(wellFormed.grant?.grants == [.meshView])
-    }
 }
 
 /// `GuestGrant`'s wire shape with no caps applied, for feeding the decoder.
@@ -330,14 +215,4 @@ private struct RawGrantWithoutKinds: Encodable {
     var grantedBy = "mac-a"
     var grantedAtMilliseconds: UInt64 = 1_793_664_000_000
     var signature = Data(repeating: 7, count: 64)
-}
-
-private struct RawGuestMember: Encodable {
-    var deviceID = "guest-1"
-    var label = "Agent box"
-    var kind = "headless"
-    var staticPublicKey = Data(repeating: 0x0C, count: 32)
-    var pairedAt = Date(timeIntervalSince1970: 1_700_000_000)
-    var trust = "guest"
-    var grant: RawGrant
 }

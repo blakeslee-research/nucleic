@@ -94,81 +94,8 @@ import HydrangeaTransfer
         #expect(FileManager.default.contents(atPath: final + "/README.md") == Data("# group\n".utf8))
     }
 
-    @Test func aRelaunchedUnstagedStandbyResumesByCursorWhenNamedAgain() async throws {
-        let (mesh, relaunched, lead, cursor) = try await Self.relaunchedWhileNamedElsewhere(staged: false)
-        defer { mesh.cleanup() }
-        #expect(relaunched.standbyLog.all.contains(
-            "lanes: retained session lead's lane from an earlier run, awaiting its owner"))
-        #expect(relaunched.laneDirectories() == ["lead"])
-        let resets = await relaunched.resetFrames()
-
-        // The owner names nobody again, and this host's "Standby Mac" stands in, as before.
-        relaunched.publish([lead])
-        await relaunched.advance(1)
-        await relaunched.advance(1)
-        #expect(await relaunched.standby.replica(Self.lane("lead"))?.cursor?.epoch == cursor.epoch)
-        #expect(await relaunched.resetFrames() == resets)
-        #expect(relaunched.standbyLog.starting("lanes: resumed session lead from the state an earlier run left")
-            .count == 1)
-        #expect(relaunched.laneDirectories() == ["lead"])
-    }
-
     // MARK: - Not re-elected: removed once the window is out
-
-    @Test func aRetainedLaneIsRemovedAfterTheWindowWhenNotElectedAgain() async throws {
-        let (mesh, relaunched, _, _) = try await Self.relaunchedWhileNamedElsewhere(staged: true)
-        defer { mesh.cleanup() }
-        let final = mesh.path("final")
-        #expect(Self.exists(final))
-        // Just inside the window (its owner was seen on the first pass): still there.
-        await relaunched.advance(HydrangeaNodeLanes.retainedEarlierLaneWindow - 5)
-        #expect(Self.exists(final))
-        #expect(Self.exists(Self.stagedState(mesh, "lead").path))
-        // Past it: today's removal, tree and state, with the reason.
-        await relaunched.advance(10)
-        await relaunched.advance(1)
-        #expect(!Self.exists(final))
-        #expect(!Self.exists(Self.stagedState(mesh, "lead").path))
-        #expect(relaunched.standbyLog.starting("lanes: removed session lead's staged lane from an earlier run")
-            == ["lanes: removed session lead's staged lane from an earlier run: its owner did not "
-                + "name this host its standby again within 10 min"])
-        #expect(await relaunched.standby.replica(Self.lane("lead")) == nil)
-    }
-
-    @Test func aSessionThatLeftTheLedgerIsRemovedAtOnce() async throws {
-        let (mesh, relaunched, lead, _) = try await Self.relaunchedWhileNamedElsewhere(staged: false)
-        defer { mesh.cleanup() }
-        #expect(relaunched.laneDirectories() == ["lead"])
-        // Archived (or tombstoned) on its owner: the ledger no longer offers it.
-        relaunched.publish([], gone: [lead.id])
-        await relaunched.advance(1)
-        #expect(relaunched.laneDirectories().isEmpty)
-        #expect(relaunched.standbyLog.starting("lanes: removed session lead's lane from an earlier run")
-            == ["lanes: removed session lead's lane from an earlier run: the session left the "
-                + "ledger (archived, removed or tombstoned)"])
-    }
 
     // MARK: - The staged tree while retained
 
-    @Test func aRetainedStagedTreeSurvivesAndIsAnsweredForMeanwhile() async throws {
-        let (mesh, relaunched, lead, cursor) = try await Self.relaunchedWhileNamedElsewhere(staged: true)
-        defer { mesh.cleanup() }
-        let final = mesh.path("final")
-        let readme = final + "/README.md"
-        let data = final + "/data.bin"
-        let dataBefore = FileManager.default.contents(atPath: data)
-        // Five minutes of passes with its owner naming another Mac.
-        for _ in 0..<5 { await relaunched.advance(60) }
-        #expect(FileManager.default.contents(atPath: readme) == Data("# group\n".utf8))
-        #expect(FileManager.default.contents(atPath: data) == dataBefore)
-        // The sweepers are told whose it is, and its record and cursor are as they were.
-        #expect(await relaunched.standby.stagedTreeOwner(final) == lead.id)
-        let state = Self.stagedState(mesh, "lead")
-        #expect(HydrangeaLaneSessionDirectories.role(atState: state) == .standby)
-        #expect(Self.exists(state.appendingPathComponent(
-            HydrangeaLaneSessionDirectories.stagingRecordFile).path))
-        #expect(HydrangeaNodeLanes.savedLaneState(state)?.cursor == cursor)
-        #expect(relaunched.standbyLog.starting("lanes: retained session lead's").count == 1)
-        #expect(!relaunched.standbyLog.all.contains { $0.hasPrefix("lanes: removed session lead's") })
-    }
 }

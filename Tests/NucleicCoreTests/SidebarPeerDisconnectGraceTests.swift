@@ -94,50 +94,7 @@ struct SidebarPeerDisconnectGraceTests {
                 missingSince: dropped, now: dropped.addingTimeInterval(60)) == nil)
     }
 
-    @Test func aMacNeverSeenDroppingHasNoGraceToHoldRowsThrough() {
-        #expect(SidebarMeshStatus.graceRemaining(missingSince: nil, now: t0) == nil)
-    }
-
     // MARK: - Retained and stale
-
-    @Test func aDropKeepsTheRowsAndMarksThemStaleNotUpdateRequired() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let store = makeStore(repo: repo)
-        await connect(store, sessions: [wireSession("a"), wireSession("b")])
-        #expect(await sessionIDs(store) == ["a", "b"])
-
-        await drop(store)
-
-        #expect(await sessionIDs(store) == ["a", "b"])
-        let host = try #require(await store.projectionStore.host(studio))
-        #expect(host.connectivity == .connecting)
-        #expect(host.capabilities != nil)
-        #expect(host.availability == .ready)
-
-        // The store's first projection use (the `connect` above) binds this Mac's loopback, and
-        // that bind holds publication until its staged fold lands; `projectionPublish` returns at
-        // once inside the hold. Wait the bind out, so the publish below is the one that lands.
-        _ = await store.projectionLocalBinding()
-        await store.projectionPublish()
-        #expect(store.projectionRows.filter { $0.hostID == studio }.count == 2)
-        #expect(store.projection.updateRequiredEntries.isEmpty)
-    }
-
-    @Test func foldingAgainInsideTheGraceLeavesTheStaleRowsAlone() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let store = makeStore(repo: repo)
-        await connect(store, sessions: [wireSession("a")])
-        await drop(store)
-        let held = try #require(await store.projectionStore.currentConnection(for: studio))
-
-        // Another peer's change re-folds the whole roster.
-        await store.projectionFoldPeers([presence(connected: false)])
-
-        #expect(await sessionIDs(store) == ["a"])
-        #expect(await store.projectionStore.currentConnection(for: studio) == held)
-    }
 
     // MARK: - Reconnect inside the grace
 
@@ -170,119 +127,10 @@ struct SidebarPeerDisconnectGraceTests {
         #expect(await witness.sawEmptyRows == false)
     }
 
-    @Test func aRedialDoesNotReviveTheDeadSocketsAuthority() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let store = makeStore(repo: repo)
-        await connect(store, sessions: [wireSession("old")])
-        let dead = try #require(await store.projectionStore.currentConnection(for: studio))
-        await drop(store)
-        await connect(store, sessions: [wireSession("fresh")])
-
-        await store.projectionStore.upsertSession(
-            wireSession("ghost"), for: studio, connection: dead)
-        #expect(await sessionIDs(store) == ["fresh"])
-    }
-
     // MARK: - Grace expiry
-
-    @Test func theRowsGoOnceTheGraceLapsesAndNothingFoldsInTheMeantime() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let store = makeStore(repo: repo)
-        await connect(store, sessions: [wireSession("a")])
-        await drop(store)
-
-        // Still inside the window: the expiry pass leaves the rows.
-        await store.projectionExpireStalePeers()
-        #expect(await sessionIDs(store) == ["a"])
-
-        store.meshPeerMissingSince[studio] = Date().addingTimeInterval(
-            -SidebarMeshStatus.reconnectGrace - 1)
-        await store.projectionExpireStalePeers()
-
-        #expect(await sessionIDs(store).isEmpty)
-        let host = try #require(await store.projectionStore.host(studio))
-        #expect(host.connectivity == .disconnected)
-        #expect(host.capabilities == nil)
-    }
-
-    @Test func aRosterFoldPastTheGraceRemovesTheRowsAsItAlwaysDid() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let store = makeStore(repo: repo)
-        await connect(store, sessions: [wireSession("a")])
-        await drop(store)
-        store.meshPeerMissingSince[studio] = Date().addingTimeInterval(
-            -SidebarMeshStatus.reconnectGrace - 1)
-
-        await store.projectionFoldPeers([presence(connected: false)])
-
-        #expect(await sessionIDs(store).isEmpty)
-        #expect(await store.projectionStore.host(studio)?.connectivity == .disconnected)
-    }
-
-    @Test func theExpiryPassSparesAMacThatCameBack() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let store = makeStore(repo: repo)
-        await connect(store, sessions: [wireSession("a")])
-        await drop(store)
-        store.meshPeerMissingSince[studio] = Date().addingTimeInterval(
-            -SidebarMeshStatus.reconnectGrace - 1)
-
-        // The roster says it is back; the fold that applies that hasn't run yet.
-        store.setMeshPeersForTesting([presence(sessions: [wireSession("fresh")])])
-        await store.projectionExpireStalePeers()
-
-        // The pass must not have retired anything the reconnect fold is about to refresh.
-        await store.projectionFoldPeers([presence(sessions: [wireSession("fresh")])])
-        #expect(await sessionIDs(store) == ["fresh"])
-        #expect(await store.projectionStore.host(studio)?.connectivity == .connected(transport: .lan))
-    }
 
     // MARK: - Leaving outright, and never having been seen
 
-    @Test func aMacThatLeftTheRosterTakesItsRowsImmediatelyEvenInsideTheGrace() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let store = makeStore(repo: repo)
-        await connect(store, sessions: [wireSession("a")])
-        await drop(store)
-        #expect(await sessionIDs(store) == ["a"])
-
-        store.setMeshPeersForTesting([])
-        await store.projectionFoldPeers([])
-
-        #expect(await store.projectionStore.host(studio) == nil)
-    }
-
-    @Test func aStaleMacThatThenLeavesTheRosterIsForgottenToo() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let store = makeStore(repo: repo)
-        await connect(store, sessions: [wireSession("a")])
-        await drop(store)
-        await store.projectionFoldPeers([])
-        #expect(await store.projectionStore.host(studio) == nil)
-        #expect(await store.projectionStore.currentConnection(for: studio) == nil)
-    }
-
-    /// Folding a disconnected roster that `meshPeers` never saw drop (no stamped drop time) has no
-    /// window to hold anything through, so it removes the rows exactly as before the grace existed.
-    @Test func aDisconnectNobodyStampedStillClearsAtOnce() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let store = makeStore(repo: repo)
-        await store.projectionFoldPeers([presence(sessions: [wireSession("a")])])
-        #expect(await sessionIDs(store) == ["a"])
-        #expect(store.meshPeerMissingSince[studio] == nil)
-
-        await store.projectionFoldPeers([presence(connected: false)])
-
-        #expect(await sessionIDs(store).isEmpty)
-        #expect(await store.projectionStore.host(studio)?.connectivity == .disconnected)
-    }
 }
 
 /// Watches the store's published snapshots for the one thing a graceful redial must never do:

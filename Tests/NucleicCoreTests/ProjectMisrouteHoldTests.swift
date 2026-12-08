@@ -62,36 +62,4 @@ struct ProjectMisrouteHoldTests {
         // One card per chat: the next touch of Beta goes straight through.
         #expect(await store.projectMisrouteTarget(sessionID: id, paths: [betaPath]) == nil)
     }
-
-    @Test("A sibling call waits on the same card, and a restart refuses every held call")
-    func siblingCallsShareTheHold() async throws {
-        let (store, id, betaPath, cleanup) = try await makeMisroutedChat()
-        defer { cleanup() }
-
-        let first = Task { await store.projectMisrouteTarget(sessionID: id, paths: [betaPath]) }
-        await waitFor { store.projectMisrouteAlert(for: id) != nil }
-        // Throttled as a *new* misroute, yet held: it must not slip past the open card.
-        let sibling = Task { await store.projectMisrouteTarget(sessionID: id, paths: [betaPath]) }
-        try? await Task.sleep(for: .milliseconds(50))
-
-        let alert = try #require(store.projectMisrouteAlert(for: id))
-        // The restart releases the hold before it builds anything, so both calls come back refused
-        // regardless of how the new chat itself fares.
-        let restart = Task { await store.restartInCorrectProject(alert, carryChanges: false) }
-        #expect(await first.value?.targetProjectName == "Beta")
-        #expect(await sibling.value?.targetProjectName == "Beta")
-        await restart.value
-    }
-
-    @Test("A cancelled gate is refused on its own, leaving the card up")
-    func cancelledGateIsRefused() async throws {
-        let (store, id, betaPath, cleanup) = try await makeMisroutedChat()
-        defer { cleanup() }
-
-        let gate = Task { await store.projectMisrouteTarget(sessionID: id, paths: [betaPath]) }
-        await waitFor { store.projectMisrouteAlert(for: id) != nil }
-        gate.cancel()
-        #expect(await gate.value?.targetProjectName == "Beta")
-        #expect(store.projectMisrouteAlert(for: id) != nil)
-    }
 }

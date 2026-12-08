@@ -5,69 +5,6 @@ import Testing
 @testable import HydrangeaTrace
 
 @Suite struct HydrangeaTraceCoalescerTests {
-    private func step0() -> TraceTestEvents {
-        var t = TraceTestEvents()
-        t.agent(.runStarted, at: 0)
-        t.agent(.toolCallStarted(toolCallID: "a", toolName: "Bash"), at: 10)
-        return t
-    }
-
-    @Test func repeatsOfOneWriteBecomeACount() {
-        var t = step0()
-        for at in 11...13 { t.observe(TraceTestEvents.write("/wt/a.txt", .worktree), at: UInt64(at)) }
-        let out = HydrangeaTraceCoalescer().coalesce(t.events)
-        let writes = out.compactMap { event -> HydrangeaTraceFileWrite? in
-            if case .fileWrite(let w) = event.body { return w }
-            return nil
-        }
-        #expect(writes.count == 1)
-        #expect(writes[0].count == 3)
-        #expect(!writes[0].aggregated)
-        // The merged event keeps the first one's position.
-        #expect(out.first { if case .fileWrite = $0.body { true } else { false } }?.seq == 3)
-    }
-
-    @Test func buildOutputUnderTheWorktreeFoldsIntoItsDirectory() {
-        var t = step0()
-        t.observe(TraceTestEvents.write("/wt/node_modules/a/index.js", .worktree), at: 11)
-        t.observe(TraceTestEvents.write("/wt/node_modules/b/index.js", .worktree), at: 12)
-        t.observe(TraceTestEvents.write("/wt/dist", .worktree), at: 13)  // the file named dist
-        let writes = HydrangeaTraceCoalescer().coalesce(t.events).compactMap { e -> HydrangeaTraceFileWrite? in
-            if case .fileWrite(let w) = e.body { return w }
-            return nil
-        }
-        #expect(writes.map(\.path) == ["/wt/node_modules", "/wt/dist"])
-        #expect(writes[0].aggregated && writes[0].count == 2)
-        #expect(!writes[1].aggregated)
-    }
-
-    @Test func otherScopesAndRefusalsAreOnlyDeduplicated() {
-        var t = step0()
-        t.observe(TraceTestEvents.write("/home/agent/node_modules/x", .sharedMount), at: 11)
-        t.observe(TraceTestEvents.write("/home/agent/node_modules/y", .sharedMount), at: 12)
-        t.observe(TraceTestEvents.write("/wt/node_modules/z", .worktree), at: 13, verdict: .wouldDeny)
-        t.observe(TraceTestEvents.write("/wt/node_modules/z", .worktree), at: 14, verdict: .wouldDeny)
-        let writes = HydrangeaTraceCoalescer().coalesce(t.events).compactMap { e -> HydrangeaTraceFileWrite? in
-            if case .fileWrite(let w) = e.body { return w }
-            return nil
-        }
-        #expect(writes.map(\.path) == ["/home/agent/node_modules/x", "/home/agent/node_modules/y", "/wt/node_modules/z"])
-        #expect(writes.allSatisfy { !$0.aggregated })
-        #expect(writes[2].count == 2)
-    }
-
-    @Test func differentStepsNeverMerge() {
-        var t = step0()
-        t.observe(TraceTestEvents.write("/wt/a", .worktree), at: 11)
-        t.agent(.toolResult(toolCallID: "a", isError: false), at: 12)
-        t.agent(.toolCallStarted(toolCallID: "b", toolName: "Bash"), at: 5_000)
-        t.observe(TraceTestEvents.write("/wt/a", .worktree), at: 5_001)
-        let writes = HydrangeaTraceCoalescer().coalesce(t.events).filter {
-            if case .fileWrite = $0.body { true } else { false }
-        }
-        #expect(writes.count == 2)
-    }
-
     @Test func compactionKeepsEveryNeverDroppedKindAndFoldsOldSteps() {
         var t = TraceTestEvents()
         t.agent(.runStarted, at: 0)

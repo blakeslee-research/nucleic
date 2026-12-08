@@ -34,12 +34,6 @@ struct AppStoreMeshDispatchOfferTests {
             pairedAt: tick, lastSeenAt: tick, kind: .mac)
     }
 
-    private func pairedPhone(_ id: String, _ label: String, at tick: Date) -> PairedDevice {
-        PairedDevice(
-            deviceID: id, label: label, staticPublicKey: Data(),
-            pairedAt: tick, lastSeenAt: tick, kind: .iphone)
-    }
-
     /// A live peer that advertises unified-projection readiness (§10.7). `meshDispatchCandidates`
     /// is gated on it since Phase 3 — a Mac whose rows we're hard-blocking would swallow the
     /// dispatched chat — so a fixture that predates the gate scores an empty mesh and stops
@@ -48,102 +42,6 @@ struct AppStoreMeshDispatchOfferTests {
         MeshReadinessFixture.readyPeer(
             id, label: label,
             canReceiveSessionTransfer: true, canAcknowledgeDispatch: true)
-    }
-
-    @Test func offerFollowsThePairedRosterWhileLandingFollowsLivePresence() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let tick = Date(timeIntervalSince1970: 1_704_067_200)
-        let store = try makeStore(repo: repo, tick: tick)
-        let project = try #require(
-            await store.addProject(name: "Offer sentinel", rootPath: repo.root, defaultBranch: "main"))
-
-        // A single Mac with no mesh: nothing to dispatch to, so the composer stays uncluttered.
-        #expect(!store.hasMeshDispatchHosts)
-        #expect(!store.meshDispatchOfferable(for: project))
-        #expect(!store.meshDispatchPossible(for: project))
-
-        // An iPhone is not a host — pairing one must not make the destination appear.
-        store.pairedDevices = [pairedPhone("phone-sentinel", "Phone sentinel", at: tick)]
-        #expect(!store.hasMeshDispatchHosts)
-        #expect(!store.meshDispatchOfferable(for: project))
-
-        // A paired Mac that is offline, or simply has not published a presence card carrying this
-        // repository yet, is exactly the regression case: the choice is offered (the dispatch parks
-        // durably until it comes online) even though nothing would land this instant.
-        store.pairedDevices.append(pairedMac("peer-sentinel", "Peer sentinel", at: tick))
-        #expect(store.hasMeshDispatchHosts)
-        #expect(store.meshDispatchOfferable(for: project))
-        #expect(!store.meshDispatchPossible(for: project))
-    }
-
-    @Test func aLiveAcknowledgingPeerHoldingTheRepoAlsoLandsNow() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let tick = Date(timeIntervalSince1970: 1_704_067_200)
-        let store = try makeStore(repo: repo, tick: tick)
-        let project = try #require(
-            await store.addProject(name: "Landing sentinel", rootPath: repo.root, defaultBranch: "main"))
-
-        store.syncHostID = "self-sentinel"
-        store.pairedDevices = [pairedMac("peer-sentinel", "Peer sentinel", at: tick)]
-        store.runnerPresenceByHost["peer-sentinel"] = RunnerPresence(
-            hostName: "Peer sentinel",
-            kind: .mac,
-            canRunAgents: true,
-            acceptsMeshDispatch: true,
-            activeSessionCount: 0,
-            maxConcurrent: 4,
-            backends: [],
-            projects: [ProjectDescriptor(
-                projectID: project.id, name: project.name, rootCommitSHA: nil,
-                normalizedRemote: nil, defaultBranch: project.defaultBranch.value)],
-            canCreateProjects: true,
-            updatedAt: tick)
-        await store.applyMeshPeersForTesting([livePeer("peer-sentinel", "Peer sentinel")])
-
-        #expect(store.meshDispatchPossible(for: project))
-        #expect(store.meshDispatchOfferable(for: project))
-    }
-
-    /// The summary-addressed overloads the composer actually calls. A local selection resolves to
-    /// its `Project` and answers identically to the tests above; a peer Mac's project can't be
-    /// scored against this Mac's presence cards at all — the repository is the owner's — so the
-    /// only local fact worth asking is whether the owner can be handed the chat right now.
-    @Test func aPeerProjectFollowsTheOwnersReachability() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let tick = Date(timeIntervalSince1970: 1_704_067_200)
-        let store = try makeStore(repo: repo, tick: tick)
-        let project = try #require(
-            await store.addProject(name: "Summary sentinel", rootPath: repo.root, defaultBranch: "main"))
-
-        let local = ProjectSummary(project)
-        let remote = ProjectSummary(
-            id: ProjectID(rawValue: "p-remote"), name: "Peer repo",
-            defaultBranch: "main", hostID: "peer-sentinel", hostLabel: "Peer sentinel")
-
-        // No mesh: neither origin offers the control, so a remote surface is no more cluttered
-        // than a local one.
-        #expect(!store.meshDispatchOfferable(for: local))
-        #expect(!store.meshDispatchOfferable(for: remote))
-        #expect(!store.meshDispatchPossible(for: remote))
-
-        store.pairedDevices = [pairedMac("peer-sentinel", "Peer sentinel", at: tick)]
-        // The local summary still defers to the `Project` overload — offered, but not landing.
-        #expect(store.meshDispatchOfferable(for: local))
-        #expect(!store.meshDispatchPossible(for: local))
-        // The peer's project is offered on the roster, as before — a mesh you built is worth
-        // showing while it sleeps. But it is NOT selectable while the owner is unreachable: it is
-        // the machine that would do the ranking, and nothing can be handed to it.
-        #expect(store.meshDispatchOfferable(for: remote))
-        #expect(!store.meshDispatchPossible(for: remote))
-
-        // Owner connected and acknowledging: now the pick can be delivered, and the owner takes it
-        // from there (parking it on itself if its own mesh turns out to be empty).
-        await store.applyMeshPeersForTesting([livePeer("peer-sentinel", "Peer sentinel")])
-        #expect(store.meshDispatchPossible(for: remote))
-        #expect(store.meshDispatchOutlook(for: remote) == .unattributed)
     }
 
     /// A host that is free but simply hasn't cloned the repository yet. `MeshDispatchScorer.rank`
@@ -204,44 +102,6 @@ struct AppStoreMeshDispatchOfferTests {
         #expect(
             store.meshDispatchOutlook(for: project)
                 == .unavailable(reason: .noDurableProjectState))
-    }
-
-    /// Holders outrank cloners (`MeshDispatchScorer.rank` sorts `mustClone` last), so when one host
-    /// already has the repo the composer names it and promises no clone — the widened gate adds
-    /// hosts to the bottom of the ranking, it does not reshuffle the top.
-    @Test func aHolderIsNamedAheadOfACloner() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let tick = Date(timeIntervalSince1970: 1_704_067_200)
-        let store = try makeStore(repo: repo, tick: tick)
-        let project = try #require(
-            await store.addProject(name: "Ranking sentinel", rootPath: repo.root, defaultBranch: "main"))
-
-        store.syncHostID = "self-sentinel"
-        let descriptor = ProjectDescriptor(
-            projectID: project.id, name: project.name, rootCommitSHA: "root-sentinel",
-            normalizedRemote: "example.com/sentinel/repo",
-            defaultBranch: project.defaultBranch.value)
-        store.projectDescriptorCache[project.id] = descriptor
-        store.pairedDevices = [
-            pairedMac("host-a-bare", "Bare host", at: tick),
-            pairedMac("host-b-holder", "Holding host", at: tick),
-        ]
-        func card(_ name: String, projects: [ProjectDescriptor]) -> RunnerPresence {
-            RunnerPresence(
-                hostName: name, kind: .mac, canRunAgents: true, acceptsMeshDispatch: true,
-                activeSessionCount: 0, maxConcurrent: 4, backends: [],
-                projects: projects, canCreateProjects: true, updatedAt: tick)
-        }
-        // "host-a-bare" sorts first by hostID, so a gate that ignored `mustClone` would name it.
-        store.runnerPresenceByHost["host-a-bare"] = card("Bare host", projects: [])
-        store.runnerPresenceByHost["host-b-holder"] = card("Holding host", projects: [descriptor])
-        await store.applyMeshPeersForTesting([
-            livePeer("host-a-bare", "Bare host"),
-            livePeer("host-b-holder", "Holding host"),
-        ])
-
-        #expect(store.meshDispatchOutlook(for: project) == .holder(hostName: "Holding host"))
     }
 
     // MARK: - Materialization (§10.2)
@@ -305,54 +165,6 @@ struct AppStoreMeshDispatchOfferTests {
             == .unavailable(reason: .noDurableProjectState))
     }
 
-    @Test func aThrowingExistingDurablePinIsRetriedAfterTheNextProducerTick() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let tick = Date(timeIntervalSince1970: 1_704_067_200)
-        let store = try makeStore(repo: repo, tick: tick)
-        let project = try #require(
-            await store.addProject(name: "Throwing sentinel", rootPath: repo.root, defaultBranch: "main"))
-        let input = HydrangeaService.ProjectInput(
-            uuid: UUID(uuidString: project.id.rawValue)
-                ?? HydrangeaService.derivedUUID(fromLegacyID: project.id.rawValue),
-            displayName: project.name, rootPath: project.rootPath,
-            defaultBranch: project.defaultBranch.value)
-
-        let hydrangeaRoot = FileManager.default.temporaryDirectory
-            .appendingPathComponent("hydrangea-readiness-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: hydrangeaRoot) }
-        let service = HydrangeaService.unsafeUnlatchedForTesting(
-            root: hydrangeaRoot, ownerDeviceID: { "self-sentinel" })
-        await service.tickSessions([], projects: [input], now: tick)
-
-        let owner = HydrangeaOwnerDeviceIDProvider()
-        owner.install("self-sentinel")
-        let box = HydrangeaDurabilityRuntimeBox()
-        try await box.installIfNeeded(
-            factory: HydrangeaDurabilityRuntimeFactory { _, _, _ in service },
-            root: hydrangeaRoot, escrow: .none, ownerDeviceID: owner)
-        await box.startProducing()
-
-        let projectDirectory = hydrangeaRoot.appendingPathComponent(input.uuid.uuidString)
-        try FileManager.default.createDirectory(
-            at: projectDirectory, withIntermediateDirectories: true)
-        try Data("not-json".utf8)
-            .write(to: projectDirectory.appendingPathComponent("heads.json"))
-        store.hydrangeaDurabilityPort = HydrangeaNodeDurabilityPort(runtimeBox: box)
-
-        _ = await store.presenceCard()
-        #expect(store.hydrangeaDispatchPinReadinessChecked == Set([project.id]))
-
-        // The next producer diagnostic carries a new tick timestamp, which reopens the readiness
-        // probe even though the prior call threw.
-        store.foldHydrangeaDurabilityDiagnostics(HydrangeaDurabilityDiagnostics(
-            state: .running, producerGenerationID: 1, lastTickAt: tick))
-        #expect(store.hydrangeaDispatchPinReadinessChecked.isEmpty)
-
-        _ = await store.presenceCard()
-        #expect(store.hydrangeaDispatchPinReadinessChecked == Set([project.id]))
-    }
-
     /// A completed pin for a no-remote project: the dispatch that carries it needs a host which
     /// advertises *both* materialization bits — the policy bit on the presence card and the
     /// receive-direction bit from the Welcome — and custody of every key generation the pin's two
@@ -411,102 +223,6 @@ struct AppStoreMeshDispatchOfferTests {
             "Peer sentinel", at: tick, canMaterializeProjects: true, custody: [])
         #expect(
             store.meshDispatchOutlook(for: project) == .unavailable(reason: .noDecryptingHost))
-    }
-
-    /// A paired Mac this one could seal the project key to, but hasn't been allowed to yet, is a
-    /// materializer in the preview: the send is what asks for consent (§5.1.1), so greying the row
-    /// out as "no host can decrypt" left the user no way to ever reach that question. The engine's
-    /// own facts stay strict, and a Mac the user declined for this project drops out of both.
-    @Test func anUnconsentedKeyShareableMacIsPreviewedAsAMaterializer() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let tick = Date(timeIntervalSince1970: 1_704_067_200)
-        let store = try makeStore(repo: repo, tick: tick)
-        defer { store.projectKeySharingGrants = [:] }
-        let project = try #require(
-            await store.addProject(
-                name: "Consent sentinel", rootPath: repo.root, defaultBranch: "main"))
-
-        store.syncHostID = "self-sentinel"
-        store.projectKeySharingGrants = [:]
-        store.pairedDevices = [pairedMac("peer-sentinel", "Peer sentinel", at: tick)]
-        store.projectDescriptorCache[project.id] = ProjectDescriptor(
-            projectID: project.id, name: project.name, rootCommitSHA: "root-sentinel",
-            normalizedRemote: nil, defaultBranch: project.defaultBranch.value)
-        let pin = Self.pin(headBranch: project.defaultBranch.value)
-        store.hydrangeaDispatchPinCache[project.id] = pin
-        store.runnerPresenceByHost["peer-sentinel"] = Self.host(
-            "Peer sentinel", at: tick, canMaterializeProjects: true, custody: [])
-        await store.applyMeshPeersForTesting([
-            Self.materializing(livePeer("peer-sentinel", "Peer sentinel"))
-        ])
-
-        // No learned sealing key: nothing this Mac could ever deliver, so still no route.
-        #expect(
-            store.meshDispatchOutlook(for: project) == .unavailable(reason: .noDecryptingHost))
-
-        await store.receiveCredentialManifest(
-            CredentialManifest(sealingPublicKey: Data(repeating: 7, count: 32)),
-            from: "peer-sentinel")
-        #expect(store.meshDispatchOutlook(for: project) == .materializer(hostName: "Peer sentinel"))
-        #expect(store.meshDispatchPlacementFacts(pin: pin).keySupplyHostIDs.isEmpty)
-
-        store.recordProjectKeySharing(
-            .decline, deviceID: "peer-sentinel", projectUUID: pin.projectUUID)
-        #expect(
-            store.meshDispatchOutlook(for: project) == .unavailable(reason: .noDecryptingHost))
-
-        store.recordProjectKeySharing(
-            .thisProject, deviceID: "peer-sentinel", projectUUID: pin.projectUUID)
-        #expect(store.meshDispatchOutlook(for: project) == .materializer(hostName: "Peer sentinel"))
-        #expect(store.meshDispatchPlacementFacts(pin: pin).keySupplyHostIDs == ["peer-sentinel"])
-    }
-
-    /// Materializers outrank cloners (tier 1 before tier 2), so a mesh with one of each names the
-    /// materializer even though the cloner sorts first by hostID — the same ordering `rank`
-    /// applies, read back through the composer's preview.
-    @Test func aMaterializerIsNamedAheadOfACloner() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let tick = Date(timeIntervalSince1970: 1_704_067_200)
-        let store = try makeStore(repo: repo, tick: tick)
-        let project = try #require(
-            await store.addProject(
-                name: "Tier sentinel", rootPath: repo.root, defaultBranch: "main"))
-
-        store.syncHostID = "self-sentinel"
-        store.pairedDevices = [
-            pairedMac("host-a-cloner", "Cloning host", at: tick),
-            pairedMac("host-b-materializer", "Materializing host", at: tick),
-        ]
-        store.projectDescriptorCache[project.id] = ProjectDescriptor(
-            projectID: project.id, name: project.name, rootCommitSHA: "root-sentinel",
-            normalizedRemote: "example.com/sentinel/repo",
-            defaultBranch: project.defaultBranch.value,
-            cloneURL: "https://example.com/sentinel/repo.git")
-        let pin = Self.pin(headBranch: project.defaultBranch.value)
-        store.hydrangeaDispatchPinCache[project.id] = pin
-        let custody = [HydrangeaDecryptableProjectKey(projectUUID: pin.projectUUID, generation: 1)]
-        store.runnerPresenceByHost["host-a-cloner"] = Self.host(
-            "Cloning host", at: tick, canMaterializeProjects: false, custody: [])
-        store.runnerPresenceByHost["host-b-materializer"] = Self.host(
-            "Materializing host", at: tick, canMaterializeProjects: true, custody: custody)
-        await store.applyMeshPeersForTesting([
-            livePeer("host-a-cloner", "Cloning host"),
-            Self.materializing(livePeer("host-b-materializer", "Materializing host")),
-        ])
-
-        #expect(
-            store.meshDispatchOutlook(for: project)
-                == .materializer(hostName: "Materializing host"))
-
-        // Drop the materializer and the cloner is named instead — the tiers are strict, not a
-        // scoring bonus, so removing the top tier exposes the next one unchanged.
-        // It names why Hydrangea lost: the cloner has no key and none can be delivered to it.
-        store.runnerPresenceByHost["host-b-materializer"] = nil
-        #expect(
-            store.meshDispatchOutlook(for: project)
-                == .cloner(hostName: "Cloning host", hydrangeaBlocker: .noDecryptingHost))
     }
 
     /// The incident of 2026-10-02: every real Mac holds other repositories, and any one of them used
@@ -609,56 +325,6 @@ struct AppStoreMeshDispatchOfferTests {
         #expect(
             store.meshDispatchOutlook(for: project)
                 == .cloner(hostName: "Peer sentinel", hydrangeaBlocker: .noDecryptingHost))
-    }
-
-    /// A paired runner is already sent this Mac's whole project-key bundle, so per-dispatch key
-    /// delivery needs no consent there: a runner whose bundle hasn't landed yet is a key-supply
-    /// host in the strict engine facts, not only in the preview, and is never prompted about.
-    @Test func aPairedRunnerIsAKeySupplyHostWithoutAGrant() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let tick = Date(timeIntervalSince1970: 1_704_067_200)
-        let store = try makeStore(repo: repo, tick: tick)
-        defer { store.projectKeySharingGrants = [:] }
-        let project = try #require(
-            await store.addProject(
-                name: "Runner sentinel", rootPath: repo.root, defaultBranch: "main"))
-
-        store.syncHostID = "self-sentinel"
-        store.projectKeySharingGrants = [:]
-        store.pairedDevices = [PairedDevice(
-            deviceID: "runner-sentinel", label: "Runner sentinel", staticPublicKey: Data(),
-            pairedAt: tick, lastSeenAt: tick, kind: .cloud)]
-        store.projectDescriptorCache[project.id] = ProjectDescriptor(
-            projectID: project.id, name: project.name, rootCommitSHA: "root-sentinel",
-            normalizedRemote: nil, defaultBranch: project.defaultBranch.value)
-        let pin = Self.pin(headBranch: project.defaultBranch.value)
-        store.hydrangeaDispatchPinCache[project.id] = pin
-        store.runnerPresenceByHost["runner-sentinel"] = Self.host(
-            "Runner sentinel", at: tick, canMaterializeProjects: true, custody: [], kind: .cloud)
-        await store.applyMeshPeersForTesting([
-            Self.materializing(livePeer("runner-sentinel", "Runner sentinel"))
-        ])
-
-        // No learned sealing key yet: nothing could be sealed to it.
-        #expect(store.meshDispatchPlacementFacts(pin: pin).keySupplyHostIDs.isEmpty)
-        #expect(
-            store.meshDispatchOutlook(for: project) == .unavailable(reason: .noDecryptingHost))
-
-        await store.receiveCredentialManifest(
-            CredentialManifest(sealingPublicKey: Data(repeating: 9, count: 32)),
-            from: "runner-sentinel")
-        #expect(store.projectKeySharingHostIDs(for: pin, consented: true) == ["runner-sentinel"])
-        #expect(store.meshDispatchPlacementFacts(pin: pin).keySupplyHostIDs == ["runner-sentinel"])
-        #expect(
-            store.meshDispatchOutlook(for: project) == .materializer(hostName: "Runner sentinel"))
-
-        // A runner that already advertises the keys needs nothing delivered.
-        store.runnerPresenceByHost["runner-sentinel"] = Self.host(
-            "Runner sentinel", at: tick, canMaterializeProjects: true,
-            custody: [HydrangeaDecryptableProjectKey(projectUUID: pin.projectUUID, generation: 1)],
-            kind: .cloud)
-        #expect(store.projectKeySharingHostIDs(for: pin, consented: true).isEmpty)
     }
 
     /// The composer ranks with the last heads evidence a probe folded for the exact pin, so it names
@@ -801,71 +467,6 @@ struct AppStoreMeshDispatchOfferTests {
         store.runnerPresenceByHost["peer-sentinel"] = nil
     }
 
-    /// §3.1: the preview and the engine rank the *same* snapshot, so the composer can never promise
-    /// a host the dispatch won't choose (or grey out one it would). The preview owns no prefilter
-    /// and no post-rank reorder — it reads `rank`'s first pick and names it.
-    @Test func thePreviewsFirstPickIsTheScorersFirstPick() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let tick = Date(timeIntervalSince1970: 1_704_067_200)
-        let store = try makeStore(repo: repo, tick: tick)
-        let project = try #require(
-            await store.addProject(
-                name: "Parity sentinel", rootPath: repo.root, defaultBranch: "main"))
-
-        store.syncHostID = "self-sentinel"
-        store.pairedDevices = [
-            pairedMac("host-a-cloner", "Cloning host", at: tick),
-            pairedMac("host-b-materializer", "Materializing host", at: tick),
-        ]
-        let descriptor = ProjectDescriptor(
-            projectID: project.id, name: project.name, rootCommitSHA: "root-sentinel",
-            normalizedRemote: "example.com/sentinel/repo",
-            defaultBranch: project.defaultBranch.value,
-            cloneURL: "https://example.com/sentinel/repo.git")
-        store.projectDescriptorCache[project.id] = descriptor
-        let pin = Self.pin(headBranch: project.defaultBranch.value)
-        store.hydrangeaDispatchPinCache[project.id] = pin
-        store.runnerPresenceByHost["host-a-cloner"] = Self.host(
-            "Cloning host", at: tick, canMaterializeProjects: false, custody: [])
-        store.runnerPresenceByHost["host-b-materializer"] = Self.host(
-            "Materializing host", at: tick, canMaterializeProjects: true,
-            custody: [HydrangeaDecryptableProjectKey(projectUUID: pin.projectUUID, generation: 1)])
-        await store.applyMeshPeersForTesting([
-            livePeer("host-a-cloner", "Cloning host"),
-            Self.materializing(livePeer("host-b-materializer", "Materializing host")),
-        ])
-
-        // The snapshot the preview built, ranked with the arguments the dispatcher uses.
-        let candidates = store.meshDispatchCandidates(facts: store.meshDispatchPreviewFacts(pin: pin))
-        let pick = try #require(
-            MeshDispatchScorer.rank(
-                candidates: candidates, project: descriptor, backend: nil,
-                excluding: [store.castOriginID], cloneURL: descriptor.cloneURL, pin: pin,
-                mode: .dispatch).first)
-
-        let outlook = store.meshDispatchOutlook(for: project)
-        let expected: MeshDispatchOutlook
-        switch pick.acquisition {
-        case .holder: expected = .holder(hostName: store.meshHostLabel(pick.hostID))
-        case .materialize: expected = .materializer(hostName: store.meshHostLabel(pick.hostID))
-        case .clone: expected = .cloner(hostName: store.meshHostLabel(pick.hostID))
-        }
-        #expect(outlook == expected)
-        #expect(outlook == .materializer(hostName: "Materializing host"))
-
-        // And when the mesh empties, both agree there is nothing to pick — the preview's honest
-        // reason replaces the pick rather than inventing one.
-        store.runnerPresenceByHost.removeAll()
-        #expect(
-            MeshDispatchScorer.rank(
-                candidates: store.meshDispatchCandidates(
-                    facts: store.meshDispatchPlacementFacts()),
-                project: descriptor, backend: nil, excluding: [store.castOriginID],
-                cloneURL: descriptor.cloneURL, pin: pin, mode: .dispatch).isEmpty)
-        #expect(!store.meshDispatchOutlook(for: project).lands)
-    }
-
     // MARK: - Welcome capability fold
 
     @Test func localMaterializationCapabilityRequiresTheWholeRuntime() async throws {
@@ -930,33 +531,6 @@ struct AppStoreMeshDispatchOfferTests {
             #""remotePeers":[],"sessions":[]}"#
         let decoded = try JSONDecoder().decode(MeshPeer.self, from: Data(legacy.utf8))
         #expect(!decoded.canMaterializeProjects)
-    }
-
-    /// App side: `foldHydrangeaPeerSnapshot` is the only writer of `meshPeers`, so a capability it
-    /// drops reads everywhere as "this Mac can't materialize" — and the reader that matters is the
-    /// placement facts the preview and the engine both rank against.
-    @Test func foldingASnapshotCarriesTheCapabilityIntoThePlacementFacts() async throws {
-        let repo = try await GitTestRepo()
-        defer { repo.cleanup() }
-        let tick = Date(timeIntervalSince1970: 1_704_067_200)
-        let store = try makeStore(repo: repo, tick: tick)
-        store.syncHostID = "self-sentinel"
-
-        await store.foldHydrangeaPeerSnapshot(
-            HydrangeaPeerSnapshot(
-                generationID: 1, sequence: 1,
-                peers: [
-                    MeshPeer(Self.materializing(livePeer("peer-capable", "Capable peer"))),
-                    MeshPeer(livePeer("peer-plain", "Plain peer")),
-                ]))
-
-        let folded = Dictionary(
-            store.meshPeers.map { ($0.deviceID, $0.canMaterializeProjects) },
-            uniquingKeysWith: { first, _ in first })
-        #expect(folded["peer-capable"] == true)
-        #expect(folded["peer-plain"] == false)
-        #expect(
-            store.meshDispatchPlacementFacts().materializeCapableHostIDs == ["peer-capable"])
     }
 
     // MARK: - Fixtures

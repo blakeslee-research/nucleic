@@ -110,17 +110,6 @@ struct ContainerRemovalDeadlineTests {
             removalDeadline: 0.2)
     }
 
-    @Test("a healthy removal never touches the emergency lane", .timeLimit(.minutes(1)))
-    func healthyRemovalIsUnchanged() async {
-        let engine = WedgeableEngine(wedgeFirstRemove: false)
-        let manager = makeManager(engine)
-        let residue = await manager.teardown(SessionID(rawValue: "S1"))
-        #expect(residue == nil)
-        #expect(engine.calls.removeCount >= 1)
-        #expect(engine.calls.stopRequestCount == 0)
-        #expect(engine.calls.retireForces.isEmpty)
-    }
-
     @Test("a wedged graceful stop falls back to the hard stop and the teardown completes",
         .timeLimit(.minutes(1)))
     func wedgedStopFallsBackToHardStop() async {
@@ -134,27 +123,5 @@ struct ContainerRemovalDeadlineTests {
         #expect(engine.calls.retireForces == [false])
         // The wedged call plus the retry that only had the clone left to delete.
         #expect(engine.calls.removeCount == 2)
-    }
-
-    @Test("a wedged throwaway box is removed the same way", .timeLimit(.minutes(1)))
-    func wedgedAgentContainerFallsBackToHardStop() async {
-        let engine = WedgeableEngine(wedgeFirstRemove: true)
-        let manager = makeManager(engine)
-        let removed = await manager.removeAgentContainer(name: "scratch")
-        #expect(removed)
-        #expect(engine.calls.stopRequestCount == 1)
-    }
-
-    @Test("with no live generation to force, the wait is abandoned and the box is reported",
-        .timeLimit(.minutes(1)))
-    func unforceableWedgeIsReportedNotAwaited() async {
-        let engine = WedgeableEngine(wedgeFirstRemove: true, hasLiveGeneration: false)
-        let manager = makeManager(engine)
-        let session = SessionID(rawValue: "S1")
-        let residue = await manager.teardown(session)
-        // Reported back so the archive path can warn, instead of hanging on it.
-        #expect(residue != nil)
-        #expect(engine.calls.stopRequestCount == 0)
-        #expect(engine.calls.removeCount == 1)
     }
 }

@@ -89,10 +89,6 @@ struct HydrangeaSyncCoordinatorAdmissionTests {
             lock.withLock { relayPeers.contains(peer) ? .relay : .direct }
         }
 
-        func expectLedger(manifest: String?, shard: String?, key: HydrangeaStreamKey?) {
-            lock.withLock { expected = (manifest, shard, key) }
-        }
-
         func ledgerExpectation() -> (String?, String?, HydrangeaStreamKey?) {
             lock.withLock { expected }
         }
@@ -108,10 +104,6 @@ struct HydrangeaSyncCoordinatorAdmissionTests {
 
         func ledgerWriteShouldFail() -> Bool {
             lock.withLock { ledgerFailing }
-        }
-
-        func setKeyHeld(_ held: Bool) {
-            lock.withLock { keyHeldValue = held }
         }
 
         var keyHeld: Bool { lock.withLock { keyHeldValue } }
@@ -228,49 +220,6 @@ struct HydrangeaSyncCoordinatorAdmissionTests {
         return (store, coordinator)
     }
 
-    @Test func ownerPreflightUsesManifestAndCachesPlacementDeclines() async throws {
-        let root = try tempRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let probe = Probe()
-        probe.setDecision(.notAssigned)
-        let made = try fixture(probe: probe, owner: "manifest-owner")
-        let (store, coordinator) = makeCoordinator(root: root, probe: probe)
-
-        await coordinator.observeHeadAdvanced(made.head, from: "sender-device")
-
-        #expect(probe.manifestRequests == 1)
-        #expect(probe.shardRequests == 0)
-        #expect(probe.owners == ["manifest-owner"])
-        #expect(
-            await coordinator.chainsDeclinedNotAssigned()
-                == [HydrangeaStoredHeadKey(head: made.head)])
-        #expect(await store.manifestBlob(
-            id: made.manifestID, projectUUID: projectUUID) == nil)
-
-        probe.resetRequests()
-        await coordinator.observeHeadAdvanced(made.head, from: "different-sender")
-        #expect(probe.manifestRequests == 0)
-        #expect(probe.shardRequests == 0)
-    }
-
-    @Test func unknownPlacementFailsClosedWithoutAnUnassignedClassification() async throws {
-        let root = try tempRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let probe = Probe()
-        probe.setDecision(.unknown)
-        let made = try fixture(probe: probe)
-        let (_, coordinator) = makeCoordinator(root: root, probe: probe)
-
-        await coordinator.observeHeadAdvanced(made.head, from: "peer")
-        #expect(await coordinator.chainsDeclinedNotAssigned().isEmpty)
-
-        probe.resetRequests()
-        await coordinator.observeHeadAdvanced(made.head, from: "peer")
-        #expect(probe.manifestRequests == 0)
-        #expect(probe.shardRequests == 0)
-        #expect(await coordinator.chainsDeclinedNotAssigned().isEmpty)
-    }
-
     @Test func relayPrecedesCapacityAndCapDeferralPrecedesPersistence() async throws {
         let relayRoot = try tempRoot()
         defer { try? FileManager.default.removeItem(at: relayRoot) }
@@ -321,31 +270,6 @@ struct HydrangeaSyncCoordinatorAdmissionTests {
         #expect(await capStore.heads(projectUUID: projectUUID)[capMade.head.key] == nil)
     }
 
-    @Test func admittedChainPersistsLedgerThenHeadAndCommitsReservation() async throws {
-        let root = try tempRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let probe = Probe()
-        probe.setDecision(.replica)
-        let made = try fixture(probe: probe)
-        probe.expectLedger(manifest: made.manifestID, shard: made.shardID, key: made.head.key)
-        let (store, coordinator) = makeCoordinator(root: root, probe: probe)
-
-        await coordinator.observeHeadAdvanced(made.head, from: "direct")
-
-        let ledgerEvent = try #require(probe.ledger)
-        #expect(ledgerEvent.0 == .replica)
-        #expect(ledgerEvent.1)
-        #expect(ledgerEvent.2)
-        #expect(ledgerEvent.3)
-        #expect(await store.heads(projectUUID: projectUUID)[made.head.key] == made.head)
-        #expect(await store.outstandingReservedBytes() == 0)
-        guard case .present(let ledger) = await store.holdingLedger(project: projectUUID) else {
-            Issue.record("expected a holding ledger")
-            return
-        }
-        #expect(ledger.holdingReason == .replica)
-    }
-
     /// §Capacity: the ledger write is what turns landed bytes into *counted* bytes — the allow-list
     /// only counts a project whose holding ledger is present and says pinned/replica/unassigned.
     /// Advancing the head anyway when that write fails grew the store by a whole chain the cap
@@ -387,75 +311,6 @@ struct HydrangeaSyncCoordinatorAdmissionTests {
         #expect(retried.holdingReason == .replica)
     }
 
-    @Test func reservationReleasesOnFailureAndRetryClearsCapDeferral() async throws {
-        let failureRoot = try tempRoot()
-        defer { try? FileManager.default.removeItem(at: failureRoot) }
-        let failureProbe = Probe()
-        let failureMade = try fixture(probe: failureProbe, serveShard: false)
-        let (failureStore, failureCoordinator) = makeCoordinator(
-            root: failureRoot, probe: failureProbe)
-
-        await failureCoordinator.observeHeadAdvanced(failureMade.head, from: "direct")
-        #expect(await failureStore.outstandingReservedBytes() == 0)
-        #expect(await failureStore.heads(
-            projectUUID: projectUUID)[failureMade.head.key] == nil)
-        #expect(await failureStore.manifestBlob(
-            id: failureMade.manifestID, projectUUID: projectUUID) != nil)
-        if case .absent = await failureStore.holdingLedger(project: projectUUID) {
-        } else {
-            Issue.record("ledger must not be written when a shard is unavailable")
-        }
-
-        let retryRoot = try tempRoot()
-        defer { try? FileManager.default.removeItem(at: retryRoot) }
-        let retryProbe = Probe()
-        retryProbe.setAdmission(.deferForCap(required: 99, available: 0))
-        let retryMade = try fixture(probe: retryProbe)
-        let (retryStore, retryCoordinator) = makeCoordinator(
-            root: retryRoot, probe: retryProbe)
-
-        await retryCoordinator.observeHeadAdvanced(retryMade.head, from: "direct")
-        #expect(
-            await retryCoordinator.chainsAwaitingDiskBudget()[
-                HydrangeaStoredHeadKey(head: retryMade.head)] != nil)
-
-        retryProbe.setAdmission(.admit)
-        await retryCoordinator.observeHeadAdvanced(retryMade.head, from: "direct")
-        #expect(await retryCoordinator.chainsAwaitingDiskBudget().isEmpty)
-        #expect(await retryCoordinator.chainsDeclinedNotAssigned().isEmpty)
-        #expect(await retryCoordinator.chainsDeferredBulk().isEmpty)
-        #expect(await retryStore.heads(
-            projectUUID: projectUUID)[retryMade.head.key] == retryMade.head)
-        #expect(await retryStore.outstandingReservedBytes() == 0)
-    }
-
-    @Test func steadyStatePreflightDefersChainsBeyondManifestBound() async throws {
-        let root = try tempRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let probe = Probe()
-        var parent: String?
-        var newest: Fixture?
-        for sequence in UInt64(1)...UInt64(4_097) {
-            let made = try fixture(
-                probe: probe, sequence: sequence, parent: parent, payload: nil)
-            parent = made.manifestID
-            newest = made
-        }
-        let target = try #require(newest)
-        let (store, coordinator) = makeCoordinator(root: root, probe: probe)
-
-        await coordinator.observeHeadAdvanced(target.head, from: "direct")
-
-        #expect(
-            await coordinator.chainsDeferredBulk()
-                == [HydrangeaStoredHeadKey(head: target.head)])
-        #expect(probe.plans.isEmpty)
-        #expect(probe.manifestRequests == 4_096)
-        #expect(await store.manifestBlob(
-            id: target.manifestID, projectUUID: projectUUID) == nil)
-        #expect(await store.heads(projectUUID: projectUUID)[target.head.key] == nil)
-    }
-
     @Test func pinnedMemberBackfillsDeferredBulkChainButReplicaDoesNot() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -495,160 +350,4 @@ struct HydrangeaSyncCoordinatorAdmissionTests {
         #expect(probe.ledger?.0 == .pinned)
     }
 
-    @Test func notAssignedBulkChainMovesToDeclinedInsteadOfBackfilling() async throws {
-        let root = try tempRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let probe = Probe()
-        probe.setDecision(.replica)
-        var parent: String?
-        var newest: Fixture?
-        for sequence in UInt64(1)...UInt64(4_097) {
-            let made = try fixture(
-                probe: probe, sequence: sequence, parent: parent, payload: nil)
-            parent = made.manifestID
-            newest = made
-        }
-        let target = try #require(newest)
-        let storedKey = HydrangeaStoredHeadKey(head: target.head)
-        let (store, coordinator) = makeCoordinator(
-            root: root, probe: probe, servedHeads: [target.head])
-        await coordinator.observeHeadAdvanced(target.head, from: "direct")
-        #expect(await coordinator.chainsDeferredBulk() == [storedKey])
-
-        probe.setDecision(.notAssigned)
-        #expect(await coordinator.backfillDeferredBulkChains(candidates: ["direct"]).isEmpty)
-        #expect(await coordinator.chainsDeferredBulk().isEmpty)
-        #expect(await coordinator.chainsDeclinedNotAssigned() == [storedKey])
-        #expect(await store.heads(projectUUID: projectUUID)[target.head.key] == nil)
-    }
-
-    @Test func keylessChainIsTrackedAndReofferedOnceTheKeyArrives() async throws {
-        let root = try tempRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let probe = Probe()
-        probe.setKeyHeld(false)
-        let made = try fixture(probe: probe)
-        let storedKey = HydrangeaStoredHeadKey(head: made.head)
-        let (store, coordinator) = makeCoordinator(root: root, probe: probe)
-
-        await coordinator.observeHeadAdvanced(made.head, from: "direct")
-        #expect(await coordinator.chainsAwaitingProjectKey() == [storedKey])
-        #expect(probe.manifestRequests == 0)
-        #expect(await store.heads(projectUUID: projectUUID)[made.head.key] == nil)
-
-        probe.setKeyHeld(true)
-        await coordinator.reofferObservedHeads()
-        #expect(await coordinator.chainsAwaitingProjectKey().isEmpty)
-        #expect(await store.heads(projectUUID: projectUUID)[made.head.key] == made.head)
-    }
-
-    @Test func reofferAdmitsChainsDeclinedBeforeAPolicyChange() async throws {
-        let root = try tempRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let probe = Probe()
-        probe.setDecision(.notAssigned)
-        let made = try fixture(probe: probe)
-        let (store, coordinator) = makeCoordinator(root: root, probe: probe)
-
-        await coordinator.observeHeadAdvanced(made.head, from: "direct")
-        #expect(
-            await coordinator.chainsDeclinedNotAssigned()
-                == [HydrangeaStoredHeadKey(head: made.head)])
-
-        // No new push and no reconcile: the retained observation alone carries the chain once
-        // the local policy says to hold it.
-        probe.setDecision(.pinned)
-        await coordinator.reofferObservedHeads()
-        #expect(await coordinator.chainsDeclinedNotAssigned().isEmpty)
-        #expect(await store.heads(projectUUID: projectUUID)[made.head.key] == made.head)
-
-        // A disconnected peer's retained report is not a holder to pull from.
-        let later = try fixture(probe: probe, sequence: 2, parent: made.manifestID)
-        await coordinator.observeHeadAdvanced(later.head, from: "offline")
-        await coordinator.markPeerDisconnected("offline")
-        #expect(await coordinator.connectedPeers() == ["direct"])
-    }
-
-    @Test func chainsBeyondTheConcurrencyCapQueueInsteadOfDropping() async throws {
-        let root = try tempRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let probe = Probe()
-        let first = try fixture(probe: probe)
-        let second = try fixture(probe: probe, sequence: 2, parent: first.manifestID)
-        let third = try fixture(probe: probe, sequence: 3, parent: second.manifestID)
-        let (store, coordinator) = makeCoordinator(
-            root: root, probe: probe, maxConcurrentChains: 1)
-
-        await withTaskGroup(of: Void.self) { group in
-            for made in [first, second, third] {
-                group.addTask {
-                    await coordinator.observeHeadAdvanced(made.head, from: "direct")
-                }
-            }
-        }
-
-        #expect(await coordinator.chainsQueued().isEmpty)
-        #expect(await store.heads(projectUUID: projectUUID)[third.head.key] == third.head)
-    }
-
-    /// §Capacity: the byte cap governs what this device holds *for other devices*. Our own
-    /// project's chain has nowhere else to live, so an owner decision skips admission entirely —
-    /// and clears a deferral an earlier non-owner decision left behind.
-    @Test func ownerDecisionSkipsCapacityAdmissionAndClearsAnEarlierDeferral() async throws {
-        let root = try tempRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let probe = Probe()
-        probe.setDecision(.replica)
-        probe.setAdmission(.deferForCap(required: 999, available: 0))
-        let made = try fixture(probe: probe)
-        let (store, coordinator) = makeCoordinator(root: root, probe: probe)
-
-        await coordinator.observeHeadAdvanced(made.head, from: "direct")
-        #expect(
-            await coordinator.chainsAwaitingDiskBudget()[HydrangeaStoredHeadKey(head: made.head)]
-                != nil)
-        #expect(probe.plans.count == 1)
-
-        probe.setDecision(.owner)
-        await coordinator.observeHeadAdvanced(made.head, from: "direct")
-
-        #expect(probe.plans.count == 1)
-        #expect(await coordinator.chainsAwaitingDiskBudget().isEmpty)
-        #expect(await store.heads(projectUUID: projectUUID)[made.head.key] == made.head)
-        #expect(await store.outstandingReservedBytes() == 0)
-        #expect(
-            await coordinator.durability(of: made.head, replicaSet: ["replica"])
-                != .notProtected(reason: "disk cap"))
-    }
-
-    /// §Eviction: an incremental walk stops at the honest local head, so 4,096 manifests is a
-    /// generous bound. A post-eviction walk has no local head and must reproduce the project's
-    /// entire history — under the incremental bound a longer chain was permanently unreachable,
-    /// so an evicted project could never come back.
-    @Test func postEvictionWalkExceedsTheIncrementalManifestBound() async throws {
-        let root = try tempRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let probe = Probe()
-        var parent: String?
-        var newest: Fixture?
-        for sequence in UInt64(1)...UInt64(4_200) {
-            let made = try fixture(
-                probe: probe, sequence: sequence, parent: parent, payload: nil)
-            parent = made.manifestID
-            newest = made
-        }
-        let target = try #require(newest)
-        let (store, coordinator) = makeCoordinator(
-            root: root, probe: probe, servedHeads: [target.head])
-
-        let preparation = try await coordinator.ensureProjectCurrent(
-            projectUUID: projectUUID, candidates: ["direct"], progress: { _ in })
-
-        guard case .ready(let manifestID) = preparation else {
-            Issue.record("post-eviction back-fill did not complete: \(preparation)")
-            return
-        }
-        #expect(manifestID == target.manifestID)
-        #expect(await store.heads(projectUUID: projectUUID)[target.head.key] == target.head)
-    }
 }

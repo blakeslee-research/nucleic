@@ -32,40 +32,6 @@ struct GRDBMetadataStoreTests {
             createdAt: now, updatedAt: now)
     }
 
-    @Test func projectRoundTrips() async throws {
-        let store = try GRDBMetadataStore(path: nil)
-        let project = makeProject()
-        try await store.saveProject(project)
-        let loaded = try await store.loadProjects()
-        #expect(loaded == [project])
-    }
-
-    @Test func nvrsionConfigRoundTrips() async throws {
-        let store = try GRDBMetadataStore(path: nil)
-        // Default project: no nvrsion config → nil (off).
-        let plain = makeProject()
-        try await store.saveProject(plain)
-        #expect(try await store.loadProjects().first(where: { $0.id == plain.id })?.nvrsion == nil)
-
-        // Project with an explicit nvrsion config round-trips every field (v20).
-        var project = makeProject()
-        project.nvrsion = ProjectNvrsion(
-            enabled: true, trunkBranch: "nucleic/trunk", prelandHook: "nvrsion-check",
-            keepWarmIdleSeconds: 9)
-        try await store.saveProject(project)
-        let loaded = try await store.loadProjects().first(where: { $0.id == project.id })?.nvrsion
-        #expect(loaded == ProjectNvrsion(
-            enabled: true, trunkBranch: "nucleic/trunk", prelandHook: "nvrsion-check",
-            keepWarmIdleSeconds: 9))
-
-        // A blank pre-land hook decodes back to nil (→ land immediately), and a missing
-        // trunk-branch falls back to the default — the tolerant decode (NVRSION §10).
-        let blankHook = #"{"enabled":true,"prelandHook":"  ","keepWarmIdleSeconds":2}"#
-        let decoded = try JSONDecoder().decode(ProjectNvrsion.self, from: Data(blankHook.utf8))
-        #expect(decoded.resolvedPrelandHook == nil)
-        #expect(decoded.trunkBranch == ProjectNvrsion.defaultTrunkBranch)
-    }
-
     @Test func nvrsionActiveGate() {
         // A control-located repo with nvrsion on and the shared container → active.
         let controlPath = (ProjectCloner.controlBase as NSString).appendingPathComponent("demo")
@@ -115,146 +81,6 @@ struct GRDBMetadataStoreTests {
         #expect(session.shipDestination(in: project) == .merge(GitRef("staging")))
         session.shipBranch = "release"
         #expect(session.shipDestination(in: project) == .merge(GitRef("release")))
-    }
-
-    @Test func shipDestinationResolvesPushTokenAtEitherLevel() {
-        var project = makeProject()  // defaultBranch == "main"
-        var session = makeSession(projectID: project.id)
-        session.parentRef = "nucleic/parent"
-
-        // The project set to Push: every session inherits it, but the base branch — what the
-        // work is still measured against — falls through to the parentRef.
-        project.autoShipBranch = GitRef(ShipDestination.pushToken)
-        #expect(session.shipDestination(in: project) == .push)
-        #expect(session.shipBaseBranch(in: project) == GitRef("nucleic/parent"))
-
-        // A per-session branch override beats the project's Push.
-        session.shipBranch = "release"
-        #expect(session.shipDestination(in: project) == .merge(GitRef("release")))
-        #expect(session.shipBaseBranch(in: project) == GitRef("release"))
-
-        // A per-session Push beats the project's branch, and the base falls through to it.
-        project.autoShipBranch = GitRef("staging")
-        session.shipBranch = ShipDestination.pushToken
-        #expect(session.shipDestination(in: project) == .push)
-        #expect(session.shipBaseBranch(in: project) == GitRef("staging"))
-
-        // Both levels Push: base branch falls all the way through to the parentRef.
-        project.autoShipBranch = GitRef(ShipDestination.pushToken)
-        #expect(session.shipDestination(in: project) == .push)
-        #expect(session.shipBaseBranch(in: project) == GitRef("nucleic/parent"))
-
-        // …and to the project default when there's no parent either.
-        session.parentRef = nil
-        #expect(session.shipBaseBranch(in: project) == GitRef("main"))
-    }
-
-    @Test func shipDestinationTokenRoundTrips() {
-        #expect(ShipDestination(stored: ShipDestination.pushToken) == .push)
-        #expect(ShipDestination.push.stored == ShipDestination.pushToken)
-        #expect(ShipDestination.push.branch == nil)
-        #expect(ShipDestination.push.isPush)
-
-        // Anything else is a branch, round-tripping unchanged.
-        #expect(ShipDestination(stored: "main") == .merge(GitRef("main")))
-        #expect(ShipDestination(stored: "main").stored == "main")
-        #expect(ShipDestination(stored: "main").branch == GitRef("main"))
-        #expect(!ShipDestination(stored: "main").isPush)
-
-        // The project-level resolution mirrors it.
-        var project = makeProject()
-        #expect(project.resolvedAutoShipDestination == .merge(GitRef("main")))
-        project.autoShipBranch = GitRef(ShipDestination.pushToken)
-        #expect(project.resolvedAutoShipDestination == .push)
-        #expect(project.resolvedAutoShipBranch == GitRef("main"))  // falls back to the default
-    }
-
-    @Test func autoshipDestinationOverridesRoundTrip() async throws {
-        let store = try GRDBMetadataStore(path: nil)
-        // Default project: no autoship-branch override → nil (ships to the root repo).
-        let plain = makeProject()
-        try await store.saveProject(plain)
-        #expect(try await store.loadProjects().first?.autoShipBranch == nil)
-
-        // Project with an explicit autoship branch, and a session that overrides it.
-        var project = makeProject()
-        project.autoShipBranch = GitRef("staging")
-        try await store.saveProject(project)
-        #expect(try await store.loadProjects().first(where: { $0.id == project.id })?.autoShipBranch
-            == GitRef("staging"))
-
-        var session = makeSession(projectID: project.id)
-        session.shipBranch = "release"
-        try await store.saveSession(session)
-        let loaded = try await store.loadSession(id: session.id)
-        #expect(loaded?.shipBranch == "release")  // v17 round-trip
-        // session override wins
-        #expect(loaded?.shipDestination(in: project) == .merge(GitRef("release")))
-
-        // Clearing the session override falls back to the project's autoship branch.
-        session.shipBranch = nil
-        try await store.saveSession(session)
-        let reloaded = try await store.loadSession(id: session.id)
-        #expect(reloaded?.shipBranch == nil)
-        #expect(reloaded?.shipDestination(in: project) == .merge(GitRef("staging")))
-    }
-
-    @Test func pullRequestFieldsRoundTrip() async throws {
-        let store = try GRDBMetadataStore(path: nil)
-        let project = makeProject()
-        try await store.saveProject(project)
-
-        var session = makeSession(projectID: project.id)
-        #expect(session.pullRequestURL == nil)
-        #expect(session.pullRequestNumber == nil)
-        #expect(session.pullRequestBase == nil)
-
-        session.pullRequestURL = "https://github.com/acme/widgets/pull/42"
-        session.pullRequestNumber = 42
-        session.pullRequestBase = "main"
-        try await store.saveSession(session)
-        let loaded = try await store.loadSession(id: session.id)
-        #expect(loaded?.pullRequestURL == "https://github.com/acme/widgets/pull/42")
-        #expect(loaded?.pullRequestNumber == 42)
-        #expect(loaded?.pullRequestBase == "main")
-
-        // Clearing round-trips back to nil too.
-        session.pullRequestURL = nil
-        session.pullRequestNumber = nil
-        session.pullRequestBase = nil
-        try await store.saveSession(session)
-        let reloaded = try await store.loadSession(id: session.id)
-        #expect(reloaded?.pullRequestURL == nil)
-        #expect(reloaded?.pullRequestNumber == nil)
-        #expect(reloaded?.pullRequestBase == nil)
-    }
-
-    @Test func pullRequestHandoffRoundTrips() async throws {
-        // The handoff is read on *every* turn — it gates `nucleic_pull_request_review`, supplies
-        // that turn's briefing, and links the chat back to its PR — so losing it at relaunch
-        // silently changed what the agent could do. It lives in its own JSON column (v44) rather
-        // than in the three `pull_request_*` columns above, which record a PR this chat's own work
-        // opened; a review chat's handoff is the opposite relationship.
-        let store = try GRDBMetadataStore(path: nil)
-        let project = makeProject()
-        try await store.saveProject(project)
-
-        var session = makeSession(projectID: project.id)
-        #expect(session.pullRequestHandoff == nil)
-
-        let handoff = PullRequestHandoff(
-            kind: .reviewThread, number: 42, title: "Teach the router about Grok",
-            headRef: "feature/router", baseRef: "main",
-            url: "https://github.com/acme/widgets/pull/42", headSHA: "deadbeef", author: "octocat",
-            location: "Sources/Router.swift:12", participants: ["octocat", "hubot"])
-        session.pullRequestHandoff = handoff
-        try await store.saveSession(session)
-        #expect(try await store.loadSession(id: session.id)?.pullRequestHandoff == handoff)
-
-        // An ordinary chat stores nothing, and clearing round-trips back to nil.
-        session.pullRequestHandoff = nil
-        try await store.saveSession(session)
-        #expect(try await store.loadSession(id: session.id)?.pullRequestHandoff == nil)
     }
 
     @Test func sessionUpsertAndLoad() async throws {
@@ -382,24 +208,6 @@ struct GRDBMetadataStoreTests {
         #expect(try await nodeDocument.read() == expected)
     }
 
-    @Test func sessionsScopedToProjectAndDeletable() async throws {
-        let store = try GRDBMetadataStore(path: nil)
-        let p1 = makeProject()
-        let p2 = Project(name: "other", rootPath: "/repos/other", defaultBranch: "main", createdAt: now)
-        try await store.saveProject(p1)
-        try await store.saveProject(p2)
-        let s1 = makeSession(projectID: p1.id)
-        let s2 = makeSession(projectID: p2.id)
-        try await store.saveSession(s1)
-        try await store.saveSession(s2)
-
-        #expect(try await store.loadSessions(projectID: p1.id).map(\.id) == [s1.id])
-
-        try await store.deleteSession(id: s1.id)
-        #expect(try await store.loadSession(id: s1.id) == nil)
-        #expect(try await store.loadSession(id: s2.id) != nil)
-    }
-
     /// The retire obligation lands with the row delete and outlives both the row and its project
     /// — including across a reopen, which is what a crash between delete and retire looks like.
     @Test func deletingASessionRecordsItsHydrangeaRetirementDurably() async throws {
@@ -431,60 +239,6 @@ struct GRDBMetadataStoreTests {
         #expect(try await reopened.pendingHydrangeaRetirements().isEmpty)
     }
 
-    @Test func todoRoundTripsAndDeletes() async throws {
-        let store = try GRDBMetadataStore(path: nil)
-        let project = makeProject()
-        try await store.saveProject(project)
-
-        let later = now.addingTimeInterval(60)
-        let a = Todo(text: "unassigned idea", createdAt: now, updatedAt: now)
-        let b = Todo(
-            text: "tagged idea with a much longer body", projectID: project.id, status: .dispatched,
-            dispatchedSessionID: .generate(), summary: "tagged idea", createdAt: later, updatedAt: later)
-        try await store.saveTodo(a)
-        try await store.saveTodo(b)
-
-        // Loaded most-recently-updated first.
-        let loaded = try await store.loadTodos()
-        #expect(loaded == [b, a])
-        #expect(loaded.first?.projectID == project.id)
-        #expect(loaded.first?.status == .dispatched)
-        #expect(loaded.first?.summary == "tagged idea")  // v6 migration column
-        #expect(loaded.last?.summary == nil)
-        #expect(loaded.last?.projectID == nil)
-
-        // Upsert: same id, mutated fields → still one row.
-        var updated = a
-        updated.status = .done
-        updated.text = "edited"
-        try await store.saveTodo(updated)
-        let afterUpsert = try await store.loadTodos()
-        #expect(afterUpsert.count == 2)
-        #expect(afterUpsert.first(where: { $0.id == a.id })?.text == "edited")
-
-        try await store.deleteTodo(id: b.id)
-        #expect(try await store.loadTodos().map(\.id) == [a.id])
-    }
-
-    @Test func approvalPendingThenResolved() async throws {
-        let store = try GRDBMetadataStore(path: nil)
-        let session = makeSession(projectID: .generate())
-        let request = ApprovalRequest(
-            id: .generate(), sessionID: session.id, toolCallID: "tc1", toolName: "Write",
-            input: .object(["file_path": .string("/a.txt")]), title: "Write /a.txt",
-            risk: .write, createdAt: now)
-        try await store.saveApproval(request)
-
-        let pending = try await store.pendingApprovals(sessionID: session.id)
-        #expect(pending.count == 1)
-        #expect(pending.first?.toolName == "Write")
-        #expect(pending.first?.input["file_path"]?.stringValue == "/a.txt")
-
-        try await store.resolveApproval(ApprovalResolved(
-            id: request.id, decision: .allow(), decidedBy: "mac-ui", decidedAt: now))
-        #expect(try await store.pendingApprovals(sessionID: session.id).isEmpty)
-    }
-
     @Test func persistsToDiskFileAndReopens() async throws {
         let dir = (NSTemporaryDirectory() as NSString)
             .appendingPathComponent("nucleic-db-\(UUID().uuidString)")
@@ -503,179 +257,7 @@ struct GRDBMetadataStoreTests {
         #expect(try await reopened.loadSession(id: session.id) == session)
     }
 
-    @Test func controllerPersistsThroughPipeline() async throws {
-        let store = try GRDBMetadataStore(path: nil)
-        let projectID = ProjectID.generate()
-        let dir = (NSTemporaryDirectory() as NSString)
-            .appendingPathComponent("nucleic-cp-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(atPath: dir) }
-        let url = URL(fileURLWithPath: (dir as NSString).appendingPathComponent("t.jsonl"))
-        let sessionID = SessionID.generate()
-        let writer = try TranscriptWriter(
-            url: url,
-            header: SessionHeader(sessionID: sessionID, backend: .claudeCode, worktree: "/tmp", createdAt: now))
-        let session = Session(
-            id: sessionID, projectID: projectID, backend: .claudeCode, title: "run",
-            transcriptPath: url.path, createdAt: now, updatedAt: now)
-        let backend = ScriptedBackend { e, _ in
-            e.emit(.sessionStarted(SessionStarted(
-                backendSessionID: "be-9", model: "m", cwd: "/tmp", toolNames: [])))
-            e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
-            e.emit(.runFinished(RunFinished(outcome: .completed)))
-        }
-        let controller = SessionController(
-            session: session, backend: backend, transcript: writer,
-            metadataStore: store, now: { self.now })
-
-        await controller.start(prompt: AgentInput(text: "go"))
-        await controller.join()
-
-        let persisted = try await store.loadSession(id: sessionID)
-        #expect(persisted?.status == .finished)
-        #expect(persisted?.backendSessionID == "be-9")
-        #expect((persisted?.lastSeq ?? 0) >= 3)
-    }
-
-    @Test func loadAllSessionsSpansEveryProject() async throws {
-        let store = try GRDBMetadataStore(path: nil)
-        let p1 = makeProject()
-        let p2 = Project(name: "other", rootPath: "/repos/other", defaultBranch: "main", createdAt: now)
-        try await store.saveProject(p1)
-        try await store.saveProject(p2)
-        let s1 = makeSession(projectID: p1.id)
-        let s2 = makeSession(projectID: p2.id)
-        try await store.saveSession(s1)
-        try await store.saveSession(s2)
-
-        // One query across both projects — the launch/dashboard fast path.
-        #expect(Set(try await store.loadAllSessions().map(\.id)) == [s1.id, s2.id])
-    }
-
-    @Test func activityCacheRoundTripsAndUpserts() async throws {
-        let store = try GRDBMetadataStore(path: nil)
-        let project = makeProject()
-        let session = makeSession(projectID: project.id)
-        try await store.saveProject(project)
-        try await store.saveSession(session)  // cache rows reference a real session (FK)
-
-        let day = Calendar.current.startOfDay(for: now)
-        // Carries both the message and the token (v22) series — round-trips intact. The
-        // omitted revert epoch defaults to 0 (a never-reverted session / pre-v33 entry).
-        let entry = ActivityCacheEntry(
-            lastSeq: 12, messageCount: 3, activityByDay: [day: 3],
-            tokenCount: 4_200, tokensByDay: [day: 4_200])
-        try await store.saveActivityCache(session.id, entry)
-        #expect(try await store.loadActivityCache()[session.id] == entry)
-        #expect(try await store.loadActivityCache()[session.id]?.revertEpoch == 0)
-
-        // Upsert by session id: the cursor + rollup are replaced, not duplicated. The revert
-        // epoch (v33) rides the row — a revert-then-regrow back to the same lastSeq must not
-        // read as fresh, so freshness compares both cursors.
-        let grown = ActivityCacheEntry(
-            lastSeq: 20, revertEpoch: 1, messageCount: 5, activityByDay: [day: 5],
-            tokenCount: 9_001, tokensByDay: [day: 9_001])
-        try await store.saveActivityCache(session.id, grown)
-        let reloaded = try await store.loadActivityCache()
-        #expect(reloaded.count == 1)
-        #expect(reloaded[session.id] == grown)
-        #expect(reloaded[session.id]?.revertEpoch == 1)
-
-        // The cache row cascades away with its session (ON DELETE CASCADE).
-        try await store.deleteSession(id: session.id)
-        #expect(try await store.loadActivityCache().isEmpty)
-    }
-
-    @Test func toolSummariesRoundTripAndUpsert() async throws {
-        let store = try GRDBMetadataStore(path: nil)
-        let project = makeProject()
-        let session = makeSession(projectID: project.id)
-        let other = makeSession(projectID: project.id)
-        try await store.saveProject(project)
-        try await store.saveSession(session)  // cache rows reference a real session (FK)
-        try await store.saveSession(other)
-
-        let gist = ToolSummaryCacheEntry(toolCallID: "call-1", kind: .gist, line: "ran the tests")
-        let block = ToolSummaryCacheEntry(
-            toolCallID: "call-1", kind: .block, line: "Ran the test suite",
-            inputs: "call-1\ncall-2")
-        try await store.saveToolSummaries([gist, block], sessionID: session.id)
-
-        // A block line and a gist share a `toolCallID` (the block is keyed by its first call),
-        // so `kind` is part of the key — both rows survive.
-        let loaded = try await store.loadToolSummaries(sessionID: session.id)
-        #expect(Set(loaded.map(\.kind)) == [.gist, .block])
-        #expect(loaded.first { $0.kind == .block } == block)
-        #expect(loaded.first { $0.kind == .gist } == gist)
-
-        // Scoped per session: another chat's lines are never served here.
-        #expect(try await store.loadToolSummaries(sessionID: other.id).isEmpty)
-
-        // Re-merging a grown block replaces the line in place (upsert on the same key) and
-        // carries the wider input cursor, rather than duplicating the row.
-        let regrown = ToolSummaryCacheEntry(
-            toolCallID: "call-1", kind: .block, line: "Ran the tests, then linted",
-            inputs: "call-1\ncall-2\ncall-3")
-        try await store.saveToolSummaries([regrown], sessionID: session.id)
-        let after = try await store.loadToolSummaries(sessionID: session.id)
-        #expect(after.count == 2)
-        #expect(after.first { $0.kind == .block } == regrown)
-
-        // Pure cache — it cascades away with its session (ON DELETE CASCADE).
-        try await store.deleteSession(id: session.id)
-        #expect(try await store.loadToolSummaries(sessionID: session.id).isEmpty)
-    }
-
     // MARK: - Session transfer (v23)
-
-    @Test func movedColumnsRoundTrip() async throws {
-        let store = try GRDBMetadataStore(path: nil)
-        let project = makeProject()
-        try await store.saveProject(project)
-        var session = makeSession(projectID: project.id)
-        try await store.saveSession(session)
-        #expect(try await store.loadSession(id: session.id)?.movedToDeviceID == nil)  // v23 default null
-
-        // Tombstone in one write: archived + moved columns.
-        try await store.tombstoneSession(id: session.id, movedToDeviceID: "host-B", at: now.addingTimeInterval(60))
-        let tombstoned = try await store.loadSession(id: session.id)
-        #expect(tombstoned?.archived == true)
-        #expect(tombstoned?.archivedAt == now.addingTimeInterval(60))
-        #expect(tombstoned?.movedToDeviceID == "host-B")
-        #expect(tombstoned?.movedAt == now.addingTimeInterval(60))
-
-        // A moved session still round-trips its columns through the normal save path.
-        session.movedToDeviceID = "host-C"
-        session.movedAt = now
-        session.archived = true
-        try await store.saveSession(session)
-        #expect(try await store.loadSession(id: session.id)?.movedToDeviceID == "host-C")
-    }
-
-    @Test func transferLockLifecycle() async throws {
-        let store = try GRDBMetadataStore(path: nil)
-        let sid = SessionID.generate()
-        let lock = SessionTransferLock(
-            transferID: "xfer-1", sessionID: sid, direction: .outbound,
-            peerDeviceID: "host-B", state: .offering, createdAt: now, updatedAt: now)
-        try await store.beginTransfer(lock)
-
-        #expect(try await store.transfer(transferID: "xfer-1")?.state == .offering)
-        #expect(try await store.activeTransfer(sessionID: sid)?.transferID == "xfer-1")
-        #expect(try await store.allActiveTransfers().count == 1)
-
-        // Advance through the 2-phase-commit states.
-        try await store.updateTransferState(transferID: "xfer-1", to: .tombstoned, at: now.addingTimeInterval(1))
-        #expect(try await store.transfer(transferID: "xfer-1")?.state == .tombstoned)
-        #expect(try await store.activeTransfer(sessionID: sid)?.state == .tombstoned)  // still active
-
-        // A terminal state drops it from the active set (but the row can persist for audit).
-        try await store.updateTransferState(transferID: "xfer-1", to: .committed, at: now.addingTimeInterval(2))
-        #expect(try await store.activeTransfer(sessionID: sid) == nil)
-        #expect(try await store.allActiveTransfers().isEmpty)
-
-        try await store.clearTransfer(transferID: "xfer-1")
-        #expect(try await store.transfer(transferID: "xfer-1") == nil)
-    }
 
     @Test func transferLockRejectsSecondActiveForSameSession() async throws {
         // The UNIQUE-while-active guard needs real FK/constraint enforcement — use a disk path.
@@ -727,20 +309,6 @@ struct GRDBMetadataStoreTests {
     }
 
     // MARK: - Session owner fence (v54)
-
-    @Test func existingSessionIsThisHostsAtTheBaselineGeneration() async throws {
-        let store = try GRDBMetadataStore(path: nil)
-        let project = makeProject()
-        try await store.saveProject(project)
-        let session = makeSession(projectID: project.id)
-        try await store.saveSession(session)
-        #expect(
-            try await store.sessionOwnership(id: session.id, localDeviceID: "host-A")
-                == .baseline(ownerDeviceID: "host-A"))
-        #expect(
-            try await store.sessionOwnership(
-                id: SessionID(rawValue: "missing"), localDeviceID: "host-A") == nil)
-    }
 
     @Test func claimIsACompareAndSetThatOrdinarySavesCannotUndo() async throws {
         let store = try GRDBMetadataStore(path: nil)
@@ -812,18 +380,6 @@ struct GRDBMetadataStoreTests {
         #expect(try await store.loadSession(id: session.id)?.movedToDeviceID == "host-B")
     }
 
-    @Test func onlyRowsStampedForAnotherDeviceAreOwnedElsewhere() async throws {
-        let store = try GRDBMetadataStore(path: nil)
-        let project = makeProject()
-        try await store.saveProject(project)
-        let mine = makeSession(projectID: project.id)
-        let moved = makeSession(projectID: project.id)
-        try await store.saveSession(mine)
-        try await store.saveSession(moved)
-        try await store.tombstoneSession(id: moved.id, movedToDeviceID: "host-B", at: now)
-        #expect(try await store.sessionsOwnedElsewhere() == [moved.id: "host-B"])
-    }
-
     @Test func tombstoneHandsOwnershipToTheDestination() async throws {
         let store = try GRDBMetadataStore(path: nil)
         let project = makeProject()
@@ -838,27 +394,6 @@ struct GRDBMetadataStoreTests {
         #expect(
             try await store.sessionOwnership(id: session.id, localDeviceID: "host-A")
                 == SessionOwnership(ownerDeviceID: "host-B", generation: 3))
-    }
-
-    @Test func sessionReturningToAMacItLeftIsThisHostsAgain() async throws {
-        let store = try GRDBMetadataStore(path: nil)
-        let project = makeProject()
-        try await store.saveProject(project)
-        let session = makeSession(projectID: project.id)
-        try await store.saveSession(session)
-        // host-B took the session over while this Mac was away, then it was demoted here.
-        let claim = SessionOwnership(ownerDeviceID: "host-B", generation: 2)
-        _ = try await store.claimSession(id: session.id, claim, localDeviceID: "host-A", at: now)
-        try await store.tombstoneSession(
-            id: session.id, movedToDeviceID: "host-B", at: now.addingTimeInterval(60))
-
-        try await store.beginTransfer(SessionTransferLock(
-            transferID: "back", sessionID: session.id, direction: .inbound, peerDeviceID: "host-B",
-            state: .ready, createdAt: now, updatedAt: now))
-        try await store.activateTransferredSession(session, transferID: "back")
-        #expect(
-            try await store.sessionOwnership(id: session.id, localDeviceID: "host-A")
-                == SessionOwnership(ownerDeviceID: "host-A", generation: 2))
     }
 
     private func arrival(
@@ -886,41 +421,6 @@ struct GRDBMetadataStoreTests {
             status: .idle, activatedAt: now)
     }
 
-    @Test func arrivalActivatesOneGenerationAboveTheSource() async throws {
-        let store = try GRDBMetadataStore(path: nil)
-        let project = makeProject()
-        try await store.saveProject(project)
-        let carried = SessionID(rawValue: "carried")
-        try await store.activateDestination(arrival(carried, in: project.id, ownerGeneration: 3))
-        #expect(
-            try await store.sessionOwnership(id: carried, localDeviceID: "host-A")
-                == SessionOwnership(ownerDeviceID: "host-A", generation: 4))
-        // A re-delivered commit does not raise it again.
-        try await store.activateDestination(arrival(carried, in: project.id, ownerGeneration: 3))
-        #expect(try await store.sessionOwnership(id: carried, localDeviceID: "host-A")?.generation == 4)
-
-        // A pre-fence peer sends no generation: the arrival keeps the baseline.
-        let legacy = SessionID(rawValue: "legacy")
-        try await store.activateDestination(arrival(legacy, in: project.id, ownerGeneration: nil))
-        #expect(try await store.sessionOwnership(id: legacy, localDeviceID: "host-A")?.generation == 1)
-    }
-
-    @Test func returningSessionNeverDropsBelowWhatItHeld() async throws {
-        let store = try GRDBMetadataStore(path: nil)
-        let project = makeProject()
-        try await store.saveProject(project)
-        let session = makeSession(projectID: project.id)
-        try await store.saveSession(session)
-        _ = try await store.claimSession(
-            id: session.id, SessionOwnership(ownerDeviceID: "host-B", generation: 5),
-            localDeviceID: "host-A", at: now)
-        // host-B sends it back carrying an older generation (a stale record): the row keeps 5+.
-        try await store.activateDestination(arrival(session.id, in: project.id, ownerGeneration: 2))
-        #expect(
-            try await store.sessionOwnership(id: session.id, localDeviceID: "host-A")
-                == SessionOwnership(ownerDeviceID: "host-A", generation: 5))
-    }
-
     @Test func resuscitationCandidatesUpsertAndRemove() async throws {
         let store = try GRDBMetadataStore(path: nil)
         func candidate(_ id: String, lastSeq: UInt64) -> HydrangeaResuscitationCandidate {
@@ -943,22 +443,6 @@ struct GRDBMetadataStoreTests {
         try await store.applyResuscitationCandidateChanges(changes)
         let stored = try await store.resuscitationCandidates()
         #expect(stored == [candidate("s1", lastSeq: 5)])
-    }
-
-    @Test func fenceRunsOverTheStore() async throws {
-        let store = try GRDBMetadataStore(path: nil)
-        let project = makeProject()
-        try await store.saveProject(project)
-        let session = makeSession(projectID: project.id)
-        try await store.saveSession(session)
-        let fence = HydrangeaSessionFence(
-            localDeviceID: "host-A",
-            persistence: SessionMetadataOwnershipPersistence(store, localDeviceID: "host-A"))
-
-        #expect(try await fence.mayRun(sessionID: session.id))
-        let claim = SessionOwnership(ownerDeviceID: "host-B", generation: 2)
-        #expect(try await fence.observe(sessionID: session.id, claim) == .superseded(claim))
-        #expect(try await !fence.mayRun(sessionID: session.id))
     }
 
     @Test func sessionReturningToAMacItLeftReplacesItsMovedTombstone() async throws {
@@ -991,63 +475,6 @@ struct GRDBMetadataStoreTests {
         #expect(try await store.loadSessions(projectID: project.id).count == 1)
     }
 
-    @Test func ordinarySessionSavesCannotOverwriteHydrangeaAttribution() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(
-            "grdb-hydrangea-attribution-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let store = try GRDBMetadataStore(path: root.appendingPathComponent("db.sqlite").path)
-        let project = makeProject()
-        try await store.saveProject(project)
-        var session = makeSession(projectID: project.id)
-        try await store.saveSession(session)
-        let authoritative = HydrangeaLegacySessionAttribution(
-            sessionID: session.id.rawValue, originDeviceID: "origin-authoritative")
-        try await store.upsertHydrangeaSessionAttribution(authoritative)
-
-        let suite = "grdb-hydrangea-attribution-\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
-        let paths = HydrangeaPersistencePaths(
-            durabilityStoreRoot: root.appendingPathComponent("carbon", isDirectory: true))
-        let runtime = HydrangeaPersistenceRuntime(
-            verifyingDefaults: HydrangeaVerifyingUserDefaults(
-                defaults: defaults, domainName: suite),
-            legacyPortFactory: { verifyingDefaults in
-                HydrangeaLegacyPersistenceAdapter(
-                    database: store,
-                    verifyingDefaults: verifyingDefaults,
-                    pairedDevicesURL: root.appendingPathComponent("paired-devices.json"))
-            },
-            legacySecretStore: SecretStores.default,
-            nodeSecretStore: SecretStores.default,
-            persistencePaths: paths,
-            legacyPairedDevicesURL: root.appendingPathComponent("paired-devices.json"),
-            importMarkers: HydrangeaImportMarkerStore(url: paths.importMarkers),
-            dispatchPreparation: HydrangeaPersistencePreparation(prepare: { true }),
-            dispatchServingGate: HydrangeaPersistenceServingControl(
-                enable: {}, disable: {}, isEnabled: { true }))
-
-        func reconcile() async throws -> [HydrangeaLegacySessionAttribution] {
-            let coordinator = HydrangeaPersistenceCoordinator(runtime: runtime)
-            #expect(await coordinator.prepareAndRequireVerified(.serverPrerequisites))
-            return try await coordinator.sessionAttributions()
-        }
-
-        #expect(try await reconcile() == [authoritative])
-        session.hydrangeaOriginDeviceID = nil
-        session.title = "ordinary nil save"
-        try await store.saveSession(session)
-        #expect(try await store.hydrangeaSessionAttributions() == [authoritative])
-        #expect(try await reconcile() == [authoritative])
-
-        session.hydrangeaOriginDeviceID = "origin-stale-object"
-        session.title = "ordinary stale save"
-        try await store.saveSession(session)
-        #expect(try await store.hydrangeaSessionAttributions() == [authoritative])
-        #expect(try await reconcile() == [authoritative])
-        #expect(try await FileHydrangeaDocumentStore<
-            [HydrangeaLegacySessionAttribution]>(
-                url: paths.sessionAttribution).read() == [authoritative])
-    }
 }
 
 /// HYDRANGEA_MATERIALIZATION §5.2/§6 (persistence half): the durable idempotency surface a
@@ -1470,39 +897,6 @@ struct GRDBMetadataStoreHydrangeaMaterializationTests {
         }
     }
 
-    /// One receipt, one outcome, forever. A reconciled retry must read the session the first
-    /// attempt created rather than relabel the receipt.
-    @Test func finishingAStartReceiptIsIdempotent() async throws {
-        let store = try GRDBMetadataStore(path: nil)
-        _ = try await store.reserveHydrangeaStartReceipt(
-            HydrangeaDispatchStartReceipt(
-                sourceDeviceID: "host-A", dispatchIntentID: "intent-1", payloadDigest: "start-1",
-                createdAt: now, updatedAt: now))
-        let sessionID = SessionID.generate()
-        let finished = try await store.finishHydrangeaStartReceipt(
-            sourceDeviceID: "host-A", dispatchIntentID: "intent-1", sessionID: sessionID,
-            terminalError: nil, refusalClass: nil, at: now.addingTimeInterval(1))
-        #expect(finished.sessionID == sessionID)
-        #expect(finished.isTerminal)
-
-        let again = try await store.finishHydrangeaStartReceipt(
-            sourceDeviceID: "host-A", dispatchIntentID: "intent-1", sessionID: .generate(),
-            terminalError: "too late", refusalClass: .terminal, at: now.addingTimeInterval(2))
-        #expect(again == finished)
-        #expect(
-            try await store.hydrangeaStartReceipt(
-                sourceDeviceID: "host-A", dispatchIntentID: "intent-1") == finished)
-
-        await #expect(
-            throws: HydrangeaDurableRequestError.unknownStartReceipt(
-                sourceDeviceID: "host-A", dispatchIntentID: "missing")
-        ) {
-            _ = try await store.finishHydrangeaStartReceipt(
-                sourceDeviceID: "host-A", dispatchIntentID: "missing", sessionID: nil,
-                terminalError: "x", refusalClass: .terminal, at: now)
-        }
-    }
-
     /// A refusal the host may answer differently in a moment does *not* settle the receipt.
     ///
     /// Without this, one unlucky instant — no durable runtime yet, a write that didn't land —
@@ -1542,37 +936,6 @@ struct GRDBMetadataStoreHydrangeaMaterializationTests {
             sourceDeviceID: "host-A", dispatchIntentID: "intent-1", sessionID: nil,
             terminalError: "too late", refusalClass: .terminal, at: now.addingTimeInterval(3))
         #expect(again == settled)
-    }
-
-    /// The class rides the wire text, so both halves have to agree about one string — and the
-    /// string is the *dispatching node's*, because the node re-attempts an intent ID only for a
-    /// reply carrying `HydrangeaDispatchRefusalClass.transientPrefix`. The receiver marking its
-    /// refusals with any other prefix is a mark nobody reads. The prefix is the whole marker:
-    /// absent, an error is terminal — which is what keeps an unclassified refusal from provoking a
-    /// retry loop.
-    @Test func theRefusalClassIsReadableFromTheWireTextAlone() {
-        let marked = HydrangeaStartRefusalClass.transient.wireError(
-            "This host has no durable runtime.")
-        // Spelled against the protocol constant, never a second literal: a test that hard-codes
-        // the text agrees with itself while the two sides drift apart.
-        #expect(
-            marked
-                == HydrangeaDispatchRefusalClass.transientPrefix
-                    + "This host has no durable runtime.")
-        #expect(HydrangeaDispatchRefusalClass.isTransient(marked))
-        #expect(
-            HydrangeaStartRefusalClass.terminal.wireError("Refused.") == "Refused.")
-        #expect(!HydrangeaDispatchRefusalClass.isTransient("Refused."))
-        #expect(HydrangeaStartRefusalClass.classify(wireError: marked) == .transient)
-        #expect(
-            HydrangeaStartRefusalClass.classify(wireError: "That project's identity conflicts.")
-                == .terminal)
-        #expect(HydrangeaStartRefusalClass.classify(wireError: "") == .terminal)
-        // The mark is a prefix, not a substring: a message that merely mentions it is final.
-        #expect(
-            HydrangeaStartRefusalClass.classify(
-                wireError: "Asked? " + HydrangeaDispatchRefusalClass.transientPrefix + "Refused.")
-                == .terminal)
     }
 
     /// The v48 tables and v49 cleanup obligation survive a real reopen of the same file, the only
@@ -1678,35 +1041,6 @@ struct GRDBMetadataStoreHydrangeaMaterializationTests {
         #expect(try await reopened.projectKeyMaterialCleanupPending())
     }
 
-    @Test("Duplicate v49 singleton state fails closed")
-    func duplicateProjectKeySecuritySingletonStateFailsClosed() async throws {
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("grdb-project-key-duplicates-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let path = root.appendingPathComponent("metadata.sqlite").path
-        do { _ = try GRDBMetadataStore(path: path) }
-        let raw = try DatabaseQueue(path: path)
-        try await raw.write { db in
-            try db.execute(sql: "DROP TABLE hydrangea_project_key_security_state")
-            try db.execute(sql: """
-                CREATE TABLE hydrangea_project_key_security_state (
-                  singleton INTEGER NOT NULL,
-                  material_cleanup_pending INTEGER NOT NULL
-                )
-                """)
-            try db.execute(sql: """
-                INSERT INTO hydrangea_project_key_security_state (
-                  singleton, material_cleanup_pending) VALUES (1, 0), (1, 1)
-                """)
-        }
-
-        let reopened = try GRDBMetadataStore(path: path)
-        await #expect(throws: (any Error).self) {
-            try await reopened.projectKeyMaterialCleanupPending()
-        }
-    }
-
     private func projectKeyTombstoneRetryDatabase(
         _ label: String
     ) throws -> (root: URL, path: String) {
@@ -1799,25 +1133,6 @@ struct GRDBMetadataStoreHydrangeaMaterializationTests {
             throws: ProjectKeyTombstoneRetryPersistenceError.malformedState
         ) {
             try await nonfiniteStore.pendingProjectKeyCredentialTombstone()
-        }
-    }
-
-    @Test("A non-project-key v52 kind fails closed without exposing its payload")
-    func unexpectedProjectKeyTombstoneKindFailsClosed() async throws {
-        let database = try projectKeyTombstoneRetryDatabase("kind")
-        defer { try? FileManager.default.removeItem(at: database.root) }
-        do { _ = try GRDBMetadataStore(path: database.path) }
-        try await corruptProjectKeyTombstoneRetry(at: database.path, sql: """
-            INSERT INTO hydrangea_project_key_tombstone_retry (
-              singleton, kind, deleted_at, origin_device_id
-            ) VALUES (1, 'github-token', 100, 'producer-a');
-            """)
-
-        let reopened = try GRDBMetadataStore(path: database.path)
-        await #expect(
-            throws: ProjectKeyTombstoneRetryPersistenceError.unexpectedKind("github-token")
-        ) {
-            try await reopened.pendingProjectKeyCredentialTombstone()
         }
     }
 

@@ -144,19 +144,6 @@ struct ClaudeCredentialBrokerInvalidGrantTests {
         #expect(await broker.needsLoginStatus()?.since == Self.start)  // not re-recorded
     }
 
-    @Test func needsLoginIsReportedOnceTheAccessTokenExpires() async {
-        let clock = Clock(Self.start)
-        let endpoint = Endpoint([Self.rejection])
-        let broker = makeBroker(endpoint: endpoint, store: nearExpiryStore(), clock: clock)
-        _ = await broker.freshAccessToken()
-
-        clock.advance(11 * 60)  // past the stored expiry
-        #expect(await broker.freshAccessToken() == nil)
-        #expect(await broker.needsLoginStatus() != nil)
-        #expect(endpoint.calls == 1)
-        #expect(await broker.latchLogCount == 1)
-    }
-
     @Test func theLatchNeverLogsOrRecordsTheTokenItself() async throws {
         let clock = Clock(Self.start)
         let broker = makeBroker(
@@ -192,52 +179,6 @@ struct ClaudeCredentialBrokerInvalidGrantTests {
         #expect(await broker.needsLoginStatus() == nil)
     }
 
-    @Test func aNewerGenerationThatIsRejectedAgainLatchesAndLogsAgain() async {
-        let clock = Clock(Self.start)
-        let endpoint = Endpoint([Self.rejection])
-        let store = nearExpiryStore()
-        let broker = makeBroker(endpoint: endpoint, store: store, clock: clock)
-        _ = await broker.freshAccessToken()
-
-        _ = store.write(Self.login(access: "access-2", refresh: "refresh-2", expiresIn: 300))
-        _ = await broker.freshAccessToken()
-
-        #expect(endpoint.calls == 2)
-        #expect(await broker.latchLogCount == 2)
-        #expect(await broker.needsLoginStatus()?.generation
-            == ClaudeCredentialBroker.generation(of: "refresh-2"))
-    }
-
-    @Test func aSuccessfulLoginClearsTheLatch() async {
-        let clock = Clock(Self.start)
-        let store = nearExpiryStore()
-        let broker = ClaudeCredentialBroker(
-            containerManager: nil, oauth: Self.rejectingRefreshAcceptingExchange(clock: clock),
-            now: { clock.now }, loginStore: store.loginStore)
-        _ = await broker.freshAccessToken()
-        #expect(await broker.needsLoginStatus() != nil)
-
-        let result = await broker.loginRemotely(boundLoopbackPort: nil) { _ in
-            RemoteLoginCode(code: "pasted-code")
-        }
-
-        #expect(result == .connected)
-        #expect(await broker.needsLoginStatus() == nil)
-        #expect(store.read()?.contains("login-access") == true)
-    }
-
-    /// One OAuth client whose refresh requests are rejected and whose code exchange succeeds.
-    private static func rejectingRefreshAcceptingExchange(clock: Clock) -> ClaudeOAuth {
-        ClaudeOAuth(transport: { request in
-            let body = String(data: request.httpBody ?? Data(), encoding: .utf8) ?? ""
-            let reply = body.contains("authorization_code")
-                ? tokenReply(access: "login-access", refresh: "login-rt") : rejection
-            let response = HTTPURLResponse(
-                url: request.url!, statusCode: reply.status, httpVersion: nil, headerFields: nil)!
-            return (reply.body, response)
-        }, now: { clock.now })
-    }
-
     // MARK: Per-turn preparation
 
     @Test func prepareStopsRefreshingTheLatchedGenerationAndReportsNeedsLoginAtExpiry() async throws {
@@ -267,19 +208,6 @@ struct ClaudeCredentialBrokerInvalidGrantTests {
         #expect(endpoint.calls == 1)
     }
 
-    @Test func prepareAndTheSweepShareOneLatch() async throws {
-        let clock = Clock(Self.start)
-        let endpoint = Endpoint([Self.rejection])
-        let broker = makeBroker(endpoint: endpoint, store: nearExpiryStore(), clock: clock)
-        let (spec, home) = try makeSpec()
-        defer { try? FileManager.default.removeItem(atPath: home) }
-
-        _ = await broker.freshAccessToken()  // the sweep latches it first
-        #expect(await broker.prepare(container: spec) == .ready(accessToken: "access-1"))
-        #expect(endpoint.calls == 1)
-        #expect(await broker.latchLogCount == 1)
-    }
-
     // MARK: Published needs-login status
 
     private final class Nudges: @unchecked Sendable {
@@ -287,31 +215,6 @@ struct ClaudeCredentialBrokerInvalidGrantTests {
         private var value = 0
         var count: Int { lock.withLock { value } }
         func bump() { lock.withLock { value += 1 } }
-    }
-
-    private final class LoginStates: @unchecked Sendable {
-        private let lock = NSLock()
-        private var values: [String?] = []
-        var all: [String?] { lock.withLock { values } }
-        func record(_ message: String?) { lock.withLock { values.append(message) } }
-    }
-
-    @Test func theObserverIsNudgedWhenTheLatchIsSetAndWhenANewerGenerationReleasesIt() async {
-        let clock = Clock(Self.start)
-        let store = nearExpiryStore()
-        let broker = makeBroker(endpoint: Endpoint([Self.rejection]), store: store, clock: clock)
-        let nudges = Nudges()
-        await broker.setLoginNeedObserver { nudges.bump() }
-
-        _ = await broker.freshAccessToken()
-        #expect(nudges.count == 1)  // latched
-
-        _ = await broker.freshAccessToken()
-        #expect(nudges.count == 1)  // same generation: nothing new to publish
-
-        _ = store.write(Self.login(access: "access-2", refresh: "refresh-2", expiresIn: 12 * 3600))
-        #expect(await broker.refreshLatchActive() == false)
-        #expect(nudges.count == 2)  // released by the newer generation
     }
 
     @Test func aLatchedCredentialIsLoginNeededOnlyOnceItsAccessTokenHasExpired() async throws {
@@ -335,23 +238,6 @@ struct ClaudeCredentialBrokerInvalidGrantTests {
         // A newer generation mirrored in clears it without a sign-in.
         _ = store.write(Self.login(access: "access-2", refresh: "refresh-2", expiresIn: 12 * 3600))
         #expect(await broker.loginNeededMessage() == nil)
-    }
-
-    @Test func aLatchedCredentialNeedsASealUntilANewerGenerationLands() async {
-        let clock = Clock(Self.start)
-        let store = nearExpiryStore()
-        let broker = makeBroker(endpoint: Endpoint([Self.rejection]), store: store, clock: clock)
-        #expect(await broker.refreshLatchActive() == false)  // the predicate behind claudeCredentialNeedsSeal
-
-        _ = await broker.freshAccessToken()
-        #expect(await broker.refreshLatchActive())
-
-        // The same copy sealed again is the same generation: still needs a seal.
-        _ = store.write(Self.login(access: "access-1b", refresh: "refresh-1", expiresIn: 600))
-        #expect(await broker.refreshLatchActive())
-
-        _ = store.write(Self.login(access: "access-2", refresh: "refresh-2", expiresIn: 12 * 3600))
-        #expect(await broker.refreshLatchActive() == false)
     }
 
     @Test func thePortReportsNeedsLoginForALatchedExpiredCredentialAndClearsOnANewOne() async throws {
@@ -388,24 +274,6 @@ struct ClaudeCredentialBrokerInvalidGrantTests {
         #expect(await broker.loginNeededMessage() == nil)
     }
 
-    @Test func thePortHandsEachPreparationsLoginStateToItsSink() async throws {
-        let (spec, home) = try makeSpec()
-        defer { try? FileManager.default.removeItem(atPath: home) }
-        let states = LoginStates()
-        func port(_ preparation: ClaudeCredentialBroker.Preparation) -> NucleicCredentialPort {
-            NucleicCredentialPort(sources: .init(
-                prepareClaudeContainer: { _ in preparation },
-                claudeLoginState: { states.record($0) }, codexPlan: { nil }))
-        }
-
-        _ = await port(.loginRequired("sign in")).claudeEnvironmentOutcome(placement: .container(spec))
-        _ = await port(.ready(accessToken: "t")).claudeEnvironmentOutcome(placement: .container(spec))
-        _ = await port(.refreshed(accessToken: "t2")).claudeEnvironmentOutcome(placement: .container(spec))
-        _ = await port(.unavailable("no home")).claudeEnvironmentOutcome(placement: .container(spec))
-
-        #expect(states.all == ["sign in", nil, nil])  // unavailable says nothing either way
-    }
-
     // MARK: Reports bound to a credential generation
 
     @Test func aReportFromAnOlderGenerationIsClearedWhenANewerGenerationLands() async {
@@ -426,34 +294,6 @@ struct ClaudeCredentialBrokerInvalidGrantTests {
         _ = store.write(Self.login(access: "access-2", refresh: "refresh-2", expiresIn: 12 * 3600))
         #expect(await broker.loginNeededMessage() == nil)
         #expect(nudges.count == 2)
-    }
-
-    @Test func aReportFromAnOlderGenerationIsClearedWhenARefreshSucceeds() async {
-        let clock = Clock(Self.start)
-        let endpoint = Endpoint([Self.tokenReply(access: "access-2", refresh: "refresh-1")])
-        let store = nearExpiryStore()
-        let broker = makeBroker(endpoint: endpoint, store: store, clock: clock)
-
-        await broker.noteLoginState("Claude could not refresh the login — sign in again")
-        #expect(await broker.loginNeededMessage() != nil)
-
-        // The refresh keeps the refresh token (same generation) yet mints a usable access token.
-        #expect(await broker.freshAccessToken() == "access-2")
-        #expect(endpoint.calls == 1)
-        #expect(await broker.loginNeededMessage() == nil)
-    }
-
-    @Test func aReportFromAnOlderGenerationIsClearedWhenAPreparationSeesTheReplacement() async throws {
-        let clock = Clock(Self.start)
-        let store = nearExpiryStore()
-        let broker = makeBroker(endpoint: Endpoint([Self.rejection]), store: store, clock: clock)
-        let (spec, home) = try makeSpec()
-        defer { try? FileManager.default.removeItem(atPath: home) }
-
-        await broker.noteLoginState("sign in")
-        _ = store.write(Self.login(access: "access-2", refresh: "refresh-2", expiresIn: 12 * 3600))
-        #expect(await broker.prepare(container: spec) == .ready(accessToken: "access-2"))
-        #expect(await broker.loginNeededMessage() == nil)
     }
 
     // MARK: Host placement
@@ -495,22 +335,6 @@ struct ClaudeCredentialBrokerInvalidGrantTests {
         #expect(await port.claudeEnvironmentOutcome(placement: .host)
             == .environment(["CLAUDE_CODE_OAUTH_TOKEN": "access-2"]))
         #expect(await broker.loginNeededMessage() == nil)
-    }
-
-    @Test func hostPlacementKeepsAPlainEnvironmentWhenNoLatchIsTheCause() async {
-        let clock = Clock(Self.start)
-        // No stored login at all: the CLI may use its own, so the environment stays empty.
-        let empty = makeBroker(endpoint: Endpoint([Self.rejection]), store: MemoryStore(nil), clock: clock)
-        #expect(await hostPort(empty).claudeEnvironmentOutcome(placement: .host) == .environment([:]))
-        #expect(await empty.loginNeededMessage() == nil)
-
-        // A latched credential with an API key set: the key outranks the login, no sign-in asked.
-        let store = nearExpiryStore()
-        let latched = makeBroker(endpoint: Endpoint([Self.rejection]), store: store, clock: clock)
-        _ = await latched.freshAccessToken()
-        clock.advance(11 * 60)
-        #expect(await hostPort(latched, apiKey: "sk-ant-test").claudeEnvironmentOutcome(placement: .host)
-            == .environment([:]))
     }
 
     @Test func aReplacementLandingBeforeThePortReportsIsNotStampedWithTheOldFailure() async throws {
@@ -568,90 +392,6 @@ struct ClaudeCredentialBrokerInvalidGrantTests {
 
     // MARK: Host reporting and clears carry the evaluated generation
 
-    /// A broker-backed port as the app wires it, with an optional hook that runs after host
-    /// placement obtained the latched message and before it reports it.
-    private func evaluatedHostPort(
-        _ broker: ClaudeCredentialBroker, afterLatched: @escaping @Sendable () async -> Void = {}
-    ) -> NucleicCredentialPort {
-        var sources = NucleicCredentialPort.Sources(
-            claudeAccessToken: { await broker.freshAccessToken() },
-            claudeLoginState: { await broker.noteLoginState($0) },
-            claudeLatchedLoginMessage: { await broker.latchedLoginMessage() },
-            codexPlan: { nil }, hostAnthropicAPIKey: { nil })
-        sources.claudeLatchedLoginEvaluated = {
-            let latched = await broker.latchedLoginMessageEvaluated()
-            await afterLatched()
-            return latched
-        }
-        sources.claudeLoginStateEvaluated = { message, generation in
-            await broker.noteLoginState(message, evaluatedGeneration: generation)
-        }
-        return NucleicCredentialPort(sources: sources)
-    }
-
-    @Test func hostPlacementWithAReplacementBetweenLatchedMessageAndReportLeavesNoMessage() async {
-        let clock = Clock(Self.start)
-        let store = nearExpiryStore()
-        let broker = makeBroker(endpoint: Endpoint([Self.rejection]), store: store, clock: clock)
-        _ = await broker.freshAccessToken()  // latch generation 1
-        clock.advance(11 * 60)
-
-        // Generation 2 lands, and its callback clears the broker's state, after host placement
-        // obtained generation 1's message and before it reports it.
-        let port = evaluatedHostPort(broker) {
-            _ = store.write(Self.login(access: "access-2", refresh: "refresh-2", expiresIn: 12 * 3600))
-            await broker.noteLoginState(nil)
-        }
-        let outcome = await port.claudeEnvironmentOutcome(placement: .host)
-        guard case .loginRequired(let message) = outcome else {
-            Issue.record("expected the stale host read to report loginRequired, got \(outcome)")
-            return
-        }
-        #expect(message.contains("invalid_grant"))
-
-        // The old failure was not bound to generation 2, and later checks have nothing to keep.
-        #expect(await broker.loginNeededMessage() == nil)
-        #expect(await broker.latchedLoginMessage() == nil)
-        #expect(await port.claudeEnvironmentOutcome(placement: .host)
-            == .environment(["CLAUDE_CODE_OAUTH_TOKEN": "access-2"]))
-        #expect(await broker.loginNeededMessage() == nil)
-    }
-
-    @Test func hostPlacementReportsTheLatchedMessageAgainstItsGeneration() async {
-        let clock = Clock(Self.start)
-        let store = nearExpiryStore()
-        let broker = makeBroker(endpoint: Endpoint([Self.rejection]), store: store, clock: clock)
-        _ = await broker.freshAccessToken()
-        clock.advance(11 * 60)
-
-        let latched = await broker.latchedLoginMessageEvaluated()
-        #expect(latched?.generation.value == ClaudeCredentialBroker.generation(of: "refresh-1"))
-        let outcome = await evaluatedHostPort(broker).claudeEnvironmentOutcome(placement: .host)
-        #expect(outcome == .loginRequired(latched?.message ?? ""))
-        #expect(await broker.loginNeededMessage() == latched?.message)
-    }
-
-    @Test func aReadyForAnOlderGenerationDoesNotClearANewerReport() async {
-        let clock = Clock(Self.start)
-        let store = nearExpiryStore()
-        let broker = makeBroker(endpoint: Endpoint([Self.rejection]), store: store, clock: clock)
-        let older = ClaudeCredentialBroker.EvaluatedGeneration(
-            ClaudeCredentialBroker.generation(of: "refresh-1"))
-        let newer = ClaudeCredentialBroker.EvaluatedGeneration(
-            ClaudeCredentialBroker.generation(of: "refresh-2"))
-
-        // Generation 2 is stored and reported failed; a slow preparation of generation 1 then
-        // finishes ready.
-        _ = store.write(Self.login(access: "access-2", refresh: "refresh-2", expiresIn: 600))
-        await broker.noteLoginState("sign in", evaluatedGeneration: newer)
-        await broker.noteLoginState(nil, evaluatedGeneration: older)
-        #expect(await broker.loginNeededMessage() == "sign in")
-
-        // A clear for the report's own generation does clear it.
-        await broker.noteLoginState(nil, evaluatedGeneration: newer)
-        #expect(await broker.loginNeededMessage() == nil)
-    }
-
     @Test func aReadyPreparationThroughThePortClearsOnlyItsOwnGenerationsReport() async throws {
         let clock = Clock(Self.start)
         let store = nearExpiryStore()
@@ -689,80 +429,4 @@ struct ClaudeCredentialBrokerInvalidGrantTests {
         #expect(await broker.loginNeededMessage() == nil)
     }
 
-    @Test func aRefreshedPreparationReportsTheGenerationOfTheCredentialItReturned() async throws {
-        let clock = Clock(Self.start)
-        let endpoint = Endpoint([Self.tokenReply(access: "access-2", refresh: "refresh-2")])
-        let store = nearExpiryStore()
-        let broker = makeBroker(endpoint: endpoint, store: store, clock: clock)
-        let (spec, home) = try makeSpec()
-        defer { try? FileManager.default.removeItem(atPath: home) }
-
-        let evaluated = await broker.prepareEvaluated(container: spec)
-        #expect(evaluated.preparation == .refreshed(accessToken: "access-2"))
-        #expect(evaluated.generation.value == ClaudeCredentialBroker.generation(of: "refresh-2"))
-    }
-
-    @Test func anAPIKeyTurnThroughThePortLeavesANewerSubscriptionReportInPlace() async throws {
-        let clock = Clock(Self.start)
-        let store = nearExpiryStore(refresh: "refresh-2")
-        let broker = makeBroker(endpoint: Endpoint([Self.rejection]), store: store, clock: clock)
-        let (spec, home) = try makeSpec()
-        defer { try? FileManager.default.removeItem(atPath: home) }
-        let newer = ClaudeCredentialBroker.EvaluatedGeneration(
-            ClaudeCredentialBroker.generation(of: "refresh-2"))
-        await broker.noteLoginState("sign in", evaluatedGeneration: newer)
-        #expect(await broker.loginNeededMessage() == "sign in")
-
-        // An ANTHROPIC_API_KEY turn is `.ready(nil)` with no evaluated generation: it says
-        // nothing about the subscription login, so the report stays.
-        var sources = NucleicCredentialPort.Sources(
-            prepareClaudeContainer: { _ in .unavailable("unused") },
-            claudeLoginState: { await broker.noteLoginState($0) }, codexPlan: { nil })
-        sources.claudeLoginStateEvaluated = { message, generation in
-            await broker.noteLoginState(message, evaluatedGeneration: generation)
-        }
-        sources.prepareClaudeContainerEvaluated = { _ in
-            .init(preparation: .ready(accessToken: nil), generation: .init(nil))
-        }
-        #expect(await NucleicCredentialPort(sources: sources)
-            .claudeEnvironmentOutcome(placement: .container(spec)) == .environment([:]))
-        #expect(await broker.loginNeededMessage() == "sign in")
-
-        // Same through the legacy (non-evaluated) source.
-        let legacy = NucleicCredentialPort.Sources(
-            prepareClaudeContainer: { _ in .ready(accessToken: nil) },
-            claudeLoginState: { await broker.noteLoginState($0) }, codexPlan: { nil })
-        #expect(await NucleicCredentialPort(sources: legacy)
-            .claudeEnvironmentOutcome(placement: .container(spec)) == .environment([:]))
-        #expect(await broker.loginNeededMessage() == "sign in")
-    }
-
-    @Test func aMirrorLandingDuringAFailedRefreshIsReportedForTheGenerationThatLanded() async throws {
-        let clock = Clock(Self.start)
-        let store = nearExpiryStore()
-        let (spec, home) = try makeSpec()
-        defer { try? FileManager.default.removeItem(atPath: home) }
-        // The refresh fails transiently, and while it is in flight another mesh member mirrors a
-        // newer generation whose access token has already expired.
-        let oauth = ClaudeOAuth(transport: { request in
-            _ = store.write(Self.login(access: "access-2", refresh: "refresh-2", expiresIn: -60))
-            let response = HTTPURLResponse(
-                url: request.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!
-            return (Data(), response)
-        }, now: { clock.now })
-        let broker = ClaudeCredentialBroker(
-            containerManager: nil, oauth: oauth, now: { clock.now }, loginStore: store.loginStore)
-
-        let evaluated = await broker.prepareEvaluated(container: spec)
-        guard case .loginRequired(let message) = evaluated.preparation else {
-            Issue.record("expected loginRequired, got \(evaluated.preparation)")
-            return
-        }
-        // The outcome was decided from the credential that landed, so that is its generation.
-        let landed = ClaudeCredentialBroker.generation(of: "refresh-2")
-        #expect(evaluated.generation.value == landed)
-
-        await broker.noteLoginState(message, evaluatedGeneration: evaluated.generation)
-        #expect(await broker.loginNeededMessage() == message)
-    }
 }

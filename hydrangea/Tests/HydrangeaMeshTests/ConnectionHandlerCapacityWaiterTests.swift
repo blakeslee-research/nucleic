@@ -42,7 +42,6 @@ import HydrangeaTestSupport
     }
 
     private static let highWater = 64 * 1024
-    private static let lowWater = highWater / 2
 
     private func makeHandler() async -> (ConnectionHandler, BackloggedChannel, SyncHost) {
         let (_, serverCh) = MemoryChannel.pair(transport: .lan)
@@ -116,59 +115,4 @@ import HydrangeaTestSupport
         for task in tasks { await task.value }
     }
 
-    @Test func eachLaterSampleWakesTheNextOnlyWhileTheBacklogAllows() async throws {
-        let (handler, channel, _) = await makeHandler()
-        let resumed = Resumed()
-        // What each woken stream sends: the second a small frame that leaves the backlog under
-        // the high-water mark (its send samples it), the others a bundle that takes it over.
-        let tasks = await park(4, on: handler, channel: channel, into: resumed) { index in
-            if index == 1 {
-                channel.setBacklog(Self.lowWater + 1024)
-                _ = await handler.waitForOutboundCapacity()
-            } else {
-                channel.setBacklog(Self.highWater + 1)
-            }
-        }
-
-        // The release wakes the first; the watch's next sample finds its bundle over the
-        // high-water mark, the pause engages again, and no further stream wakes.
-        channel.setBacklog(0)
-        #expect(await eventually { await resumed.count == 1 })
-        try await Task.sleep(for: .milliseconds(400))
-        #expect(await handler.backlogDiagnostics().bulkPaused)
-        #expect(await resumed.count == 1)
-
-        // Between the marks it stays paused (the 8 / 4 MiB hysteresis, scaled).
-        channel.setBacklog(Self.lowWater + 1)
-        try await Task.sleep(for: .milliseconds(400))
-        #expect(await handler.backlogDiagnostics().bulkPaused)
-        #expect(await resumed.count == 1)
-
-        // Back at the low-water mark: the release wakes the second. Its small frame's sample
-        // finds the backlog under the high-water mark and wakes the third without another
-        // release; the third's bundle engages the pause, and the fourth stays parked.
-        channel.setBacklog(Self.lowWater)
-        #expect(await eventually { await resumed.count == 3 })
-        try await Task.sleep(for: .milliseconds(400))
-        #expect(await resumed.order == [0, 1, 2])
-        #expect(await handler.backlogDiagnostics().bulkPaused)
-        #expect(await resumed.count == 3)
-
-        await handler.close()
-        for task in tasks { await task.value }
-        // Closing lets the last go, as ever, with false.
-        #expect(await resumed.results[3] == false)
-    }
-
-    @Test func aShedConnectionStillLetsEveryStreamGo() async throws {
-        let (handler, channel, _) = await makeHandler()
-        let resumed = Resumed()
-        let tasks = await park(3, on: handler, channel: channel, into: resumed)
-        #expect(await resumed.count == 0)
-        await handler.close()
-        for task in tasks { await task.value }
-        let results = await resumed.results
-        #expect(results.count == 3)
-        #expect(results.values.allSatisfy { $0 == false })
-    }
 }

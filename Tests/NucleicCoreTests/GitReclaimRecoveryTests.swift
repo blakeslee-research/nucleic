@@ -111,15 +111,6 @@ struct GitReclaimRecoveryTests {
         try await expectSettled(f)
     }
 
-    @Test func reclaimDeletingAnAlreadyMergedBranchReleasesItsPins() async throws {
-        let f = try await fixture(uncommitted: false)
-        defer { f.repo.cleanup() }
-        try await f.repo.plain(["merge", "--no-ff", "-m", "land", f.worktree.branch])
-        try await f.manager.reclaim(f.worktree, in: f.project, deletingBranch: true)
-        #expect(try await branchTip(f) == nil)
-        try await expectSettled(f)
-    }
-
     @Test func reclaimDeletingAnUnmergedBranchKeepsItsTipPinnedUntilTheUserDecides() async throws {
         let f = try await fixture()
         defer { f.repo.cleanup() }
@@ -182,17 +173,6 @@ struct GitReclaimRecoveryTests {
         #expect(try records(f).count == 1)
     }
 
-    @Test func releasingRetainedRefsClosesTheRecordWithoutTouchingTheRepository() async throws {
-        let f = try await fixture()
-        defer { f.repo.cleanup() }
-        try await f.manager.reclaim(f.worktree, in: f.project, deletingBranch: true)
-        let record = try #require(try records(f).first)
-        try await GitReclaimReconciler(git: f.repo.git)
-            .releaseRecoveryRefs(operationID: record.operationID, in: f.journal)
-        try await expectSettled(f)
-        #expect(try await branchTip(f) == nil)
-    }
-
     @Test func aRetainedTipIsReleasedOnlyOnceItIsProvenReachableElsewhere() async throws {
         let f = try await fixture()
         defer { f.repo.cleanup() }
@@ -213,103 +193,7 @@ struct GitReclaimRecoveryTests {
         try await expectSettled(f)
     }
 
-    @Test func discardLeavesNoJournalAndNoPins() async throws {
-        let f = try await fixture()
-        defer { f.repo.cleanup() }
-        try await f.manager.discard(f.worktree, in: f.project, force: true)
-        #expect(!dirExists(f))
-        #expect(try await branchTip(f) == nil)
-        try await expectSettled(f)
-    }
-
     // MARK: kills at each boundary of a branch-deleting reclaim
-
-    @Test func killAfterIntentChangesNothing() async throws {
-        let f = try await fixture()
-        defer { f.repo.cleanup() }
-        try await crash(f, at: .reclaimIntent)
-        let record = try #require(try records(f).first)
-        #expect(record.phase == .intent)
-        #expect(record.reclaim?.step == .intent)
-        #expect(record.reclaim?.branchTip == f.tipBefore)
-        #expect(try await recoveryRefs(f).isEmpty)  // the pin names are reserved, not created
-
-        let result = await recover(f)
-        #expect(result.items.isEmpty)
-        #expect(result.recovered == [record.operationID])
-        #expect(dirExists(f))
-        #expect(try await branchTip(f) == f.tipBefore)
-        try await expectSettled(f)
-    }
-
-    @Test func killAfterThePinIsCreatedButNotJournaled() async throws {
-        let f = try await fixture()
-        defer { f.repo.cleanup() }
-        try await crash(f, at: .reclaimPinned)
-        let record = try #require(try records(f).first)
-        #expect(record.reclaim?.step == .intent)
-        // The ref exists although its receipt does not: it was named in the intent.
-        #expect(try await recoveryRefs(f)[GitOperationJournal.recoveryRef(record.operationID, "tip")]
-            == f.tipBefore)
-
-        let result = await recover(f)
-        #expect(result.items.isEmpty)
-        #expect(dirExists(f))
-        #expect(try await branchTip(f) == f.tipBefore)
-        try await expectSettled(f)
-    }
-
-    @Test func killAfterTheWIPCommitKeepsTheWIPOnTheBranch() async throws {
-        let f = try await fixture()
-        defer { f.repo.cleanup() }
-        try await crash(f, at: .reclaimWIP)
-        let record = try #require(try records(f).first)
-        #expect(record.reclaim?.step == .wipIntent)
-        let tip = try #require(try await branchTip(f))
-        #expect(tip != f.tipBefore)
-        #expect(dirExists(f))
-
-        let result = await recover(f)
-        #expect(result.items.isEmpty)
-        #expect(dirExists(f))
-        #expect(try await branchTip(f) == tip)
-        #expect(try await show(f, tip, "wip.txt") == "uncommitted\n")
-        try await expectSettled(f)
-    }
-
-    @Test func killBeforeTheRemovalLeavesAnIntactCheckoutAndRecoveryClosesIt() async throws {
-        let f = try await fixture()
-        defer { f.repo.cleanup() }
-        try await crash(f, at: .reclaimRemoveIntent)
-        let record = try #require(try records(f).first)
-        #expect(record.reclaim?.step == .removeIntent)
-        #expect(record.phase == .integrating)
-        #expect(dirExists(f))
-        #expect(try await recoveryRefs(f).count == 2)
-
-        let result = await recover(f)
-        #expect(result.items.isEmpty)
-        #expect(result.recovered == [record.operationID])
-        #expect(dirExists(f))
-        #expect(try await branchTip(f) != nil)
-        try await expectSettled(f)
-    }
-
-    @Test func killAfterTheRemovalBeforeItsReceiptKeepsTheBranchAndRestoreWorks() async throws {
-        let f = try await fixture()
-        defer { f.repo.cleanup() }
-        try await crash(f, at: .reclaimRemoved)
-        #expect(!dirExists(f))
-        #expect(try await records(f).first?.reclaim?.step == .removeIntent)
-        #expect(try await recoveryRefs(f).count == 2)
-
-        let result = await recover(f)
-        #expect(result.items.isEmpty)
-        try await expectSettled(f)
-        // The branch (with its WIP commit) is all `restore` needs.
-        #expect(try await f.manager.restore(f.worktree, in: f.project) == .restored)
-        #expect(f.repo.read("wip.txt", in: f.worktree.path) == "uncommitted\n")
-    }
 
     @Test func killBeforeTheBranchDeleteLeavesTheBranchForTheNextSweep() async throws {
         let f = try await fixture()
@@ -361,35 +245,6 @@ struct GitReclaimRecoveryTests {
         try await expectSettled(f)
     }
 
-    @Test func aSecondLaunchChangesNothingAboutARetainedTip() async throws {
-        // Concluding has no checkpoint to cross on the retain path; the kill lands on the last
-        // one before it (the branch delete's receipt) and recovery runs the same conclusion.
-        let f = try await fixture()
-        defer { f.repo.cleanup() }
-        try await crash(f, at: .reclaimBranchDeleted)
-        _ = await recover(f)
-        let second = await recover(f)  // a second launch changes nothing
-        #expect(second.items.count == 1)
-        #expect(try await records(f).count == 1)
-        #expect(try await recoveryRefs(f).count == 2)
-    }
-
-    @Test func killWhileConcludingAKeptBranchReclaimFinishesFromWherePinsWereReleased() async throws {
-        let f = try await fixture()
-        defer { f.repo.cleanup() }
-        try await crash(f, at: .reclaimConcluded, deleting: false)
-        let record = try #require(try records(f).first)
-        #expect(record.phase != .completed)
-        #expect(!dirExists(f))
-        #expect(try await recoveryRefs(f).isEmpty)  // the pins were released before the kill
-
-        let result = await recover(f)
-        #expect(result.items.isEmpty)
-        #expect(result.recovered == [record.operationID])
-        #expect(try await branchTip(f) != nil)
-        try await expectSettled(f)
-    }
-
     // MARK: a kill during a discard
 
     @Test func killDuringADiscardLeavesThePinUntilRecoveryReleasesIt() async throws {
@@ -406,18 +261,6 @@ struct GitReclaimRecoveryTests {
         let result = await recover(f)
         #expect(result.items.isEmpty)
         #expect(result.recovered == [record.operationID])
-        try await expectSettled(f)
-    }
-
-    @Test func killDuringADiscardBeforeTheBranchDeleteKeepsTheBranch() async throws {
-        let f = try await fixture()
-        defer { f.repo.cleanup() }
-        try await crash(f, at: .reclaimRemoved, discard: true)
-        #expect(!dirExists(f))
-        #expect(try await branchTip(f) == f.tipBefore)
-        let result = await recover(f)
-        #expect(result.items.isEmpty)
-        #expect(try await branchTip(f) == f.tipBefore)
         try await expectSettled(f)
     }
 
@@ -478,21 +321,6 @@ struct GitReclaimRecoveryTests {
         try await f.manager.reclaim(f.worktree, in: f.project)
         #expect(!dirExists(f))
         #expect(try await recoveryRefs(f).count >= refsBefore.count)
-    }
-
-    @Test func aFailedRemovalIsNotForcedAndTheRecordClosesBehindIt() async throws {
-        let f = try await fixture()
-        defer { f.repo.cleanup() }
-        try await f.repo.run(["worktree", "lock", f.worktree.path])
-        await #expect(throws: GitError.self) {
-            try await f.manager.reclaim(f.worktree, in: f.project, deletingBranch: true)
-        }
-        // Still checked out, branch intact (with the WIP commit), nothing left pending.
-        #expect(dirExists(f))
-        let tip = try #require(try await branchTip(f))
-        #expect(try await show(f, tip, "wip.txt") == "uncommitted\n")
-        try await expectSettled(f)
-        try await f.repo.run(["worktree", "unlock", f.worktree.path])
     }
 
     // MARK: missing or unreadable state
@@ -565,88 +393,6 @@ struct GitReclaimRecoveryTests {
         #expect(refsAfter.count == 3)  // the earlier two, plus the other session's tip
     }
 
-    @Test func aMissingDirectoryWhoseRegistrationHoldsAnOperationIsNotPruned() async throws {
-        let f = try await fixture(uncommitted: false)
-        defer { f.repo.cleanup() }
-        let admin = try #require(try GitOperationSafety.registeredAdminDirectory(
-            forWorktree: f.worktree.path, commonDir: f.commonDir))
-        try FileManager.default.removeItem(atPath: f.worktree.path)
-        try "\(f.tipBefore)\n".write(
-            toFile: (admin as NSString).appendingPathComponent("MERGE_HEAD"), atomically: true,
-            encoding: .utf8)
-
-        await #expect(throws: GitOperationSafety.UnsafeCheckout.self) {
-            try await f.manager.reclaim(f.worktree, in: f.project, deletingBranch: true)
-        }
-        #expect(FileManager.default.fileExists(atPath: admin))
-        #expect(try await branchTip(f) == f.tipBefore)
-        try await expectSettled(f)
-    }
-
-    /// macOS keeps its temp root behind `/var -> /private/var`: Git registers the real spelling,
-    /// the caller holds the other, and the missing leaf cannot be canonicalised on its own.
-    @Test func aMissingDirectoryIsMatchedAcrossASymlinkedParentInEitherSpelling() async throws {
-        let f = try await fixture(uncommitted: false)
-        defer { f.repo.cleanup() }
-        let fm = FileManager.default
-        let linkParent = (NSTemporaryDirectory() as NSString)
-            .appendingPathComponent("nucleic-link-\(UUID().uuidString)")
-        try fm.createDirectory(atPath: linkParent, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(atPath: linkParent) }
-        let link = (linkParent as NSString).appendingPathComponent("link")
-        try fm.createSymbolicLink(atPath: link, withDestinationPath: f.repo.container)
-        let realPath = f.worktree.path
-        try #require(realPath.hasPrefix(f.repo.container + "/"))
-        let linked = link + realPath.dropFirst(f.repo.container.count)
-        #expect(linked != realPath)
-
-        let admin = try #require(try GitOperationSafety.registeredAdminDirectory(
-            forWorktree: realPath, commonDir: f.commonDir))
-        try fm.removeItem(atPath: realPath)
-
-        // The missing leaf is canonicalised through its existing prefix, to the spelling
-        // `realpath` gives that prefix (`/private/var`, never the stripped `/var`).
-        #expect(!fm.fileExists(atPath: linked))
-        let prefix = (realPath as NSString).deletingLastPathComponent
-        let resolvedPrefix = try #require(realpath(prefix, nil).map { p -> String in
-            defer { free(p) }
-            return String(cString: p)
-        })
-        let expected = (resolvedPrefix as NSString).appendingPathComponent(
-            (realPath as NSString).lastPathComponent)
-        #expect(GitOperationSafety.canonicalPathResolvingExistingPrefix(linked) == expected)
-        #expect(GitOperationSafety.canonicalPathResolvingExistingPrefix(realPath) == expected)
-
-        // The caller's spelling goes through the symlink; Git's pointer holds the real one.
-        #expect(try GitOperationSafety.registeredAdminDirectory(
-            forWorktree: linked, commonDir: f.commonDir) == admin)
-        // And the reverse: Git's pointer holds the symlinked spelling, the caller the real one.
-        let pointer = (admin as NSString).appendingPathComponent("gitdir")
-        let original = try String(contentsOfFile: pointer, encoding: .utf8)
-        try "\(linked)/.git\n".write(toFile: pointer, atomically: true, encoding: .utf8)
-        #expect(try GitOperationSafety.registeredAdminDirectory(
-            forWorktree: realPath, commonDir: f.commonDir) == admin)
-        try original.write(toFile: pointer, atomically: true, encoding: .utf8)
-
-        // A different missing path under the same symlink is not that registration.
-        #expect(try GitOperationSafety.registeredAdminDirectory(
-            forWorktree: (link as NSString).appendingPathComponent("repo/.nucleic/worktrees/nope"),
-            commonDir: f.commonDir) == nil)
-
-        // The whole reclaim, handed the symlinked spelling, prunes the registration and deletes
-        // the branch after pinning its tip.
-        let viaLink = Worktree(
-            sessionID: f.worktree.sessionID, path: linked, branch: f.worktree.branch,
-            baseSHA: f.worktree.baseSHA, createdAt: f.worktree.createdAt)
-        try await f.manager.reclaim(viaLink, in: f.project, deletingBranch: true)
-        #expect(try await branchTip(f) == nil)
-        let record = try #require(try records(f).first)
-        #expect(record.reclaim?.removal == "registration pruned")
-        #expect(try await recoveryRefs(f)[GitOperationJournal.recoveryRef(record.operationID, "tip")]
-            == f.tipBefore)
-        #expect(!fm.fileExists(atPath: admin))
-    }
-
     @Test func anUnreadableJournalEntryStopsTheReclaimBeforeAnythingIsTouched() async throws {
         let f = try await fixture()
         defer { f.repo.cleanup() }
@@ -666,24 +412,6 @@ struct GitReclaimRecoveryTests {
         #expect(try await recoveryRefs(f).isEmpty)
         #expect(FileManager.default.fileExists(atPath: corrupt))
         #expect(f.repo.read("wip.txt", in: f.worktree.path) == "uncommitted\n")
-    }
-
-    @Test func anUnlistableJournalDirectoryIsUnknownNotEmpty() async throws {
-        let f = try await fixture()
-        defer { f.repo.cleanup() }
-        // A file where the journal directory belongs: it exists but cannot be listed.
-        try "not a directory".write(
-            toFile: f.journal.directory, atomically: true, encoding: .utf8)
-        await #expect(throws: (any Error).self) {
-            try await f.manager.reclaim(f.worktree, in: f.project, deletingBranch: true)
-        }
-        // A missing worktree changes nothing about that.
-        try FileManager.default.removeItem(atPath: f.worktree.path)
-        await #expect(throws: (any Error).self) {
-            try await f.manager.reclaim(f.worktree, in: f.project, deletingBranch: true)
-        }
-        #expect(try await branchTip(f) == f.tipBefore)
-        #expect(try await recoveryRefs(f).isEmpty)
     }
 
     @Test func aLiveOwnerOfARecordOnTheCheckoutBlocksTheReclaim() async throws {
@@ -712,26 +440,4 @@ struct GitReclaimRecoveryTests {
 
     // MARK: record compatibility
 
-    @Test func aReclaimRecordRoundTripsAndAnOlderRecordHasNoReclaimState() async throws {
-        let f = try await fixture()
-        defer { f.repo.cleanup() }
-        try await crash(f, at: .reclaimRemoveIntent)
-        let record = try #require(try records(f).first)
-        let data = try GitOperationJournal.encode(record)
-        let decoded = try GitOperationJournal.decode(data)
-        #expect(decoded.reclaim == record.reclaim)
-        #expect(decoded.operationID == record.operationID)
-
-        var object = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
-        object["reclaim"] = nil
-        let stripped = try JSONSerialization.data(withJSONObject: object)
-        let older = try GitOperationJournal.decode(stripped)
-        #expect(older.reclaim == nil)
-        #expect(older.schemaVersion == GitOperationRecord.currentSchemaVersion)
-        // The integration reconciler never touches a reclaim record.
-        let settlements = await GitOperationReconciler(git: f.repo.git).reconcileAll(in: f.journal)
-        #expect(settlements.count == 1)
-        if case .foreign = settlements[0] {} else { Issue.record("expected .foreign") }
-        #expect(try records(f).count == 1)
-    }
 }

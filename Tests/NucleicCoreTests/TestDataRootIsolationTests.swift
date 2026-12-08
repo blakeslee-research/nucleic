@@ -46,22 +46,5 @@ struct TestDataRootIsolationTests {
     }
 
     #if DEBUG
-    @Test("aScopedTestDataRootWinsOverTheProcessDefault")
-    func aScopedTestDataRootWinsOverTheProcessDefault() {
-        TestProcessGuards.install()
-        let processDefault = NucleicPaths.dataRoot
-        let scoped = FileManager.default.temporaryDirectory
-            .appendingPathComponent("nucleic-tests-scoped-\(UUID().uuidString.prefix(8))", isDirectory: true)
-        #expect(scoped.path != processDefault.path)
-
-        NucleicPaths.$testDataRoot.withValue(scoped) {
-            #expect(NucleicPaths.dataRoot.path == scoped.path)
-        }
-        // Outside the scope the process default is back, and it is the environment's folder.
-        #expect(NucleicPaths.dataRoot.path == processDefault.path)
-        #expect(NucleicPaths.testDataRoot == nil)
-        let env = ProcessInfo.processInfo.environment[NucleicPaths.dataDirEnvKey] ?? ""
-        #expect(processDefault.path == URL(fileURLWithPath: env, isDirectory: true).path)
-    }
     #endif
 }

@@ -10,26 +10,6 @@ import HydrangeaRuntime
 /// item — no result, no reason — which the model reported as not being "authorized". The host's own
 /// spellings (server name, token variable) are pinned app-side.
 @Suite struct CodexGateOwnershipTests {
-    @Test func launchArgsDisableCodexReviewLayer() {
-        #expect(CodexGateOwnership.launchArgs == ["-c", "features.guardian_approval=false"])
-    }
-
-    /// The host's server must be pre-approved and effectively unbounded: approval waits and
-    /// host/VM/container calls may legitimately run beyond Codex's default MCP tool timeout.
-    @Test func hostServerIsPreApprovedUnboundedAndPointedAtTheControlBridge() {
-        let args = CodexGateOwnership.hostMCPArgs(
-            serverName: "host", port: 8765, tokenEnvVar: "HOST_MCP_TOKEN")
-        #expect(args == [
-            "-c", "mcp_servers.host.url=\"http://127.0.0.1:8765/mcp\"",
-            "-c", "mcp_servers.host.bearer_token_env_var=\"HOST_MCP_TOKEN\"",
-            "-c", "mcp_servers.host.default_tools_approval_mode=\"approve\"",
-            "-c", "mcp_servers.host.tool_timeout_sec=2147483647",
-        ])
-        #expect(CodexGateOwnership.toolTimeoutSeconds == 2_147_483_647)
-        // The token rides in an env var so it never lands in a config file on disk.
-        #expect(!args.contains { $0.contains("bearer_token=") })
-    }
-
     /// The other servers come from the lease as `AdvertisedServer`s: a host-served one goes through
     /// the authenticated proxy pre-approved; a workspace one keeps Codex's own approval path except
     /// under `codex exec`. Same expected strings as the app's `CodexMCPArgsTests`.

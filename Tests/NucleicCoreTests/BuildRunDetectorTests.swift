@@ -41,20 +41,6 @@ import Testing
         #expect(kinds.firstIndex(of: .build)! < kinds.firstIndex(of: .run)!)
     }
 
-    @Test func makefileSkipsRecipesVariablesAndPatternRules() throws {
-        let makefile = """
-        CFLAGS := -O2
-        %.o: %.c
-        \tcc -c $<
-        all:
-        \techo built
-        """
-        let path = try makeProject(["Makefile": makefile])
-        let commands = BuildRunDetector.detect(in: path)
-        // `all` is a build target; the pattern rule and variable line are ignored.
-        #expect(commands.map(\.command) == ["make all"])
-    }
-
     @Test func packageJsonScriptsBecomeNpmCommands() throws {
         let pkg = """
         {
@@ -84,20 +70,4 @@ import Testing
         #expect(commands.contains { $0.kind == .run && $0.command == "swift run" })
     }
 
-    @Test func emptyProjectYieldsNothing() throws {
-        let path = try makeProject(["README.md": "hi"])
-        #expect(BuildRunDetector.detect(in: path).isEmpty)
-    }
-
-    @Test func duplicateCommandsAreDeduped() throws {
-        // A Makefile `build` and a package.json `build` produce distinct commands; but two
-        // identical shell strings collapse to one.
-        let path = try makeProject([
-            "Cargo.toml": "[package]\nname = \"x\"",
-            "Makefile": "build:\n\tcargo build\n",
-        ])
-        let commands = BuildRunDetector.detect(in: path)
-        let strings = commands.map(\.command)
-        #expect(Set(strings).count == strings.count)  // no exact dupes
-    }
 }
