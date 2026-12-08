@@ -144,6 +144,27 @@ struct SymmetricState {
 
 // MARK: - DH helpers
 
+/// X25519 refused to produce a usable shared secret: the peer's public key is a low-order
+/// point, so the agreement result is all zeros and known to anyone.
+struct LowOrderX25519PublicKey: Error, Equatable {}
+
+extension Curve25519.KeyAgreement.PrivateKey {
+    /// `sharedSecretFromKeyAgreement(with:)`, but throws `LowOrderX25519PublicKey` for an
+    /// all-zero result. CryptoKit already refuses these keys; swift-crypto's BoringSSL
+    /// backend (Linux, Windows) through 5.1.1 does not (GHSA-rch3-xxjq-365j). We pin 3.x, so
+    /// we check here ourselves, as the advisory says to. Every X25519 agreement in this
+    /// module goes through here, so both backends behave the same way.
+    func checkedSharedSecret(
+        with publicKey: Curve25519.KeyAgreement.PublicKey
+    ) throws -> SharedSecret {
+        let secret = try sharedSecretFromKeyAgreement(with: publicKey)
+        // Constant-time OR-fold: the result doesn't depend on where a non-zero byte is.
+        let accumulated = secret.withUnsafeBytes { $0.reduce(UInt8(0)) { $0 | $1 } }
+        guard accumulated != 0 else { throw LowOrderX25519PublicKey() }
+        return secret
+    }
+}
+
 enum NoiseDH {
     static func generate() -> Curve25519.KeyAgreement.PrivateKey {
         Curve25519.KeyAgreement.PrivateKey()
@@ -151,7 +172,7 @@ enum NoiseDH {
 
     static func agree(_ priv: Curve25519.KeyAgreement.PrivateKey, _ pub: Data) throws -> Data {
         let pk = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: pub)
-        let secret = try priv.sharedSecretFromKeyAgreement(with: pk)
+        let secret = try priv.checkedSharedSecret(with: pk)
         return secret.withUnsafeBytes { Data($0) }
     }
 }

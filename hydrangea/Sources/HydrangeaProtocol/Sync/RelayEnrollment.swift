@@ -78,7 +78,7 @@ private func enrollmentPoP(
     staticKeyB64: String
 ) throws -> Data {
     let ephPub = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: ephemeralPublicKey)
-    let shared = try staticKey.sharedSecretFromKeyAgreement(with: ephPub)
+    let shared = try staticKey.checkedSharedSecret(with: ephPub)
     let sharedBytes = shared.withUnsafeBytes { Data($0) }
     let message = Data((context + staticKeyB64).utf8)
     let mac = HMAC<SHA256>.authenticationCode(for: message, using: SymmetricKey(data: sharedBytes))
