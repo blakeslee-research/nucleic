@@ -329,8 +329,12 @@ struct SessionDetailView: View {
     private var contextUsage: ContextWindowUsage? {
         let used = projectionCache.value.metadata.contextInputTokens
         guard let used, used > 0 else { return nil }
+        // Orchestra (an active supervisor or a spawned worker) always runs Claude at 1M, so the
+        // meter measures against the same window the run compacts at.
+        let orchestra = isWorkerChat || ModelCatalog.isOrchestra(effectiveEffort)
         return ContextWindowUsage(
-            usedTokens: used, windowTokens: ModelCatalog.contextWindow(for: effectiveModel))
+            usedTokens: used,
+            windowTokens: ModelCatalog.contextWindow(for: effectiveModel, orchestra: orchestra))
     }
 
     /// The composer's Compact button action. Nil for a chat another device owns: its controller,

@@ -124,7 +124,9 @@ import HydrangeaTestSupport
         let backend = makeBackend(
             factory, configuration: .init(executable: script.path),
             hostData: ClaudeHostData(
-                contextWindowArguments: { $0 == "claude-fable-5-2" ? ["--context-window", "1m"] : [] },
+                contextWindowArguments: {
+                    $0.model == "claude-fable-5-2" ? ["--context-window", "1m"] : []
+                },
                 preAllowedHostTools: { _ in ["mcp__host__run", "mcp__host__absent"] },
                 modelProxy: proxy))
         let run = RunSpec(
@@ -243,7 +245,7 @@ import HydrangeaTestSupport
         #expect(data.permissionPromptTool == nil)
         #expect(data.hostExecToolName == nil)
         #expect(data.skippableToolNames.isEmpty)
-        #expect(data.contextWindowArguments("claude-fable-5-2").isEmpty)
+        #expect(data.contextWindowArguments(run).isEmpty)
         #expect(!data.prewarmEnabled())
         #expect(data.mcpConfigFilePrefix == "agent-mcp-")
         #expect(data.stepHookFilePrefix == "agent-step-hook-")

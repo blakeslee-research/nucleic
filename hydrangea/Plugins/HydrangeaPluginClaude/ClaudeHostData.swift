@@ -11,8 +11,9 @@ public struct ClaudeHostData: Sendable {
     /// `--resume`, so this is the resume path's whole contract with the launch. Default: the resume's
     /// own fields and extensions.
     public var resumeRun: @Sendable (ResumeSpec) -> RunSpec
-    /// The CLI arguments that carry the host's context-window policy for `model`.
-    public var contextWindowArguments: @Sendable (String?) -> [String]
+    /// The CLI arguments that carry the host's context-window policy for a run: its model, and any
+    /// host extension that changes the budget (a role that always needs the full window).
+    public var contextWindowArguments: @Sendable (RunSpec) -> [String]
     /// The host tools a run pre-allows through `--allowedTools`, qualified, before the lease filters
     /// them to what it advertises (`ClaudeCommandLine.leasedAllowedTools`).
     public var preAllowedHostTools: @Sendable (RunSpec) -> [String]
@@ -53,7 +54,7 @@ public struct ClaudeHostData: Sendable {
 
     public init(
         resumeRun: @escaping @Sendable (ResumeSpec) -> RunSpec = { ClaudeHostData.plainResumeRun($0) },
-        contextWindowArguments: @escaping @Sendable (String?) -> [String] = { _ in [] },
+        contextWindowArguments: @escaping @Sendable (RunSpec) -> [String] = { _ in [] },
         preAllowedHostTools: @escaping @Sendable (RunSpec) -> [String] = { _ in [] },
         preAllowAliases: [String: String] = [:],
         permissionPromptTool: String? = nil,

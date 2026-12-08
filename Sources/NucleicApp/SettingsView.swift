@@ -3233,6 +3233,8 @@ private struct AgentsSettingsTab: View {
     @AppStorage(ContainerServiceSettings.grokViaClaudeEnabledKey) private var grokViaClaude = false
     @AppStorage(AgentContextWindowSettings.gpt6SolOneMillionEnabledKey)
     private var gpt6SolOneMillionContext = false
+    @AppStorage(AgentContextWindowSettings.claudeOneMillionEnabledKey)
+    private var claudeOneMillionContext = false
     @AppStorage(ConversationCompactionModel.storageKey)
     private var compactionModel = ConversationCompactionModel.haiku.rawValue
 
@@ -3373,6 +3375,14 @@ private struct AgentsSettingsTab: View {
             }
 
             Section("Model context") {
+                Toggle("1M Context for Claude", isOn: $claudeOneMillionContext)
+                Text(
+                    "Claude Code now compacts Fable 5.2, Opus, Sonnet and Haiku 5.5 near 400K "
+                        + "tokens instead of their full 1M window, to lower usage on long "
+                        + "sessions. Turn this on to compact near 1M again. Orchestra always "
+                        + "uses 1M, for the supervisor and its workers, whatever this is set "
+                        + "to. Takes effect on the next agent turn.")
+                    .settingsCaption()
                 Toggle("1M Context for GPT-6.1 Sol", isOn: $gpt6SolOneMillionContext)
                 Text(
                     "Gives GPT-6.1 Sol a one-million-token context budget and compacts around "
@@ -3583,6 +3593,7 @@ private struct AgentsSettingsTab: View {
         .onChange(of: defaultIntelligenceLevel) { _, _ in pushDefaults() }
         .onChange(of: intelligencePinnedProvider) { _, _ in pushDefaults() }
         .onChange(of: gpt6SolOneMillionContext) { _, _ in pushDefaults() }
+        .onChange(of: claudeOneMillionContext) { _, _ in pushDefaults() }
     }
 
     @ViewBuilder
