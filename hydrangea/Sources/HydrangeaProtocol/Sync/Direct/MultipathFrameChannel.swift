@@ -138,6 +138,26 @@ public final class MultipathFrameChannel: FrameChannel, @unchecked Sendable {
     private var lastDirectSeqReceived: UInt64 = 0
     private var directBuffer: [(seq: UInt64, frame: Data)] = []
     private var directInboundSinceAck = 0
+    /// Payload bytes of the inbound direct frames not yet acknowledged to the peer.
+    private var directInboundBytesSinceAck = 0
+    /// The delayed-ACK timer: armed by the first unacknowledged inbound frame, so a short burst
+    /// followed by silence is still acknowledged. `ackTimerEpoch` retires a timer that fires
+    /// after an ACK already went out (or the leg was reset).
+    private var ackTimer: Task<Void, Never>?
+    private var ackTimerEpoch: UInt64 = 0
+
+    /// ACK after this many inbound direct frames…
+    static let ackFrameThreshold = 32
+    /// …or this many unacknowledged inbound payload bytes (large frames must not fill the
+    /// sender's retransmit buffer before the frame count is reached)…
+    static let ackByteThreshold = 256 * 1024
+    /// …or this long after the first unacknowledged frame, whichever comes first. Internal
+    /// and mutable so tests can shorten the timers; set before the leg is attached.
+    var delayedAckInterval: Duration = .milliseconds(200)
+    /// The watchdog's poll period and how long unacked frames may sit before the leg is
+    /// failed back (see `startWatchdog`). Same test hook as above.
+    var watchdogPollInterval: Duration = .seconds(5)
+    var ackStarvationLimit: Duration = .seconds(15)
 
     // Verify / resync rendezvous.
     private var probeNonce: UInt64?
@@ -247,6 +267,7 @@ public final class MultipathFrameChannel: FrameChannel, @unchecked Sendable {
         let teardown: ((any FrameChannel)?, Task<Void, Never>?, Task<Void, Never>?)? = lock.withLock {
             guard !closed else { return nil }
             closed = true
+            resetDirectAckStateLocked()
             retransmit.removeAll()
             retransmitBytes = 0
             pendingDuringFailback.removeAll()
@@ -502,15 +523,7 @@ public final class MultipathFrameChannel: FrameChannel, @unchecked Sendable {
                 }
                 lastDirectSeqReceived = seq
                 outContinuation?.yield(frame)
-                directInboundSinceAck += 1
-                if directInboundSinceAck >= 32, let key = bindingKey, let channel = direct {
-                    directInboundSinceAck = 0
-                    channel.send(
-                        Self.sequenced(
-                            seq: Self.controlSeqSentinel,
-                            frame: Control.encode(
-                                .ack, generation: generation, value: lastDirectSeqReceived, key: key)))
-                }
+                noteDirectInboundLocked(frames: 1, bytes: frame.count)
             } else {
                 // Peer already switched; our release point (its SWITCH marker) hasn't
                 // arrived on the relay leg yet. Hold — releasing early would jump the relay
@@ -519,6 +532,59 @@ public final class MultipathFrameChannel: FrameChannel, @unchecked Sendable {
             }
         }
         if gap { scheduleFailback() }
+    }
+
+    /// Account `frames` newly released inbound direct frames (`bytes` of payload) against the
+    /// ACK triggers: the 32-frame count, the 256 KiB byte threshold, or the delayed-ACK timer.
+    /// Caller holds `lock`.
+    private func noteDirectInboundLocked(frames: Int, bytes: Int) {
+        guard frames > 0 else { return }
+        directInboundSinceAck += frames
+        directInboundBytesSinceAck += bytes
+        if directInboundSinceAck >= Self.ackFrameThreshold
+            || directInboundBytesSinceAck >= Self.ackByteThreshold
+        {
+            sendDirectAckLocked()
+        } else if ackTimer == nil, !closed, direct != nil {
+            armAckTimerLocked()
+        }
+    }
+
+    /// Sends the cumulative ACK for everything released so far and resets the three triggers.
+    /// Caller holds `lock`.
+    private func sendDirectAckLocked() {
+        guard let key = bindingKey, let channel = direct else { return }
+        resetDirectAckStateLocked()
+        channel.send(
+            Self.sequenced(
+                seq: Self.controlSeqSentinel,
+                frame: Control.encode(
+                    .ack, generation: generation, value: lastDirectSeqReceived, key: key)))
+    }
+
+    /// Frame count, byte count and delayed-ACK timer back to idle. Caller holds `lock`.
+    private func resetDirectAckStateLocked() {
+        directInboundSinceAck = 0
+        directInboundBytesSinceAck = 0
+        ackTimerEpoch &+= 1
+        ackTimer?.cancel()
+        ackTimer = nil
+    }
+
+    /// Arms the delayed-ACK timer for the frames counted so far. Caller holds `lock`.
+    private func armAckTimerLocked() {
+        let epoch = ackTimerEpoch
+        let delay = delayedAckInterval
+        ackTimer = Task { [weak self] in
+            try? await ContinuousClock().sleep(for: delay)
+            guard !Task.isCancelled, let self else { return }
+            self.lock.withLock {
+                guard self.ackTimerEpoch == epoch, !self.closed,
+                      self.directInboundSinceAck > 0
+                else { return }
+                self.sendDirectAckLocked()
+            }
+        }
     }
 
     // MARK: Control handling
@@ -534,11 +600,17 @@ public final class MultipathFrameChannel: FrameChannel, @unchecked Sendable {
                 guard !closed else { return false }
                 inboundDirectActive = true
                 directBuffer.sort { $0.seq < $1.seq }
+                var releasedFrames = 0
+                var releasedBytes = 0
                 for (seq, frame) in directBuffer where seq == lastDirectSeqReceived + 1 {
                     lastDirectSeqReceived = seq
                     outContinuation?.yield(frame)
+                    releasedFrames += 1
+                    releasedBytes += frame.count
                 }
                 directBuffer.removeAll()
+                // Released frames are processed frames: they count toward the ACK like live ones.
+                noteDirectInboundLocked(frames: releasedFrames, bytes: releasedBytes)
                 // A follower (the target of a bridged leg) moves its own outbound onto the
                 // leg the peer just switched to: the client decided, by round-trip time.
                 return followsPeerSwitchGeneration == generation && direct != nil
@@ -731,7 +803,7 @@ public final class MultipathFrameChannel: FrameChannel, @unchecked Sendable {
             directPump = nil
             inboundDirectActive = false
             directBuffer.removeAll()
-            directInboundSinceAck = 0
+            resetDirectAckStateLocked()
             outbound = .relay
             notify = _onPathChanged
             restoredPath = primary.transport ?? .relay
@@ -759,6 +831,7 @@ public final class MultipathFrameChannel: FrameChannel, @unchecked Sendable {
             directPump = nil
             inboundDirectActive = false
             directBuffer.removeAll()
+            resetDirectAckStateLocked()
             return (channel, pump)
         }
         watchdog?.cancel()
@@ -773,11 +846,14 @@ public final class MultipathFrameChannel: FrameChannel, @unchecked Sendable {
         watchdog = Task { [weak self] in
             let clock = ContinuousClock()
             while !Task.isCancelled {
-                try? await clock.sleep(for: .seconds(5))
+                // OPT-0.1a fix round 1 (1a-4): read under `lock`, like the other two settings (the delayed-ACK timer is
+                // armed with `lock` held, the check below reads `ackStarvationLimit` inside `withLock`).
+                guard let pollInterval = self?.lock.withLock({ self?.watchdogPollInterval }) else { return }
+                try? await clock.sleep(for: pollInterval)
                 guard let self else { return }
                 let starving = self.lock.withLock {
                     self.outbound == .direct && !self.retransmit.isEmpty
-                        && clock.now - self.lastAckProgress > .seconds(15)
+                        && clock.now - self.lastAckProgress > self.ackStarvationLimit
                 }
                 if starving {
                     self.scheduleFailback()

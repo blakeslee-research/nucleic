@@ -1,6 +1,6 @@
 # Hydrangea Architecture & SDK/API Optimization Handoff
 
-Status: **PROPOSED HANDOFF (not yet scheduled in `HYDRANGEA_PLATFORM_PLAN.md`)**, 2026-12-07.
+Status: **SCHEDULED, 2026-12-08** (proposed 2026-12-07; tracker section "Track O: architecture optimisation" in [`HYDRANGEA_PLATFORM_PLAN.md`](HYDRANGEA_PLATFORM_PLAN.md); the body below is the original text, and the corrections, the owner's decisions and the location of the dispatch plan are in the last section, "Intake of 2026-12-08").
 Audited read-only against HEAD `5b4b32144` across all 33 Swift targets in `hydrangea/` (745 production files / 287,144 LOC; 686 test files / 255,977 LOC), `hydrangea/os/` (3,841 LOC), `hydrangea/shell/` (5,307 LOC), `Sources/NucleicCore/` + `Sources/NucleicApp/` integration, and all specifications in `hydrangea/docs/`.
 
 Purpose: Give a long-running orchestrator agent a self-contained, file-and-line-grounded architectural review, target design blueprint, owner-decision gate table, and phased work-package catalog (`OPT-0.*` through `OPT-3.*`) ready to integrate directly into [`HYDRANGEA_PLATFORM_PLAN.md`](HYDRANGEA_PLATFORM_PLAN.md) without re-scouting.
@@ -503,3 +503,99 @@ Every worker dispatched from this handoff MUST preserve:
    * Static musl `nucleicd` build + iOS build + `tools/hydrangea-purity/check.py` + `tools/hydrangea-convergence/check.py` must stay green.
    * Darwin targets (`HydrangeaWorkspacesDarwin`, `NucleicCore`, `NucleicApp`) and two-Mac continuity drills run in a macOS VM (suspended/stopped immediately once idle) or CI.
    * Restore `Package.resolved` if Linux SwiftPM drops Darwin-only pins (Sparkle) before committing (`F3RepoConsolidation`).
+
+---
+
+## Intake of 2026-12-08
+
+The orchestrator's intake re-checked every package against `dev` at `387602c2c` (release 0.10.32, build 1053). **All 31 packages are OPEN**: nothing of them landed since the audit at `5b4b32144`. The text above is not edited; read it with the corrections below. Schedule and status: tracker section "Track O" in [`HYDRANGEA_PLATFORM_PLAN.md`](HYDRANGEA_PLATFORM_PLAN.md).
+
+### Corrections found
+
+1. The 265,723-line removal of 2026-12-08 (`39997877e2`) is a test diet (14,257 tests down to 3,319), not OPT-0.12; F6 is untouched, and the exit criteria that lean on existing suites now prove less (each fix adds its own test, X-1).
+2. `NoisePrimitives.swift` grew by 21 lines after line 144 (`4155da24cb`, X25519 low-order check); OPT-1.1's nonce anchor `:36-52` still holds.
+3. Anchors that are wrong: `BridgeMessages.swift` is in `HydrangeaProtocol/Sync/Direct/`; `ControlSocketServer.swift` is in `hydrangea/Plugins/HydrangeaPluginKit/Endpoint/`; `HydrangeaDurableFileWriter.swift` is in `HydrangeaCore/Support/`; `HydrangeaNodeImplicitLockPort.swift` does not exist (it is `HydrangeaNode/Convergence/HydrangeaImplicitLockPort.swift`); `HydrangeaLockAuthorityHandover.swift` is in `HydrangeaNode/Evacuation/`; `SessionFileOpen.swift` is in `Sources/NucleicCore/` (no `Storage/`); "`HydrangeadProcessSupervision`" is `HydrangeadRuntimeHost.terminate` (`Runtime/HydrangeadRuntimeHost.swift:223`).
+4. The kernel tests are in `hydrangea/os/kernel/test/` (`gate_test.c`, `run-qemu.sh`, `vminitd-gate/`), not `hydrangea/os/tests/`.
+5. Small shifts: `SyncClient.send` is at `:265` (not `:270`); the heads re-encode is `PeerClient.swift:3864-3866`.
+6. OPT-0.1: wrapping `BridgeData.bytes` is not Autonomous (a public type and the frozen `bridgeData` fixtures), so the whole of 0.1.2 is OD-2; the missing `noDelay` is right for the Darwin Network path only, the NIO paths already set `.tcp_nodelay`.
+7. OPT-0.1: `WireRefusalLog.caseName` is on the refusal path only, not hot; `ConnectionHandler.kindName` is.
+8. OPT-0.1: per-packet RTO for `RUDPFrameChannel` (0.1.4b) spends days on a file OPT-3.1 deletes; it is left out unless OD-11 is rejected.
+9. OPT-0.2: what the handoff calls a bug is the code's stated rule (every environment attached by the slice's end); the wire has no detach event, so the fix is a safety rule for B7 (X-8), not a mechanical bug fix.
+10. OPT-0.3: the `kmalloc` happens only for processes registered in a session, not on every open; the UDP relabel is not kernel-only (five Swift parsers and a public wire enum), so it is OPT-0.3.3 under X-2.
+11. OPT-0.4: `Accept-Encoding: identity` is deliberate and commented; the `ApprovalServerRegistry` `#if canImport(Network)` is the vault plan's "Linux not scheduled" row ES4, a product decision (X-3, split out as OPT-0.4b).
+12. OPT-0.5.3: the SSE response has no length, so `Connection: close` frames its end; keep-alive needs chunked framing in `ControlSocketResponseWriter` (unverified), so the item is "investigate first".
+13. OPT-0.6: "data-loss bug" is overstated (tools vanish from resumed turns, no data is lost); the deleted pins show the subset was deliberate at the extension-bag move, but fresh runs set all five for every backend, so it is a real inconsistency.
+14. OPT-0.7.5: the `defer`-in-caller cancellation race is much narrower than stated (unstructured tasks are not cancelled with the caller); a test must show it.
+15. OPT-0.8.1: `cancelsOnClose: true` alone does nothing, because the `sessionEvents` wait does not honour cancellation; that wait is fixed first.
+16. OPT-0.9: the app already filters the peer's Claude path on transfer (`AppStore+Transfer.swift:242-252`); the gap is in the SDK (`hydrangead`, third-party hosts), the exposure is a read, and `hasDeferMarker` already parses the marker line as JSON (only the result test is a substring).
+17. OPT-0.10: `NucleicCore` and `NucleicApp` do not use `NucleicRemoteProjection` (only `NucleicProtocolC` and its tests), and the iOS app compiles the same files from `ios/`, so the twin check in `check.py` stays for that copy.
+18. OPT-0.11: work lands locally, not through pull requests, so a required CI check gates nothing (hence the local portability check, X-5); `Package.resolved` parity fails today on 14 pins; the purity checker already scans `HydrangeaVault` and `HydrangeaMesh`, and only the brand word is not gated there.
+19. OPT-1.3 item 1 is not Autonomous: `HydrangeaService` is a public `@MainActor` class with public `@MainActor` callbacks (X-7).
+20. OPT-1.4's libgit2 is a GPL-2.0-with-exception dependency (a licence decision); OPT-1.5's handover fence is a wire field (OD-3); OPT-1.6's new kernel events and incremental `BindExecSubject` change the kernel and guest ABI (X-6).
+21. OPT-2.1 is mostly gated, not "mostly Autonomous" (it moves public types across modules); OPT-3.3 and OPT-3.6 are not Autonomous (on-disk format, wire, guest protocol).
+22. The build rules (sections 1 and 10): Darwin builds also run through the host shell on the build Mac, and macOS VMs are now acceptable (owner, 2026-12-08); "`--scratch-path` on the worktree mount" cannot hold for the kernel build (the tree does not build on virtiofs): use an ext4 loop image whose file lives under `hydrangea/.build/`.
+23. Section 9: "Phase 2 before G1 to G4" is too strong (G1 needs only OD-4), and "OD to Phase 1" overstates it (only 1.2, parts of 1.3 and 1.5 and the ABI parts of 1.6 need an owner answer).
+24. The handoff's host-git item (OPT-2.6, "host-owned `.git` admin metadata outside agent-writable mounts") re-opens design A or something stronger than A, which the owner closed on 2026-11-27 (design B); it is not adopted (design A: "B stands; study later").
+25. The "21.7k LOC of duplicated `HostGit*` code" is the size of all 15 app files; the two sides are two implementations of one specification, not one copy twice, and about half of the app's lines are app-only features; nothing can be deleted as a copy, so one implementation per family moves into the shared module (host git plan H3-D274, H3-D275).
+
+Not verified by the intake: the handoff's statistics (124 stored properties, 121 public methods, 60 `@unchecked Sendable` types, 495+ check sites, 13.4k LOC of JSON workarounds, the production telemetry, the per-target LOC table), except the figures the intake re-measured (for example `HydrangeaNodeLanes.swift` 10,370 lines, `HydrangeaShardStore.swift` 8,755, `ConnectionHandler.swift` 4,419; the 288 fixtures are 144 message kinds in two dialects, 83 client and 61 host kinds).
+
+### Gate classes as corrected
+
+The handoff's rule stands, with two classes it implies and did not name: the on-disk format of a shipped store, and a guest-image or kernel ABI. Not Autonomous, contrary to the handoff:
+
+| Package | Class | Why |
+|---|---|---|
+| OPT-0.1.2 | OD-2 (the whole of it) | `BridgeData` is public; frozen fixtures; a new announcement bit |
+| OPT-0.1.4b | Autonomous, deferred | OPT-3.1 deletes the file |
+| OPT-0.2 | ruling X-8 | a safety rule for B7's re-run |
+| OPT-0.3.3 | X-2 | securityfs record format; public `Family` enum |
+| OPT-0.4b (from 0.4.3) | X-3 | product decision (vault row ES4) |
+| OPT-0.7.6 | split: append cap Autonomous; window of 32 is X-4 | public `LiveViewLimits.windowRange` |
+| OPT-0.11 | split: local checks Autonomous; a pushed workflow is outward; parity needs a pin decision | X-5 |
+| OPT-1.2 item 4 | OD-10, DATA LOSS class | on-disk layout of a fresh `hydrangead` |
+| OPT-1.3 item 1 | X-7 (with OD-7) | public `@MainActor` class and callbacks |
+| OPT-1.4 item 4 | stat-cached capture: DATA LOSS class; libgit2: owner (licence) | |
+| OPT-1.5 | OD-3, including the handover fence | additive wire fields |
+| OPT-1.6 (1) | X-6 | new kernel events and incremental `BindExecSubject` change the guest ABI |
+| OPT-2.1 | mostly OD-6 and OD-7 | moves public types |
+| OPT-3.3, OPT-3.6 | OD-10 / OD-11 and X-6 | on-disk format of the chunk store, wire, guest ABI |
+
+### The owner's decisions of 2026-12-08
+
+| Decision | The owner's choice | Consequence |
+|---|---|---|
+| The handoff | "You are the long-running orchestrator in question." | this session integrates and executes it following section 1 |
+| Build rules | "macOS VMs are now acceptable, update rules." | Darwin builds and tests may run in a macOS VM (freed when idle) or through the host shell on the build Mac |
+| OD-9 | "Approve, plan it first", then "Approve as proposed" | leaf target `HydrangeaHostSafety`, one SPI group, an approved-list file and a build check; 37 declarations and 36 type names; each round's member list goes to the owner first |
+| Host-git order | "Sandbox in shared module, now" | the confinement core is built once in the shared module, beside Phase 0: U0, U1, SB1, SB2, SB4, SB3, SB5, then U2 to U8 beside and after H2; no new environment keys |
+| Design A | "B stands; study later" | "host-owned `.git` admin metadata outside agent-writable mounts" is not adopted now; a 2-day study follows H2 |
+| X-1 | "New small tests only" | each fix adds its own before/after test; removed tests may be read, not restored |
+| OD-2 | "Add the capability flag" | hosts announce that they read compact bytes; senders switch (OPT-0.1d) |
+| X-8 | "Only what the step used" | OPT-0.2 counts environments that produced events in the step, the step's own tool target and the chat's main container; accepted risk named in the re-run card |
+| X-2 | "Add udp4/udp6" | trace format and kernel label (OPT-0.3.3); reaches users with the next kernel image the owner publishes |
+| OD-1 | "Break out now" | `hydrangeaos-kernel` repository, suffix data to a public Swift package, licence file fixed, four disabled projections marked private (OPT-0.12); the owner creates the two public repositories |
+| X-5 | "Local portability check" | run at every landing point; version alignment (14 pins) is a later step (OPT-0.11) |
+| OD-3 | "Add both, behind a capability" | try-once batched lock request and handover fence (OPT-1.5, OPT-1.3's batched walk) |
+| OD-10 | "Approve both" | SQLite index with verified one-time import; full clean-up once every device runs a new enough build; legacy files kept for channels that can downgrade (OPT-1.2) |
+| X-7 | not decided | the owner asked for a deeper explanation; an exploration is running |
+
+Still to be asked: X-4 (now, small); before Phase 2 or 3: X-3, X-6, OD-5, OD-4, OD-6, OD-7, OD-8, OD-11, OD-12. State on 2026-12-08: the build Mac has 21 GiB of free disk and no Phase 0 build starts before space is found.
+
+### Where the dispatch plan lives
+
+Durable notes, in `/Users/blakeslee/.nucleic/control/nucleic/.git/nucleic-scratch/notes/`: `opt-intake-plan.md` (status of every package, gate classes, the owner ask, the Phase 0 table, waves and landing points L1 to L3, the RULES block and the package briefs for Phase 0, Phase 1 in outline, placement in the roadmap) and `opt-2.6-plan.md` (the host-git track under OPT-2.6: the shared module, the declaration list, rounds U0 to U8 beside SB1 to SB5, the owner's questions). The tracker's Track O section and the decisions H3-D273 to H3-D277 in `HYDRANGEA_HOST_GIT_HARDENING_PLAN.md` are the committed record; the handoff's body above is unchanged.
+
+### Results of wave A of Phase 0 (2026-12-09)
+
+Six packages are committed on the session branch (not yet on `dev`): OPT-0.6 `1956d91d3`, OPT-0.1c `0fde5b4bc`, OPT-0.1a `ad25fa67d`, OPT-0.3 (items 1, 2 and 4) `729e61694`, OPT-0.9 `d65ad2c87`, OPT-0.8 `526f9b5b6`. The tracker's Track O section holds each package's row (what was done, how it was checked, what was not run), the follow-ups, the failures that were already there, and the list of what waits for the owner. What the work found that bears on this document:
+
+1. **OPT-0.1a, the exit criterion "LAN bulk p99 under 2 ms" is not met.** The bulk scenario measured 7 to 11 ms before and after the change: a ping waits behind up to 2 MiB queued on the same stream, which `noDelay` does not shorten, and loopback cannot show the Nagle and delayed-ACK stall at all. The multipath ACK and the `UDPSocket` wake are measured improvements (first ACK after 202 ms where it never came; wake 0.13 ms against 44 ms). The criterion needs another measurement or another definition (the owner's list in the tracker).
+2. **OPT-0.3, "no allocation on read opens without read rules" cannot be asserted by a test.** The shipped kernel config has no slab statistics, tracing or fault injection. It is shown by inspection (the read-only open returns before the subject walk, the `kmalloc` and both locks) and by behaviour tests. The ring of 16384 records is 5 MiB and does not fit `kcalloc` (4 MiB at most; the gate would have disabled itself at boot), so the allocation is `kvcalloc`. The kernel gate was run under QEMU TCG on aarch64 only. Item 3 of OPT-0.3 (UDP labelled as UDP) is the separate package OPT-0.3.3 (X-2).
+3. **OPT-0.9's length and digest check** follows a prefix rule, not an exact-size rule: a saved session file at least as long as the stated length passes and only its first `byteLength` bytes are hashed, because transcripts grow after a checkpoint. A path whose first folder is a link to a place outside the session home is refused (a ruling, also on the owner's list). No new public error case was added: the existing `rolloutMismatch` is reused with a neutral text, and a properly named case is a follow-up that needs the owner.
+4. **OPT-0.8, "`cancelsOnClose: true` alone does nothing"** (correction 15) was confirmed and acted on: the wait itself honours cancellation. The package's tree termination does not call the SDK's `terminateTree` (a raw `kill` with no exited or reaped guard, found by review 2); it signals descendants only after their process start time is re-read and matches.
+5. **OPT-0.6** is as corrected (correction 13): tools were missing from resumed turns, no data was lost; four helpers were fixed and each new test fails with the fix reverted.
+6. **Not run for any wave A package:** the musl static build and any Windows build. **Failures that were already on the unmodified head** (six `HydrangeaCoreTests` tests on macOS; a whole-suite Linux run with 177 issues) are named in the tracker; a diagnosis is in progress and its result is not known at the time of writing.
+7. **Wrong anchors found again:** the kernel gate's test folder is `hydrangea/os/kernel/test/` (correction 4); `hydrangea/os/kernel/test/run-qemu.sh` counts a boot that panics midway as passed and is not executable (follow-up 3-3).
+
+The owner's decisions of 2026-12-08, round 4, which the table above does not hold: **X-7** "Keep now, convert with the redesign" (OPT-1.3 item 1: key handling and heads sorting leave the main thread behind the unchanged interface now; the full conversion is part of OPT-2.4) and **X-4** "Internal sizes only" (OPT-0.7 raises the lease buffer and the piece size; the window stays 8; no public change). The table's row "X-7, not decided" is therefore superseded, and the question "Still to be asked: X-4" is answered. The host-git sandbox answers (B-4, the scratch layout, hard links) are decisions H3-D279 to H3-D281 of `HYDRANGEA_HOST_GIT_HARDENING_PLAN.md`.

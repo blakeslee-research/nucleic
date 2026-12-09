@@ -104,8 +104,9 @@ struct hg_event_rec {          // packed
                                //   4 unlink 5 rmdir 6 symlink 7 link 8 rename
 ```
 
-The ring holds 2048 records; on overflow the oldest is dropped and `dropped` is
-bumped, so the newest event always lands.
+The ring holds up to 16383 records (16384 slots of 320 bytes, 5 MiB, allocated
+once at boot); on overflow the oldest is dropped and `dropped` is bumped, so the
+newest event always lands.
 
 ### `rules` (write = full replace, writer; read = count, writer)
 

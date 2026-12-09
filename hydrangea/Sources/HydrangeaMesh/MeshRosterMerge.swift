@@ -109,6 +109,29 @@ public enum MeshRosterMerge {
         //    guest in the push the order is the push's own.
         let orderedMembers = push.members.filter { !DeviceTrust.resolved($0.trust).isGuest }
             + push.members.filter { DeviceTrust.resolved($0.trust).isGuest }
+        // Refreshes of a pinned member's own record (a last-seen bump, newer addresses) are held
+        // here and written together, so the store's group commit covers a whole push with one
+        // write instead of one per member. Anything that could read or change another pin first
+        // writes what is held (`flushRefreshes`), so every decision sees the pins exactly as the
+        // one-write-per-member order left them.
+        var heldRefreshes: [String: (before: PairedDevice, after: PairedDevice)] = [:]
+        func flushRefreshes() async {
+            guard !heldRefreshes.isEmpty else { return }
+            let refreshes = Array(heldRefreshes.values)
+            heldRefreshes = [:]
+            await withTaskGroup(of: Void.self) { group in
+                for refresh in refreshes {
+                    group.addTask {
+                        // A pin another path removed, revoked or changed meanwhile is not
+                        // resurrected by a stale refresh: the next hello refreshes it again.
+                        guard await store.device(refresh.after.deviceID) == refresh.before else {
+                            return
+                        }
+                        await store.upsert(refresh.after)
+                    }
+                }
+            }
+        }
         for m in orderedMembers where m.deviceID != selfDeviceID {
             // A mac/cloud/headless deviceID *is* `sha256(staticPublicKey)`, so a forged (id, key)
             // pair can't be self-consistent — reject it. (A phone id isn't a hash, so this only
@@ -136,7 +159,19 @@ public enum MeshRosterMerge {
             let introducedSigningKey = m.signingPublicKey.flatMap { $0.count == 32 ? $0 : nil }
             let memberIsGuest = DeviceTrust.resolved(m.trust).isGuest
 
-            if let existing = await store.device(m.deviceID) {
+            var pinned: PairedDevice?
+            if let held = heldRefreshes[m.deviceID] {
+                pinned = held.after
+            } else {
+                pinned = await store.device(m.deviceID)
+            }
+            // Only a plain member entry for a pinned member takes the held path below; every
+            // other path may read or write other pins, so what is held goes to the store first.
+            if memberIsGuest || pinned == nil || pinned?.isGuest == true {
+                await flushRefreshes()
+                pinned = await store.device(m.deviceID)
+            }
+            if let existing = pinned {
                 // Never trust a *key* change from gossip — a genuine rotation needs a fresh scan.
                 guard existing.staticPublicKey == m.staticPublicKey else { continue }
                 // Rule 9 (T3-13): a hold (a grantless guest pinned by rule 5 or 7) ends when a member
@@ -215,7 +250,10 @@ public enum MeshRosterMerge {
                     || upd.signingPublicKey != existing.signingPublicKey
                     || !dialFieldsEqual(upd.addresses, existing.addresses)
                 upd.lastSeenAt = later(existing.lastSeenAt, m.lastSeenAt)
-                if upd != existing { await store.upsert(upd) }
+                if upd != existing {
+                    heldRefreshes[m.deviceID] = (
+                        before: heldRefreshes[m.deviceID]?.before ?? existing, after: upd)
+                }
                 if meaningful { changed = true }
             } else if memberIsGuest {
                 // Rule 3: an unknown guest needs a grant a member Mac signed; it is pinned at the
@@ -268,6 +306,7 @@ public enum MeshRosterMerge {
                 changed = true
             }
         }
+        await flushRefreshes()
         return changed
     }
 

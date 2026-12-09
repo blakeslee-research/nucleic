@@ -19,8 +19,9 @@ import HydrangeadControl
 ///   `welcome` carries the version, the host, the verbs served and the peer as authenticated.
 /// - **Requests** after the handshake run concurrently, each answered with its own `id`, so a
 ///   `pairingJoin` waiting on another host's approval blocks nothing else on the connection. A
-///   `mesh*` read still running when its connection closes is cancelled; any other request runs
-///   to completion and its reply is dropped (nobody is left to answer).
+///   `mesh*` read or `sessionEvents` read still running when its connection closes is cancelled
+///   (``cancelsOnClose(_:)``); any other request runs to completion and its reply is dropped
+///   (nobody is left to answer).
 /// - **Clients** (node tenancy §3.2, T1). `hello` resolves the connection to a client of the
 ///   ``HydrangeadClientRegistry`` (kernel peer plus declared name); `welcome.client` says which,
 ///   in what state, with what rights. Every request is answered under that client's rights, read
@@ -117,8 +118,8 @@ public final class HydrangeadControlEndpoint: @unchecked Sendable {
                     reply: .error(ControlError(code: .invalidRequest, message: "already said hello"))))
             return
         }
-        // The task is the connection's: a `mesh*` read ends with it, any other request runs to
-        // completion (see ``connectionClosed(_:clients:)``).
+        // The task is the connection's: a `mesh*` read or a `sessionEvents` read ends with it, any
+        // other request runs to completion (see ``connectionClosed(_:clients:)``).
         requests.run(on: connection, cancelsOnClose: Self.cancelsOnClose(frame.request)) {
             [weak self] in
             guard let self else { return }
@@ -130,14 +131,15 @@ public final class HydrangeadControlEndpoint: @unchecked Sendable {
         }
     }
 
-    /// Whether a request is cancelled when its connection closes: only the `mesh*` view reads,
-    /// which hold nothing but a long-poll slot and a view holder's share, and whose waits honour
-    /// cancellation. `sessionEvents` parks too, but its wait does not honour cancellation, so it
-    /// runs out its wait as before; every request that changes something runs to completion.
+    /// Whether a request is cancelled when its connection closes: the `mesh*` view reads and
+    /// `sessionEvents`, which hold nothing but a long-poll slot (and a view holder's share), and
+    /// whose waits honour cancellation (a `sessionEvents` park is its own waiter on its own cursor,
+    /// so ending one reader costs no other reader an event); every request that changes something
+    /// runs to completion.
     static func cancelsOnClose(_ request: ControlRequest) -> Bool {
         switch request {
         case .meshPeers, .meshPeersQuery, .meshSessions, .meshSessionsQuery, .meshTranscript,
-            .meshPresence, .meshPresenceQuery, .meshDiff:
+            .meshPresence, .meshPresenceQuery, .meshDiff, .sessionEvents:
             return true
         default:
             return false
@@ -145,9 +147,9 @@ public final class HydrangeadControlEndpoint: @unchecked Sendable {
     }
 
     /// A connection's reader ended (the peer left, it was closed, or the daemon stops). Its
-    /// `mesh*` reads still running are cancelled, so a read parked for it ends instead of outliving
-    /// it (the view's waits honour cancellation); any other request runs to completion with its
-    /// reply dropped; the registry uncounts it; and when it was the last
+    /// `mesh*` reads and `sessionEvents` reads still running are cancelled, so a read parked for it
+    /// ends instead of outliving it (their waits honour cancellation); any other request runs to
+    /// completion with its reply dropped; the registry uncounts it; and when it was the last
     /// connection of its client (of every legacy client, for the one holder they share), the
     /// client's holder in the mesh view is released, which drops its follows at once.
     private func connectionClosed(
@@ -945,8 +947,8 @@ final class HydrangeadMeshViewUsage: @unchecked Sendable {
 /// connection); without a handle it kept running, and holding whatever it held, after its client
 /// left.
 ///
-/// Only reads that park and honour cancellation (the `mesh*` view verbs) are cancelled when their
-/// connection closes. Every other request (`pairingJoin`, `sessionStart`, `clientApprove` and the
+/// Only reads that park and honour cancellation (the `mesh*` view verbs and `sessionEvents`, see
+/// ``HydrangeadControlEndpoint/cancelsOnClose(_:)``) are cancelled when their connection closes. Every other request (`pairingJoin`, `sessionStart`, `clientApprove` and the
 /// rest) runs to completion as it did before node tenancy T4, and its reply is dropped
 /// (``isClosed(_:)``): those paths were never made safe to stop half way.
 final class HydrangeadConnectionRequests: @unchecked Sendable {

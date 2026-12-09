@@ -496,15 +496,27 @@ public actor HydrangeadSessionController {
             finished: log.finished && next >= log.lastCursor, missed: missed)
     }
 
-    /// Suspend until an event past `after` is filed, the session finishes, or `seconds` pass.
+    /// Suspend until an event past `after` is filed, the session finishes, `seconds` pass, or the
+    /// calling task is cancelled (a reader whose connection closed). The waiter is this call's own
+    /// (its cursor is the request's), so cancelling one reader releases only that one.
     private func park(_ id: SessionID, after: UInt64, seconds: TimeInterval) async {
         let waiter = UUID()
         let timer = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
             await self?.release(waiter, of: id)
         }
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            waiters[id, default: [:]][waiter] = Waiter(after: after, continuation: continuation)
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                // Cancelled before the continuation exists: the handler found nobody to release.
+                guard !Task.isCancelled else {
+                    continuation.resume()
+                    return
+                }
+                waiters[id, default: [:]][waiter] = Waiter(after: after, continuation: continuation)
+            }
+        } onCancel: {
+            // Held only until the wait ends (the handler is dropped with it).
+            Task { await self.release(waiter, of: id) }
         }
         timer.cancel()
     }

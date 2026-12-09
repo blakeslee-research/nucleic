@@ -484,9 +484,20 @@ public final class RelayWebSocket: RelayRoomSocket, @unchecked Sendable {
     /// reconnect budget. (Cloudflare's edge answers protocol pings without waking the DO.)
     private static let pingInterval: Duration = .seconds(25)
 
+    /// The largest reassembled message accepted: the Darwin class's `maximumMessageSize`. NIO's
+    /// own `maxFrameSize` bounds one frame; this bounds the continuations glued together.
+    static let maxMessageBytes = WireFraming.maxFrameSize + 64
+
+    /// One line to stderr saying why this process closed a relay socket. A fixed reason only:
+    /// never a payload byte, a URL or a token.
+    static func logClose(_ reason: String) {
+        FileHandle.standardError.write(Data("relay-socket: closed: \(reason)\n".utf8))
+    }
+
     private let channel: Channel
     private let inbound: AsyncStream<Message>
     private let inboundContinuation: AsyncStream<Message>.Continuation
+    private let liveness: RelayLiveness
     private var pingTask: Task<Void, Never>?
 
     public static func connect(
@@ -508,7 +519,9 @@ public final class RelayWebSocket: RelayRoomSocket, @unchecked Sendable {
         // The upgrade settles exactly once: success from the upgrader's completion, or failure
         // from the channel dying first (a rejected token closes the connection without a 101).
         let upgraded = OnceResult()
-        let messageHandler = RelayWebSocketFrameHandler(continuation: continuation)
+        let liveness = RelayLiveness()
+        let messageHandler = RelayWebSocketFrameHandler(
+            continuation: continuation, liveness: liveness)
         let upgrader = NIOWebSocketClientUpgrader(
             requestKey: Data((0..<16).map { _ in UInt8.random(in: .min ... .max) }).base64EncodedString(),
             maxFrameSize: WireFraming.maxFrameSize
@@ -562,24 +575,38 @@ public final class RelayWebSocket: RelayRoomSocket, @unchecked Sendable {
             throw error
         }
         deadline.cancel()
-        return RelayWebSocket(channel: channel, inbound: inbound, continuation: continuation)
+        return RelayWebSocket(
+            channel: channel, inbound: inbound, continuation: continuation, liveness: liveness)
     }
 
-    private init(
+    /// `pingInterval` is injectable for tests (the production value is `pingInterval`).
+    init(
         channel: Channel, inbound: AsyncStream<Message>,
-        continuation: AsyncStream<Message>.Continuation
+        continuation: AsyncStream<Message>.Continuation,
+        liveness: RelayLiveness, pingInterval: Duration = RelayWebSocket.pingInterval
     ) {
         self.channel = channel
         self.inbound = inbound
         self.inboundContinuation = continuation
+        self.liveness = liveness
         pingTask = Task { [weak self, channel] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: Self.pingInterval)
+                try? await Task.sleep(for: pingInterval)
                 guard !Task.isCancelled else { break }
                 guard channel.isActive else {
                     self?.close()
                     break
                 }
+                // The previous ping went a full interval with neither a pong nor any other
+                // inbound message: the socket is dead in the server-to-client direction (the
+                // Darwin class's rule). Without this a blackholed socket stays "connected"
+                // forever and the room quietly loses its host.
+                if liveness.pingLooksDead() {
+                    RelayWebSocket.logClose("no pong or message for one ping interval")
+                    self?.close()
+                    break
+                }
+                liveness.notePingSent()
                 let frame = WebSocketFrame(
                     fin: true, opcode: .ping, maskKey: .random(),
                     data: channel.allocator.buffer(capacity: 0))
@@ -654,33 +681,94 @@ private final class RelayUpgradeRequestSender: ChannelInboundHandler, RemovableC
     }
 }
 
-/// The post-upgrade WebSocket leg: reassembles fragmented messages, answers pings, and
-/// yields whole binary/text messages to the inbound stream.
-private final class RelayWebSocketFrameHandler: ChannelInboundHandler, @unchecked Sendable {
+/// Inbound-traffic bookkeeping for the keepalive loop. It counts inbound frames of any kind (a
+/// pong is one), so the ping task can tell whether anything at all arrived since its last ping
+/// without comparing clocks.
+final class RelayLiveness: @unchecked Sendable {
+    private let lock = NSLock()
+    private var inboundFrames = 0
+    /// `inboundFrames` when the still-unanswered ping went out; nil when none is outstanding.
+    private var framesAtPing: Int?
+
+    init() {}
+
+    func noteInbound() {
+        lock.lock()
+        inboundFrames += 1
+        lock.unlock()
+    }
+
+    func notePingSent() {
+        lock.lock()
+        framesAtPing = inboundFrames
+        lock.unlock()
+    }
+
+    /// True when a keepalive ping has gone a full interval with neither a pong nor any other
+    /// inbound frame.
+    func pingLooksDead() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let atPing = framesAtPing else { return false }
+        return inboundFrames == atPing
+    }
+}
+
+/// The post-upgrade WebSocket leg: reassembles fragmented messages (capped at
+/// `RelayWebSocket.maxMessageBytes`), answers pings, counts inbound frames for the keepalive's
+/// liveness rule, and yields whole binary/text messages to the inbound stream.
+final class RelayWebSocketFrameHandler: ChannelInboundHandler, @unchecked Sendable {
     typealias InboundIn = WebSocketFrame
     typealias OutboundOut = WebSocketFrame
 
     private let continuation: AsyncStream<RelayWebSocket.Message>.Continuation
+    private let liveness: RelayLiveness
+    private let maxMessageBytes: Int
     /// A fragmented message in progress: its initial opcode + accumulated bytes.
     private var pending: (opcode: WebSocketOpcode, buffer: ByteBuffer)?
 
-    init(continuation: AsyncStream<RelayWebSocket.Message>.Continuation) {
+    init(
+        continuation: AsyncStream<RelayWebSocket.Message>.Continuation,
+        liveness: RelayLiveness = RelayLiveness(),
+        maxMessageBytes: Int = RelayWebSocket.maxMessageBytes
+    ) {
         self.continuation = continuation
+        self.liveness = liveness
+        self.maxMessageBytes = maxMessageBytes
+    }
+
+    /// A fragmented message grew past the cap: drop the partial and close with 1009.
+    private func rejectOversize(context: ChannelHandlerContext) {
+        pending = nil
+        RelayWebSocket.logClose("fragmented message over the size cap")
+        var body = context.channel.allocator.buffer(capacity: 2)
+        body.writeInteger(UInt16(1009))  // RFC 6455 "message too big"
+        let close = WebSocketFrame(
+            fin: true, opcode: .connectionClose, maskKey: .random(), data: body)
+        context.writeAndFlush(wrapOutboundOut(close), promise: nil)
+        context.close(promise: nil)
     }
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
         var frame = unwrapInboundIn(data)
+        liveness.noteInbound()
         switch frame.opcode {
         case .binary, .text:
             let payload = frame.unmaskedData
             if frame.fin {
                 emit(opcode: frame.opcode, buffer: payload)
+            } else if payload.readableBytes > maxMessageBytes {
+                rejectOversize(context: context)
             } else {
                 pending = (frame.opcode, payload)
             }
         case .continuation:
             guard var partial = pending else { break }
             var payload = frame.unmaskedData
+            if partial.buffer.readableBytes + payload.readableBytes > maxMessageBytes {
+                rejectOversize(context: context)
+                break
+            }
             partial.buffer.writeBuffer(&payload)
             if frame.fin {
                 pending = nil

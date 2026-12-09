@@ -544,6 +544,18 @@ public actor SyncClient {
             let msg: HostMsg
             do {
                 msg = try session.open(HostMsg.self, from: frame)
+            } catch where SecureSession.isAuthenticationFailure(error) {
+                // A frame that fails authentication means this channel is under attack or out of step
+                // (a frame from another connection generation, a corrupt stream, or tampering), so
+                // the client ends the session, as the host does for the same failure, rather than
+                // keep reading on a channel it can no longer vouch for. `run()` then ends and the
+                // caller redials. It is not that no later frame could open: the decryptor's nonce
+                // only advances on success, so a genuine frame after an injected one still would.
+                // One forged frame can therefore end a connection, which a party able to inject
+                // frames into the stream could do anyway by dropping one.
+                noteRefusal(
+                    "sync client ended: a host frame failed authentication", key: "authentication")
+                break
             } catch {
                 // Skipped as before (an older client meets newer tags this way), but said once.
                 let reason = WireRefusalLog.decodeReason(error)

@@ -150,16 +150,6 @@ final class HostChildProcess: ProcessHandle, @unchecked Sendable {
         return pid
     }
 
-    /// `executable` as a path: one with a `/` is used as given, a bare name is searched on the
-    /// child's own `PATH`.
-    private static func resolve(_ executable: String, path: String?) throws -> String {
-        if executable.contains("/") { return executable }
-        for directory in (path ?? "/usr/local/bin:/usr/bin:/bin").split(separator: ":") {
-            let candidate = "\(directory)/\(executable)"
-            if access(candidate, X_OK) == 0 { return candidate }
-        }
-        throw HostChildProcessError.spawn(executable, ENOENT)
-    }
     #else
     private let process: Process
 
@@ -168,7 +158,10 @@ final class HostChildProcess: ProcessHandle, @unchecked Sendable {
         stdinMode: StdinMode
     ) throws {
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: executable)
+        // `Process` does not search `PATH` for a bare name: resolve it on the child's own `PATH`,
+        // as the Linux branch does.
+        process.executableURL = URL(
+            fileURLWithPath: try Self.resolve(executable, path: environment["PATH"]))
         process.arguments = args
         if !cwd.isEmpty { process.currentDirectoryURL = URL(fileURLWithPath: cwd) }
         process.environment = environment
@@ -200,6 +193,24 @@ final class HostChildProcess: ProcessHandle, @unchecked Sendable {
     }
     #endif
 
+    /// `executable` as a path: one with a `/` is used as given, a bare name is searched on the
+    /// child's own `PATH`.
+    static func resolve(_ executable: String, path: String?) throws -> String {
+        if executable.contains("/") { return executable }
+        for directory in (path ?? "/usr/local/bin:/usr/bin:/bin").split(separator: ":") {
+            let candidate = "\(directory)/\(executable)"
+            // A regular file only: `access(X_OK)` is also true for a directory named like the
+            // tool, which would end the search and fail the spawn instead of trying the next entry.
+            var info = stat()
+            if stat(candidate, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+                access(candidate, X_OK) == 0
+            {
+                return candidate
+            }
+        }
+        throw HostChildProcessError.spawn(executable, ENOENT)
+    }
+
     var lastActivityNanos: UInt64 { lock.withLock { lastActivity } }
     var supportsHostCPUSampling: Bool { true }
 
@@ -213,6 +224,9 @@ final class HostChildProcess: ProcessHandle, @unchecked Sendable {
     func closeStdin() {
         try? stdin?.close()
     }
+
+    /// Whether the child has exited and been reaped (its pid may belong to another process now).
+    var hasExited: Bool { lock.withLock { exitStatus != nil } }
 
     func sendSignal(_ sig: Int32) {
         guard lock.withLock({ exitStatus == nil }) else { return }
@@ -250,16 +264,23 @@ final class HostChildProcess: ProcessHandle, @unchecked Sendable {
         onChunk: @escaping @Sendable () -> Void
     ) {
         Thread.detachNewThread {
+            // `buffer` is always zero-based. Lines are cut by a head index (the unconsumed rest is
+            // moved down once per chunk, not once per line), and bytes already searched for a
+            // newline are not searched again, so a long line arriving in small chunks is linear too.
             var buffer = Data()
+            var searched = 0
             while true {
                 let chunk = handle.availableData
                 if chunk.isEmpty { break }
                 onChunk()
                 buffer.append(chunk)
-                while let newline = buffer.firstIndex(of: 0x0A) {
-                    continuation.yield(Data(buffer[buffer.startIndex..<newline]))
-                    buffer.removeSubrange(buffer.startIndex...newline)
+                var head = 0
+                while let newline = buffer[max(head, searched)...].firstIndex(of: 0x0A) {
+                    continuation.yield(Data(buffer[head..<newline]))
+                    head = newline + 1
                 }
+                if head > 0 { buffer = Data(buffer[head...]) }
+                searched = buffer.count
             }
             if !buffer.isEmpty { continuation.yield(buffer) }
             continuation.finish()

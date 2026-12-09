@@ -151,20 +151,30 @@ public enum CodexStepBoundary {
         }
         var checked: String?
         if let rolloutPath {
-            guard let data = FileManager.default.contents(atPath: rolloutPath) else {
-                throw StepResumeError.rolloutMissing(path: rolloutPath)
-            }
+            // OPT-0.9 fix round 1 (9-1, 9-4): the rollout is reached through `CheckpointFile` (below the home, no link
+            // followed, a regular file, reads bounded by `CheckpointFile.readLimit`), and the path is shown escaped.
+            // A file that is not there, or is a link, a directory, a FIFO or outside the home, is a rollout that
+            // is missing (the answer for an unreadable one before). Only the first `byteLength` bytes are read.
+            let shown = HydrangeaPathBytes.printable(rolloutPath, limit: CheckpointPath.maxBytes * 2)
+            guard
+                case .opened(let file) = CheckpointFile.at(
+                    path: rolloutPath, relativePath: checkpoint.native.relativePath)
+            else { throw StepResumeError.rolloutMissing(path: shown) }
             checked = rolloutPath
             if let length = checkpoint.native.byteLength {
-                guard UInt64(data.count) >= length else {
-                    throw StepResumeError.rolloutMismatch(path: rolloutPath)
+                guard file.size >= length else {
+                    throw StepResumeError.rolloutMismatch(path: shown)
                 }
-                let prefix = data.prefix(Int(length))
+                // Read ONCE: the digest is taken over these very bytes, so what is hashed is what is scanned
+                // for the call's output (a second read could differ).
+                guard let prefix = file.bytes(firstBytes: length) else {
+                    throw StepResumeError.rolloutMismatch(path: shown)
+                }
                 if let expected = checkpoint.native.sha256 {
-                    let digest = SHA256.hash(data: prefix).map { String(format: "%02x", $0) }
-                        .joined()
-                    guard digest == expected else {
-                        throw StepResumeError.rolloutMismatch(path: rolloutPath)
+                    var hasher = SHA256()
+                    prefix.withUnsafeBytes { hasher.update(bufferPointer: $0) }
+                    guard hasher.finalize().map({ String(format: "%02x", $0) }).joined() == expected else {
+                        throw StepResumeError.rolloutMismatch(path: shown)
                     }
                 }
                 let found = String(decoding: prefix, as: UTF8.self).split(separator: "\n")
@@ -190,7 +200,9 @@ public enum CodexStepBoundary {
         checkpoint: AgentStepCheckpoint, spec: ResumeSpec,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> String? {
-        guard let given = checkpoint.native.relativePath, let shape = rolloutShape(given),
+        guard let given = checkpoint.native.relativePath,
+            CheckpointPath.isValid(given, allowedFirstComponents: ["sessions"]),
+            let shape = rolloutShape(given),
             sameThread(shape.threadID, checkpoint.native.backendSessionID)
         else { return nil }
         let relative = shape.relativePath

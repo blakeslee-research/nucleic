@@ -284,10 +284,44 @@ public enum ClaudeStepBoundary {
             throw StepResumeError.promptNotAllowed
         }
         guard !spec.fork else { throw StepResumeError.forkNotAllowed }
-        if let transcriptPath, FileManager.default.isReadableFile(atPath: transcriptPath),
-            !hasDeferMarker(transcriptPath: transcriptPath, toolUseID: toolUseID)
-        {
-            throw StepResumeError.markerMissing(toolUseID: toolUseID, transcript: transcriptPath)
+        if let transcriptPath {
+            // OPT-0.9 fix round 1 (9-1, 9-2, 9-4): the file is reached through `CheckpointFile` (below the home, no
+            // link followed, a regular file, reads bounded), and the path is shown escaped. A file that is not
+            // there is skipped, as before; one that is a link, a directory, a FIFO or outside the home is
+            // a mismatching file (the resume throws, as an unreadable transcript did before the package).
+            let shown = HydrangeaPathBytes.printable(transcriptPath, limit: CheckpointPath.maxBytes * 2)
+            switch CheckpointFile.at(
+                path: transcriptPath, relativePath: checkpoint.native.relativePath)
+            {
+            case .absent:
+                break
+            case .refused:
+                throw StepResumeError.rolloutMismatch(path: shown)
+            case .opened(let file):
+                // OPT-0.9.2: the transcript here is the one the checkpoint recorded, or a longer one that starts with
+                // it (the CLI appends; the Codex rule, `CodexStepBoundary.resumePlan`). `rolloutMismatch` is the one
+                // typed case for "the saved session file does not match" (the name says rollout; the text is neutral).
+                // The size is the descriptor's, compared before anything is read.
+                if let length = checkpoint.native.byteLength, file.size < length {
+                    throw StepResumeError.rolloutMismatch(path: shown)
+                }
+                // The marker check needs the whole file, up to `CheckpointFile.readLimit` (1 GiB, as the app's own
+                // rollout read). A bigger transcript is refused without being read. Read ONCE: the digest below is
+                // taken over these very bytes, so what is hashed is what is scanned (a second read could differ).
+                guard let data = file.bytes(firstBytes: file.size) else {
+                    throw StepResumeError.rolloutMismatch(path: shown)
+                }
+                if let length = checkpoint.native.byteLength, let expected = checkpoint.native.sha256 {
+                    var hasher = SHA256()
+                    data.withUnsafeBytes { hasher.update(bufferPointer: UnsafeRawBufferPointer(rebasing: $0[..<Int(length)])) }
+                    guard hasher.finalize().map({ String(format: "%02x", $0) }).joined() == expected else {
+                        throw StepResumeError.rolloutMismatch(path: shown)
+                    }
+                }
+                guard hasDeferMarker(in: data, toolUseID: toolUseID) else {
+                    throw StepResumeError.markerMissing(toolUseID: toolUseID, transcript: shown)
+                }
+            }
         }
         return ResumePlan(
             backendSessionID: checkpoint.native.backendSessionID, pending: pending,
@@ -303,7 +337,12 @@ public enum ClaudeStepBoundary {
         checkpoint: AgentStepCheckpoint, spec: ResumeSpec,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> String? {
-        guard let relative = checkpoint.native.relativePath else { return nil }
+        // OPT-0.9.1: the relative path can come from a peer's checkpoint. Only `projects/<dir>/<file>…` (the app's own
+        // rule, `AppStore+Transfer`: `isPlainRelative(minComponents: 3)` under `projects`) is joined to the home.
+        guard let relative = checkpoint.native.relativePath,
+            CheckpointPath.isValid(
+                relative, allowedFirstComponents: ["projects"], minComponents: 3)
+        else { return nil }
         let home: String
         if let named = spec.container?.env["CLAUDE_CONFIG_DIR"], !named.isEmpty {
             home = named
@@ -325,15 +364,44 @@ public enum ClaudeStepBoundary {
     /// last marker in the file names it, and nothing after it is that call's result (a result
     /// after the marker means the call already ran, the "stale marker" case F4 recorded).
     public static func hasDeferMarker(transcriptPath: String, toolUseID: String) -> Bool {
-        guard let data = FileManager.default.contents(atPath: transcriptPath) else { return false }
+        // OPT-0.9 fix round 1 (9-1): no link followed, a regular file only, at most `CheckpointFile.readLimit` bytes.
+        guard case .opened(let file) = CheckpointFile.at(path: transcriptPath, relativePath: nil),
+            let data = file.bytes(firstBytes: file.size)
+        else { return false }
+        return hasDeferMarker(in: data, toolUseID: toolUseID)
+    }
+
+    /// `hasDeferMarker` on a transcript already read. OPT-0.9.3: a line after the marker is that call's result only
+    /// when it is JSON and holds a `tool_result` block whose `tool_use_id` IS `toolUseID` (parsed, compared as
+    /// strings). Before, any later line holding the text `"tool_use_id":"<id>"` hid the marker, whatever it was.
+    static func hasDeferMarker(in data: Data, toolUseID: String) -> Bool {
         let lines = String(decoding: data, as: UTF8.self).split(separator: "\n")
         guard let markerIndex = lines.lastIndex(where: { $0.contains("hook_deferred_tool") }),
             let marker = try? JSONValue(parsing: String(lines[markerIndex])),
             marker["attachment"]?["type"]?.stringValue == "hook_deferred_tool",
             marker["attachment"]?["toolUseID"]?.stringValue == toolUseID
         else { return false }
-        let resultMark = "\"tool_use_id\":\"\(toolUseID)\""
-        return !lines[(markerIndex + 1)...].contains { $0.contains(resultMark) }
+        return !lines[(markerIndex + 1)...].contains { line in
+            guard let parsed = try? JSONValue(parsing: String(line)) else { return false }
+            return holdsResult(parsed, forToolUseID: toolUseID)
+        }
+    }
+
+    /// Whether `value`, or anything nested in it, is a `tool_result` block for `toolUseID`.
+    private static func holdsResult(_ value: JSONValue, forToolUseID toolUseID: String) -> Bool {
+        switch value {
+        case .object(let fields):
+            if fields["type"]?.stringValue == "tool_result",
+                fields["tool_use_id"]?.stringValue == toolUseID
+            {
+                return true
+            }
+            return fields.values.contains { holdsResult($0, forToolUseID: toolUseID) }
+        case .array(let items):
+            return items.contains { holdsResult($0, forToolUseID: toolUseID) }
+        default:
+            return false
+        }
     }
 
     /// `value` with every string that is `from`, or a path under it, moved to `to`. Whole-path

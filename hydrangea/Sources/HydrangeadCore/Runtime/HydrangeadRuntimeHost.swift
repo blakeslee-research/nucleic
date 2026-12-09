@@ -204,8 +204,16 @@ public struct HydrangeadLogSink: HydrangeaLogSink {
 /// P11 moves into the SDK), so `supervise` registers and never reports.
 public actor HydrangeadProcessSupervision: HydrangeaProcessSupervisionPort {
     private var watched: Set<String> = []
+    /// How a descendant is signalled (`kill`); a test records it instead.
+    private let sender: @Sendable (pid_t, Int32) -> Void
 
-    public init() {}
+    public init() {
+        sender = { _ = kill($0, $1) }
+    }
+
+    init(sender: @escaping @Sendable (pid_t, Int32) -> Void) {
+        self.sender = sender
+    }
 
     public func supervise(
         _ handle: any ProcessHandle, session: SessionID, label: String, config: ProcessStallConfig,
@@ -220,36 +228,201 @@ public actor HydrangeadProcessSupervision: HydrangeaProcessSupervisionPort {
         watched.remove(token.id)
     }
 
+    /// SIGTERM, then SIGKILL after `graceNanos`. With `tree` the descendants of a host child of this
+    /// daemon are signalled too (captured before the first signal, since they reparent once their
+    /// parent is gone), so a shell's children do not outlive it.
+    ///
+    /// The rule: no signal goes to a pid unless, at the moment of sending, it is known to be ours.
+    /// - The root only through the child's own `sendSignal`, which sends nothing once the child has
+    ///   exited and been reaped. The tree path is taken only for a ``HostChildProcess`` that has not
+    ///   exited; a guest handle (its `processID` is not a host pid), a wrapper or an exited child is
+    ///   signalled through the handle alone, as without `tree`.
+    /// - A descendant only if it was found under the live root and its start time is, at the moment
+    ///   of sending, still the one recorded then (``HydrangeadProcessTable``): a pid that was freed
+    ///   and reused has another start time and gets nothing. A pid of 1 or below is never signalled.
+    ///
+    /// The SDK's ``ProcessHandle/terminateTree(graceNanos:)`` is not used: it sends a raw `kill` to
+    /// every pid it found, with no such check, after the root's exit as well.
+    ///
+    /// What remains: there is no atomic step between the start-time read and the `kill` (the pid
+    /// would have to be freed, wrapped and reused inside those microseconds with the same start time
+    /// to matter), and a process forked after the snapshot is missed. A platform with no process
+    /// table (neither Linux nor macOS) signals the root only.
     public func terminate(_ handle: any ProcessHandle, tree: Bool, graceNanos: UInt64) async {
+        if tree, HydrangeadProcessTable.isSupported, let child = handle as? HostChildProcess,
+            child.processID > 1, !child.hasExited
+        {
+            let found = HydrangeadProcessTable.descendants(of: child.processID)
+            // The root's pid is ours only while the child has not exited: had it exited before the
+            // snapshot, the snapshot may have walked another process's tree. Then nothing from it
+            // is used.
+            if !child.hasExited {
+                await terminateTree(child, descendants: found, graceNanos: graceNanos)
+                return
+            }
+        }
         await escalate(handle, first: SIGTERM, graceNanos: graceNanos)
+    }
+
+    /// SIGTERM to the root and the descendants found under it, SIGKILL after the grace. A
+    /// descendant that outlives the root is signalled once more when the root is gone, if it is
+    /// still the process that was found.
+    private func terminateTree(
+        _ child: HostChildProcess, descendants: [HydrangeadProcessStamp], graceNanos: UInt64
+    ) async {
+        send(SIGTERM, to: child, descendants)
+        if await child.waitForExit(within: graceNanos) {
+            send(SIGKILL, to: nil, descendants)
+            return
+        }
+        send(SIGKILL, to: child, descendants)
+        if await child.waitForExit(within: graceNanos) { send(SIGKILL, to: nil, descendants) }
+    }
+
+    private func send(_ signal: Int32, to child: HostChildProcess?, _ descendants: [HydrangeadProcessStamp]) {
+        child?.sendSignal(signal)
+        for stamp in descendants { Self.signal(stamp, signal, through: sender) }
+    }
+
+    /// `kill(stamp.pid, signal)` when that pid is, now, the process the stamp was taken from.
+    static func signal(
+        _ stamp: HydrangeadProcessStamp, _ signal: Int32,
+        through sender: @Sendable (pid_t, Int32) -> Void
+    ) {
+        guard stamp.pid > 1, HydrangeadProcessTable.start(of: stamp.pid) == stamp.start else { return }
+        sender(stamp.pid, signal)
     }
 
     public func interruptThenKill(_ handle: any ProcessHandle, graceNanos: UInt64) async {
         await escalate(handle, first: SIGINT, graceNanos: graceNanos)
     }
 
-    /// Signal, then SIGKILL once the grace passes without an exit. The exit wait cannot be
-    /// cancelled, so it runs unstructured (a task group would wait for it) and the grace is polled.
+    /// Signal, then SIGKILL once the grace passes without an exit. The wait for the exit races the
+    /// grace as a deadline (``ProcessHandle/waitForExit(within:)``), so the kill follows the exit or
+    /// the deadline at once instead of on the next poll.
     private func escalate(_ handle: any ProcessHandle, first: Int32, graceNanos: UInt64) async {
-        let exited = ExitFlag()
         handle.sendSignal(first)
-        Task {
-            _ = await handle.wait()
-            exited.set()
-        }
-        let deadline = DispatchTime.now().uptimeNanoseconds &+ graceNanos
-        while !exited.isSet, DispatchTime.now().uptimeNanoseconds < deadline {
-            try? await Task.sleep(nanoseconds: 10_000_000)
-        }
-        if !exited.isSet { handle.sendSignal(SIGKILL) }
+        if await handle.waitForExit(within: graceNanos) { return }
+        handle.sendSignal(SIGKILL)
     }
 }
 
-private final class ExitFlag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value = false
-    func set() { lock.withLock { value = true } }
-    var isSet: Bool { lock.withLock { value } }
+/// A process found under a child of the daemon, with the start time that makes its pid ours: the
+/// same pid with another start time is another process.
+struct HydrangeadProcessStamp: Equatable, Sendable {
+    let pid: pid_t
+    /// Opaque, comparable only with itself: clock ticks since boot (Linux), microseconds since the
+    /// epoch (macOS).
+    let start: UInt64
+}
+
+/// The host process table with start times: pid, parent and when the process began.
+enum HydrangeadProcessTable {
+    struct Entry: Sendable {
+        let pid: pid_t
+        let ppid: pid_t
+        let start: UInt64
+    }
+
+    /// Whether this platform can read start times (Linux and macOS).
+    static var isSupported: Bool {
+        #if os(Linux) || os(macOS)
+        return true
+        #else
+        return false
+        #endif
+    }
+
+    /// Everything below `root`, from one snapshot of the table; not `root` itself.
+    static func descendants(of root: pid_t) -> [HydrangeadProcessStamp] {
+        guard root > 1 else { return [] }
+        var children: [pid_t: [Entry]] = [:]
+        for entry in entries() { children[entry.ppid, default: []].append(entry) }
+        var found: [HydrangeadProcessStamp] = []
+        var seen: Set<pid_t> = [root]
+        var queue = children[root] ?? []
+        var index = 0
+        while index < queue.count {
+            let entry = queue[index]
+            index += 1
+            guard entry.pid > 1, seen.insert(entry.pid).inserted else { continue }
+            found.append(HydrangeadProcessStamp(pid: entry.pid, start: entry.start))
+            queue.append(contentsOf: children[entry.pid] ?? [])
+        }
+        return found
+    }
+
+    #if os(Linux)
+    /// `ppid` and `starttime` from one `/proc/<pid>/stat` line. The command name (field 2) may hold
+    /// spaces and parentheses, so the fields are counted after the last `)`: the state is field 3,
+    /// the parent field 4 and the start time field 22.
+    static func parse(stat: String) -> (ppid: pid_t, start: UInt64)? {
+        guard let close = stat.lastIndex(of: ")") else { return nil }
+        let fields = stat[stat.index(after: close)...].split(separator: " ", omittingEmptySubsequences: true)
+        guard fields.count > 19, let ppid = pid_t(fields[1]), let start = UInt64(fields[19]) else {
+            return nil
+        }
+        return (ppid, start)
+    }
+
+    static func entries() -> [Entry] {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: "/proc") else { return [] }
+        var table: [Entry] = []
+        for name in names {
+            guard let pid = pid_t(name),
+                let stat = try? String(contentsOfFile: "/proc/\(name)/stat", encoding: .utf8),
+                let parsed = parse(stat: stat)
+            else { continue }
+            table.append(Entry(pid: pid, ppid: parsed.ppid, start: parsed.start))
+        }
+        return table
+    }
+
+    /// The start time of `pid`; nil when there is no such process (or it cannot be read).
+    static func start(of pid: pid_t) -> UInt64? {
+        guard pid > 0, let stat = try? String(contentsOfFile: "/proc/\(pid)/stat", encoding: .utf8) else {
+            return nil
+        }
+        return parse(stat: stat)?.start
+    }
+    #elseif os(macOS)
+    private static func startTime(_ info: kinfo_proc) -> UInt64 {
+        UInt64(info.kp_proc.p_starttime.tv_sec) &* 1_000_000 &+ UInt64(info.kp_proc.p_starttime.tv_usec)
+    }
+
+    static func entries() -> [Entry] {
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
+        var size = 0
+        if sysctl(&mib, u_int(mib.count), nil, &size, nil, 0) != 0 || size == 0 { return [] }
+        let stride = MemoryLayout<kinfo_proc>.stride
+        let capacity = size / stride + 32  // slack for processes started since the probe
+        var procs = [kinfo_proc](repeating: kinfo_proc(), count: capacity)
+        var length = capacity * stride
+        let status = procs.withUnsafeMutableBytes { buffer in
+            sysctl(&mib, u_int(mib.count), buffer.baseAddress, &length, nil, 0)
+        }
+        if status != 0 { return [] }
+        return (0..<(length / stride)).map { index in
+            Entry(
+                pid: procs[index].kp_proc.p_pid, ppid: procs[index].kp_eproc.e_ppid,
+                start: startTime(procs[index]))
+        }
+    }
+
+    static func start(of pid: pid_t) -> UInt64? {
+        guard pid > 0 else { return nil }
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        var info = kinfo_proc()
+        var length = MemoryLayout<kinfo_proc>.stride
+        guard sysctl(&mib, u_int(mib.count), &info, &length, nil, 0) == 0,
+            length >= MemoryLayout<kinfo_proc>.stride, info.kp_proc.p_pid == pid
+        else { return nil }
+        return startTime(info)
+    }
+    #else
+    static func entries() -> [Entry] { [] }
+    static func start(of pid: pid_t) -> UInt64? { nil }
+    #endif
 }
 
 /// `HydrangeaRuntimeHost` for the daemon: the ports a plugin backend reaches, all SDK-built.

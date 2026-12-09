@@ -164,11 +164,19 @@ struct hg_root {
 static DEFINE_SPINLOCK(hg_lock);
 static struct hg_rule *hg_rules; /* array, hg_nr_rules valid entries */
 static u32 hg_nr_rules;
+/* How many entries of hg_rules report reads (action REPORT, mask R): the only
+ * rules hg_read_reported() can match. Set under hg_lock with every table swap;
+ * read without it so a read-only open with none can return before it allocates. */
+static atomic_t hg_nr_read_rules = ATOMIC_INIT(0);
 static struct hg_root *hg_roots; /* array, hg_nr_roots valid entries */
 static u32 hg_nr_roots;
 
-/* Event ring, its own lock + waitqueue so emitting never contends with policy. */
-#define HG_RING_CAP 2048
+/* Event ring, its own lock + waitqueue so emitting never contends with policy.
+ * 16384 records of 320 bytes = 5 MiB, more than kmalloc can hand out in one
+ * piece (4 MiB), so hg_init allocates it with kvcalloc. One slot stays empty. */
+#define HG_RING_CAP 16384
+static_assert(HG_RING_CAP && (HG_RING_CAP & (HG_RING_CAP - 1)) == 0,
+	      "HG_RING_CAP must be a power of two (index masks)");
 static struct hg_event_rec *hg_ring;
 static u32 hg_ring_head, hg_ring_tail; /* [tail, head) occupied; cap is power-of-two */
 static u64 hg_ring_seq;
@@ -481,6 +489,11 @@ static int hg_file_open(struct file *file)
 
 	if (atomic_read(&hg_mode) == HG_MODE_OFF)
 		return 0;
+	/* A read-only open is only ever reported by a read rule; with none loaded
+	 * there is nothing to decide, so skip the subject walk, the path buffer
+	 * and the locks. Write opens are always decided. */
+	if (!(file->f_mode & FMODE_WRITE) && !atomic_read(&hg_nr_read_rules))
+		return 0;
 	if (!hg_subject_of_current(&sid, &cid))
 		return 0;
 
@@ -717,6 +730,7 @@ static ssize_t hg_events_read(struct file *file, char __user *ubuf, size_t len,
 	if (len < sizeof(rec))
 		return -EINVAL;
 
+retry:
 	for (;;) {
 		bool have;
 
@@ -743,7 +757,10 @@ static ssize_t hg_events_read(struct file *file, char __user *ubuf, size_t len,
 		if (wait_event_interruptible(hg_ring_wait,
 					     hg_ring_tail != hg_ring_head))
 			return -ERESTARTSYS;
-		return hg_events_read(file, ubuf, len, ppos);
+		/* Another reader may have drained the ring between the wake-up
+		 * and our lock: go round again. A call here would add a stack
+		 * frame (a whole hg_event_rec) per lost race. */
+		goto retry;
 	}
 	return done;
 }
@@ -774,7 +791,7 @@ static ssize_t hg_rules_write(struct file *file, const char __user *ubuf,
 {
 	void *kbuf;
 	struct hg_rule *table = NULL;
-	u32 magic, version, count, i;
+	u32 magic, version, count, i, nr_read = 0;
 	const u8 *p, *end;
 	int ret = -EINVAL;
 
@@ -822,12 +839,15 @@ static ssize_t hg_rules_write(struct file *file, const char __user *ubuf,
 		table[i].path_len = plen;
 		memcpy(table[i].path, p, plen);
 		table[i].path[plen] = '\0';
+		if (action == HG_ACTION_REPORT && (mask & HG_MASK_R))
+			nr_read++;
 		p += plen;
 	}
 
 	spin_lock(&hg_lock);
 	swap(hg_rules, table);
 	hg_nr_rules = count;
+	atomic_set(&hg_nr_read_rules, nr_read);
 	spin_unlock(&hg_lock);
 	ret = len;
 
@@ -1171,7 +1191,7 @@ static const struct lsm_id hg_lsmid = {
 
 static int __init hg_init(void)
 {
-	hg_ring = kcalloc(HG_RING_CAP, sizeof(*hg_ring), GFP_KERNEL);
+	hg_ring = kvcalloc(HG_RING_CAP, sizeof(*hg_ring), GFP_KERNEL);
 	if (!hg_ring) {
 		pr_err("event ring alloc failed; gate disabled\n");
 		atomic_set(&hg_mode, HG_MODE_OFF);
