@@ -428,6 +428,9 @@ extension AppStore {
             await Task.yield()
             guard let self else { return }
             await self.projectionAwaitFoldCadence()
+            // Wait out a full retire backlog while still marked scheduled, so requests arriving
+            // meanwhile merge into this one fold instead of each starting a task that waits.
+            await ProjectionRetirer.awaitCapacity()
             self.projectionFoldScheduled = false
             self.projectionFoldFlushRequested = false
             let trigger = self.projectionFoldScheduledTrigger ?? .storeChange
@@ -501,6 +504,14 @@ extension AppStore {
         _ trigger: NucleicProjectionFoldTrigger = .explicit,
         requestedAt: ContinuousClock.Instant? = nil
     ) async {
+        guard projectionRebindPublicationToken == nil else {
+            projectionFoldDeferred = true
+            return
+        }
+        // Back-pressure from the retire queue: fold no faster than the trees replaced by earlier
+        // folds are freed (see `ProjectionRetirer`). Waiting before the snapshot means the fold
+        // that follows reads the newest state, and scheduled requests merge meanwhile.
+        await ProjectionRetirer.awaitCapacity()
         guard projectionRebindPublicationToken == nil else {
             projectionFoldDeferred = true
             return
@@ -2440,9 +2451,17 @@ final class ProjectionRetireBox: @unchecked Sendable {
     var isCleared: Bool { lock.withLock { projection == nil } }
 }
 
-/// Where the old projection's memory is released: one low-priority serial queue, one hand-off per
-/// accepted fold, so a burst of folds never fans out into a pile of concurrent tasks — the queue
-/// frees them one after another on a single utility thread.
+/// Where the old projection's memory is released: one serial queue, one hand-off per accepted
+/// fold, so a burst of folds never fans out into a pile of concurrent tasks — the queue frees them
+/// one after another on a single thread.
+///
+/// The backlog is bounded. Each hand-off parks a whole-mesh tree, so a queue that frees slower
+/// than folds publish grows without limit: on 2026-12-08 Canary 1053 went from 2.2 GB to 232 GB in
+/// two hours with this queue's thread busy in every sample, and was killed by jetsam (low swap).
+/// Freeing slows down as memory runs out — the objects must be paged back in to be released — so
+/// once behind it never caught up. `projectionPublish` therefore waits in `awaitCapacity()` before
+/// it folds while `backlogLimit` hand-offs are still waiting. Requests that arrive meanwhile merge
+/// into the scheduled fold, so nothing is lost: the next fold reads the newest snapshot.
 enum ProjectionRetirer {
     /// Test seam, scoped to the task that accepts the fold (a task-local, so concurrent stores in
     /// other tests never see each other's retirements). Called on the retire queue after the box
@@ -2451,17 +2470,80 @@ enum ProjectionRetirer {
     typealias Observer = @Sendable (_ revision: UInt64, _ clearedOnMainThread: Bool) -> Void
     @TaskLocal static var observer: Observer?
 
+    /// How many hand-offs may wait to be cleared before the next fold waits: one being freed and
+    /// one queued behind it, so at most two retired trees are alive besides the published one.
+    static let backlogLimit = 2
+
+    /// `.userInitiated`, not `.utility`: publication now waits on this queue, so a starved
+    /// utility thread on a saturated machine would stall the sidebar. It still yields to the main
+    /// thread (user-interactive).
     private static let queue = DispatchQueue(
-        label: "com.nucleic.projection-retire", qos: .utility)
+        label: "com.nucleic.projection-retire", qos: .userInitiated)
+
+    private static let state = Backlog()
 
     /// Hand `box` to the retire queue. The caller must not read the projection afterwards (it
     /// cannot: the box exposes no accessor).
     static func retire(_ box: ProjectionRetireBox) {
         let observer = Self.observer
         let revision = box.revision
+        state.enqueued()
         queue.async {
             box.clear()
             observer?(revision, Thread.isMainThread)
+            state.cleared()
+        }
+    }
+
+    /// Returns once fewer than `backlogLimit` hand-offs are waiting to be cleared; at once when
+    /// that is already so. The queue never waits on the caller, so this always returns.
+    static func awaitCapacity() async {
+        await state.awaitBelow(backlogLimit)
+    }
+
+    /// Hand-offs not yet cleared (diagnostics and test visibility).
+    static var pendingCount: Int { state.pending }
+
+    /// Occupies the queue until `release()` is called, so a test can hold the backlog full
+    /// deterministically. Never call it in production.
+    static func blockQueueForTesting() -> @Sendable () -> Void {
+        let gate = DispatchSemaphore(value: 0)
+        queue.async { gate.wait() }
+        return { gate.signal() }
+    }
+
+    /// The pending count and the callers waiting for it to drop, under one lock.
+    private final class Backlog: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+        private var waiters: [(limit: Int, continuation: CheckedContinuation<Void, Never>)] = []
+
+        var pending: Int { lock.withLock { count } }
+
+        func enqueued() { lock.withLock { count += 1 } }
+
+        func cleared() {
+            let ready: [CheckedContinuation<Void, Never>] = lock.withLock {
+                count -= 1
+                let (go, stay) = (
+                    waiters.filter { count < $0.limit }, waiters.filter { count >= $0.limit }
+                )
+                waiters = stay
+                return go.map(\.continuation)
+            }
+            for continuation in ready { continuation.resume() }
+        }
+
+        func awaitBelow(_ limit: Int) async {
+            if lock.withLock({ count < limit }) { return }
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                let resumeNow: Bool = lock.withLock {
+                    if count < limit { return true }
+                    waiters.append((limit, continuation))
+                    return false
+                }
+                if resumeNow { continuation.resume() }
+            }
         }
     }
 
