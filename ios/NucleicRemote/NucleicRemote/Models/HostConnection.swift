@@ -1606,6 +1606,24 @@ final class HostConnection {
         // so RemoteStore's queue isn't left waiting on a completion that will never arrive.
         finishPrefetch(delivering: false)
     }
+
+    #if DEBUG || NUCLEIC_STRESS_HARNESS
+    // MARK: - Stress harness hook (DemoStress.swift; never compiled into a shipping build)
+
+    /// Present this connection as a live, fully capable host with no socket behind it, so the
+    /// stress harness can drive the real receive path below. `send` stays a no-op (no client).
+    func stressMarkLive() {
+        connectivity = .connected(.lan)
+        grantedScope = .control
+        callbacks.didUpdate()
+    }
+
+    /// Feed one host event through the same `handle` a live `SyncClient` stream does: the seq
+    /// dedup, this host's session list, and every callback into `RemoteStore`.
+    func stressInject(_ event: SyncClient.Event) async {
+        await handle(event, pairingPayload: nil)
+    }
+    #endif
 }
 
 /// Where a pairing attempt stands once the Mac has been reached (T3 tenancy: a new device waits for
