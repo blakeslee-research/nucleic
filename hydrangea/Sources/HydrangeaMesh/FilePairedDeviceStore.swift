@@ -77,6 +77,14 @@ public actor FilePairedDeviceStore: PairedDeviceStore {
         // and still gossiped (tenancy T3, finding 2), so a member that was offline for the
         // revocation and the re-pairing still learns of it. The file format is unchanged: a
         // device and a tombstone for the same ID were always both representable.
+        //
+        // OPT-0.1c fix round 1 (1c-1): the other way round, a record that is NOT newer than the
+        // revocation is refused (a no-op, the tombstone stays). `tombstone(_:)` applies the same rule
+        // from the other side (it keeps a pin only when `pairedAt > revokedAt`), so a roster refresh
+        // that read a pin just before a revocation landed (`MeshRosterMerge`'s flush is two actor
+        // calls) cannot bring the revoked device back. A genuine re-pairing is dated after the
+        // revocation and passes.
+        if let dead = deadTombstones[device.deviceID], dead.revokedAt >= device.pairedAt { return }
         devices[device.deviceID] = device
         await persist()
     }
@@ -213,6 +221,11 @@ public actor FilePairedDeviceStore: PairedDeviceStore {
             devices: document.devices, tombstones: document.tombstones)
     }
 
+    /// Group commit counters (see `persist()`): how many changes have asked for a write, and the
+    /// highest such request a completed write's snapshot included.
+    private var persistRequests = 0
+    private var persistCovered = 0
+
     /// Queue behind any persist in progress (FIFO). The turn is handed straight to the next waiter
     /// on release, so `persistInFlight` stays set across the hand-off and nobody can slip in.
     private func acquirePersistTurn() async {
@@ -234,9 +247,22 @@ public actor FilePairedDeviceStore: PairedDeviceStore {
     /// Serialized: willWrite → write → verify of one persist completes before the next begins.
     /// The document is snapshotted after the turn is taken, so each write carries the newest state
     /// and the verification reads back exactly what that write put on disk.
+    ///
+    /// Group commit: every caller has already applied its change in memory when it asks. A caller
+    /// whose turn comes after a write whose snapshot already held its change returns without
+    /// writing again, so concurrent changes that queue behind one write are covered by ONE
+    /// following write. A change is never reported done before a completed, verified write that
+    /// includes it; a write that fails covers nobody, so each queued caller then tries for itself.
     private func persist() async {
+        persistRequests += 1
+        let ticket = persistRequests
         await acquirePersistTurn()
         defer { releasePersistTurn() }
+        if persistCovered >= ticket { return }
+        // The group's window: changes already waiting in the actor's queue apply (and queue for
+        // the turn) before the snapshot below, so this write carries them too.
+        await Task.yield()
+        let covers = persistRequests
         let document = FilePairedDeviceDocument(
             devices: Array(devices.values), tombstones: Array(deadTombstones.values))
         if let rollbackURL {
@@ -244,6 +270,7 @@ public actor FilePairedDeviceStore: PairedDeviceStore {
                 try await persistenceWillWrite(document)
                 try Self.writeDocument(document, to: rollbackURL)
                 try Self.writeDocument(document, to: url)
+                persistCovered = max(persistCovered, covers)
                 await persistenceDidVerify(document)
             } catch {
                 await persistenceDidFail(String(describing: error))
@@ -255,6 +282,7 @@ public actor FilePairedDeviceStore: PairedDeviceStore {
                 at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             let data = try Self.canonicalBytes(document)
             try data.write(to: url, options: .atomic)
+            persistCovered = max(persistCovered, covers)
         } catch {
             // Best-effort: a write failure (disk full, permissions) leaves the in-memory set
             // authoritative for this run; the pin just won't survive the next restart.

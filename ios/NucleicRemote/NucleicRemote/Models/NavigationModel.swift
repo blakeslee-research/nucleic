@@ -212,7 +212,13 @@ final class NavigationModel: ObservableObject {
         section = .sessions
         switch shell {
         case .compact:
-            if sessionsPath.last != id { sessionsPath.append(id) }
+            // Replace the chat on top rather than stacking another over it. A covered chat stays
+            // mounted in the NavigationStack and keeps rendering — `RemoteStore` holds ONE open
+            // transcript, so every chat in the stack laid out the newest chat's events again: each
+            // notification / Live Activity tap added another full transcript's layout to every
+            // streamed delta (measured: route switches every 6 s while streaming → 9–11 s main
+            // thread stalls and a growing backlog). Back from a routed chat returns to the list.
+            if sessionsPath.last != id { sessionsPath = [id] }
         case .regular:
             if sessionsPath != [id] { sessionsPath = [id] }
         }

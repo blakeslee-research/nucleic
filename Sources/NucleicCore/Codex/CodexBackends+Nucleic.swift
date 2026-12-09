@@ -69,6 +69,11 @@ extension CodexAppServerBackend {
             orchestraUpdateWorkerHandler: resume.orchestraUpdateWorkerHandler,
             orchestraAskSupervisorHandler: resume.orchestraAskSupervisorHandler,
             meshMessaging: resume.meshMessaging,
+            knowledge: resume.knowledge,
+            obsidian: resume.obsidian,
+            obsidianEvents: resume.obsidianEvents,
+            pullRequestReview: resume.pullRequestReview,
+            monitorEventSink: resume.monitorEventSink,
             mcp: resume.mcp,
             appendSystemPrompt: resume.appendSystemPrompt)
     }
@@ -170,6 +175,11 @@ extension CodexExecBackend {
             orchestraUpdateWorkerHandler: resume.orchestraUpdateWorkerHandler,
             orchestraAskSupervisorHandler: resume.orchestraAskSupervisorHandler,
             meshMessaging: resume.meshMessaging,
+            knowledge: resume.knowledge,
+            obsidian: resume.obsidian,
+            obsidianEvents: resume.obsidianEvents,
+            pullRequestReview: resume.pullRequestReview,
+            monitorEventSink: resume.monitorEventSink,
             mcp: resume.mcp,
             appendSystemPrompt: resume.appendSystemPrompt)
     }

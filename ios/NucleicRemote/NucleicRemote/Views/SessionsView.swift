@@ -100,7 +100,10 @@ struct SessionsView: View {
             }
             .navigationTitle("Sessions")
             .navigationDestination(for: SessionID.self) { id in
-                SessionDetailView(sessionID: id)
+                // Keyed by chat: a routed chat REPLACES the one on top (`NavigationModel.open`),
+                // and without an identity change the stack reuses the destination view in place —
+                // its `@State` and `onAppear` (`RemoteStore.open`) belonged to the previous chat.
+                SessionDetailView(sessionID: id).id(id)
             }
             // "New Chat" — the screen's primary action, in the bar (the composer it opens is hosted
             // by the compact shell).

@@ -44,7 +44,7 @@ Ground rules, all already in force:
   - Each record carries `seq`, `subject_id`, `cgroup_id`, `dropped`, `pid` (init-ns tgid), `type`,
     `action`, `aux` (write op or port), `comm[16]` and `path[256]`.
   - There is **no timestamp and no parent pid**.
-  - The ring holds 2048 records. On overflow it drops the oldest and bumps `dropped`.
+  - The ring holds 16384 records (5 MiB; it held 2048 until OPT-0.3, 2026-12-09, commit `729e61694`). On overflow it drops the oldest and bumps `dropped`.
 - **What is reported.**
   - Ordinary allowed writes are reported **only under a root**. Today the roots are the member
     sessions' worktrees and git dirs (`HydrangeaGateProjection.plan`).

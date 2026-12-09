@@ -1629,7 +1629,18 @@ struct TranscriptList: View {
                     // unrelated paragraphs). It is a per-row top gap computed from the neighbour
                     // — static for a given stream, so it adds nothing to the scroll geometry
                     // feedback the comments below guard against.
-                    let rows = TranscriptDisplay.rows(items)
+                    //
+                    // Only a window of the newest rows is laid out (see `windowStart`); older
+                    // history sits behind an explicit "Show earlier" row at the top.
+                    let allRows = TranscriptDisplay.rows(items)
+                    let start = windowStart(in: allRows)
+                    let rows = Array(allRows[start...])
+                    if start > 0 {
+                        EarlierRowsButton(hiddenCount: start) {
+                            showEarlier(allRows, start: start, proxy: proxy)
+                        }
+                        .padding(.bottom, TranscriptLine.rowGap)
+                    }
                     ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
                         TranscriptDisplayRowView(row: row)
                             .padding(.top, index == 0 ? 0
@@ -1778,9 +1789,87 @@ struct TranscriptList: View {
             // `initial: true` fires it for the batch that lands on open (the expensive case), and
             // each later new row tops it up. Keyed on the row *count*, so streaming deltas into an
             // existing row (which don't change the count) never re-arm it. `items.count` is O(1).
-            .onChange(of: items.count, initial: true) { _, _ in prewarmMarkdown() }
+            .onChange(of: items.count, initial: true) { _, _ in
+                prewarmMarkdown()
+                anchorWindowIfNeeded()
+            }
             .onDisappear { prewarmTask?.cancel() }
         }
+    }
+
+    // MARK: Row window
+
+    /// How many display rows a chat lays out when it opens, and how many more each "Show earlier"
+    /// tap adds. The transcript is an eager `VStack` (see `body` for why it is not lazy), so every
+    /// rendered row is laid out, text-resolved and kept in memory, and every streamed delta
+    /// re-runs layout over all of them. Measured with the stress harness (Release, simulator):
+    /// opening a ~500-row chat stalled the main thread ~12 s and took the process from ~37 MB to
+    /// ~630 MB, and with it open four streaming chats could not be kept up with. A bounded window
+    /// keeps the open, the per-delta layout and the footprint proportional to the window, not to
+    /// the chat's whole history.
+    static var rowPage: Int {
+        #if DEBUG || NUCLEIC_STRESS_HARNESS
+        if DemoStress.disablesTranscriptWindow { return .max }  // A/B measurement only
+        #endif
+        return 100
+    }
+
+    /// The oldest rendered row, pinned by identity once the chat has rows, so the window GROWS as
+    /// live rows arrive rather than sliding (a sliding window would drop a row off the top on
+    /// every new one and shift whatever the user is reading). History merged in above it later
+    /// (the full-transcript backfill after the tail) stays behind "Show earlier". Keyed by session
+    /// so a reused view never applies one chat's anchor to another.
+    private struct WindowAnchor { var session: SessionID; var rowID: String }
+    @State private var windowAnchor: WindowAnchor?
+
+    /// The first row index to render: the pinned anchor when it is still in the stream, else the
+    /// last `rowPage` rows — widened to include a row a remount must restore (`restoreTarget`).
+    private func windowStart(in rows: [TranscriptDisplayRow]) -> Int {
+        if let anchor = windowAnchor, anchor.session == events.first?.sessionID,
+           let i = rows.firstIndex(where: { $0.id == anchor.rowID }) {
+            return i
+        }
+        return proposedStart(in: rows)
+    }
+
+    private func proposedStart(in rows: [TranscriptDisplayRow]) -> Int {
+        var start = max(0, rows.count - Self.rowPage)
+        if let target = restoreTarget, let i = rows.firstIndex(where: { $0.id == target }) {
+            start = min(start, max(0, i - 10))
+        }
+        return start
+    }
+
+    /// Pin the window once there are rows (and re-pin when the chat or its stream changed under
+    /// the anchor — a revert, another session). Runs on a row-count change, never on scroll.
+    private func anchorWindowIfNeeded() {
+        guard let session = events.first?.sessionID else { return }
+        let rows = TranscriptDisplay.rows(items)
+        guard !rows.isEmpty else { return }
+        if let anchor = windowAnchor, anchor.session == session,
+           let i = rows.firstIndex(where: { $0.id == anchor.rowID }) {
+            // While following live output at the bottom, let the window shed old rows once it has
+            // grown to twice the page: each rendered row holds its laid-out text (measured ~1 MB
+            // a row with selectable Markdown), so a chat left open and streaming would otherwise
+            // grow without bound. Pinned to the bottom (`defaultScrollAnchor(.bottom)`), removing
+            // rows far above the viewport does not move what is on screen; a reader scrolled up
+            // (`isScrolledToBottom` false) is never trimmed under.
+            guard isScrolledToBottom, !transcriptSettling, rows.count - i > 2 * Self.rowPage else { return }
+            windowAnchor = WindowAnchor(session: session, rowID: rows[rows.count - Self.rowPage].id)
+            return
+        }
+        windowAnchor = WindowAnchor(session: session, rowID: rows[proposedStart(in: rows)].id)
+    }
+
+    /// Reveal one more page above the window, keeping the row that was at the top in place.
+    private func showEarlier(_ rows: [TranscriptDisplayRow], start: Int, proxy: ScrollViewProxy) {
+        guard let session = events.first?.sessionID, start > 0 else { return }
+        let keep = rows[start].id
+        // Reading history now: stop following, or the next streamed delta would pin the view
+        // back to the end (only a user scroll could otherwise clear the gate).
+        isScrolledToBottom = false
+        windowAnchor = WindowAnchor(session: session, rowID: rows[max(0, start - Self.rowPage)].id)
+        Task { @MainActor in proxy.scrollTo(keep, anchor: .top) }
     }
 
     /// Scroll the fixed bottom anchor into view; `animated: false` during the open-settle
@@ -1794,6 +1883,24 @@ struct TranscriptList: View {
     }
 
     private static let bottomAnchorID = "nucleic.transcript-bottom"
+}
+
+/// The row above a windowed transcript (`TranscriptList.rowPage`): older history is laid out only
+/// on request, a page at a time. A plain fixed-height row — it never depends on scroll position.
+private struct EarlierRowsButton: View {
+    let hiddenCount: Int
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Label("Show earlier messages", systemImage: "arrow.up.circle")
+                .font(.footnote.weight(.medium))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+        }
+        .buttonStyle(.borderless)
+        .accessibilityHint("\(hiddenCount) earlier items are hidden")
+    }
 }
 
 /// The floating "jump to the latest" chevron shown above the chat bar while the user has

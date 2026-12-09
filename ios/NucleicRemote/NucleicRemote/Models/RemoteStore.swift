@@ -52,7 +52,13 @@ final class RemoteStore: ObservableObject {
     /// flat state above (mesh P3), so no single "active host" is chosen; per-row provenance comes
     /// from `hostName(forSession:)` instead.
     @Published private(set) var hostName: String = ""
-    @Published private(set) var sessions: [WireSessionSummary] = []
+    @Published private(set) var sessions: [WireSessionSummary] = [] {
+        didSet { derivedSessions = nil }
+    }
+    /// `liveSessions` and `blockedWorkerCounts`, derived once per `sessions` value. Both are read
+    /// by every session row's body (`SessionRow`, `SessionRowWash`) and by Home, so deriving them
+    /// per read made one list pass O(rows × sessions) on every store change.
+    private var derivedSessions: (live: [WireSessionSummary], blocked: [SessionID: Int])?
     /// The last session list seen from a live host, persisted to disk (`SessionCache`) and reloaded
     /// at launch. It backs `sessions` whenever nothing is connected, so the list shows a read-only
     /// history while offline instead of an empty "waiting to connect" screen.
@@ -1070,8 +1076,14 @@ final class RemoteStore: ObservableObject {
     /// Orchestra workers are excluded: the supervising chat owns them, so — exactly as on the Mac,
     /// where `isWorker` hides them from the sidebar — they are reachable only through their
     /// supervisor's Subagents panel, and anything they need surfaces on the supervisor's row.
-    var liveSessions: [WireSessionSummary] {
-        sessions.filter { !$0.archived && !$0.isOrchestraWorker }
+    var liveSessions: [WireSessionSummary] { derived.live }
+
+    private var derived: (live: [WireSessionSummary], blocked: [SessionID: Int]) {
+        if let derivedSessions { return derivedSessions }
+        let value = (live: sessions.filter { !$0.archived && !$0.isOrchestraWorker },
+                     blocked: Self.blockedWorkerCounts(in: sessions))
+        derivedSessions = value
+        return value
     }
 
     /// Sessions needing a human (drives the app-icon badge + NEEDS YOU section). Uses turn
@@ -1088,7 +1100,9 @@ final class RemoteStore: ObservableObject {
     /// Mac's `SessionSummary.workerApprovalCount`, derived here because the wire carries each
     /// worker's own summary rather than a rolled-up count. A worker credits both its direct spawner
     /// and its lineage root, matching which chats present its requests (`treePendingApprovals`).
-    var blockedWorkerCounts: [SessionID: Int] {
+    var blockedWorkerCounts: [SessionID: Int] { derived.blocked }
+
+    private static func blockedWorkerCounts(in sessions: [WireSessionSummary]) -> [SessionID: Int] {
         var counts: [SessionID: Int] = [:]
         for worker in sessions where worker.isOrchestraWorker && !worker.archived {
             guard worker.pendingApprovalCount > 0 || worker.status == .awaitingApproval else { continue }
@@ -1267,15 +1281,34 @@ final class RemoteStore: ObservableObject {
     /// In-flight simulated-run tasks (canned streaming), cancelled on `exitDemo()`.
     private var demoTasks: [Task<Void, Never>] = []
 
-    var isPaired: Bool { demoMode || IdentityStore.loadPairedHost() != nil }
+    var isPaired: Bool { demoMode || stressMode || IdentityStore.loadPairedHost() != nil }
     var deviceFingerprint: String { identity.fingerprint }
     var deviceName: String { IdentityStore.deviceName() }
+
+    /// The DEBUG stress harness (`DemoStress`) drives a fake host instead of the network.
+    #if DEBUG || NUCLEIC_STRESS_HARNESS
+    private var stressMode: Bool { DemoStress.isEnabled }
+
+    /// Register one socketless host connection for the stress harness and present it live. Its
+    /// events then flow through `HostConnection.handle` and these callbacks exactly as a Mac's do.
+    func stressAttachHost(id: String, name: String) -> HostConnection {
+        let conn = makeConnection(hostID: id, hostName: name)
+        connections[id] = conn
+        conn.stressMarkLive()
+        return conn
+    }
+    #else
+    private var stressMode: Bool { false }
+    #endif
 
     // MARK: - Lifecycle
 
     func onAppear() {
         setupLiveActivityBridge()
         if demoMode { seedDemo(); return }
+        #if DEBUG || NUCLEIC_STRESS_HARNESS
+        if stressMode { DemoStress.start(store: self); return }
+        #endif
         // Seed the phone-vault mirror (what this phone can credential a runner with).
         refreshPhoneVaultKinds()
         startNetworkingIfNeeded()
@@ -1323,6 +1356,10 @@ final class RemoteStore: ObservableObject {
     /// fails to answer, so the transport is correct (and fast) by the time the UI is on screen.
     func onForeground() {
         endBackgroundHold()
+        // A push may have set the badge or left an approval tickle while we were away: let the
+        // next aggregate pass re-assert both instead of trusting what we last sent.
+        lastSyncedBadge = nil
+        lastSyncedApprovalsPending = nil
         guard !demoMode, isPaired else { return }
         // Pretend we're still connected for a few seconds while the (possibly OS-killed) sockets
         // re-handshake — the reconnect below is fast, and flashing "Disconnected" in the meantime
@@ -1353,6 +1390,9 @@ final class RemoteStore: ObservableObject {
     /// suspends us and the socket dies, which the next `onForeground` revalidation reconnects fast.
     func onBackground() {
         guard !demoMode else { return }
+        // Don't strand a coalesced host update across suspension: the badge and the glance must
+        // reflect the newest state before the app stops running.
+        flushPendingHostUpdate()
         // Heading to the background: the app can't reliably start a Live Activity anymore, so tell the
         // hosts to push-to-start the glance themselves when work begins (UX_IOS §5.3). Sent now while
         // the socket-hold below still keeps the connection live for a beat.
@@ -1796,27 +1836,9 @@ final class RemoteStore: ObservableObject {
             }
         }
         cb.didUpdate = { [weak self] in
-            guard let self else { return }
-            // Complete a session opened before its owning Mac was live — a Live Activity /
-            // notification cold-launch deep link opens the detail while the app is still dialing, so
-            // `open()` couldn't bind it to a connection that didn't exist yet. Runs before the merge
-            // so the aggregate picks up the freshly-bound host's connectivity/scope this pass.
-            self.bindOpenSessionIfNeeded()
-            // Any host's change re-merges the aggregate the flat state binds to (mesh P3).
-            self.rebuildAggregate()
-            self.refreshAggregate()
-            self.flushPendingNotificationDecision()
-            // A link just came up — replay any intents the user took while we were optimistically
-            // pretending to be connected.
-            self.flushPendingActions()
-            // A host that just connected (or reconnected) needs the current Live Activity token
-            // so it can push while the phone is away — and the push-to-start token so it can create
-            // the glance cold when work starts before the app is opened.
-            self.syncLiveActivityRegistration()
-            self.syncPushToStartRegistration()
-            // …and the current foreground state, so it push-to-starts the glance itself when the app
-            // is backgrounded rather than waiting on a self-create that can't happen (UX_IOS §5.3).
-            self.syncForegroundState()
+            // Coalesced: a busy Mac calls this for every session-summary frame (one per ingested
+            // batch per streaming chat), so it is applied at most once per `hostUpdateInterval`.
+            self?.hostDidUpdate()
         }
         cb.openSnapshot = { [weak self] snap in
             guard let self, hostID == self.openSessionHostID, snap.summary.sessionID == self.openSessionID else { return }
@@ -1893,6 +1915,9 @@ final class RemoteStore: ObservableObject {
         }
         cb.approvalRequested = { [weak self] req, title in
             guard let self else { return }
+            // The tree check below reads the merged `sessions`: apply a summary still waiting in
+            // the coalescing window first (a worker created a moment ago must already be known).
+            self.flushPendingHostUpdate()
             if hostID == self.openSessionHostID, let open = self.openSessionID,
                self.session(req.sessionID, isWithin: open),
                !self.openApprovals.contains(where: { $0.id == req.id }) {
@@ -2024,6 +2049,75 @@ final class RemoteStore: ObservableObject {
             self?.resolveAuthBanners(for: providers)
         }
         return cb
+    }
+
+    // MARK: - Host update coalescing
+
+    /// A host's projected state changed (`HostConnection.Callbacks.didUpdate`). A busy Mac sends a
+    /// full session summary for every batch it ingests from every streaming chat — tens of frames a
+    /// second with a few chats running — and applying each one re-merged the aggregate, published
+    /// `sessions` (re-evaluating every view that observes the store: Home, Sessions and the open
+    /// chat all stay mounted) and re-ran the badge / notification / Live Activity sync, each a
+    /// synchronous IPC. So updates are applied on a leading + trailing edge: the first after a
+    /// quiet spell at once (a lone change — connect, a needs-you transition — is not delayed),
+    /// followers at most `hostUpdateInterval` later, in one pass that reads every connection's
+    /// newest state. Nothing is dropped or reordered: the pass reads the connections themselves,
+    /// whose own state was already updated in wire order (and seq-deduped) by `HostConnection`;
+    /// only the re-derivation is deferred. Paths that read the aggregate right after a host event
+    /// (`approvalRequested`) or must not leave it stale (backgrounding) flush first.
+    private var hostUpdateTask: Task<Void, Never>?
+    private var lastHostUpdateAt: ContinuousClock.Instant?
+    private static let hostUpdateInterval: Duration = .milliseconds(150)
+
+    private func hostDidUpdate() {
+        guard hostUpdateTask == nil else { return }  // a trailing pass is already scheduled
+        let now = ContinuousClock.now
+        #if DEBUG || NUCLEIC_STRESS_HARNESS
+        if DemoStress.disablesHostCoalescing { applyHostUpdate(); return }  // A/B measurement only
+        #endif
+        guard let last = lastHostUpdateAt, now - last < Self.hostUpdateInterval else {
+            applyHostUpdate()
+            return
+        }
+        hostUpdateTask = Task { [weak self] in
+            try? await Task.sleep(until: last + Self.hostUpdateInterval, clock: .continuous)
+            // Cancelled ⇒ a synchronous flush already applied it (and cleared the slot).
+            guard let self, !Task.isCancelled else { return }
+            self.hostUpdateTask = nil
+            self.applyHostUpdate()
+        }
+    }
+
+    /// Apply a pending coalesced host update now, if one is waiting.
+    private func flushPendingHostUpdate() {
+        guard hostUpdateTask != nil else { return }
+        applyHostUpdate()
+    }
+
+    private func applyHostUpdate() {
+        hostUpdateTask?.cancel()
+        hostUpdateTask = nil
+        lastHostUpdateAt = .now
+        // Complete a session opened before its owning Mac was live — a Live Activity /
+        // notification cold-launch deep link opens the detail while the app is still dialing, so
+        // `open()` couldn't bind it to a connection that didn't exist yet. Runs before the merge
+        // so the aggregate picks up the freshly-bound host's connectivity/scope this pass.
+        bindOpenSessionIfNeeded()
+        // Any host's change re-merges the aggregate the flat state binds to (mesh P3).
+        rebuildAggregate()
+        refreshAggregate()
+        flushPendingNotificationDecision()
+        // A link just came up — replay any intents the user took while we were optimistically
+        // pretending to be connected.
+        flushPendingActions()
+        // A host that just connected (or reconnected) needs the current Live Activity token
+        // so it can push while the phone is away — and the push-to-start token so it can create
+        // the glance cold when work starts before the app is opened.
+        syncLiveActivityRegistration()
+        syncPushToStartRegistration()
+        // …and the current foreground state, so it push-to-starts the glance itself when the app
+        // is backgrounded rather than waiting on a self-create that can't happen (UX_IOS §5.3).
+        syncForegroundState()
     }
 
     /// Re-merge every connected Mac's projection into the flat @Published state the UI binds to
@@ -2395,10 +2489,21 @@ final class RemoteStore: ObservableObject {
         return all.first ?? .unpaired
     }
 
+    /// What `refreshAggregate` last handed the system (badge count, whether approvals were
+    /// pending), so an unchanged value costs no IPC. Cleared on foreground to re-assert both.
+    private var lastSyncedBadge: Int?
+    private var lastSyncedApprovalsPending: Bool?
+
     /// Refresh cross-host aggregates: the app-icon badge (needs-you across *all* Macs) + the Live
     /// Activity summary. `sessions`/`liveSessions` are already the merged aggregate.
     private func refreshAggregate() {
-        NotificationRouter.shared.updateBadge(needsYouCount)
+        // Each of these is a synchronous IPC to a system daemon; skip the ones whose input didn't
+        // move since the last pass (this runs on every coalesced host update).
+        let badge = needsYouCount
+        if badge != lastSyncedBadge {
+            lastSyncedBadge = badge
+            NotificationRouter.shared.updateBadge(badge)
+        }
         // When no session is blocked on an approval anymore, recall the "waiting for your approval"
         // wake tickle a prior push may have left on the lock screen. Complements the relay's silent
         // clear (which covers phones that were away): this catches the phone that saw the tickle and
@@ -2407,9 +2512,12 @@ final class RemoteStore: ObservableObject {
         let approvalsPending = sessions.contains {
             !$0.archived && ($0.pendingApprovalCount > 0 || $0.status == .awaitingApproval)
         }
-        if !approvalsPending {
+        // Withdrawn when approvals stop being pending, and once on the first pass after each
+        // foreground (`onForeground` clears the latch) — not on every pass in between.
+        if !approvalsPending, lastSyncedApprovalsPending != false {
             NotificationRouter.shared.withdrawApprovalAttention()
         }
+        lastSyncedApprovalsPending = approvalsPending
         LiveActivityManager.shared.sync(
             hostName: hostName, sessions: liveSessions, blockedWorkers: blockedWorkerCounts)
     }

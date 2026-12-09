@@ -120,6 +120,41 @@ struct RunSpecCompatTests {
         Set(Field.allCases.filter { $0.isSet(in: run.extensions) })
     }
 
+    private func expectNeutralFieldsCarried(_ run: RunSpec) {
+        #expect(run.sessionID.rawValue == "compat")
+        #expect(run.worktree == "/wt")
+        #expect(run.prompt == AgentInput(text: "again"))
+        #expect(run.model == "m" && run.effort == "high" && run.autoApprove)
+        #expect(run.allowHostExec && run.allowMacVMExec && run.allowMacVMComputer)
+        #expect(run.allowLinuxVMExec && run.allowLinuxVMComputer && run.allowAgentContainers)
+        #expect(run.vmShareRoots == ["/repo"])
+        #expect(run.appendSystemPrompt == "guidance")
+    }
+
+    @Test func codexAppServerResumeCarriesEveryField() {
+        let run = CodexAppServerBackend.runSpec(resuming: Self.fullResume())
+        #expect(carried(run) == Set(Field.allCases))
+        expectNeutralFieldsCarried(run)
+    }
+
+    @Test func codexExecResumeCarriesEveryField() {
+        let run = CodexExecBackend.runSpec(resuming: Self.fullResume())
+        #expect(carried(run) == Set(Field.allCases))
+        expectNeutralFieldsCarried(run)
+    }
+
+    @Test func acpResumeCarriesEveryField() {
+        let run = ACPBackend.runSpec(resuming: Self.fullResume())
+        #expect(carried(run) == Set(Field.allCases))
+        expectNeutralFieldsCarried(run)
+    }
+
+    @Test func grokBuildResumeCarriesEveryField() {
+        let run = GrokBuildBackend.runSpec(resuming: Self.fullResume())
+        #expect(carried(run) == Set(Field.allCases))
+        expectNeutralFieldsCarried(run)
+    }
+
     // MARK: - Fixtures
 
     static let request = OrchestraWorkerRequest(task: "t", prompt: "p")

@@ -590,8 +590,9 @@ public actor NvrsionTrunk {
     /// Review 1, MF6: a `merge` that is not a fast-forward runs `git stash create` first, which starts `git status`
     /// inside every populated submodule the index has an entry for. It runs on the app's checked copy of the index
     /// (section 3.14), passed as `GIT_INDEX_FILE`, as a landing stages: the runner's merge gate reads the very file git
-    /// then reads, which only the app writes, and refuses a copy holding a submodule entry (and any such merge without
-    /// the copy). The wrapper holds `<GIT_DIR>/index.lock` for the merge's duration and writes the copy back
+    /// then reads, which only the app writes, and refuses a copy holding a submodule entry without `skip-worktree` (and
+    /// any such merge without the copy); the body marks every gitlink of the copy that way for the merge
+    /// (`withGitlinksShielded`), so a repository with submodules merges. The wrapper holds `<GIT_DIR>/index.lock` for the merge's duration and writes the copy back
     /// afterwards, a conflicted merge's unmerged entries included; git leaves `MERGE_HEAD`, `MERGE_MSG`, `SQUASH_MSG`
     /// and the conflict markers where it always does. git's result is returned as it came, a conflict's non-zero status
     /// included; a refusal throws. `cwd` is the work tree's top (the wrapper's work-tree guard).
@@ -631,11 +632,17 @@ public actor NvrsionTrunk {
                 HostGitPlumbingCommit.porcelainCheckPassed(check.site, workTree: cwd)
             }
             let copy = ["GIT_INDEX_FILE": indexPath]
-            let result = try await runner.run(args, in: cwd, env: env.merging(copy) { _, own in own })
-            guard writingTree else { return (result, nil) }
-            let written = try await runner.run(["write-tree"], in: cwd, env: copy)
-            let tree = written.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            return (result, written.ok && !tree.isEmpty ? tree : nil)
+            // Every gitlink of the copy carries `skip-worktree` for the merge and the `write-tree` (and not after), so the
+            // `stash create` the merge starts cannot enter a populated submodule under its own settings; the runner's
+            // merge gate admits the merge only then (`HostGitGitlinkShield`).
+            return try await runner.withGitlinksShielded(in: cwd, indexPath: indexPath) {
+                () async throws -> (result: GitCommandResult, tree: String?) in
+                let result = try await runner.run(args, in: cwd, env: env.merging(copy) { _, own in own })
+                guard writingTree else { return (result, nil) }
+                let written = try await runner.run(["write-tree"], in: cwd, env: copy)
+                let tree = written.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+                return (result, written.ok && !tree.isEmpty ? tree : nil)
+            }
         }
     }
 

@@ -40,8 +40,22 @@ final class LiveActivityManager {
             // the "Done" glance we were holding on the lock screen for exactly this moment. The
             // counterpart to `finishWithDoneGlance` keeping it up while the app was away.
             if foreground, !oldValue, showingDoneGlance { end() }
+            // Coming forward is the moment ActivityKit admits a start again: retry at once.
+            if foreground, !oldValue { startRefused = nil }
         }
     }
+
+    /// The last refused (or failed) start of the glance: when, and the content it was refused at.
+    /// Starting is a synchronous XPC round trip to the ActivityKit daemon on the main actor, and
+    /// `sync` runs on every session-list change, so without this a refused start — app not
+    /// allowed to start one right now, the system limit, an unentitled build — was retried on
+    /// every wire frame, a blocking IPC each time (measured: 93% of the main thread with four
+    /// streaming sessions in the simulator). Retry policy: immediately when the attention
+    /// signature changes (a session newly needs the user, an approval arrives or resolves) or
+    /// the app comes to the foreground; otherwise at most once per `startRetryInterval`. An
+    /// Activity that exists is never affected — only starts are backed off.
+    private var startRefused: (at: Date, state: NucleicSessionAttributes.ContentState)?
+    private static let startRetryInterval: TimeInterval = 30
 
     /// The last content we pushed. Updates that don't change it are skipped so we don't spend
     /// ActivityKit's update budget on no-ops — `sync` fires on every host message (dashboard,
@@ -189,8 +203,16 @@ final class LiveActivityManager {
             // start left `lastState` matching the aggregate — so the next `sync` deduped the glance
             // away and it never activated until the session's state changed. Record the pushed state
             // only once an Activity actually exists; a refused start leaves `lastState` untouched so
-            // the next sync simply retries creation.
+            // the next sync simply retries creation — subject to the refused-start backoff
+            // (`startRefused`): same attention signature and inside the retry interval ⇒ skip both
+            // the lookup and the request, each a blocking IPC.
+            if let refused = startRefused,
+               refused.state.attentionSignature == state.attentionSignature,
+               Date().timeIntervalSince(refused.at) < Self.startRetryInterval {
+                return
+            }
             if let existing = Activity<NucleicSessionAttributes>.activities.first {
+                startRefused = nil
                 activity = existing
                 observePushToken(existing)
                 // Dismiss any duplicates so only the adopted Activity renders. iOS stacks multiple
@@ -208,10 +230,13 @@ final class LiveActivityManager {
                 attributes: NucleicSessionAttributes(hostName: hostName),
                 content: ActivityContent(state: state, staleDate: nil),
                 pushType: .token) {
+                startRefused = nil
                 activity = started
                 observePushToken(started)
                 lastState = state
                 lastPushAt = Date()
+            } else {
+                startRefused = (Date(), state)
             }
             return
         }

@@ -145,6 +145,59 @@ intact, composer and keyboard are placed correctly, nothing is under the camera 
 bars are on the right edge, and nothing is stretched or clipped. Also run an ordinary iPhone and an iPad (the
 look there must be unchanged), plus a large Dynamic Type size and a right-to-left locale on the chat flow.
 
+## Stress harness (load testing without a Mac)
+
+`Models/DemoStress.swift` is a load generator compiled only into DEBUG builds, or into any build given
+`-D NUCLEIC_STRESS_HARNESS`. It registers one socketless `HostConnection` and feeds synthetic host events
+through `HostConnection.handle`, the same entry point a live `SyncClient` stream uses. That exercises
+the seq dedup, the per-host session list, open-transcript coalescing, the aggregate rebuild and every
+view that observes `RemoteStore`. It skips the socket, Noise and JSON decoding, which all run off the
+main actor on a device. Events are produced on a wall-clock background task and queued without a bound
+for the main actor, as `SyncClient`'s stream does. When the app falls behind, the backlog grows instead
+of the generator slowing down.
+
+```sh
+# Release is far more representative than Debug for SwiftUI cost. Build from the /tmp copy as above:
+xcodebuild -project NucleicRemote.xcodeproj -scheme NucleicRemote -configuration Release \
+  -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO \
+  'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) NUCLEIC_STRESS_HARNESS' build
+SIMCTL_CHILD_NUCLEIC_STRESS=1 SIMCTL_CHILD_NUCLEIC_STRESS_STREAMING=4 SIMCTL_CHILD_NUCLEIC_STRESS_RATE=30 \
+  SIMCTL_CHILD_NUCLEIC_STRESS_ROWS=500 SIMCTL_CHILD_NUCLEIC_STRESS_OPEN=1 \
+  xcrun simctl launch <device> xyz.blakeslee.nucleic-remote
+cat "$(xcrun simctl get_app_container <device> xyz.blakeslee.nucleic-remote data)/tmp/stress.log"
+```
+
+| Flag | Meaning (default) |
+|------|-------------------|
+| `NUCLEIC_STRESS=1` | Turns the harness on, replacing pairing and demo data. |
+| `NUCLEIC_STRESS_SESSIONS` | Sessions in the list (40), plus 3 Orchestra workers per streaming session. |
+| `NUCLEIC_STRESS_STREAMING` | Sessions streaming at once (4). |
+| `NUCLEIC_STRESS_RATE` | Events/s per streaming session (30): text deltas, tool calls with 200-line outputs, subagent spawns, usage rows. |
+| `NUCLEIC_STRESS_SUMMARY_RATE` | `sessionUpdated` pushes/s per streaming session (= rate). The Mac sends one per ingested batch. |
+| `NUCLEIC_STRESS_ROWS` | Approximate history rows per streaming chat (300). Each turn has long Markdown, a code block and a tool block. |
+| `NUCLEIC_STRESS_OPEN=1` | Opens chat `s0` after launch, through `route(to:)`. |
+| `NUCLEIC_STRESS_SWITCH=<s>` | Re-routes to the next streaming chat every *s* seconds. |
+| `NUCLEIC_STRESS_APPROVALS=1` | Raises an approval every ~20 s and resolves it 6 s later. |
+| `NUCLEIC_STRESS_START=<s>` | Delay before streaming starts (3), so an idle window lands in the log. |
+| `NUCLEIC_STRESS_NOCOALESCE=1` | A/B: applies every host update at once, the behaviour before the fix. |
+| `NUCLEIC_STRESS_NOWINDOW=1` | A/B: lays out the whole transcript instead of the row window. |
+
+Every 5 s one line goes to `tmp/stress.log` and stdout:
+
+- `inj/s`: events applied per second.
+- `store/s`: `RemoteStore` change notifications per second. Each one re-evaluates every view that observes the store.
+- `main max/p99`: latency of a main-queue ping sent every 20 ms. A 2 s hang shows as one ~2000 ms ping.
+- `backlog`: ticks produced but not yet applied. If it keeps growing, the app cannot keep up.
+- `events`: size of the open transcript.
+- `mem`: `phys_footprint`.
+
+Profiling notes:
+
+- `sample <pid> 5` against the simulator process (a host process) gives a main-thread call tree. It found the per-update Live Activity start retry.
+- `vmmap --summary` and `heap <pid>` show where memory goes. For laid-out transcript rows it is CoreAnimation backing stores plus SwiftUI graph and gesture nodes from selectable text, about 1 MB per row.
+- The simulator always refuses `Activity.request` for an unsigned build. Without the start backoff in `LiveActivityManager`, that refusal hides every other cost.
+- Simulator numbers in a 4-CPU VM are roughly an order of magnitude slower than a device. Compare A/B and baseline runs; don't read absolute times as device times.
+
 ## Status
 
 Shipped. The pair → list → subscribe → approve → reconnect path, the control-scope verbs, all

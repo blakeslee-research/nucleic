@@ -34,6 +34,8 @@ final class HydrangeadControlListener: @unchecked Sendable {
     private var connections: [ObjectIdentifier: HydrangeadControlConnection] = [:]
     private var stopped = false
     private let acceptDone = DispatchSemaphore(value: 0)
+    /// Refused peers that are still being read to the end, on one thread however many there are.
+    private let linger = HydrangeadRefusalLinger()
 
     /// - Parameter closed: told once per admitted connection when its reader ends (the peer left,
     ///   the connection was closed, or the listener stopped): the client registry uncounts it.
@@ -169,28 +171,22 @@ final class HydrangeadControlListener: @unchecked Sendable {
         }
     }
 
-    /// Send FIN, discard whatever the peer still sends until it closes (at most about a second),
-    /// then close.
-    private static func lingerThenClose(_ socket: ControlStreamSocket, fd: Int32) {
+    /// Send FIN, then hand the descriptor to the one linger worker (``HydrangeadRefusalLinger``),
+    /// which discards whatever the peer still sends until it closes (at most about a second) and
+    /// closes. No thread per refused peer: past the worker's cap the descriptor is closed at once.
+    /// The refusal frame is written before this runs, but a peer's `hello` is normally unread by
+    /// then, so that close can reset the connection and the kernel may discard the frame before the
+    /// peer reads it: within the cap the refusal is delivered, past it delivery is best effort.
+    private func lingerThenClose(_ socket: ControlStreamSocket, fd: Int32) {
         #if canImport(Glibc)
         _ = Glibc.shutdown(fd, Int32(SHUT_WR))
         #else
         _ = Darwin.shutdown(fd, SHUT_WR)
         #endif
-        var buffer = [UInt8](repeating: 0, count: 4096)
-        let deadline = DispatchTime.now().uptimeNanoseconds + 1_000_000_000
-        while DispatchTime.now().uptimeNanoseconds < deadline {
-            var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-            let ready = poll(&descriptor, 1, 100)
-            if ready < 0, errno == EINTR { continue }
-            if ready < 0 { break }
-            if ready == 0 { continue }
-            let count = buffer.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) }
-            if count < 0, errno == EINTR { continue }
-            if count <= 0 { break }
+        if !linger.add(socket) {
+            socket.shutdown()
+            socket.close()
         }
-        socket.shutdown()
-        socket.close()
     }
 
     private func admitConnection(_ fd: Int32) {
@@ -212,7 +208,7 @@ final class HydrangeadControlListener: @unchecked Sendable {
             // Closing with the peer's hello still unread makes the kernel reset the connection,
             // which can discard the refusal before the peer reads it. Half-close, let the peer see
             // the frame and leave (bounded), and only then close. Nothing it sends is read.
-            Thread.detachNewThread { Self.lingerThenClose(socket, fd: fd) }
+            lingerThenClose(socket, fd: fd)
             return
         }
         let connection = HydrangeadControlConnection(socket: socket, peer: peer, grant: grant)
@@ -301,5 +297,84 @@ final class HydrangeadControlConnection: HydrangeadClientConnection, @unchecked 
         }
         socket.shutdown()
         socket.close()
+    }
+}
+
+/// The refused peers of a control listener, lingering until they close: one worker thread polls
+/// every descriptor handed to it, discards what the peer still sends and closes each when the peer
+/// has closed or a second has passed. The worker exists only while a descriptor lingers. At most
+/// `capacity` descriptors linger at once; ``add(_:)`` says no past that, and the caller closes at
+/// once, so a flood of refused connects costs one thread and a bounded number of descriptors.
+final class HydrangeadRefusalLinger: @unchecked Sendable {
+    private struct Entry {
+        let socket: ControlStreamSocket
+        let deadline: UInt64
+    }
+
+    private let capacity: Int
+    private let window: UInt64
+    private let lock = NSLock()
+    private var entries: [Int32: Entry] = [:]
+    private var running = false
+
+    init(capacity: Int = 64, windowNanos: UInt64 = 1_000_000_000) {
+        self.capacity = capacity
+        self.window = windowNanos
+    }
+
+    /// Take over `socket` (its write side already shut): false when `capacity` descriptors already
+    /// linger, and the caller closes it.
+    func add(_ socket: ControlStreamSocket) -> Bool {
+        let (taken, start) = lock.withLock { () -> (Bool, Bool) in
+            guard entries.count < capacity else { return (false, false) }
+            entries[socket.fd] = Entry(
+                socket: socket, deadline: DispatchTime.now().uptimeNanoseconds &+ window)
+            defer { running = true }
+            return (true, !running)
+        }
+        if start {
+            let thread = Thread { [self] in work() }
+            thread.name = "hydrangead-control-linger"
+            thread.start()
+        }
+        return taken
+    }
+
+    /// Descriptors lingering now.
+    var count: Int { lock.withLock { entries.count } }
+
+    private func work() {
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let snapshot = lock.withLock { () -> [(Int32, Entry)]? in
+                if entries.isEmpty {
+                    running = false
+                    return nil
+                }
+                return entries.map { ($0.key, $0.value) }
+            }
+            guard let snapshot else { return }
+            var polls = snapshot.map { pollfd(fd: $0.0, events: Int16(POLLIN), revents: 0) }
+            // Short, so a descriptor added meanwhile is looked at soon; the worker only runs while
+            // something lingers.
+            let ready = poll(&polls, nfds_t(polls.count), 50)
+            if ready < 0, errno != EINTR { for (fd, _) in snapshot { finish(fd) }; continue }
+            let now = DispatchTime.now().uptimeNanoseconds
+            for (index, (fd, entry)) in snapshot.enumerated() {
+                var done = now >= entry.deadline
+                if !done, ready > 0, polls[index].revents != 0 {
+                    let count = buffer.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) }
+                    // Closed, reset, or a failure other than "try again": the peer is gone.
+                    if count == 0 || (count < 0 && errno != EINTR && errno != EAGAIN) { done = true }
+                }
+                if done { finish(fd) }
+            }
+        }
+    }
+
+    private func finish(_ fd: Int32) {
+        guard let entry = lock.withLock({ entries.removeValue(forKey: fd) }) else { return }
+        entry.socket.shutdown()
+        entry.socket.close()
     }
 }

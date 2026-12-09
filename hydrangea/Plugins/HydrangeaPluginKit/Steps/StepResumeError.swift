@@ -50,7 +50,8 @@ extension StepResumeError: LocalizedError {
         case .rolloutMissing(let path):
             return "The shipped Codex rollout is not at \(path)."
         case .rolloutMismatch(let path):
-            return "The Codex rollout at \(path) does not match the checkpoint."
+            return "The saved session file at \(path) does not match the checkpoint, "
+                + "or could not be read safely."
         case .boundaryMissing(let id):
             return "The checkpoint's call output \(id) is not in the shipped rollout."
         }

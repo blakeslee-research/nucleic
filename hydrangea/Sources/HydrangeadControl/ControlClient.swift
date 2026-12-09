@@ -275,6 +275,9 @@ public final class HydrangeadControlClient: @unchecked Sendable {
         /// listener writes a refusal the moment it accepts, without reading the hello, so the
         /// reader thread can decode it first. Handed to the handshake when it registers.
         private var earlyHandshakeReply: ControlReply?
+        /// The one serial queue the connection's frames are written from: a write blocks while the
+        /// peer's receive buffer is full, and must not do that on the cooperative pool.
+        let writer = DispatchQueue(label: "hydrangead-control-client-writer")
 
         enum Registration {
             case registered
@@ -345,8 +348,13 @@ public final class HydrangeadControlClient: @unchecked Sendable {
                 continuation.resume(returning: reply)
                 return
             }
-            if !fd.writeAll(bytes) {
-                state.take(frame.id)?.resume(throwing: Failure.closed)
+            // The write may block on a peer that does not read; it runs on the connection's own
+            // writer queue, one write at a time, and the reply (or the failure)
+            // resumes the waiter from there.
+            state.writer.async {
+                if !fd.writeAll(bytes) {
+                    state.take(frame.id)?.resume(throwing: Failure.closed)
+                }
             }
         }
     }

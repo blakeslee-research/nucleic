@@ -157,7 +157,9 @@ public final class LANDialChannel: FrameChannel, @unchecked Sendable {
         return channel
     }
 
-    private init(endpoint: NWEndpoint) {
+    /// The TCP parameters of an outbound peer link. Split out so a test can read the options back
+    /// (`LANNoDelayTests`).
+    static func dialParameters() -> NWParameters {
         // Enable TCP keepalive on the outbound peer link: a sibling Mac that sleeps or drops off
         // the network without a FIN/RST otherwise leaves this connection half-open forever, and
         // the manage loop — which has no post-handshake deadline — never redials. Keepalive lets
@@ -168,9 +170,16 @@ public final class LANDialChannel: FrameChannel, @unchecked Sendable {
         tcp.keepaliveIdle = 15
         tcp.keepaliveInterval = 15
         tcp.keepaliveCount = 3
+        // Small request/response frames must not wait behind Nagle + the peer's delayed ACK
+        // (see `LANListener.listenerParameters`; the NIO dialer already sets `TCP_NODELAY`).
+        tcp.noDelay = true
         let params = NWParameters(tls: nil, tcp: tcp)
         params.includePeerToPeer = true
-        connection = NWConnection(to: endpoint, using: params)
+        return params
+    }
+
+    private init(endpoint: NWEndpoint) {
+        connection = NWConnection(to: endpoint, using: Self.dialParameters())
         peerDescription = "\(endpoint)"
         var cont: AsyncStream<Data>.Continuation!
         stream = AsyncStream(bufferingPolicy: .unbounded) { cont = $0 }

@@ -1317,7 +1317,9 @@ public struct GitRunner: Sendable {
         case .failure:
             return true
         case .success(let index):
-            return HostGitIndexModes.containsGitlink(index.checkedBytes, idLength: format.idLength)
+            // A gitlink with `skip-worktree` is never compared with the work tree; the caller's shield
+            // (`withGitlinksShielded`) marks every gitlink of the copy for the stash.
+            return HostGitIndexModes.containsGitlink(index.checkedBytes, idLength: format.idLength, skipWorktreeCovers: true)
         }
     }
 
@@ -1400,7 +1402,9 @@ public struct GitRunner: Sendable {
         case .failure:
             return .unreadable
         case .success(let index):
-            return HostGitIndexModes.containsGitlink(index.checkedBytes, idLength: format.idLength)
+            // A gitlink with `skip-worktree` is never compared with the work tree, so the `stash create` the merge starts
+            // cannot enter its submodule; the merge's shield (`withGitlinksShielded`) marks every gitlink of the copy.
+            return HostGitIndexModes.containsGitlink(index.checkedBytes, idLength: format.idLength, skipWorktreeCovers: true)
                 ? .holdsGitlink : .allowed
         }
     }
@@ -4081,7 +4085,12 @@ public struct GitRunner: Sendable {
 
     /// M14's reading of an index `GitIndexFile.checked` accepted: whether any entry's mode is a gitlink (`160000`).
     private enum HostGitIndexModes {
-        static func containsGitlink(_ bytes: [UInt8], idLength: Int) -> Bool {
+        /// Whether the index holds a gitlink (`160000`) that git could compare with the work tree, and so start `git status`
+        /// inside. With `skipWorktreeCovers` an entry that carries `skip-worktree` (bit `0x4000` of the extended flags,
+        /// which git never compares with the work tree) does not count: the merge's shield marks every gitlink of the
+        /// checked copy that way (`GitRunner.withGitlinksShielded`). Anything the loose walk cannot follow counts as holding
+        /// one.
+        static func containsGitlink(_ bytes: [UInt8], idLength: Int, skipWorktreeCovers: Bool = false) -> Bool {
             func be32(_ offset: Int) -> UInt32 {
                 bytes[offset..<(offset + 4)].reduce(UInt32(0)) { $0 << 8 | UInt32($1) }
             }
@@ -4096,7 +4105,13 @@ public struct GitRunner: Sendable {
             var offset = 12
             for _ in 0..<count {
                 guard flagsOffset + 2 <= end - offset else { return true }
-                if be32(offset + 24) == 0o160000 { return true }
+                if be32(offset + 24) == 0o160000 {
+                    guard skipWorktreeCovers, version >= 3,
+                          be16(offset + flagsOffset) & 0x4000 != 0,
+                          flagsOffset + 4 <= end - offset,
+                          be16(offset + flagsOffset + 2) & 0x4000 != 0
+                    else { return true }
+                }
                 var nameStart = offset + flagsOffset + 2
                 if be16(offset + flagsOffset) & 0x4000 != 0 { nameStart += 2 }
                 if version == 4 {

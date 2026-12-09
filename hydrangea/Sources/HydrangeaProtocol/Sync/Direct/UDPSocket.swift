@@ -147,10 +147,22 @@ public final class UDPSocket: @unchecked Sendable {
 
     public func closeSocket() {
         lock.lock()
-        defer { lock.unlock() }
-        guard !isClosed else { return }
+        guard !isClosed else {
+            lock.unlock()
+            return
+        }
         isClosed = true
         DirectSock.closeHandle(fd)
+        #if os(Windows)
+        lock.unlock()
+        #else
+        // Wake every receiver parked in a readiness wait: closing the descriptor does not wake
+        // a dispatch source, and its `receive` must see `closed` and throw now, not at its deadline.
+        let parked = Array(readWaiters.values)
+        readWaiters.removeAll()
+        lock.unlock()
+        for gate in parked { gate.fire() }
+        #endif
     }
 
     /// Sync by design: `NSLock` is unavailable from async contexts, so the async `receive`
@@ -182,8 +194,11 @@ public final class UDPSocket: @unchecked Sendable {
         }
     }
 
-    /// One datagram, or nil at the deadline. Polls in ≤50 ms slices so Task cancellation
-    /// and short punch cadences stay responsive without a blocking recvfrom.
+    /// One datagram, or nil at the deadline. Where Dispatch can watch the socket (everywhere but
+    /// Windows) the wait is readiness-driven: a datagram wakes the receiver at once and an idle
+    /// receiver sleeps instead of polling; cancellation and the deadline end the wait directly.
+    /// `closeSocket()` wakes a parked receiver, which then throws `.closed`. Windows keeps the
+    /// ≤50 ms polling slices (its socket handle is not a file descriptor).
     public func receive(
         deadline: ContinuousClock.Instant,
         clock: ContinuousClock = ContinuousClock()
@@ -196,10 +211,111 @@ public final class UDPSocket: @unchecked Sendable {
 
             let now = clock.now
             guard now < deadline else { return nil }
+            #if os(Windows)
             let slice = min(Duration.milliseconds(50), deadline - now)
             try await clock.sleep(for: slice)
+            #else
+            await waitUntilReadable(for: min(Self.longestWait, deadline - now))
+            #endif
         }
     }
+
+    #if !os(Windows)
+    /// One wait never lasts longer than this (the loop simply waits again): keeps the timer's
+    /// nanosecond arithmetic far from overflow for a very distant deadline.
+    static let longestWait = Duration.seconds(60)
+
+    /// The receivers currently parked in `waitUntilReadable`, woken by `closeSocket()`. Guarded
+    /// by `lock`.
+    private var readWaiters: [ObjectIdentifier: ReadinessGate] = [:]
+
+    private static let readinessQueue = DispatchQueue(
+        label: "hydrangea.udp.readiness", qos: .userInitiated)
+
+    /// One-shot rendezvous between the readiness events (socket readable, timer, task
+    /// cancellation) and the awaiting task: whichever fires first resumes it, the rest are no-ops.
+    private final class ReadinessGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Void, Never>?
+        private var fired = false
+
+        func install(_ continuation: CheckedContinuation<Void, Never>) {
+            let resumeNow: Bool = lock.withLock {
+                if fired { return true }
+                self.continuation = continuation
+                return false
+            }
+            if resumeNow { continuation.resume() }
+        }
+
+        func fire() {
+            let waiting: CheckedContinuation<Void, Never>? = lock.withLock {
+                fired = true
+                defer { continuation = nil }
+                return continuation
+            }
+            waiting?.resume()
+        }
+    }
+
+    /// Suspends until the socket is readable, `interval` elapses, the task is cancelled or
+    /// `closeSocket()` runs. The source watches a `dup` of the descriptor, taken (and the wait
+    /// registered for `closeSocket()`) under the socket lock, so it cannot race `closeSocket()`
+    /// onto a recycled descriptor number; the source's own cancel handler closes the duplicate,
+    /// so `closeSocket()` never closes a descriptor a source still observes. A source created on
+    /// a socket with datagrams already queued reports readable at once, so a datagram arriving
+    /// between `tryReceive()` and here is not missed.
+    private func waitUntilReadable(for interval: Duration) async {
+        let gate = ReadinessGate()
+        let watched: Int32 = lock.withLock {
+            guard !isClosed else { return -1 }
+            let duplicate = dup(fd)
+            if duplicate >= 0 { readWaiters[ObjectIdentifier(gate)] = gate }
+            return duplicate
+        }
+        guard watched >= 0 else {
+            // Closed (the caller's next `closed` check throws) or out of descriptors: fall
+            // back to a short sleep rather than spin.
+            try? await ContinuousClock().sleep(for: .milliseconds(50))
+            return
+        }
+        defer { lock.withLock { _ = readWaiters.removeValue(forKey: ObjectIdentifier(gate)) } }
+        let source = DispatchSource.makeReadSource(
+            fileDescriptor: watched, queue: Self.readinessQueue)
+        // OPT-0.1a fix round 1 (1a-1): the first readable event ends the source's own watch. A dispatch read
+        // source keeps firing while the descriptor stays readable, and the datagram is not read until the
+        // resumed task calls `tryReceive()`, so on a busy cooperative pool the shared readiness queue would
+        // spin on `gate.fire()` (a no-op after the first) until that task got a thread. `cancel()` is
+        // idempotent with the one the task makes after the wait, and the cancel handler below still closes
+        // the duplicate exactly once. The handler only runs after `source.resume()`, so this never cancels a
+        // source that is still suspended. The handler holds the source (a cycle, `weak` cannot be applied to the
+        // protocol type), which `cancel()` ends: Dispatch drops a cancelled source's handlers, and every wait ends
+        // with a `cancel()`, by this handler or by the task after the wait.
+        source.setEventHandler {
+            gate.fire()
+            source.cancel()
+        }
+        source.setCancelHandler { DirectSock.closeHandle(watched) }
+        let components = interval.components
+        let timer = DispatchSource.makeTimerSource(queue: Self.readinessQueue)
+        timer.schedule(
+            deadline: .now()
+                + .nanoseconds(max(0, Int(clamping: components.seconds &* 1_000_000_000
+                    &+ components.attoseconds / 1_000_000_000))))
+        timer.setEventHandler { gate.fire() }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                gate.install(continuation)
+                source.resume()
+                timer.resume()
+            }
+        } onCancel: {
+            gate.fire()
+        }
+        timer.cancel()
+        source.cancel()
+    }
+    #endif
 
     /// Non-blocking read of one datagram, nil when nothing is queued.
     public func tryReceive() -> (data: Data, from: UDPEndpoint)? {

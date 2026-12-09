@@ -22,7 +22,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -434,6 +436,455 @@ static void writer_unset_check(void)
 	ok(rc == 0, "writer-unset-root-cgroup-rejected-eperm");
 }
 
+/* ---- OPT-0.3: events reader, read-open fast path, ring size ------------- */
+
+static uint64_t mono_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void on_sigusr1(int sig) { (void)sig; }
+
+/* Only PID 1 may open events, so concurrent readers are threads of the harness
+ * (tgid 1). A reader blocks in read(2) on the empty ring; stop_readers() ends a
+ * blocked read with SIGUSR1 (handler without SA_RESTART => EINTR). */
+#define MAX_READERS 128
+struct reader {
+	pthread_t th;
+	int fd;
+	int one_shot;
+	volatile long got;
+	volatile int started, done;
+	volatile pid_t tid;
+};
+static struct reader readers[MAX_READERS];
+static volatile int readers_stop;
+
+static void *reader_main(void *arg)
+{
+	struct reader *r = arg;
+	struct hg_event e;
+
+	r->tid = (pid_t)syscall(SYS_gettid);
+	r->started = 1;
+	while (!readers_stop) {
+		ssize_t n = read(r->fd, &e, sizeof(e));
+		if (n == (ssize_t)sizeof(e)) {
+			__sync_fetch_and_add(&r->got, 1);
+			if (r->one_shot)
+				break;
+		} else if (n < 0 && errno != EINTR) {
+			break;
+		}
+	}
+	r->done = 1;
+	return NULL;
+}
+
+static int start_readers(int n, int one_shot)
+{
+	pthread_attr_t attr;
+	int started = 0;
+
+	readers_stop = 0;
+	pthread_attr_init(&attr);
+	pthread_attr_setstacksize(&attr, 64 * 1024);
+	for (int i = 0; i < n && i < MAX_READERS; i++) {
+		struct reader *r = &readers[i];
+		memset((void *)r, 0, sizeof(*r));
+		r->one_shot = one_shot;
+		r->fd = open(GATE "/events", O_RDONLY); /* blocking */
+		if (r->fd < 0) { r->done = 1; continue; }
+		if (pthread_create(&r->th, &attr, reader_main, r)) {
+			close(r->fd);
+			r->fd = -1;
+			r->done = 1;
+			continue;
+		}
+		started++;
+	}
+	pthread_attr_destroy(&attr);
+	return started;
+}
+
+/* Returns how many readers did not end within 5 s. */
+static int stop_readers(int n)
+{
+	int left = 0;
+
+	readers_stop = 1;
+	for (int i = 0; i < n && i < MAX_READERS; i++) {
+		struct reader *r = &readers[i];
+		uint64_t until = mono_ms() + 5000;
+
+		if (r->fd < 0)
+			continue;
+		while (!r->done && mono_ms() < until) {
+			pthread_kill(r->th, SIGUSR1);
+			usleep(5000);
+		}
+		if (r->done) {
+			pthread_join(r->th, NULL);
+			close(r->fd);
+		} else {
+			left++;
+		}
+	}
+	return left;
+}
+
+/* How many more hg_events_read frames the deepest blocked reader has in its
+ * kernel stack (/proc/1/task/<tid>/stack) than the shallowest: 0 when every
+ * reader sleeps in its own read loop, more when a lost race made a reader call
+ * hg_events_read again. -1 when no stack could be read (the probe is blind). */
+static int readers_nesting_excess(int n)
+{
+	int deepest = 0, shallowest = 1 << 30;
+
+	for (int i = 0; i < n && i < MAX_READERS; i++) {
+		char path[64], buf[4096];
+		int fd, depth = 0;
+		ssize_t r;
+
+		snprintf(path, sizeof(path), "/proc/1/task/%d/stack", (int)readers[i].tid);
+		fd = open(path, O_RDONLY);
+		if (fd < 0)
+			continue;
+		r = read(fd, buf, sizeof(buf) - 1);
+		close(fd);
+		if (r <= 0)
+			continue;
+		buf[r] = '\0';
+		for (char *p = buf; (p = strstr(p, "hg_events_read")); p++)
+			depth++;
+		if (depth == 0)
+			continue;
+		if (depth > deepest)
+			deepest = depth;
+		if (depth < shallowest)
+			shallowest = depth;
+	}
+	return deepest ? deepest - shallowest : -1;
+}
+
+static long readers_total(int n)
+{
+	long t = 0;
+	for (int i = 0; i < n && i < MAX_READERS; i++)
+		t += readers[i].got;
+	return t;
+}
+
+/* Drain the ring without keeping the records; note what came out. */
+struct ring_stats {
+	long n, gaps;
+	uint64_t first_seq, last_seq, first_dropped, last_dropped;
+};
+static void drain_stats(struct ring_stats *s)
+{
+	struct hg_event e;
+	uint64_t prev = 0;
+	int fd = open(GATE "/events", O_RDONLY | O_NONBLOCK);
+
+	memset(s, 0, sizeof(*s));
+	if (fd < 0) { perror("open events"); return; }
+	while (read(fd, &e, sizeof(e)) == (ssize_t)sizeof(e)) {
+		if (!s->n) {
+			s->first_seq = e.seq;
+			s->first_dropped = e.dropped;
+		} else if (e.seq != prev + 1) {
+			s->gaps++;
+		}
+		prev = e.seq;
+		s->last_seq = e.seq;
+		s->last_dropped = e.dropped;
+		s->n++;
+	}
+	close(fd);
+}
+
+/* Child bodies driven by these two globals (set before the fork). */
+static long child_opens;
+static int child_gap_us;
+
+static void child_open_w_loop(void) /* one WRITE event per open */
+{
+	for (long i = 0; i < child_opens; i++) {
+		int fd = open(SHARE "/burst.txt", O_WRONLY | O_CREAT, 0644);
+		if (fd >= 0) close(fd);
+		if (child_gap_us) usleep(child_gap_us);
+	}
+	_exit(0);
+}
+static void child_open_r_loop(void) /* read-only opens of an ordinary file */
+{
+	for (long i = 0; i < child_opens; i++) {
+		int fd = open(SHARE "/burst.txt", O_RDONLY);
+		if (fd >= 0) close(fd);
+	}
+	_exit(0);
+}
+static void child_open_cred_loop(void) /* read-only opens of /creds/token */
+{
+	for (long i = 0; i < child_opens; i++) {
+		int fd = open("/creds/token", O_RDONLY);
+		if (fd >= 0) close(fd);
+	}
+	_exit(0);
+}
+
+/* Cost of a read-only open, timed in the child and sent back over a pipe. The
+ * gate has no counter for its own allocations, so this is a measurement the
+ * report quotes, not an assertion (a timing check would be flaky under load). */
+static int timing_pipe[2];
+static void child_time_open_loop(void)
+{
+	struct timespec a, b;
+	long long ns;
+
+	clock_gettime(CLOCK_MONOTONIC, &a);
+	for (long i = 0; i < child_opens; i++) {
+		int fd = open(SHARE "/burst.txt", O_RDONLY);
+		if (fd >= 0) close(fd);
+	}
+	clock_gettime(CLOCK_MONOTONIC, &b);
+	ns = (long long)(b.tv_sec - a.tv_sec) * 1000000000LL + (b.tv_nsec - a.tv_nsec);
+	if (write(timing_pipe[1], &ns, sizeof(ns)) < 0) {}
+	_exit(0);
+}
+static long long time_opens(const char *cg)
+{
+	long long ns = -1;
+
+	if (pipe(timing_pipe))
+		return -1;
+	wait_rc(run_child(cg, child_time_open_loop));
+	if (read(timing_pipe[0], &ns, sizeof(ns)) != (ssize_t)sizeof(ns))
+		ns = -1;
+	close(timing_pipe[0]);
+	close(timing_pipe[1]);
+	return ns;
+}
+static long long median(long long *v, int n)
+{
+	for (int i = 1; i < n; i++)
+		for (int j = i; j > 0 && v[j - 1] > v[j]; j--) {
+			long long t = v[j]; v[j] = v[j - 1]; v[j - 1] = t;
+		}
+	return v[n / 2];
+}
+
+/* A rules write that the kernel must refuse: the header promises two records
+ * and carries one. */
+static int rules_set_truncated(void)
+{
+	uint8_t b[16 + 12 + 12];
+	uint32_t magic = 0x54474748u, ver = 1, cnt = 2, resv = 0;
+	uint64_t sid = 0;
+	uint16_t plen = 12;
+
+	memset(b, 0, sizeof(b));
+	memcpy(b, &magic, 4); memcpy(b + 4, &ver, 4);
+	memcpy(b + 8, &cnt, 4); memcpy(b + 12, &resv, 4);
+	memcpy(b + 16, &sid, 8); b[24] = 0x1; b[25] = 0;
+	memcpy(b + 26, &plen, 2); memcpy(b + 28, "/creds/token", 12);
+	return write_all(GATE "/rules", b, sizeof(b));
+}
+
+static int read_events_of(uint64_t sid)
+{
+	struct hg_event ev[512];
+	int n = drain(ev, 512);
+	return n < 0 ? -1 : count(ev, n, EV_READ, sid, NULL, -1);
+}
+
+static void opt03_suite(uint64_t cg1, uint64_t cg2)
+{
+	struct sigaction sa;
+	struct ring_stats st;
+	struct hg_event ev[512];
+	uint64_t d0, base_seq;
+	long total;
+	int n, left, nesting, e;
+	enum { NR = 96, BURST = 10000, OVERFLOW = 20000 };
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = on_sigusr1; /* no SA_RESTART: a blocked read must see EINTR */
+	sigaction(SIGUSR1, &sa, NULL);
+
+	subj_clear();
+	subj_add(cg1, 1001);
+	subj_add(cg2, 1002);
+	set_mode("observe");
+	roots_set(SHARE "\n");
+	rules_set(NULL, 0);
+	drain_stats(&st);
+	printf("opt03: begin\n");
+
+	/* ---- item 1: events read loops, it does not recurse ---------------- */
+	/* Two readers block on the empty ring; two events later each has one. */
+	ok(start_readers(2, 1) == 2, "events-two-readers-start");
+	usleep(200000);
+	ok(readers[0].got == 0 && readers[1].got == 0,
+	   "events-readers-block-on-empty-ring");
+	child_opens = 6; child_gap_us = 20000;
+	wait_rc(run_child("/cg/s1", child_open_w_loop));
+	for (uint64_t until = mono_ms() + 5000; mono_ms() < until &&
+	     !(readers[0].got >= 1 && readers[1].got >= 1);)
+		usleep(5000);
+	ok(readers[0].got >= 1 && readers[1].got >= 1,
+	   "events-two-readers-both-wake");
+	ok(stop_readers(2) == 0, "events-two-readers-stop");
+	drain_stats(&st);
+
+	/* Many blocked readers, one record per event: every event wakes them all,
+	 * one wins and the rest find the ring empty again. Each lost race was one
+	 * more nested call (about 400 bytes of the 16 KiB kernel stack) before the
+	 * read loop replaced the recursion. */
+	ok(start_readers(NR, 0) == NR, "events-stolen-wakeups-readers-start");
+	usleep(300000);
+	child_opens = 2000; child_gap_us = 2000;
+	{
+		pid_t producer = run_child("/cg/s1", child_open_w_loop);
+		int status = 0, e;
+
+		/* look at the readers' kernel stacks while the events flow */
+		nesting = -1;
+		do {
+			usleep(100000);
+			e = readers_nesting_excess(NR);
+			if (e > nesting)
+				nesting = e;
+		} while (waitpid(producer, &status, WNOHANG) == 0);
+	}
+	usleep(300000);
+	e = readers_nesting_excess(NR);
+	if (e > nesting)
+		nesting = e;
+	left = stop_readers(NR);
+	drain_stats(&st);
+	total = readers_total(NR) + st.n;
+	printf("opt03: stolen-wakeups readers=%d received=%ld left-in-ring=%ld nesting-excess=%d\n",
+	       NR, readers_total(NR), st.n, nesting);
+	ok(left == 0, "events-stolen-wakeups-readers-survive");
+	/* 0 = no blocked reader is deeper than the others (-1 would be a blind
+	 * probe); a lost race that nests the read call shows as 1 or more */
+	ok(nesting == 0, "events-reader-does-not-nest-on-lost-race");
+	ok(total >= 2000 && st.last_dropped == 0,
+	   "events-stolen-wakeups-no-record-lost");
+
+	/* ---- item 2: read opens when no rule reports reads ----------------- */
+	rules_set(NULL, 0);
+	drain_stats(&st);
+	child_opens = 10000;
+	wait_rc(run_child("/cg/s1", child_open_r_loop));
+	wait_rc(run_child("/cg/s1", child_open_cred_loop));
+	n = drain(ev, 512);
+	ok(n == 0, "read-open-no-read-rules-no-events");
+
+	struct rule credr = { 0, 0x1, 0, "/creds/token" };
+	ok(rules_set(&credr, 1) == 0, "read-rule-load-one");
+	drain_stats(&st);
+	child_opens = 5;
+	wait_rc(run_child("/cg/s1", child_open_cred_loop));
+	ok(read_events_of(1001) == 5, "read-open-with-read-rule-reported");
+	wait_rc(run_child("/cg/s1", child_open_r_loop));
+	ok(read_events_of(1001) == 0, "read-open-other-path-not-reported");
+
+	/* a refused table write leaves the loaded table, and so the counter */
+	ok(rules_set_truncated() != 0, "read-rule-bad-write-refused");
+	wait_rc(run_child("/cg/s1", child_open_cred_loop));
+	ok(read_events_of(1001) == 5, "read-rule-bad-write-keeps-table");
+
+	/* a table with no read-reporting rule: enforce-R and report-W do not
+	 * report reads */
+	struct rule noread[] = {
+		{ 0, 0x1, 1, "/creds/token" },      /* R, enforce */
+		{ 0, 0x2, 0, "/creds/token" },      /* W, report */
+	};
+	ok(rules_set(noread, 2) == 0, "read-rule-load-none-reporting");
+	wait_rc(run_child("/cg/s1", child_open_cred_loop));
+	ok(read_events_of(1001) == 0, "read-rule-enforce-or-write-not-reported");
+
+	/* a subject-scoped read rule: reported for its subject only */
+	struct rule scoped = { 1002, 0x1, 0, "/creds/token" };
+	ok(rules_set(&scoped, 1) == 0, "read-rule-load-scoped");
+	wait_rc(run_child("/cg/s1", child_open_cred_loop));
+	ok(read_events_of(1001) == 0, "read-rule-scoped-other-subject-silent");
+	wait_rc(run_child("/cg/s2", child_open_cred_loop));
+	ok(read_events_of(1002) == 5, "read-rule-scoped-own-subject-reported");
+
+	/* 1 -> 0 -> 1: the counter follows each replacement */
+	ok(rules_set(NULL, 0) == 0, "read-rule-clear");
+	wait_rc(run_child("/cg/s2", child_open_cred_loop));
+	ok(read_events_of(1002) == 0, "read-rule-cleared-stops-reporting");
+	ok(rules_set(&credr, 1) == 0, "read-rule-reload");
+	wait_rc(run_child("/cg/s2", child_open_cred_loop));
+	ok(read_events_of(1002) == 5, "read-rule-reloaded-reports-again");
+
+	/* write opens are still decided when no read rule is loaded */
+	set_mode("enforce");
+	struct rule lockonly = { 1002, 0x2, 1, SHARE "/locked.txt" };
+	ok(rules_set(&lockonly, 1) == 0, "write-rule-load-without-read-rule");
+	drain_stats(&st);
+	ok(wait_rc(run_child("/cg/s1", child_write_locked)) == 13,
+	   "write-open-decided-without-read-rules");
+	n = drain(ev, 512);
+	ok(count(ev, n, EV_WRITE, 1001, "locked.txt", ACT_DENIED) == 1,
+	   "write-open-denied-event-without-read-rules");
+	set_mode("observe");
+	rules_set(NULL, 0);
+
+	/* What a registered session's read-only open costs with no read rule
+	 * loaded, against an unregistered process's (median of 7, interleaved). */
+	{
+		long long reg[7], unreg[7];
+
+		child_opens = 50000;
+		for (int i = 0; i < 7; i++) {
+			reg[i] = time_opens("/cg/s1");
+			unreg[i] = time_opens(NULL);
+		}
+		printf("opt03: read-open registered=%lld ns/open unregistered=%lld ns/open (no read rule)\n",
+		       median(reg, 7) / child_opens, median(unreg, 7) / child_opens);
+	}
+
+	/* ---- item 4: the ring holds a 10,000-event burst -------------------- */
+	drain_stats(&st);
+	child_opens = 1; child_gap_us = 0;
+	wait_rc(run_child("/cg/s1", child_open_w_loop));
+	drain_stats(&st);
+	d0 = st.last_dropped;
+	base_seq = st.last_seq;
+	ok(st.n >= 1, "ring-marker-event-seen");
+	child_opens = BURST;
+	wait_rc(run_child("/cg/s1", child_open_w_loop));
+	drain_stats(&st);
+	printf("opt03: burst=%d read=%ld dropped=%llu\n", BURST, st.n,
+	       (unsigned long long)(st.last_dropped - d0));
+	ok(st.n >= BURST && st.last_dropped == d0, "ring-burst-10000-events-no-drops");
+	ok(st.gaps == 0, "ring-burst-records-contiguous");
+
+	/* past capacity: oldest are dropped, every record is either read or
+	 * counted, and the newest are kept */
+	base_seq = st.last_seq;
+	d0 = st.last_dropped;
+	child_opens = OVERFLOW;
+	wait_rc(run_child("/cg/s1", child_open_w_loop));
+	drain_stats(&st);
+	printf("opt03: overflow=%d read=%ld dropped=%llu\n", OVERFLOW, st.n,
+	       (unsigned long long)(st.last_dropped - d0));
+	ok(st.last_seq - base_seq >= OVERFLOW &&
+	   (uint64_t)st.n + (st.last_dropped - d0) == st.last_seq - base_seq,
+	   "ring-overflow-every-record-read-or-counted");
+	ok(st.gaps == 0, "ring-overflow-keeps-newest-contiguous");
+
+	set_mode("off");
+	printf("opt03: end\n");
+}
+
 static void finish(void)
 {
 	printf("\n=== hydrangeaos_gate: %d passed, %d failed ===\n", passes, fails);
@@ -584,6 +1035,9 @@ int main(void)
 
 	/* ---- writer rule absent (K1) --------------------------------------- */
 	writer_unset_check();
+
+	/* ---- OPT-0.3: events reader, read-open fast path, ring size -------- */
+	opt03_suite(cg1, cg2);
 
 	finish();
 	return 0;

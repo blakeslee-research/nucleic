@@ -184,6 +184,31 @@ public final class LANListener: SupervisedSyncListener, @unchecked Sendable {
         }
     }
 
+    /// The TCP parameters every accepted connection inherits. Split out so a test can read the
+    /// options back (`LANNoDelayTests`).
+    static func listenerParameters() -> NWParameters {
+        // Enable TCP keepalive on accepted connections (the inbound mirror of `LANDialChannel`):
+        // a phone that suspends or drops off Wi-Fi without a FIN/RST otherwise leaves the socket
+        // half-open, and `LANChannel` never sees an EOF — so the OS-level probe is what fails the
+        // dead connection and ends the frame stream. The app-level liveness watchdog in
+        // `ConnectionHandler` is the transport-agnostic backstop; this makes the common LAN case
+        // tear down promptly and cleanly.
+        let tcp = NWProtocolTCP.Options()
+        tcp.enableKeepalive = true
+        tcp.keepaliveIdle = 15
+        tcp.keepaliveInterval = 15
+        tcp.keepaliveCount = 3
+        // Frames are length-prefixed request/response traffic (pings, acks, small control
+        // messages) interleaved with bulk frames: Nagle plus the peer's delayed ACK would hold a
+        // small frame back for up to ~40 ms behind an unacknowledged bulk write. The NIO
+        // listener already sets `TCP_NODELAY` (`NIOLANTransport`); this is the Network.framework
+        // side of the same rule.
+        tcp.noDelay = true
+        let params = NWParameters(tls: nil, tcp: tcp)
+        params.includePeerToPeer = true
+        return params
+    }
+
     /// Bind the channel-stable port, then the previous successful port, then an ephemeral port.
     /// Only the final `.any` failure is a true "can't listen". Returns the fixed port asked for,
     /// nil for the ephemeral fallback.
@@ -191,20 +216,7 @@ public final class LANListener: SupervisedSyncListener, @unchecked Sendable {
         _ preferred: [NWEndpoint.Port], strict: Bool = false
     ) throws -> (NWListener, UInt16?) {
         func make(_ port: NWEndpoint.Port) throws -> NWListener {
-            // Enable TCP keepalive on accepted connections (the inbound mirror of `LANDialChannel`):
-            // a phone that suspends or drops off Wi-Fi without a FIN/RST otherwise leaves the socket
-            // half-open, and `LANChannel` never sees an EOF — so the OS-level probe is what fails the
-            // dead connection and ends the frame stream. The app-level liveness watchdog in
-            // `ConnectionHandler` is the transport-agnostic backstop; this makes the common LAN case
-            // tear down promptly and cleanly.
-            let tcp = NWProtocolTCP.Options()
-            tcp.enableKeepalive = true
-            tcp.keepaliveIdle = 15
-            tcp.keepaliveInterval = 15
-            tcp.keepaliveCount = 3
-            let params = NWParameters(tls: nil, tcp: tcp)
-            params.includePeerToPeer = true
-            return try NWListener(using: params, on: port)
+            try NWListener(using: listenerParameters(), on: port)
         }
         for port in preferred {
             if let listener = try? make(port) { return (listener, port.rawValue) }

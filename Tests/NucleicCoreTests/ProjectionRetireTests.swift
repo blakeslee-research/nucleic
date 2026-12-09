@@ -111,6 +111,58 @@ struct ProjectionRetireTests {
         #expect(log.all == [.init(revision: published.revision, clearedOnMainThread: false)])
     }
 
+    /// Canary 1053 (2026-12-08): folds published faster than the retire queue freed the trees they
+    /// replaced, and the parked trees grew to 232 GB before jetsam killed the app. With the queue
+    /// held busy, folds go through until `backlogLimit` hand-offs wait; the next one waits until
+    /// the queue drains, then publishes the newest state.
+    @Test("a fold waits while the retire backlog is full, then publishes the newest state")
+    func foldWaitsForAFullRetireBacklog() async throws {
+        let store = makeStore()
+        let seeded = try #require(await seed(store, title: "v0"))
+        await store.projectionPublish()  // replaces the empty placeholder: nothing retired
+        ProjectionRetirer.drain()
+        let key = NucleicProjectionSessionKey(
+            hostID: seeded.hostID, sessionID: SessionID(rawValue: "retire-s1"))
+        let release = ProjectionRetirer.blockQueueForTesting()
+        var released = false
+        defer { if !released { release() } }
+
+        // Fill the backlog: each accepted fold hands one tree to the blocked queue. Counted rather
+        // than fixed, because the queue is process-wide and another suite may have a hand-off in it.
+        var step = 0
+        while ProjectionRetirer.pendingCount < ProjectionRetirer.backlogLimit {
+            step += 1
+            await store.projectionStore.upsertSession(
+                session("retire-s1", title: "v\(step)"), for: seeded.hostID,
+                connection: seeded.connection)
+            await store.projectionPublish()
+            #expect(store.projection.sessionRow(key)?.title == "v\(step)")
+        }
+        let lastPublished = store.projection.sessionRow(key)?.title
+
+        // The next fold must wait for the queue.
+        await store.projectionStore.upsertSession(
+            session("retire-s1", title: "blocked"), for: seeded.hostID,
+            connection: seeded.connection)
+        let folds = store.projectionFoldCount
+        let waiting = Task { @MainActor in await store.projectionPublish() }
+        for _ in 0..<20 { await Task.yield() }
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(store.projectionFoldCount == folds)
+        #expect(store.projection.sessionRow(key)?.title == lastPublished)
+
+        // A newer change arrives while it waits; the fold that follows carries it.
+        await store.projectionStore.upsertSession(
+            session("retire-s1", title: "newest"), for: seeded.hostID,
+            connection: seeded.connection)
+        released = true
+        release()
+        await waiting.value
+        #expect(store.projection.sessionRow(key)?.title == "newest")
+        #expect(store.projectionFoldCount == folds + 1)
+        ProjectionRetirer.drain()
+    }
+
 }
 
 /// `refreshMeshLockFold` folds the lock ledger of every Nucleic-controlled project. It used to get
