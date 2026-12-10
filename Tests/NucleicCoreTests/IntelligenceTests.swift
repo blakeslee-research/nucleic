@@ -101,6 +101,49 @@ struct IntelligenceTests {
         #expect(!sessionDigest.contains("ls -la"))
     }
 
+    /// ACP agents (Gemini via Antigravity, Grok) stream a message only as partial deltas and never
+    /// send a finalized block. An Orchestra worker's report is `lastReply`, so before the fold a
+    /// Gemini worker reported "Worker completed without a final reply" while its answer sat in
+    /// its own transcript.
+    @Test func lastReplyFoldsAStreamOnlyBackendsPartialChunks() {
+        let sid = SessionID(rawValue: "S")
+        func ev(_ kind: AgentEvent.Kind) -> AgentEvent {
+            AgentEvent(sessionID: sid, seq: 0, at: Date(timeIntervalSince1970: 1_700_000_000),
+                       backend: .antigravity, nativeType: nil, kind: kind)
+        }
+        func delta(_ id: String, _ text: String) -> AgentEvent {
+            ev(.assistantText(TextChunk(messageID: id, text: text, isPartial: true)))
+        }
+        let events = [
+            ev(.userText(TextChunk(messageID: "u", text: "do the thing", isPartial: false))),
+            delta("m1", "Let me look. "),
+            ev(.toolCallStarted(ToolCall(toolCallID: "t1", name: "Read", input: [:]))),
+            ev(.toolCallCompleted(ToolCall(toolCallID: "t1", name: "Read", input: ["file_path": "A"]))),
+            delta("m2", "Done: "),
+            delta("m2", "changed A."),
+            ev(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil))),
+            ev(.runFinished(RunFinished(outcome: .completed))),
+        ]
+        #expect(AppStore.lastReply(in: events) == "Done: changed A.")
+
+        // A message with no id shares one across the turn; a tool call still ends the message.
+        let anonymous = [
+            ev(.userText(TextChunk(messageID: "u", text: "go", isPartial: false))),
+            delta("msg-unknown", "First. "),
+            ev(.toolCallStarted(ToolCall(toolCallID: "t1", name: "Read", input: [:]))),
+            delta("msg-unknown", "Second."),
+        ]
+        #expect(AppStore.lastReply(in: anonymous) == "Second.")
+
+        // A finalized block still wins over the deltas that streamed before it.
+        let finalized = [
+            ev(.userText(TextChunk(messageID: "u", text: "go", isPartial: false))),
+            delta("m", "par"),
+            ev(.assistantText(TextChunk(messageID: "m", text: "Full text.", isPartial: false))),
+        ]
+        #expect(AppStore.lastReply(in: finalized) == "Full text.")
+    }
+
     @Test func turnClassifierTellsAskingApartFromDone() {
         // Ends with a question / an ask → the agent is waiting on the user.
         #expect(HeuristicTurnClassifier.classify(

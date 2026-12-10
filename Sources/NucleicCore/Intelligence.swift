@@ -541,23 +541,47 @@ public enum HeuristicSummary {
         }
         var turn = Turn(request: nil, actions: [], reply: nil)
         var seen = Set<String>()
+        // Backends that only stream a message as deltas (ACP: Gemini/Antigravity, Grok) never send
+        // the finalized non-partial block Claude and Codex do, so the reply would otherwise stay
+        // nil and an Orchestra supervisor would be told "Worker completed without a final reply"
+        // while the text sat in the worker's transcript. A run of partial chunks for one message
+        // is folded into a reply when something else ends it.
+        var streamed: (messageID: String, text: String)?
+        func closeStreamedMessage() {
+            if let streamed { turn.reply = streamed.text }
+            streamed = nil
+        }
         for event in events[start...] {
             switch event.kind {
             case .userText(let chunk):
+                closeStreamedMessage()
                 turn.request = chunk.text
+            case .toolCallStarted:
+                closeStreamedMessage()
             case .toolCallCompleted(let call):
+                closeStreamedMessage()
                 if let action = actionDescription(call), seen.insert(action).inserted {
                     turn.actions.append(action)
                 }
             case .fileChange(let change):
+                closeStreamedMessage()
                 let action = "\(change.kind.rawValue) \(change.path)"
                 if seen.insert(action).inserted { turn.actions.append(action) }
             case .assistantText(let chunk) where !chunk.isPartial:
+                streamed = nil
                 turn.reply = chunk.text  // keep the last one
+            case .assistantText(let chunk) where chunk.parentToolCallID == nil:
+                if let open = streamed, open.messageID == chunk.messageID {
+                    streamed = (open.messageID, open.text + chunk.text)
+                } else {
+                    closeStreamedMessage()
+                    streamed = (chunk.messageID, chunk.text)
+                }
             default:
                 break
             }
         }
+        closeStreamedMessage()
         return turn
     }
 
