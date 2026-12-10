@@ -54,7 +54,7 @@ struct OrchestraRebindTests {
         let supervisor = try #require(await store.liveSnapshot(supervisorID)).session
 
         let first = await store.spawnOrchestraWorker(
-            OrchestraWorkerRequest(task: "inspect", prompt: "first pass"),
+            OrchestraWorkerRequest(task: "inspect", prompt: "first pass", readOnly: true),
             parent: supervisor, project: project)
         guard case .spawned(let workerID, _, _) = first else {
             Issue.record("expected initial worker spawn, got \(first)")
@@ -72,7 +72,7 @@ struct OrchestraRebindTests {
         let rebound = await store.spawnOrchestraWorker(
             OrchestraWorkerRequest(
                 task: "inspect", prompt: "continue from your prior findings",
-                rebindWorkerID: workerID),
+                rebindWorkerID: workerID, readOnly: true),
             parent: supervisor, project: project)
         guard case .spawned(let reboundID, _, _) = rebound else {
             Issue.record("expected rebound worker, got \(rebound)")
@@ -108,7 +108,7 @@ struct OrchestraRebindTests {
         let owner = try #require(await store.liveSnapshot(ownerID)).session
         let stranger = try #require(await store.liveSnapshot(strangerID)).session
         let spawned = await store.spawnOrchestraWorker(
-            OrchestraWorkerRequest(task: "private", prompt: "work"),
+            OrchestraWorkerRequest(task: "private", prompt: "work", readOnly: true),
             parent: owner, project: project)
         guard case .spawned(let workerID, _, _) = spawned else { return }
         await waitFor {
@@ -118,7 +118,7 @@ struct OrchestraRebindTests {
 
         let result = await store.spawnOrchestraWorker(
             OrchestraWorkerRequest(
-                task: "steal", prompt: "continue", rebindWorkerID: workerID),
+                task: "steal", prompt: "continue", rebindWorkerID: workerID, readOnly: true),
             parent: stranger, project: project)
         guard case .denied(let message) = result else {
             Issue.record("expected cross-supervisor rebind denial, got \(result)")

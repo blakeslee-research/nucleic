@@ -99,6 +99,9 @@ public actor SessionController {
     /// Supervisor-side: change a LIVE worker's write scope or batch (`nucleic_update_worker`,
     /// LOCKING §11.5), so a worker refused an out-of-scope edit can be unblocked mid-run.
     private let orchestraUpdateWorkerHandler: OrchestraUpdateWorkerHandler?
+    /// Supervisor-side: read and maintain the write-scope ledger (`nucleic_scope_ledger`, LOCKING
+    /// §11.8) — the structured record of which worker owns which files.
+    private let orchestraLedgerHandler: OrchestraLedgerHandler?
     /// Worker-side Orchestra handler — exposed as `nucleic_ask_supervisor`. Supplied ONLY for a
     /// machine-spawned worker session, so its presence is what marks this run as a worker (it drives
     /// both the worker briefing and the tool). See `orchestraRole`.
@@ -232,6 +235,7 @@ public actor SessionController {
         orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler? = nil,
         orchestraArchiveSubsessionHandler: OrchestraArchiveSubsessionHandler? = nil,
         orchestraUpdateWorkerHandler: OrchestraUpdateWorkerHandler? = nil,
+        orchestraLedgerHandler: OrchestraLedgerHandler? = nil,
         orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
         meshMessagingHandlers: MeshMessagingHandlers? = nil,
         monitorEventSink: MonitorEventSink? = nil,
@@ -262,6 +266,7 @@ public actor SessionController {
         self.orchestraReplyToWorkerHandler = orchestraReplyToWorkerHandler
         self.orchestraArchiveSubsessionHandler = orchestraArchiveSubsessionHandler
         self.orchestraUpdateWorkerHandler = orchestraUpdateWorkerHandler
+        self.orchestraLedgerHandler = orchestraLedgerHandler
         self.orchestraAskSupervisorHandler = orchestraAskSupervisorHandler
         self.meshMessagingHandlers = meshMessagingHandlers
         self.monitorEventSink = monitorEventSink
@@ -1083,6 +1088,9 @@ public actor SessionController {
     }
     private var activeOrchestraUpdateWorkerHandler: OrchestraUpdateWorkerHandler? {
         orchestraActive ? orchestraUpdateWorkerHandler : nil
+    }
+    private var activeOrchestraLedgerHandler: OrchestraLedgerHandler? {
+        orchestraActive ? orchestraLedgerHandler : nil
     }
 
     /// The system prompt appended to a run: the sandbox build guidance (when sandboxed), the
@@ -2887,6 +2895,7 @@ public actor SessionController {
             orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
             orchestraArchiveSubsessionHandler: activeOrchestraArchiveSubsessionHandler,
             orchestraUpdateWorkerHandler: activeOrchestraUpdateWorkerHandler,
+            orchestraLedgerHandler: activeOrchestraLedgerHandler,
             orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
             meshMessaging: meshMessagingHandlers, knowledge: knowledgeHandlers,
             obsidian: obsidianWiring, obsidianEvents: obsidianEventSink,
@@ -2961,6 +2970,7 @@ public actor SessionController {
             orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
             orchestraArchiveSubsessionHandler: activeOrchestraArchiveSubsessionHandler,
             orchestraUpdateWorkerHandler: activeOrchestraUpdateWorkerHandler,
+            orchestraLedgerHandler: activeOrchestraLedgerHandler,
             orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
             meshMessaging: meshMessagingHandlers,
             knowledge: knowledgeHandlers,
@@ -3017,6 +3027,7 @@ public actor SessionController {
             orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
             orchestraArchiveSubsessionHandler: activeOrchestraArchiveSubsessionHandler,
             orchestraUpdateWorkerHandler: activeOrchestraUpdateWorkerHandler,
+            orchestraLedgerHandler: activeOrchestraLedgerHandler,
             orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
             meshMessaging: meshMessagingHandlers,
             knowledge: knowledgeHandlers,
@@ -3239,6 +3250,7 @@ public actor SessionController {
                 orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
                 orchestraArchiveSubsessionHandler: activeOrchestraArchiveSubsessionHandler,
                 orchestraUpdateWorkerHandler: activeOrchestraUpdateWorkerHandler,
+                orchestraLedgerHandler: activeOrchestraLedgerHandler,
                 orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
                 meshMessaging: meshMessagingHandlers,
                 knowledge: knowledgeHandlers,
@@ -3270,6 +3282,7 @@ public actor SessionController {
                 orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
                 orchestraArchiveSubsessionHandler: activeOrchestraArchiveSubsessionHandler,
                 orchestraUpdateWorkerHandler: activeOrchestraUpdateWorkerHandler,
+                orchestraLedgerHandler: activeOrchestraLedgerHandler,
                 orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
                 meshMessaging: meshMessagingHandlers,
                 knowledge: knowledgeHandlers,
@@ -4577,6 +4590,7 @@ public actor SessionController {
                 orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
                 orchestraArchiveSubsessionHandler: activeOrchestraArchiveSubsessionHandler,
                 orchestraUpdateWorkerHandler: activeOrchestraUpdateWorkerHandler,
+                orchestraLedgerHandler: activeOrchestraLedgerHandler,
                 orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
                 meshMessaging: meshMessagingHandlers,
                 knowledge: knowledgeHandlers,

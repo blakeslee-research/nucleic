@@ -131,10 +131,18 @@ public actor HostKernelContainerEngine: ContainerWorkspaceEngine {
     // MARK: Lifecycle
 
     public func ensureRunning(_ spec: ContainerSpec) async throws -> WorkspaceStarted {
-        if let task = starting[spec.name] { return try await task.value }
-        let task = Task { try await self.start(spec) }
-        starting[spec.name] = task
-        defer { starting[spec.name] = nil }
+        let name = spec.name
+        if let task = starting[name] { return try await task.value }
+        // The in-flight entry is cleared by the start itself, on this actor, the moment it ends,
+        // and only if it is still its own entry (OPT-0.7.5): a caller's resumption plays no part.
+        // The task runs on this actor, and only after this call suspends, so the entry it reads
+        // first is the one set below.
+        let task = Task {
+            let own = starting[name]
+            defer { if let own, starting[name] == own { starting[name] = nil } }
+            return try await start(spec)
+        }
+        starting[name] = task
         return try await task.value
     }
 

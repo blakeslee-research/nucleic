@@ -1,5 +1,8 @@
 import Foundation
 import HydrangeaCore
+#if os(Linux)
+@_spi(HostSafety) import HydrangeaHostSafety
+#endif
 #if canImport(os)
 import os
 #endif

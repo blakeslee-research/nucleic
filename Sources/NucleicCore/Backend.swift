@@ -29,10 +29,15 @@ public struct OrchestraFileScope: Sendable, Equatable {
     public let path: String
     /// What in that file this worker owns, in the supervisor's words. `nil` = the whole file.
     public let region: String?
+    /// The supervisor's explicit opt-in to another worker holding the same path (LOCKING §11.8).
+    /// Claims are exclusive by default; two claims on overlapping paths coexist only when BOTH set
+    /// this and BOTH name a `region`, so a double-assignment can never happen by omission.
+    public let shared: Bool
 
-    public init(path: String, region: String? = nil) {
+    public init(path: String, region: String? = nil, shared: Bool = false) {
         self.path = path
         self.region = region
+        self.shared = shared
     }
 
     /// One line of the scope block handed to the worker, e.g. `- Sources/App/Store.swift — the
@@ -46,6 +51,7 @@ public struct OrchestraFileScope: Sendable, Equatable {
     public func wireJSON() -> JSONValue {
         var object: [String: JSONValue] = ["path": .string(path)]
         if let region, !region.isEmpty { object["region"] = .string(region) }
+        if shared { object["shared"] = .bool(true) }
         return .object(object)
     }
 }
@@ -109,11 +115,16 @@ public struct OrchestraWorkerRequest: Sendable, Equatable {
     /// merely-related task is new work and gets a new worker, so this is not a way to spend an
     /// existing worker's accumulated context.
     public let rebindWorkerID: SessionID?
+    /// The supervisor's declaration that this worker writes nothing (explore, research, review).
+    /// Every Orchestra worker must hold a ledger claim (LOCKING §11.8): either `files`, or this.
+    /// A read-only worker is refused every write at the edit gate rather than left unscoped.
+    public let readOnly: Bool
 
     public init(
         task: String, prompt: String, batch: String? = nil, files: [OrchestraFileScope] = [],
         intent: OrchestraTaskIntent = .unspecified,
-        rebindWorkerID: SessionID? = nil
+        rebindWorkerID: SessionID? = nil,
+        readOnly: Bool = false
     ) {
         self.task = task
         self.prompt = prompt
@@ -121,6 +132,7 @@ public struct OrchestraWorkerRequest: Sendable, Equatable {
         self.files = files
         self.intent = intent
         self.rebindWorkerID = rebindWorkerID
+        self.readOnly = readOnly
     }
 }
 
@@ -138,15 +150,18 @@ public struct OrchestraPlanTask: Sendable, Equatable {
     /// ``OrchestraTaskIntent``. Per task, not per group: one batch routinely mixes a throwaway
     /// lookup with the work that depends on it.
     public let intent: OrchestraTaskIntent
+    /// This task writes nothing, so it claims no files (see ``OrchestraWorkerRequest/readOnly``).
+    public let readOnly: Bool
 
     public init(
         task: String, prompt: String, files: [OrchestraFileScope] = [],
-        intent: OrchestraTaskIntent = .unspecified
+        intent: OrchestraTaskIntent = .unspecified, readOnly: Bool = false
     ) {
         self.task = task
         self.prompt = prompt
         self.files = files
         self.intent = intent
+        self.readOnly = readOnly
     }
 }
 
@@ -608,7 +623,7 @@ public enum OrchestraScopeMode: Sendable, Equatable {
 ///
 /// `files` is the scope change riding along with the answer (LOCKING §11.5). A worker that asked
 /// because Nucleic refused an out-of-scope edit cannot be unblocked by prose: the answer has to
-/// change `AppStore.orchestraWorkerScopes`, or the worker's retry is refused identically. Empty =
+/// change the write-scope ledger (`AppStore.orchestraLedger`), or the worker's retry is refused identically. Empty =
 /// no scope change, the original shape of this request.
 public struct OrchestraReplyRequest: Sendable, Equatable {
     public let workerID: SessionID
@@ -885,6 +900,11 @@ public typealias OrchestraArchiveSubsessionHandler =
 /// batch it is grouped under (LOCKING §11.5).
 public typealias OrchestraUpdateWorkerHandler =
     @MainActor @Sendable (OrchestraWorkerUpdateRequest) async -> OrchestraWorkerUpdateResult
+
+/// Supervisor side: reads and maintains the write-scope ledger — who owns which files — that the
+/// supervisor's dispatch tools also write through (LOCKING §11.8).
+public typealias OrchestraLedgerHandler =
+    @MainActor @Sendable (OrchestraLedgerRequest) async -> OrchestraLedgerResult
 
 /// Worker side: routes a worker's question up to its supervisor and blocks until the reply.
 /// Injected only for machine-spawned worker sessions; its presence is what marks a run as a worker.

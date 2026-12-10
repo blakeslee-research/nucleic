@@ -409,6 +409,10 @@ public actor ClaudeTokenProxy {
 
     private let tokenProvider: TokenProvider
     private let upstream: Upstream
+    /// The one pooled upstream session of this proxy (see ``UpstreamTransport``). Bound around
+    /// every call to ``upstream``, invalidated by ``stop()``, and by its own `deinit` when the
+    /// proxy is dropped without one. Created without a session; the first live request makes it.
+    nonisolated let upstreamTransport = UpstreamTransport()
     private let limitPolicy: LimitPolicy
     /// Where the proxy's token-free diagnostics go (upstream failures, pressure rejections).
     private let log: any HydrangeaLogSink
@@ -608,7 +612,8 @@ public actor ClaudeTokenProxy {
 
         let response: UpstreamResponse
         do {
-            response = try await upstream(forwarded)
+            let upstream = self.upstream
+            response = try await upstreamTransport.run { try await upstream(forwarded) }
         } catch {
             log.error("Claude token proxy upstream failed: \(Self.upstreamFailureText(error))")
             await Self.writeSimpleResponse(502, "Bad Gateway", to: writer)
@@ -804,10 +809,11 @@ public actor ClaudeTokenProxy {
         defer { forwarded.cancelStreamingBody() }
         do {
             let upstream = self.upstream
+            let transport = self.upstreamTransport
             response = try await Self.withDeadline(
                 limitPolicy.upstreamHeaderDeadline, error: .upstreamHeaderTimeout
             ) {
-                try await upstream(forwarded)
+                try await transport.run { try await upstream(forwarded) }
             }
         } catch {
             log.error("Claude token proxy upstream failed: \(Self.upstreamFailureText(error))")
@@ -1113,8 +1119,11 @@ public actor ClaudeTokenProxy {
             }
             #endif
 
+            // The pooled session of the proxy serving this request; a call made outside any proxy
+            // gets a session of its own for this one request, as every call did before.
             let (http, stream, bridge) = try await StreamingUpstreamTask.start(
-                urlRequest, bodyPump: bodyPump)
+                urlRequest, bodyPump: bodyPump,
+                transport: UpstreamTransport.current ?? UpstreamTransport(oneShot: true))
             return UpstreamResponse(
                 status: http.statusCode, headers: ClaudeTokenProxy.headerPairs(http), body: stream,
                 cancelBodyProduction: { bridge.cancel() })
@@ -1208,6 +1217,7 @@ public actor ClaudeTokenProxy {
     /// at `http://127.0.0.1:<port>` via `ANTHROPIC_BASE_URL`.
     @discardableResult
     public func start(host: String = "127.0.0.1") async throws -> UInt16 {
+        upstreamTransport.reopen()
         do {
             let port = try await transportServer().startTCP(host: host)
             claudeTokenProxyLifecycleLog.notice(
@@ -1230,6 +1240,7 @@ public actor ClaudeTokenProxy {
         #if os(Windows)
         throw ProxyError.listenerFailed("the unix-socket token proxy does not exist on Windows")
         #else
+        upstreamTransport.reopen()
         do {
             let transport = transportServer()
             _ = try await transport.startUnix(path: path)
@@ -1268,6 +1279,9 @@ public actor ClaudeTokenProxy {
         tokenFlight.cancelAll()
         controlTransport?.stop()
         controlTransport = nil
+        // After the listener: in-flight upstream requests are cancelled, the pooled session is
+        // invalidated, and a request that arrives later fails cleanly (`start` reopens it).
+        upstreamTransport.shutdown()
     }
 
     /// ``stop()``, then wait until the listener has closed and given its path back, including a
@@ -1592,7 +1606,10 @@ fileprivate enum BoundPairUploadPump: Sendable {
 /// deliveries are expected and buffered; only a queue past `bufferHardLimitBytes` (a producer that
 /// ignores suspension outright) aborts the stream. Treating the first post-suspend delivery as
 /// fatal was the canary bug that truncated live SSE turns (`upstreamBufferOverflow`, 2026-08-06).
-private final class StreamingUpstreamTask: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+///
+/// The bridge is not a `URLSession` delegate: its transport's one ``UpstreamSessionRouter`` is, and
+/// it hands each callback to the bridge that owns the task (see ``UpstreamTransport``).
+private final class StreamingUpstreamTask: @unchecked Sendable {
     typealias Body = AsyncThrowingStream<Data, Error>
 
     /// Suspend the upstream task once this many bytes wait on the downstream writer.
@@ -1619,19 +1636,28 @@ private final class StreamingUpstreamTask: NSObject, URLSessionDataDelegate, @un
     private var bufferedChunks: [Data] = []
     private var bufferedBytes = 0
     private var task: URLSessionDataTask?
-    private var session: URLSession?
+    /// The router this bridge's task is registered with; set together with `task`.
+    private var router: UpstreamSessionRouter?
+    /// Only for a one-shot transport (no proxy bound one): kept alive by its single request and
+    /// told to finish and invalidate its session when that request ends, as every request's own
+    /// session did before the transport existed. Nil for a proxy's long-lived transport, which a
+    /// bridge must never keep alive.
+    private var oneShotTransport: UpstreamTransport?
     private var uploadPump: BoundPairUploadPump?
     private var finished = false
+    /// The router refused an authentication challenge and handed over the response that carried it.
+    private var challengeRefused = false
     private var bodyProductionSuspended = false
     private var terminalError: Error?
 
     static func start(
-        _ request: URLRequest, bodyPump: BoundPairUploadPump? = nil
+        _ request: URLRequest, bodyPump: BoundPairUploadPump? = nil, transport: UpstreamTransport
     ) async throws -> (HTTPURLResponse, Body, StreamingUpstreamTask) {
         let bridge = StreamingUpstreamTask()
+        if transport.isOneShot { bridge.oneShotTransport = transport }
         bridge.adoptUploadPump(bodyPump)
         bodyPump?.start(onSourceFailure: { [weak bridge] in bridge?.cancel() })
-        let response = try await bridge.response(for: request)
+        let response = try await bridge.response(for: request, on: transport)
         let body = Body(unfolding: { try await bridge.nextBodyChunk() })
         return (response, body, bridge)
     }
@@ -1649,36 +1675,52 @@ private final class StreamingUpstreamTask: NSObject, URLSessionDataDelegate, @un
         lock.unlock()
     }
 
-    private func response(for request: URLRequest) async throws -> HTTPURLResponse {
+    private func response(
+        for request: URLRequest, on transport: UpstreamTransport
+    ) async throws -> HTTPURLResponse {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                let session = URLSession(
-                    configuration: .ephemeral, delegate: self, delegateQueue: nil)
-                let task = session.dataTask(with: request)
-
                 lock.lock()
                 if finished {
                     let error = terminalError ?? CancellationError()
                     lock.unlock()
-                    session.invalidateAndCancel()
                     continuation.resume(throwing: error)
                     return
                 }
                 self.responseContinuation = continuation
-                self.session = session
-                self.task = task
                 lock.unlock()
-                task.resume()
+
+                // The transport creates the task and registers it with its router in one step,
+                // before `resume()`, so no callback can precede the registration. It refuses once
+                // shut down: a task created on an invalidated session raises on Darwin.
+                let created: (task: URLSessionDataTask, router: UpstreamSessionRouter)
+                do {
+                    created = try transport.makeTask(request, for: self)
+                } catch {
+                    complete(error)
+                    return
+                }
+                lock.lock()
+                if finished {
+                    // Completed (cancelled) while the task was being created; nothing has run.
+                    lock.unlock()
+                    created.router.unregister(created.task)
+                    created.task.cancel()
+                    return
+                }
+                self.task = created.task
+                self.router = created.router
+                lock.unlock()
+                created.task.resume()
             }
         } onCancel: {
             self.cancel()
         }
     }
 
-    func urlSession(
-        _ session: URLSession,
-        dataTask: URLSessionDataTask,
-        didReceive response: URLResponse,
+    /// The router calls these for the task this bridge owns, and only for it.
+    func handleResponse(
+        _ response: URLResponse,
         completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
     ) {
         guard let http = response as? HTTPURLResponse else {
@@ -1700,22 +1742,7 @@ private final class StreamingUpstreamTask: NSObject, URLSessionDataDelegate, @un
         completionHandler(.allow)
     }
 
-    /// Never follows a redirect (row ER9): a 3xx could name another host, and the request carries
-    /// the bearer. `nil` makes the session deliver the 3xx itself as the response, which goes back
-    /// to the client as it is.
-    func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest,
-        completionHandler: @escaping @Sendable (URLRequest?) -> Void
-    ) {
-        completionHandler(nil)
-    }
-
-    func urlSession(
-        _ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data
-    ) {
+    func handleData(_ data: Data, from dataTask: URLSessionDataTask) {
         guard !data.isEmpty else { return }
         lock.lock()
         guard !finished else {
@@ -1745,20 +1772,38 @@ private final class StreamingUpstreamTask: NSObject, URLSessionDataDelegate, @un
         lock.unlock()
     }
 
-    func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        didCompleteWithError error: (any Error)?
-    ) {
-        complete(error)
+    /// The router refused an authentication challenge (see ``UpstreamSessionRouter``): the response
+    /// that carried it is this request's response, with an empty body, and the cancellation the
+    /// refusal causes is how the body ends. Never a second send, never a credential.
+    func relayRefusedChallenge(_ response: HTTPURLResponse) {
+        lock.lock()
+        guard !finished, !challengeRefused else {
+            lock.unlock()
+            return
+        }
+        challengeRefused = true
+        let continuation = responseContinuation
+        responseContinuation = nil
+        lock.unlock()
+        continuation?.resume(returning: response)
+    }
+
+    /// The task ended on its own (finished or failed); there is nothing left to cancel.
+    func handleCompletion(_ error: (any Error)?) {
+        lock.lock()
+        let refused = challengeRefused
+        lock.unlock()
+        // The cancellation that a refused challenge causes is the end of the relayed response, not
+        // a failure. Any other error still is one.
+        if refused, (error as? URLError)?.code == .cancelled {
+            complete(nil, taskEnded: true)
+        } else {
+            complete(error, taskEnded: true)
+        }
     }
 
     fileprivate func cancel() {
-        lock.lock()
-        let task = self.task
-        lock.unlock()
         complete(CancellationError())
-        task?.cancel()
     }
 
     private func nextBodyChunk() async throws -> Data? {
@@ -1804,7 +1849,11 @@ private final class StreamingUpstreamTask: NSObject, URLSessionDataDelegate, @un
         }
     }
 
-    private func complete(_ error: Error?) {
+    /// Ends the request exactly once, on every path (completion, error, cancellation, buffer
+    /// overflow, transport shutdown): wakes the waiters, stops the upload, removes the task from
+    /// its router's map, and, unless the task already ended by itself, cancels it. The shared
+    /// session is never touched: cancelling one request is `task.cancel()` and nothing wider.
+    private func complete(_ error: Error?, taskEnded: Bool = false) {
         lock.lock()
         guard !finished else { lock.unlock(); return }
         finished = true
@@ -1813,13 +1862,17 @@ private final class StreamingUpstreamTask: NSObject, URLSessionDataDelegate, @un
         responseContinuation = nil
         let body = bodyContinuation
         bodyContinuation = nil
-        let session = self.session
-        self.session = nil
+        let oneShot = oneShotTransport
+        oneShotTransport = nil
         let uploadPump = self.uploadPump
         self.uploadPump = nil
         bodyProductionSuspended = false
-        task = nil
+        let task = self.task
+        self.task = nil
+        let router = self.router
+        self.router = nil
         lock.unlock()
+        if let task { router?.unregister(task) }
 
         if let error {
             response?.resume(throwing: error)
@@ -1832,7 +1885,328 @@ private final class StreamingUpstreamTask: NSObject, URLSessionDataDelegate, @un
             body?.resume(returning: nil)
         }
         uploadPump?.cancel()
-        session?.finishTasksAndInvalidate()
+        if !taskEnded { task?.cancel() }
+        oneShot?.finishAndInvalidate()
+    }
+}
+
+// MARK: - Pooled upstream session (one per proxy)
+
+/// Why a request could not start on a transport.
+enum UpstreamTransportError: Error, Equatable {
+    /// The transport's session was invalidated by ``ClaudeTokenProxy/stop()`` (or the proxy's
+    /// deallocation). Fixed text only: no request data in the error.
+    case shutDown
+}
+
+/// The upstream `URLSession` of one ``ClaudeTokenProxy``: one long-lived session, so consecutive
+/// model calls reuse a warm connection (no new TCP and TLS handshake per call, and HTTP/2
+/// multiplexing where the server negotiates it) instead of paying for a session of their own.
+///
+/// **Nothing but connections is shared between requests.** The session is `.ephemeral` with the
+/// cookie store, the URL cache and the credential store removed (see ``makeConfiguration()``), so
+/// no response can leave state that a later request reads: no `Set-Cookie` echoed back, no cached
+/// body, no stored or reused credential (an HTTP authentication challenge is refused by the router
+/// without a credential and without a second send, see ``UpstreamSessionRouter``: the
+/// `Authorization` header a request carries is set per request by the proxy and by nobody else,
+/// and an `Authorization` set on one request cannot reach another). Redirects are never followed (see ``UpstreamSessionRouter``), so a
+/// bearer cannot follow a 3xx to another host. HTTP/1.1 pipelining is off, so a connection carries
+/// one exchange at a time; on HTTP/2 each request is its own stream with its own response. Which
+/// response goes to which request is decided in one place only, by the router, below.
+///
+/// **Ownership.** A proxy owns one transport and binds it (``run(_:)``) around every call it makes
+/// to its `Upstream`, so ``ClaudeTokenProxy/makeLiveUpstream(base:)``, however it is wrapped by
+/// the guard or the translation dispatcher, finds the transport of the proxy that is serving the
+/// request. One physical proxy serves every session of a container, so the session is shared by
+/// requests that carry different credentials; that is acceptable only because the session holds no
+/// credential: each request brings its own header and the connection pool is keyed by
+/// scheme, host and port, never by credential. A call made with no proxy around it (a direct call
+/// of the live upstream) gets a one-shot transport that behaves like the per-request session this
+/// type replaced.
+///
+/// **Lifetime.** The session is created on first use. It is invalidated by ``shutdown()``
+/// (`ClaudeTokenProxy.stop()`), by `deinit` (a proxy that is dropped without `stop()`), and, for a
+/// one-shot transport, when its single request ends. A `URLSession` keeps its delegate (the
+/// router) alive until it is invalidated, but neither the session nor the router refers to this
+/// transport or to the proxy, so dropping the proxy releases the transport and its `deinit`
+/// invalidates the session: there is no cycle to break by hand. The request itself holds only the
+/// router (through its map entry), but not everything started on its behalf does: an unstructured
+/// `Task { }` created inside the bound scope (the Darwin upload pump in `BoundPairUploadPump.start`,
+/// the translated-stream producer in `TranslatingUpstream`) inherits the task-local and so keeps
+/// this transport, and through it the session, alive until that task ends. A proxy dropped without
+/// `stop()` therefore invalidates its session when its last such task ends, not at the drop; those
+/// tasks never call an upstream, so nothing is leaked or misrouted, only the invalidation is late.
+final class UpstreamTransport: @unchecked Sendable {
+    /// The transport of the proxy whose request is being forwarded, if any.
+    @TaskLocal static var current: UpstreamTransport?
+
+    /// Concurrent connections per host. A proxy admits up to 256 requests at once and a response
+    /// can stream for minutes; the default of six would queue the seventh behind the others over
+    /// HTTP/1.1, which a session per request never did.
+    static let maximumConnectionsPerHost = 256
+
+    private struct Generation {
+        let session: URLSession
+        let router: UpstreamSessionRouter
+    }
+
+    let isOneShot: Bool
+    private let lock = NSLock()
+    private var generation: Generation?
+    private var isShutDown = false
+
+    init(oneShot: Bool = false) {
+        self.isOneShot = oneShot
+    }
+
+    deinit {
+        generation?.session.invalidateAndCancel()
+    }
+
+    /// The configuration of the shared session: connections are the only thing it keeps.
+    static func makeConfiguration() -> URLSessionConfiguration {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil
+        configuration.httpCookieAcceptPolicy = .never
+        configuration.httpShouldSetCookies = false
+        configuration.urlCredentialStorage = nil
+        configuration.urlCache = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        // HTTP/1 pipelining stays at its default (off; the property is deprecated), so a connection
+        // carries one exchange at a time.
+        configuration.httpMaximumConnectionsPerHost = maximumConnectionsPerHost
+        return configuration
+    }
+
+    /// Runs `operation` with this transport bound for the live upstream.
+    func run<T: Sendable>(_ operation: @Sendable () async throws -> T) async rethrows -> T {
+        try await Self.$current.withValue(self, operation: operation)
+    }
+
+    /// Creates the data task for `request` on the shared session and registers it with the router
+    /// under its identifier, in one step under this transport's lock, so that a concurrent
+    /// ``shutdown()`` either happens before (and this throws) or after (and cancels the task).
+    fileprivate func makeTask(
+        _ request: URLRequest, for bridge: StreamingUpstreamTask
+    ) throws -> (task: URLSessionDataTask, router: UpstreamSessionRouter) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !isShutDown else { throw UpstreamTransportError.shutDown }
+        let live: Generation
+        if let generation {
+            live = generation
+        } else {
+            let router = UpstreamSessionRouter()
+            // `delegateQueue: nil` is one serial queue for this session: the router's callbacks
+            // run in order per task and never block (they take a short lock and resume waiters).
+            let session = URLSession(
+                configuration: Self.makeConfiguration(), delegate: router, delegateQueue: nil)
+            live = Generation(session: session, router: router)
+            generation = live
+        }
+        let task = live.session.dataTask(with: request)
+        live.router.register(task, for: bridge)
+        return (task, live.router)
+    }
+
+    /// Cancels every request in flight and invalidates the session; later requests fail with
+    /// ``UpstreamTransportError/shutDown``. Idempotent. The one place a proxy invalidates it.
+    func shutdown() {
+        lock.lock()
+        isShutDown = true
+        let old = generation
+        generation = nil
+        lock.unlock()
+        old?.session.invalidateAndCancel()
+    }
+
+    /// Accepts requests again after ``shutdown()`` (a proxy that is started again after `stop()`);
+    /// the next request creates a fresh session. No-op on a transport that is not shut down.
+    func reopen() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !isOneShot else { return }
+        isShutDown = false
+    }
+
+    /// One-shot only: lets the single request finish, then invalidates the session.
+    fileprivate func finishAndInvalidate() {
+        lock.lock()
+        isShutDown = true
+        let old = generation
+        generation = nil
+        lock.unlock()
+        old?.session.finishTasksAndInvalidate()
+    }
+
+    // Test observation.
+    var session: URLSession? { lock.withLock { generation?.session } }
+    var router: UpstreamSessionRouter? { lock.withLock { generation?.router } }
+}
+
+/// The one delegate of a transport's session. It maps `taskIdentifier` to the bridge that owns the
+/// task, and is the only place a callback is routed.
+///
+/// - The map is behind a lock. An entry is added before the task is resumed and removed when the
+///   task completes, fails, is cancelled, or the session is invalidated (the bridge removes its own
+///   entry on every one of those paths), so the map is empty when no request is in flight.
+/// - A callback for a task with no entry (finished, cancelled, or never registered) is dropped.
+/// - An entry matches only the very task object registered under that identifier. Identifiers are
+///   unique within one session (and the session numbers its tasks upward), but the router does not
+///   rely on that: a callback whose task object is not the registered one is dropped as well, so
+///   a callback can never reach a request other than the one that created the task.
+/// - Redirects are never followed (row ER9): a 3xx could name another host, and the request
+///   carries the bearer. `nil` makes the session deliver the 3xx itself as the response, which
+///   goes back to the client as it is.
+/// - An HTTP authentication challenge (Basic, Digest, NTLM, Negotiate) is never answered with a
+///   credential and never lets the system send the request again (on Darwin it would, for any
+///   disposition but cancelling): the challenged response goes back to the client as the response,
+///   head only, and the TLS challenges keep the system's own handling. See the challenge section.
+final class UpstreamSessionRouter: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private struct Entry {
+        let task: URLSessionTask
+        let bridge: StreamingUpstreamTask
+    }
+
+    private let lock = NSLock()
+    private var entries: [Int: Entry] = [:]
+    private var invalidated = false
+
+    /// Requests whose task is registered and not yet ended.
+    var registeredTaskCount: Int { lock.withLock { entries.count } }
+    /// Whether the session told this delegate it is invalidated.
+    var isInvalidated: Bool { lock.withLock { invalidated } }
+
+    fileprivate func register(_ task: URLSessionTask, for bridge: StreamingUpstreamTask) {
+        lock.withLock { entries[task.taskIdentifier] = Entry(task: task, bridge: bridge) }
+    }
+
+    func unregister(_ task: URLSessionTask) {
+        lock.withLock {
+            if entries[task.taskIdentifier]?.task === task {
+                entries[task.taskIdentifier] = nil
+            }
+        }
+    }
+
+    private func bridge(for task: URLSessionTask) -> StreamingUpstreamTask? {
+        lock.withLock {
+            guard let entry = entries[task.taskIdentifier], entry.task === task else { return nil }
+            return entry.bridge
+        }
+    }
+
+    private func take(_ task: URLSessionTask) -> StreamingUpstreamTask? {
+        lock.withLock {
+            guard let entry = entries[task.taskIdentifier], entry.task === task else { return nil }
+            entries[task.taskIdentifier] = nil
+            return entry.bridge
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
+    ) {
+        guard let bridge = bridge(for: dataTask) else {
+            completionHandler(.cancel)
+            return
+        }
+        bridge.handleResponse(response, completionHandler: completionHandler)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+
+    #if !canImport(FoundationNetworking)
+    // Authentication challenges (Darwin only; corelibs delivers an upstream 401 or 407 untouched
+    // and was never given a handler: the pooled-session tests passed there as they were).
+    //
+    // What Darwin does with a challenge nobody answers (measured, with and without a delegate, and
+    // with every disposition): for an HTTP Basic, Digest, NTLM or Negotiate challenge from the
+    // upstream the URL loading system SENDS THE REQUEST AGAIN, with no credential, and delivers the
+    // reply to the second send; `.performDefaultHandling`, `.rejectProtectionSpace` and
+    // `.useCredential` with no credential all do the same. For a POST whose body is a stream (every
+    // upload of this proxy) it cannot send it again without a new stream, so it asks for one,
+    // again and again, until the request times out. Either way the model call is sent twice, or
+    // hangs: a billable, non-idempotent request must never be repeated by the system, and no
+    // credential but the one this proxy set is ours to send. The only answer that stops it is
+    // `.cancelAuthenticationChallenge`, which ends the task with `NSURLErrorCancelled` and no
+    // response at all, but the challenge itself carries the response that caused it
+    // (`failureResponse`: status and headers; the body is not available), so the router hands
+    // that to the request as ITS response, and the cancellation that follows ends the body.
+    // Only the head and its headers reach the client: the system does not expose the body of a
+    // challenged response.
+    //
+    // Everything else gets the system's own handling: the server's certificate chain and a client
+    // certificate request are evaluated by the system exactly as without a delegate. Nothing here
+    // can accept a certificate, and there is no hook that could.
+
+    /// How a challenge for `method` is answered.
+    static func disposition(
+        forAuthenticationMethod method: String
+    ) -> URLSession.AuthChallengeDisposition {
+        switch method {
+        case NSURLAuthenticationMethodServerTrust, NSURLAuthenticationMethodClientCertificate:
+            return .performDefaultHandling
+        default:
+            return .cancelAuthenticationChallenge
+        }
+    }
+
+    /// Every challenge of a task (not implementing the session-level method makes the system send
+    /// the TLS and NTLM/Negotiate ones here too, with the task they belong to).
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler:
+            @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        let disposition = Self.disposition(
+            forAuthenticationMethod: challenge.protectionSpace.authenticationMethod)
+        if disposition == .cancelAuthenticationChallenge,
+            let refused = challenge.failureResponse as? HTTPURLResponse
+        {
+            bridge(for: task)?.relayRefusedChallenge(refused)
+        }
+        completionHandler(disposition, nil)
+    }
+    #endif
+
+    func urlSession(
+        _ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data
+    ) {
+        bridge(for: dataTask)?.handleData(data, from: dataTask)
+    }
+
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?
+    ) {
+        take(task)?.handleCompletion(error)
+    }
+
+    /// Anything still registered when the session goes away ends with the session's error (or a
+    /// cancellation); normally `invalidateAndCancel()` has completed every task first.
+    func urlSession(_ session: URLSession, didBecomeInvalidWithError error: (any Error)?) {
+        let remaining: [Entry] = lock.withLock {
+            invalidated = true
+            let all = Array(entries.values)
+            entries.removeAll()
+            return all
+        }
+        for entry in remaining {
+            entry.bridge.handleCompletion(error ?? URLError(.cancelled))
+        }
     }
 }
 

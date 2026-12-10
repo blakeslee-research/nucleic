@@ -1,0 +1,115 @@
+# HydrangeaHostSafety: the owner's approved `@_spi(HostSafety)` declarations.
+#
+# Source: opt-2.6-plan.md section 2.3 ("THE DECLARATION LIST FOR THE OWNER"), approved by the owner on
+# 2026-12-08 (decision H3-D274 in hydrangea/docs/HYDRANGEA_HOST_GIT_HARDENING_PLAN.md): groups A to D
+# exactly, and group E at the type level. Group E's MEMBERS are added here per round, and only after the
+# owner approves that round's member list. Nothing else may carry `@_spi(HostSafety)`, and nothing in
+# HydrangeaHostSafety may be plain `public`. Entries may be approved before they exist in code (rounds
+# U1 to U7, SB1 to SB3); a declaration in code that matches no entry fails the check.
+#
+# Format: one entry per line, three TAB-separated fields:
+#   <id> TAB <key>[; <key>...] TAB <the declaration as approved, copied verbatim from the plan's table>
+# A key is `<kind> <Qualified.name>[(<argument labels>)]`, kind one of: enum struct class actor protocol
+# typealias func init subscript property case associatedtype, or `type` (any nominal kind, group E).
+# `-` as the key marks an approved item that is not a declaration (D4 is a removal).
+# tools/hydrangea-purity/check.py --surface matches every `@_spi(HostSafety)` declaration in
+# hydrangea/Sources by kind, qualified name and argument labels; where the third field spells exactly
+# one full function signature (A2, A3, B7 to B17) the normalized signature must be equal too.
+# Implicit members (enum cases, protocol requirements) are covered by their type's entry.
+# Where the plan names members without their spelling (C4's SBP fields, C9's and C10's member types, D2's
+# `init`), no key exists yet: such a member fails until its round writes the key from the member list the
+# owner approves. B3's `init` and C3's `init` keys assume the memberwise labels in the listed order.
+
+
+# Group A: spawn signal mask (round U0), 3 declarations.
+A1	enum SpawnSignalMask	`enum SpawnSignalMask` (Linux only, as today)
+A2	func SpawnSignalMask.applyEmptyMask(to:)	`static func applyEmptyMask(to: inout posix_spawnattr_t) -> Int32`
+A3	func SpawnSignalMask.withEmptyMaskForSpawn(_:)	`static func withEmptyMaskForSpawn<T>(_ body: () throws -> T) rethrows -> T`
+
+# Group B: descriptor-safe file opens (round U1), 17 declarations. One type, `DescriptorFileOpen`.
+B1	enum DescriptorFileOpen	`enum DescriptorFileOpen`
+B2	enum DescriptorFileOpen.Access	`enum Access { read, append, write, update }` (the app's three cases plus the package's `update`)
+B3	struct DescriptorFileOpen.Identity; property DescriptorFileOpen.Identity.device; property DescriptorFileOpen.Identity.inode; init DescriptorFileOpen.Identity(device:inode:)	`struct Identity: Equatable, Sendable { device, inode }` + its `init`
+B4	struct DescriptorFileOpen.FileInfo; property DescriptorFileOpen.FileInfo.identity; property DescriptorFileOpen.FileInfo.size	`struct FileInfo { identity, size }`
+B5	enum DescriptorFileOpen.MapStrategy	`enum MapStrategy { automatic, map, read }`
+B6	struct DescriptorFileOpen.Failure	`struct Failure: Error` (the errno carrier `SessionFileOpen` throws today)
+B7	func DescriptorFileOpen.openExisting(_:_:)	`static func openExisting(_ path: String, _ access: Access) throws -> Int32`
+B8	func DescriptorFileOpen.createExclusive(_:mode:)	`static func createExclusive(_ path: String, mode: mode_t) throws -> Int32`
+B9	func DescriptorFileOpen.identity(ofDescriptor:)	`static func identity(ofDescriptor: Int32) -> Identity?`
+B10	func DescriptorFileOpen.inspectRegularFile(_:)	`static func inspectRegularFile(_ path: String) throws -> FileInfo`
+B11	func DescriptorFileOpen.readRegularFile(_:limit:)	`static func readRegularFile(_ path: String, limit: Int) throws -> Data`
+B12	func DescriptorFileOpen.mapRegularFile(_:limit:)	`static func mapRegularFile(_ path: String, limit: Int) throws -> Data`
+B13	func DescriptorFileOpen.mapRegularFile(_:limit:strategy:)	`static func mapRegularFile(_ path: String, limit: Int, strategy: MapStrategy) throws -> Data`
+B14	func DescriptorFileOpen.writeNewFile(_:contents:mode:)	`static func writeNewFile(_ path: String, contents: Data, mode: mode_t) throws -> Identity`
+B15	func DescriptorFileOpen.replaceEntry(from:to:)	`static func replaceEntry(from: String, to: String) throws`
+B16	func DescriptorFileOpen.temporaryPath(besides:)	`static func temporaryPath(besides: String) -> String`
+B17	func DescriptorFileOpen.removeEntry(_:)	`static func removeEntry(_ path: String) throws`
+
+# Group C: the confinement core (round SB1), 14 declarations.
+C1	enum HostGitConfinementClass	`enum HostGitConfinementClass: String, CaseIterable { local "L", signing "G", network "N", configCopy "K", initialise "S", clone "C" }`
+C2	enum HostGitConfinementCallKind	`enum HostGitConfinementCallKind { local, signing, network, configCopy(operand:), initialise, clone }`
+C3	struct HostGitConfinementRequest; property HostGitConfinementRequest.switchOn; property HostGitConfinementRequest.governed; property HostGitConfinementRequest.callKind; property HostGitConfinementRequest.agentWritableRoots; property HostGitConfinementRequest.commonDirectory; property HostGitConfinementRequest.gitDirectory; property HostGitConfinementRequest.workTree; property HostGitConfinementRequest.profileFolder; property HostGitConfinementRequest.gitExecutable; property HostGitConfinementRequest.gitExecPath; property HostGitConfinementRequest.programFolders; property HostGitConfinementRequest.readFiles; property HostGitConfinementRequest.argumentFiles; property HostGitConfinementRequest.signingReads; property HostGitConfinementRequest.knownHostsFiles; property HostGitConfinementRequest.indexCopy; property HostGitConfinementRequest.configCopy; property HostGitConfinementRequest.stage; property HostGitConfinementRequest.scratch; init HostGitConfinementRequest(switchOn:governed:callKind:agentWritableRoots:commonDirectory:gitDirectory:workTree:profileFolder:gitExecutable:gitExecPath:programFolders:readFiles:argumentFiles:signingReads:knownHostsFiles:indexCopy:configCopy:stage:scratch:)	`struct HostGitConfinementRequest` with stored properties `switchOn`, `governed`, `callKind`, `agentWritableRoots: [String]`, `commonDirectory`, `gitDirectory`, `workTree: String?`, `profileFolder`, `gitExecutable`, `gitExecPath: String?`, `programFolders`, `readFiles`, `argumentFiles`, `signingReads`, `knownHostsFiles`, `indexCopy: String?`, `configCopy: String?`, `stage: String?`, `scratch`, and a memberwise `init`
+C4	struct HostGitConfinementPlan; property HostGitConfinementPlan.tokens	`struct HostGitConfinementPlan: Equatable` (SBP §4.2.3 fields, read-only) and `var tokens: [String]`
+C5	enum HostGitConfinementUnavailable	`enum HostGitConfinementUnavailable` (SBP's ten cases)
+C6	enum HostGitConfinementDecision	`enum HostGitConfinementDecision { off, notGoverned, confined(Plan), unavailable(Unavailable) }`
+C7	enum HostGitConfinedOutcome	`enum HostGitConfinedOutcome` (clean, acceptedLoss, refusedInsideLocation, refusedElsewhere, helperFailed)
+C8	enum HostGitAcceptedLoss	`enum HostGitAcceptedLoss` (four kinds)
+C9	struct HostGitHalfDoneState	`struct HostGitHalfDoneState`
+C10	struct HostGitConfinementFileFacts; property HostGitConfinementFileFacts.realpath; property HostGitConfinementFileFacts.lstat; property HostGitConfinementFileFacts.pathconf; property HostGitConfinementFileFacts.live	`struct HostGitConfinementFileFacts` (injectable `realpath`, `lstat`, `pathconf`) and `static let live`
+C11	enum HostGitConfinement; property HostGitConfinement.helperName; property HostGitConfinement.protocolVersion; property HostGitConfinement.maximumRoots; func HostGitConfinement.decide(_:status:facts:); func HostGitConfinement.wrap(executable:arguments:environment:plan:helperPath:); func HostGitConfinement.unwrapped(_:); func HostGitConfinement.classify(status:stderr:statusByte:plan:); func HostGitConfinement.isCaseSensitive(_:); func HostGitConfinement.helperPath(besideExecutable:); func HostGitConfinement.addStatusPipe(to:writeEnd:)	`enum HostGitConfinement` with exactly: `static let helperName`, `protocolVersion`, `maximumRoots`; `static func decide(_ request: HostGitConfinementRequest, status: HostGitConfinementStatus, facts: HostGitConfinementFileFacts) -> HostGitConfinementDecision`; `static func wrap(executable: String, arguments: [String], environment: [String: String], plan: HostGitConfinementPlan, helperPath: String) -> (executable: String, arguments: [String], environment: [String: String])`; `static func unwrapped(_ arguments: [String]) -> [String]?`; `static func classify(status: Int32?, stderr: String, statusByte: UInt8?, plan: HostGitConfinementPlan) -> HostGitConfinedOutcome`; `static func isCaseSensitive(_ path: String) -> Bool?`; `static func helperPath(besideExecutable: URL) -> String?`; `static func addStatusPipe(to actions: inout posix_spawn_file_actions_t, writeEnd: Int32) -> Int32` (Darwin)
+C12	enum HostGitConfinementStatus	`enum HostGitConfinementStatus { pending, available, unavailable(…) }`
+C13	actor HostGitConfinementState; property HostGitConfinementState.shared; func HostGitConfinementState.start(dataRoot:helperPath:); func HostGitConfinementState.status(); func HostGitConfinementState.helperFailed(code:); property HostGitConfinementState.selfTestWait	`actor HostGitConfinementState` with `static let shared`, `func start(dataRoot: URL, helperPath: String?)`, `func status() async -> HostGitConfinementStatus`, `func helperFailed(code: UInt8) async`, `static let selfTestWait`
+C14	struct HostGitConfinementSettings; property HostGitConfinementSettings.helperPath; property HostGitConfinementSettings.switchOn	`struct HostGitConfinementSettings { helperPath: String?; switchOn: Bool }`
+
+# Group D: the host's policy (round SB3 for the confinement, U4 for the profile root), 3 declarations (D1 with its 5 members) and one removal (D4).
+D1	protocol HostGitHostPolicy	`protocol HostGitHostPolicy: Sendable` with exactly: `var profileRoot: String? { get }` (nil: refuse profiled calls; replaces `HYDRANGEA_HOSTGIT_PROFILE_ROOT`), `func agentWritableRoots() -> [String]`, `func recordedCommonDirectories() -> Set<String>`, `var confinement: HostGitConfinementSettings? { get }`, `func record(_ notice: HostGitNotice)`
+D2	struct HostGitNotice; enum HostGitNotice.Kind	`struct HostGitNotice` (moved from the app's `HostGitTypes.swift:2194`, with `enum Kind`) and its `init`
+D3	HydrangeaCore:property GitRunner.hostPolicy	`static var hostPolicy: (any HostGitHostPolicy)?` on **`HydrangeaCore.GitRunner`** (an SPI member of an existing public type, set once by `AppStore.init` beside the augmenter)
+D4	-	the augmenter keeps its job (`LoginShellPATH`); the key `HYDRANGEA_HOSTGIT_PROFILE_ROOT` is **removed** from both sides once D1's `profileRoot` is read (U4)
+
+# Group E: the engine (rounds U2 to U7), type names only (members per round, after the owner's approval).
+# The plan's grouped list names 35 of the 36 approved names (H3-D283 (2): the missing one is brought to the
+# owner with round U2's member list). The four types that stay in the app (HostGitCommitOccasion,
+# HostGitChatBranchMoved, HostGitRepositoryRemote, HostGitLFSEndpointPin) are not approved for the module.
+# Paths and descriptors
+E	type HostPathBytes	`HostPathBytes`
+E	type HostGitHeldDirectory	`HostGitHeldDirectory`
+E	type HostGitHeldWorkTree	`HostGitHeldWorkTree`
+E	type HostGitHeldPeak	`HostGitHeldPeak`
+E	type HostGitDescriptorFiles	`HostGitDescriptorFiles`
+E	type HostGitWorktreeAdmin	`HostGitWorktreeAdmin`
+E	type HostGitLinkedFolderStep	`HostGitLinkedFolderStep`
+# Location and refusal
+E	type HostGitLocationResolver	`HostGitLocationResolver`
+E	type HostGitLocation	`HostGitLocation`
+E	type HostGitLocationIdentity	`HostGitLocationIdentity`
+E	type HostGitReadLocation	`HostGitReadLocation`
+E	type HostGitRefusal	`HostGitRefusal`
+E	type HostGitLocationRefusal	`HostGitLocationRefusal`
+E	type HostGitUnexpectedHead	`HostGitUnexpectedHead`
+E	type HostGitTrustSnapshot	`HostGitTrustSnapshot`
+# Profile and hardening
+E	type HostGitProfile	`HostGitProfile`
+E	type HostGitProfileFailure	`HostGitProfileFailure`
+E	type HostGitReplayPlan	`HostGitReplayPlan`
+E	type HostGitConfigChange	`HostGitConfigChange`
+E	type HostGitHardening	`HostGitHardening`
+E	type HostGitPreparedCommand	`HostGitPreparedCommand`
+E	type HostGitSpawnPolicy	`HostGitSpawnPolicy`
+E	type HostGitSetupVerb	`HostGitSetupVerb`
+E	type HostGitExecutables	`HostGitExecutables`
+E	type HostGitUserPrograms	`HostGitUserPrograms`
+E	type HostGitLaunchRecovery	`HostGitLaunchRecovery`
+# Index and commits
+E	type HostGitStaging	`HostGitStaging`
+E	type HostGitIndexWriteBack	`HostGitIndexWriteBack`
+E	type HostGitIndexRefusal	`HostGitIndexRefusal`
+E	type HostGitPlumbingCommit	`HostGitPlumbingCommit`
+E	type HostGitAutostashKept	`HostGitAutostashKept`
+E	type HostGitPendingOperation	`HostGitPendingOperation`
+E	type HostGitReadRepository	`HostGitReadRepository`
+# Plus two new types
+E	type HostGitEngine	`HostGitEngine`
+E	type HostGitEnginePolicy	`HostGitEnginePolicy`
+
+# Group T (test seams) is NOT SPI: reached by `@testable import` from app tests; never listed here.

@@ -64,12 +64,10 @@ public actor CodexExecBackend: AgentBackend {
     /// `teardownRunState()` releases it, which arms the container's idle timer.
     private var runWorkspaces: (any HydrangeaWorkspaceExecPort)?
     private var runWorkspace: PreparedWorkspace?
-    #if os(macOS)
     /// The run's generation-scoped attachment; the host settles an emergency stop through it.
     private var runAttachment: WorkspaceRunAttachment?
     /// The attachment's turn-activity feed (D2's 90-second expected-activity lease, host-owned).
     private var containerTurnActivityPublisher: WorkspaceRunActivity?
-    #endif
     // `codex exec` runs `--ask-for-approval never`, so no approval ever reaches the host — its
     // **acquire** seam is the container's `PreToolUse` hook instead (the host's edit gate,
     // docs/LOCKING.md §4.6), which gates every `apply_patch`/`Bash` call before it runs. The
@@ -306,7 +304,6 @@ public actor CodexExecBackend: AgentBackend {
                     .container(cspec), session: run.sessionID, endpoint: lease)
                 runWorkspace = workspace
                 activeContainerName = workspace.containerName ?? cspec.name
-                #if os(macOS)
                 let attachment = await workspaces.attachRun(workspace) { [weak self] loss in
                     await self?.deliverWorkspaceRunLoss(loss)
                 }
@@ -314,7 +311,6 @@ public actor CodexExecBackend: AgentBackend {
                 containerTurnActivityPublisher = attachment.map {
                     WorkspaceRunActivity(workspaces: workspaces, attachment: $0)
                 }
-                #endif
                 var env = cspec.env.merging(run.extraEnv) { _, new in new }
                 // Git/gh/command interceptor (observe/release only — no acquire seam): the
                 // in-container shims POST observed ops to the shared per-container server →
@@ -390,9 +386,7 @@ public actor CodexExecBackend: AgentBackend {
             }
             // The attachment feeds the handle's raw output to its activity publisher itself.
             self.handle = handle
-            #if os(macOS)
             containerTurnActivityPublisher?.publish(.modelStreamOpen, expectsActivity: true)
-            #endif
 
             let stderrTask = Task {
                 for try await line in handle.stderrLines {
@@ -403,7 +397,6 @@ public actor CodexExecBackend: AgentBackend {
             let decoder = CodexExecDecoder()
             for try await line in handle.stdoutLines {
                 for decoded in decoder.decode(line: line) {
-                    #if os(macOS)
                     let decodedAt = DispatchTime.now().uptimeNanoseconds
                     containerTurnActivityPublisher?.publish(.decodedEvent, at: decodedAt)
                     switch decoded.kind {
@@ -419,7 +412,6 @@ public actor CodexExecBackend: AgentBackend {
                     default:
                         break
                     }
-                    #endif
                     if case .sessionStarted(let started) = decoded.kind {
                         backendSessionID = started.backendSessionID
                     }
@@ -478,7 +470,6 @@ public actor CodexExecBackend: AgentBackend {
     }
 
     private func emit(_ kind: AgentEvent.Kind, nativeType: String?) {
-        #if os(macOS)
         switch kind {
         case .approvalRequested:
             containerTurnActivityPublisher?.publish(.pendingControl, expectsActivity: false)
@@ -487,7 +478,6 @@ public actor CodexExecBackend: AgentBackend {
         default:
             break
         }
-        #endif
         if case .runFinished = kind { sawRunFinished = true }
         provisionalSeq += 1
         continuation?.yield(
@@ -499,16 +489,13 @@ public actor CodexExecBackend: AgentBackend {
 
     /// Release the run's interceptor token + container hold at run end. Idempotent.
     private func teardownRunState() async {
-        var attachment: WorkspaceRunAttachment?
-        #if os(macOS)
         // Detach first, as the registration was dropped first.
-        attachment = runAttachment
+        let attachment = runAttachment
         containerTurnActivityPublisher = nil
         runAttachment = nil
         if let workspaces = runWorkspaces, let workspace = runWorkspace, let attachment {
             await workspaces.detachRun(workspace, attachment: attachment)
         }
-        #endif
         if let endpoint = leasedEndpoint, let lease = activeLease {
             // Release only this run's lease: its token is unregistered, and a server the lease
             // created is stopped, while a shared per-container server keeps serving the other
@@ -524,7 +511,6 @@ public actor CodexExecBackend: AgentBackend {
         activeContainerName = nil
     }
 
-    #if os(macOS)
     /// Settle an emergency container replacement on the ordinary Codex Exec event surface.
     private func deliverWorkspaceRunLoss(_ loss: WorkspaceRunLoss) {
         guard loss.attachment == runAttachment, loss.isCurrent(),
@@ -540,7 +526,6 @@ public actor CodexExecBackend: AgentBackend {
         sawRunFinished = true
         emit(.runFinished(RunFinished(outcome: .errored)), nativeType: nil)
     }
-    #endif
 
     // MARK: - Edit gate (codex PreToolUse hook — LOCKING §4.6)
 

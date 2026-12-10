@@ -198,7 +198,7 @@ struct OrchestraWorkerSlotTests {
         let parent = try #require(await store.liveSnapshot(parentID)).session
 
         let result = await store.spawnOrchestraWorker(
-            OrchestraWorkerRequest(task: "long job", prompt: "work forever"),
+            OrchestraWorkerRequest(task: "long job", prompt: "work forever", readOnly: true),
             parent: parent, project: project)
         guard case .spawned = result else {
             Issue.record("expected .spawned, got \(result)")
@@ -236,7 +236,7 @@ struct OrchestraWorkerSlotTests {
         let parentID = try await store.createSession(in: project, title: "supervisor", prompt: "")
         let parent = try #require(await store.liveSnapshot(parentID)).session
         let spawn = await store.spawnOrchestraWorker(
-            OrchestraWorkerRequest(task: "fail", prompt: "encounter an error"),
+            OrchestraWorkerRequest(task: "fail", prompt: "encounter an error", readOnly: true),
             parent: parent, project: project)
         guard case .spawned(let workerID, _, _) = spawn else {
             Issue.record("expected .spawned, got \(spawn)")

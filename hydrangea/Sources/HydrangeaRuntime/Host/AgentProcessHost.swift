@@ -1,5 +1,8 @@
 import Foundation
 import HydrangeaProtocol
+#if os(Linux)
+@_spi(HostSafety) import HydrangeaHostSafety
+#endif
 
 #if canImport(Darwin)
 import Darwin

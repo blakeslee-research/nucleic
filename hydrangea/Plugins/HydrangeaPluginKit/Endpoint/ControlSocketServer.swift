@@ -29,7 +29,7 @@ public final class ControlSocketServer: @unchecked Sendable {
   public typealias Handler = @Sendable (ControlSocketRequest, ControlSocketResponseWriter) async -> Void
   public typealias PressureHandler = @Sendable () -> Void
 
-  static let eventLoopGroup = MultiThreadedEventLoopGroup(numberOfThreads: 2)
+  static let eventLoopGroup = MultiThreadedEventLoopGroup(numberOfThreads: max(2, min(System.coreCount, 4)))
 
   /// The label of a listener whose owner names none.
   public static let defaultLabel = "control-socket"
@@ -424,6 +424,11 @@ public final class ControlSocketServer: @unchecked Sendable {
 
   public func cancel(token: String) {
     admission.cancel(token: token)
+  }
+
+  /// Close every open connection and cancel its handlers, leaving the listening socket(s) up.
+  package func closeConnections() {
+    admission.stopAll()
   }
 
   // Internal acceptance-test observations; production admission still flows only through sockets.
@@ -1134,6 +1139,10 @@ public final class ControlSocketResponseWriter: @unchecked Sendable {
   public func writeKeepaliveIfWritable(_ data: Data) {
     channel.eventLoop.execute { [channel, state] in
       guard state.canEmitKeepalive else { return }
+      // Nothing may follow the terminating chunk: `finish` sets `finished` before it enqueues the
+      // end, and a keep-alive connection carries the client's next response right after it. The
+      // check and the write are one step on the event loop, so the end cannot slip in between.
+      guard !self.lock.withLock({ self.finished }) else { return }
       self.lock.withLock { self.keepaliveEmissions += 1 }
       var buffer = channel.allocator.buffer(capacity: data.count)
       buffer.writeBytes(data)

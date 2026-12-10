@@ -129,7 +129,7 @@ public final class WorkspaceExecAdapter: HydrangeaWorkspaceExecPort, @unchecked 
     /// after release, like ``diagnoseAbnormalExit(_:)``).
     public func probeControlPlane(_ workspace: PreparedWorkspace) async -> WorkspaceControlPlaneProbe? {
         guard let id = Self.workspaceID(of: workspace),
-            let provider = provider(for: workspace.placement) as? any WorkspaceRecoveringProvider
+            let provider = providerForWorkspace(workspace) as? any WorkspaceRecoveringProvider
         else { return nil }
         return await provider.probeControlPlane(of: id)
     }
@@ -137,7 +137,7 @@ public final class WorkspaceExecAdapter: HydrangeaWorkspaceExecPort, @unchecked 
     /// Forwarded to the workspace's provider by identity; a provider that cannot recover ignores it.
     public func requestRecovery(_ workspace: PreparedWorkspace, _ recovery: WorkspaceRecovery) async {
         guard let id = Self.workspaceID(of: workspace),
-            let provider = provider(for: workspace.placement) as? any WorkspaceRecoveringProvider
+            let provider = providerForWorkspace(workspace) as? any WorkspaceRecoveringProvider
         else { return }
         await provider.requestRecovery(of: id, recovery)
     }
@@ -238,13 +238,18 @@ public final class WorkspaceExecAdapter: HydrangeaWorkspaceExecPort, @unchecked 
         guard let provider = providerForWorkspace(workspace), let id = workspace.leaseID,
             let lease = lock.withLock({ leases.removeValue(forKey: id) })
         else { return }
-        lock.withLock { _ = remoteLeases.remove(id) }
+        let now = tombstoneClock()
+        lock.withLock {
+            if remoteLeases.remove(id) != nil { rememberReleasedRemoteLocked(id, now: now) }
+        }
         if let attachment { await provider.detach(attachment) }
         await provider.release(lease)
     }
 
     public func diagnoseAbnormalExit(_ workspace: PreparedWorkspace) async -> WorkspaceExitDiagnosis? {
-        guard let provider = provider(for: workspace.placement) else { return nil }
+        // A remote lease is diagnosed by the remote provider, also after its release (the
+        // tombstone): the local provider never ran it (OPT-0.7.4).
+        guard let provider = providerForWorkspace(workspace) else { return nil }
         switch workspace.placement {
         case .host:
             return nil
@@ -315,11 +320,49 @@ public final class WorkspaceExecAdapter: HydrangeaWorkspaceExecPort, @unchecked 
     }
 
     private func providerForWorkspace(_ workspace: PreparedWorkspace) -> (any WorkspaceExecProvider)? {
-        if let id = workspace.leaseID, lock.withLock({ remoteLeases.contains(id) }) {
+        if let id = workspace.leaseID, lock.withLock({
+            remoteLeases.contains(id) || releasedRemoteLocked(id, now: tombstoneClock())
+        }) {
             return providers.remote
         }
         return provider(for: workspace.placement)
     }
+
+    // MARK: Released remote leases (OPT-0.7.4)
+
+    /// How many released remote lease ids are remembered, and for how long: enough for the
+    /// post-mortem that follows a release (`diagnoseAbnormalExit`, a late probe) to still reach the
+    /// remote provider, bounded so a long-lived adapter does not grow.
+    static let releasedRemoteLimit = 256
+    static let releasedRemoteLifetime: TimeInterval = 10 * 60
+
+    /// Remote lease ids released here, oldest first, with when. Guarded by `lock`.
+    private var releasedRemote: [(id: UUID, at: Date)] = []
+    /// The tombstones' clock; tests replace it before use.
+    var tombstoneClock: @Sendable () -> Date = { Date() }
+
+    private func rememberReleasedRemoteLocked(_ id: UUID, now: Date) {
+        pruneReleasedRemoteLocked(now: now)
+        releasedRemote.append((id, now))
+        if releasedRemote.count > Self.releasedRemoteLimit {
+            releasedRemote.removeFirst(releasedRemote.count - Self.releasedRemoteLimit)
+        }
+    }
+
+    private func releasedRemoteLocked(_ id: UUID, now: Date) -> Bool {
+        pruneReleasedRemoteLocked(now: now)
+        return releasedRemote.contains { $0.id == id }
+    }
+
+    private func pruneReleasedRemoteLocked(now: Date) {
+        guard let first = releasedRemote.first,
+            now.timeIntervalSince(first.at) >= Self.releasedRemoteLifetime
+        else { return }
+        releasedRemote.removeAll { now.timeIntervalSince($0.at) >= Self.releasedRemoteLifetime }
+    }
+
+    /// Released remote lease ids still remembered (tests).
+    var releasedRemoteCount: Int { lock.withLock { releasedRemote.count } }
 
     private func provider(for workspaceClass: WorkspaceClass) -> (any WorkspaceExecProvider)? {
         switch workspaceClass {

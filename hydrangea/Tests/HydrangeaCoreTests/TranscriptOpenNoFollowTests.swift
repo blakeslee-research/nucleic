@@ -179,7 +179,8 @@ struct TranscriptOpenNoFollowTests {
         case hung
     }
 
-    /// Runs `work` on a background thread and waits at most `seconds` for it. A call that is still
+    /// Runs `work` on its own thread and waits at most `seconds` for it (a semaphore wait: the helper
+    /// stays synchronous because two of its four callers are synchronous tests). A call that is still
     /// blocked at the bound is released by opening the FIFO's other end (so no thread is left
     /// parked) and reported as `.hung`. `later` names a FIFO only known once `work` has run a
     /// while (one planted at the stage's name by a fault hook).
@@ -190,7 +191,11 @@ struct TranscriptOpenNoFollowTests {
     ) -> Outcome {
         let slot = Slot()
         let done = DispatchSemaphore(value: 0)
-        DispatchQueue.global().async {
+        // A dedicated thread, never the global dispatch queue: the callers wait on a thread of the
+        // cooperative pool, and with about 40 such tests at once the pool is full of waiters, so
+        // libdispatch added threads only in steps of seconds and the queued open started after the
+        // bound ran out (reported as `.hung`). The bound measures the open alone.
+        Thread.detachNewThread {
             do {
                 try work()
                 slot.set(.opened)

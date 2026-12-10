@@ -65,12 +65,10 @@ public actor GrokBuildBackend: AgentBackend {
     /// `teardownTurn()` releases it, which arms the container's idle timer.
     private var runWorkspaces: (any HydrangeaWorkspaceExecPort)?
     private var runWorkspace: PreparedWorkspace?
-    #if os(macOS)
     /// The run's generation-scoped attachment; the host settles an emergency stop through it.
     private var runAttachment: WorkspaceRunAttachment?
     /// The attachment's turn-activity feed (D2's 90-second expected-activity lease, host-owned).
     private var containerTurnActivityPublisher: WorkspaceRunActivity?
-    #endif
     private var provisionalSeq: UInt64 = 0
     private var interruptRequested = false
     private var terminating = false
@@ -264,7 +262,6 @@ public actor GrokBuildBackend: AgentBackend {
                     .container(container), session: run.sessionID, endpoint: lease)
                 runWorkspace = workspace
                 activeContainerName = workspace.containerName ?? container.name
-                #if os(macOS)
                 let attachment = await workspaces.attachRun(workspace) { [weak self] loss in
                     await self?.deliverWorkspaceRunLoss(loss)
                 }
@@ -272,7 +269,6 @@ public actor GrokBuildBackend: AgentBackend {
                 containerTurnActivityPublisher = attachment.map {
                     WorkspaceRunActivity(workspaces: workspaces, attachment: $0)
                 }
-                #endif
                 // In-guest the endpoint is the control bridge, which relays over the session's
                 // vsock control plane to the same server the hook posts to.
                 launchEnvironment = container.env.merging(run.extraEnv) { _, new in new }
@@ -332,9 +328,7 @@ public actor GrokBuildBackend: AgentBackend {
             }
             // The attachment feeds the handle's raw output to its activity publisher itself.
             self.handle = handle
-            #if os(macOS)
             containerTurnActivityPublisher?.publish(.modelStreamOpen, expectsActivity: true)
-            #endif
 
             let stderrTask = Task {
                 for try await line in handle.stderrLines {
@@ -345,7 +339,6 @@ public actor GrokBuildBackend: AgentBackend {
                 fallbackModel: run.model ?? "", fallbackCWD: run.worktree)
             for try await line in handle.stdoutLines {
                 for decoded in decoder.decode(line: line) {
-                    #if os(macOS)
                     let decodedAt = DispatchTime.now().uptimeNanoseconds
                     containerTurnActivityPublisher?.publish(.decodedEvent, at: decodedAt)
                     switch decoded.kind {
@@ -361,7 +354,6 @@ public actor GrokBuildBackend: AgentBackend {
                     default:
                         break
                     }
-                    #endif
                     if case .sessionStarted(let started) = decoded.kind,
                         !started.backendSessionID.isEmpty
                     {
@@ -412,9 +404,7 @@ public actor GrokBuildBackend: AgentBackend {
     }
 
     private func handlePreToolUse(_ call: PreToolUseCall) async -> PreToolUseDecision {
-        #if os(macOS)
         containerTurnActivityPublisher?.publish(.pendingControl, expectsActivity: false)
-        #endif
         // The host's own MCP tools gate themselves inside their handlers (a command prompt, an
         // approval card, a one-off file consent). Grok's hook fires for them too, so without this
         // the same action would be prompted twice.
@@ -524,16 +514,13 @@ public actor GrokBuildBackend: AgentBackend {
     }
 
     private func teardownTurn() async {
-        var attachment: WorkspaceRunAttachment?
-        #if os(macOS)
         // Detach first, as the registration was dropped first.
-        attachment = runAttachment
+        let attachment = runAttachment
         containerTurnActivityPublisher = nil
         runAttachment = nil
         if let workspaces = runWorkspaces, let workspace = runWorkspace, let attachment {
             await workspaces.detachRun(workspace, attachment: attachment)
         }
-        #endif
         if let endpoint = leasedEndpoint, let lease = activeLease {
             // Releasing the lease unregisters its token, which already cascades into the bridged
             // registrations for it, and stops a server the lease created. A shared per-container
@@ -556,7 +543,6 @@ public actor GrokBuildBackend: AgentBackend {
         activeContainerName = nil
     }
 
-    #if os(macOS)
     /// Settle an emergency container replacement on the ordinary Grok event surface.
     private func deliverWorkspaceRunLoss(_ loss: WorkspaceRunLoss) {
         guard loss.attachment == runAttachment, loss.isCurrent(),
@@ -571,7 +557,6 @@ public actor GrokBuildBackend: AgentBackend {
             nativeType: nil)
         finishRun(.errored)
     }
-    #endif
 
     private func finishRun(_ outcome: RunFinished.Outcome) {
         guard !sawRunFinished else { return }
@@ -580,7 +565,6 @@ public actor GrokBuildBackend: AgentBackend {
     }
 
     private func emit(_ kind: AgentEvent.Kind, nativeType: String?) {
-        #if os(macOS)
         switch kind {
         case .approvalRequested:
             containerTurnActivityPublisher?.publish(.pendingControl, expectsActivity: false)
@@ -589,7 +573,6 @@ public actor GrokBuildBackend: AgentBackend {
         default:
             break
         }
-        #endif
         provisionalSeq += 1
         continuation?.yield(AgentEvent(
             sessionID: sessionID ?? SessionID(rawValue: "unknown"), seq: provisionalSeq,

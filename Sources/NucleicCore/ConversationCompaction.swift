@@ -205,12 +205,18 @@ public enum ConversationCompactionPrompt {
         public let group: String?
         /// Plain-language state ("running", "done", "failed", "archived").
         public let state: String
+        /// The files the worker owns, from the write-scope ledger (LOCKING §11.8). Empty for a
+        /// worker whose run has ended or that is read-only.
+        public let claims: [String]
 
-        public init(workerID: String, task: String, group: String?, state: String) {
+        public init(
+            workerID: String, task: String, group: String?, state: String, claims: [String] = []
+        ) {
             self.workerID = workerID
             self.task = task
             self.group = group
             self.state = state
+            self.claims = claims
         }
     }
 
@@ -225,13 +231,15 @@ public enum ConversationCompactionPrompt {
             "> The workers this chat had dispatched when it was compacted, with their exact ids. "
                 + "Use these ids to re-bind, archive, or update a worker, and dispatch nothing "
                 + "listed here as running or done again. A running worker's questions and "
-                + "result arrive through `nucleic_supervise`.",
+                + "result arrive through `nucleic_supervise`. Call `nucleic_scope_ledger` to see "
+                + "the exact file ownership before assigning any file.",
             "",
         ]
         for entry in entries {
             var line = "- `\(entry.workerID)`: \(entry.task)"
             if let group = entry.group { line += " (\(group))" }
             line += ", \(entry.state)"
+            if !entry.claims.isEmpty { line += "; owns \(entry.claims.joined(separator: ", "))" }
             lines.append(line)
         }
         return lines.joined(separator: "\n")

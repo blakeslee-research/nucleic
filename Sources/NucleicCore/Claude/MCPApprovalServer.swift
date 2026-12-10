@@ -401,10 +401,14 @@ public actor MCPApprovalServer {
         public let intent: OrchestraTaskIntent
         /// Existing worker chat to continue after a crash/restart. Nil creates a fresh worker.
         public let rebindWorkerID: String?
+        /// The supervisor's declaration that this worker writes nothing — the alternative to `files`
+        /// (every Orchestra worker is dispatched with one or the other, LOCKING §11.8).
+        public let readOnly: Bool
         public init(
             task: String, prompt: String, batch: String? = nil, files: [OrchestraFileScope] = [],
             intent: OrchestraTaskIntent = .unspecified,
-            rebindWorkerID: String? = nil
+            rebindWorkerID: String? = nil,
+            readOnly: Bool = false
         ) {
             self.task = task
             self.prompt = prompt
@@ -412,6 +416,7 @@ public actor MCPApprovalServer {
             self.files = files
             self.intent = intent
             self.rebindWorkerID = rebindWorkerID
+            self.readOnly = readOnly
         }
     }
 
@@ -493,6 +498,24 @@ public actor MCPApprovalServer {
             self.scopeMode = scopeMode
             self.batch = batch
             self.batchPurpose = batchPurpose
+        }
+    }
+
+    /// A supervisor's `nucleic_scope_ledger` call: read or maintain the table of which worker owns
+    /// which files (LOCKING §11.8).
+    public struct OrchestraLedgerCall: Sendable {
+        public let action: String
+        public let workerID: String?
+        public let toWorkerID: String?
+        public let paths: [String]
+        public init(
+            action: String, workerID: String? = nil, toWorkerID: String? = nil,
+            paths: [String] = []
+        ) {
+            self.action = action
+            self.workerID = workerID
+            self.toWorkerID = toWorkerID
+            self.paths = paths
         }
     }
 
@@ -874,6 +897,9 @@ public actor MCPApprovalServer {
     /// Supervisor-side: `nucleic_update_worker` — re-scopes or regroups a live worker.
     public typealias OrchestraUpdateWorkerServerHandler =
         @Sendable (OrchestraUpdateWorkerCall) async -> OrchestraWorkerUpdateResult
+    /// Supervisor-side: `nucleic_scope_ledger` — reads and maintains the write-scope ledger.
+    public typealias OrchestraLedgerServerHandler =
+        @Sendable (OrchestraLedgerCall) async -> OrchestraLedgerResult
     /// Worker-side: `nucleic_ask_supervisor` — routes a question to the supervisor and blocks for the reply.
     public typealias OrchestraAskSupervisorServerHandler = @Sendable (OrchestraAskSupervisorCall) async -> OrchestraAskSupervisorResult
     /// Mesh messaging: `nucleic_send_message` — publish an app-level message onto the mesh
@@ -1098,8 +1124,10 @@ public actor MCPApprovalServer {
                 + "write code an explicit scope, and make same-file scopes disjoint (different "
                 + "functions, types, or sections). A worker is refused any edit outside its "
                 + "`path` list and must ask you to widen it, so list every file it will need, "
-                + "including tests and docs. Omit only for a read-only worker (explore, research, "
-                + "review), which is then free to read anything and write nothing it wasn't scoped."),
+                + "including tests and docs. Claims are EXCLUSIVE: Nucleic refuses a worker whose "
+                + "files overlap another running worker's, naming the owner, so two workers can "
+                + "never be handed the same section by accident. A worker that writes nothing "
+                + "(explore, research, review) passes `read_only:true` instead of `files`."),
         "items": .object([
             "type": .string("object"),
             "properties": .object([
@@ -1118,6 +1146,15 @@ public actor MCPApprovalServer {
                             + "its instruction for that file. Required in practice whenever "
                             + "another worker is scoped to the same file; omit only when this "
                             + "worker owns the whole file."),
+                ]),
+                "shared": .object([
+                    "type": .string("boolean"),
+                    "description": .string(
+                        "Opt in to another worker holding a disjoint part of this same file. "
+                            + "Overlapping claims are refused unless BOTH workers' entries for the "
+                            + "file set `shared:true` AND name a distinct `region`. Leave unset "
+                            + "(exclusive) unless two workers truly edit different parts of one "
+                            + "file."),
                 ]),
             ]),
             "required": .array([.string("path")]),
@@ -1179,6 +1216,19 @@ public actor MCPApprovalServer {
         "purpose": taskPurposeSchema, "effort": taskEffortSchema,
     ]
 
+    /// JSON Schema for a delegated task's `read_only` flag — the alternative to `files` (LOCKING
+    /// §11.8). Every Orchestra worker is dispatched with a write claim or this declaration, never
+    /// neither, so a forgotten `files` is refused instead of silently producing an unrestricted
+    /// worker.
+    static let readOnlySchema: JSONValue = .object([
+        "type": .string("boolean"),
+        "description": .string(
+            "True for a worker that only reads (explore, research, review) and writes nothing. "
+                + "Required instead of `files` for such a worker: a task with neither is refused. "
+                + "A read-only worker is refused every edit; claim files for it later with "
+                + "`nucleic_update_worker` if that changes."),
+    ])
+
     /// JSON Schema for how a mid-run scope grant folds into what the worker already holds
     /// (LOCKING §11.5), shared by `nucleic_reply_to_worker` and `nucleic_update_worker`.
     static let scopeModeSchema: JSONValue = .object([
@@ -1212,6 +1262,10 @@ public actor MCPApprovalServer {
     /// batches — the mid-run counterpart to the `files` it named at spawn time.
     public static let orchestraUpdateWorkerToolName = "nucleic_update_worker"
     public static let qualifiedOrchestraUpdateWorkerToolName = "mcp__nucleic__nucleic_update_worker"
+    /// Supervisor reads and maintains the write-scope ledger — which worker owns which files — that
+    /// dispatch and every scope grant also write through (LOCKING §11.8).
+    public static let orchestraLedgerToolName = "nucleic_scope_ledger"
+    public static let qualifiedOrchestraLedgerToolName = "mcp__nucleic__nucleic_scope_ledger"
     /// Worker asks its supervisor and blocks for the reply.
     public static let orchestraAskSupervisorToolName = "nucleic_ask_supervisor"
     public static let qualifiedOrchestraAskSupervisorToolName = "mcp__nucleic__nucleic_ask_supervisor"
@@ -1319,6 +1373,7 @@ public actor MCPApprovalServer {
     private var orchestraArchiveSubsessionHandlers:
         [String: OrchestraArchiveSubsessionServerHandler] = [:]
     private var orchestraUpdateWorkerHandlers: [String: OrchestraUpdateWorkerServerHandler] = [:]
+    private var orchestraLedgerHandlers: [String: OrchestraLedgerServerHandler] = [:]
     private var orchestraAskSupervisorHandlers: [String: OrchestraAskSupervisorServerHandler] = [:]
     private var meshSendMessageHandlers: [String: MeshSendMessageHandler] = [:]
     private var meshSubscribeTopicHandlers: [String: MeshSubscribeTopicHandler] = [:]
@@ -1666,6 +1721,14 @@ public actor MCPApprovalServer {
         orchestraUpdateWorkerHandlers[token] = handler
     }
 
+    /// Register the supervisor-side `nucleic_scope_ledger` handler — advertises the tool that reads
+    /// and maintains the write-scope ledger (LOCKING §11.8). Supervisor runs only.
+    public func registerOrchestraLedger(
+        token: String, handler: @escaping OrchestraLedgerServerHandler
+    ) {
+        orchestraLedgerHandlers[token] = handler
+    }
+
     /// Register the worker-side `nucleic_ask_supervisor` handler — advertises the tool and, on call,
     /// routes the worker's question to its supervisor and blocks until the supervisor replies (or the
     /// supervisor's run ends). Registered only for machine-spawned worker sessions.
@@ -1958,6 +2021,7 @@ public actor MCPApprovalServer {
         orchestraReplyToWorkerHandlers.removeValue(forKey: token)
         orchestraArchiveSubsessionHandlers.removeValue(forKey: token)
         orchestraUpdateWorkerHandlers.removeValue(forKey: token)
+        orchestraLedgerHandlers.removeValue(forKey: token)
         orchestraAskSupervisorHandlers.removeValue(forKey: token)
         meshSendMessageHandlers.removeValue(forKey: token)
         meshSubscribeTopicHandlers.removeValue(forKey: token)
@@ -2117,12 +2181,16 @@ public actor MCPApprovalServer {
         // Unlike an ordinary request/response, an SSE stream has no useful cancellation reply:
         // token teardown must close it immediately without waiting for a final flush (§6.A1).
         writer.closeImmediatelyOnTokenCancellation()
+        // The stream has no length: the transport frames it with chunked transfer encoding (it adds
+        // that to a head with no `Content-Length`) and the terminating chunk ends it, so the
+        // connection serves the client's next request unless the client asked to close.
+        let close = request.headers["connection"]?.lowercased() == "close"
         try? await writer.writeHead(
             status: 200, reason: "OK",
             headers: [
                 ("Content-Type", "text/event-stream"),
                 ("Cache-Control", "no-cache"),
-                ("Connection", "close"),
+                ("Connection", close ? "close" : "keep-alive"),
             ])
         let keepaliveFrame = Data(": keepalive\n\n".utf8)
         try? await writer.writeBody(keepaliveFrame)
@@ -2138,7 +2206,7 @@ public actor MCPApprovalServer {
         event.append(response.body)
         event.append(Data("\n\n".utf8))
         try? await writer.writeBody(event)
-        await writer.finish(close: true)
+        await writer.finish(close: close)
     }
 
     // MARK: - MCP / JSON-RPC dispatch
@@ -2161,6 +2229,7 @@ public actor MCPApprovalServer {
             || orchestraReplyToWorkerHandlers[token] != nil
             || orchestraArchiveSubsessionHandlers[token] != nil
             || orchestraUpdateWorkerHandlers[token] != nil
+            || orchestraLedgerHandlers[token] != nil
             || orchestraAskSupervisorHandlers[token] != nil
             || macVMControlHandlers[token] != nil
             || linuxVMControlHandlers[token] != nil
@@ -3182,6 +3251,7 @@ public actor MCPApprovalServer {
                 // its parent's model, so the shape has nothing to route and doesn't advertise them.
                 if isSupervisor {
                     workerProperties["files"] = Self.fileScopeSchema
+                    workerProperties["read_only"] = Self.readOnlySchema
                     workerProperties.merge(Self.taskIntentProperties) { current, _ in current }
                     // For a supervisor the label is not just a caption: it is the worker's
                     // identity, and the only thing a later re-bind is checked against
@@ -3329,6 +3399,7 @@ public actor MCPApprovalServer {
                                                                     + "for this worker."),
                                                         ]),
                                                         "files": Self.fileScopeSchema,
+                                                        "read_only": Self.readOnlySchema,
                                                         "purpose": Self.taskPurposeSchema,
                                                         "effort": Self.taskEffortSchema,
                                                     ]),
@@ -3383,6 +3454,7 @@ public actor MCPApprovalServer {
                                                                     + "step's report is injected automatically."),
                                                         ]),
                                                         "files": Self.fileScopeSchema,
+                                                        "read_only": Self.readOnlySchema,
                                                         "purpose": Self.taskPurposeSchema,
                                                         "effort": Self.taskEffortSchema,
                                                     ]),
@@ -3650,6 +3722,66 @@ public actor MCPApprovalServer {
                                 ]),
                             ]),
                             "required": .array([.string("worker_id")]),
+                        ]),
+                    ]))
+            }
+            // Supervisor reads and maintains the structured table of who owns which files.
+            if orchestraLedgerHandlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.orchestraLedgerToolName),
+                        "description": .string(
+                            "Read and maintain the write-scope ledger: the table of which running "
+                                + "worker owns which files, kept by Nucleic so you never have to "
+                                + "remember it. It survives context compaction — call it whenever "
+                                + "you are unsure who owns a file, before dispatching more writing "
+                                + "work, and after compaction.\n\nEvery assignment you make "
+                                + "(`nucleic_worker`/`nucleic_delegate_plan` `files`, a grant on "
+                                + "`nucleic_reply_to_worker` or `nucleic_update_worker`) is "
+                                + "recorded here and checked against it: a claim overlapping "
+                                + "another worker's is refused with the owner named, unless both "
+                                + "entries set `shared:true` with distinct `region`s. This chat "
+                                + "takes the real file lock for a claim before its worker starts.\n\n"
+                                + "`action`: \"list\" (default) — every live worker, its task, state, "
+                                + "claims, and where each claim's file lock stands (held / blocked "
+                                + "by another chat / not yet taken); \"check\" — `paths`: who owns "
+                                + "(or would collide on) each path, before you dispatch; "
+                                + "\"release\" — `worker_id` + `paths`: free those paths from that "
+                                + "worker's claim; \"transfer\" — `worker_id` (giving up) + "
+                                + "`to_worker_id` (receiving) + `paths`: move them in one step. A "
+                                + "claim moves or frees whole — name the exact path it was assigned "
+                                + "under. Releasing a claim frees the assignment, not the lock: "
+                                + "this chat keeps the lock until the work lands. A worker's row "
+                                + "ends when its run ends."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "action": .object([
+                                    "type": .string("string"),
+                                    "enum": .array([
+                                        .string("list"), .string("check"), .string("release"),
+                                        .string("transfer"),
+                                    ]),
+                                    "description": .string("What to do. Defaults to \"list\"."),
+                                ]),
+                                "worker_id": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "release: the worker whose claim is trimmed. transfer: "
+                                            + "the worker giving the paths up."),
+                                ]),
+                                "to_worker_id": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "transfer only: the worker receiving the paths."),
+                                ]),
+                                "paths": .object([
+                                    "type": .string("array"),
+                                    "items": .object(["type": .string("string")]),
+                                    "description": .string(
+                                        "check/release/transfer: repo-relative paths."),
+                                ]),
+                            ]),
                         ]),
                     ]))
             }
@@ -4704,7 +4836,8 @@ public actor MCPApprovalServer {
                     batch: Self.trimmedNonEmpty(arguments?["batch"]?.stringValue),
                     files: Self.parseFileScopes(arguments?["files"]),
                     intent: Self.parseTaskIntent(arguments),
-                    rebindWorkerID: Self.trimmedNonEmpty(arguments?["worker_id"]?.stringValue))
+                    rebindWorkerID: Self.trimmedNonEmpty(arguments?["worker_id"]?.stringValue),
+                    readOnly: arguments?["read_only"]?.boolValue ?? false)
                 guard let orchestraWorkerHandler = orchestraWorkerHandlers[token] else {
                     return toolResult(
                         id: id,
@@ -4825,6 +4958,23 @@ public actor MCPApprovalServer {
                             .wireJSON())
                 }
                 let reply = await updateHandler(call)
+                return toolResult(id: id, text: reply.wireJSON())
+
+            case Self.orchestraLedgerToolName:
+                let call = OrchestraLedgerCall(
+                    action: Self.trimmedNonEmpty(arguments?["action"]?.stringValue) ?? "list",
+                    workerID: Self.trimmedNonEmpty(arguments?["worker_id"]?.stringValue),
+                    toWorkerID: Self.trimmedNonEmpty(arguments?["to_worker_id"]?.stringValue),
+                    paths: (arguments?["paths"]?.arrayValue ?? [])
+                        .compactMap { Self.trimmedNonEmpty($0.stringValue) })
+                guard let ledgerHandler = orchestraLedgerHandlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: OrchestraLedgerResult.denied(
+                            message: "Orchestra supervision is not enabled for this session.")
+                            .wireJSON())
+                }
+                let reply = await ledgerHandler(call)
                 return toolResult(id: id, text: reply.wireJSON())
 
             case Self.orchestraAskSupervisorToolName:
@@ -5709,7 +5859,8 @@ public actor MCPApprovalServer {
                 let label = trimmedNonEmpty(element["task"]?.stringValue) ?? "Delegated task"
                 return OrchestraPlanTask(
                     task: label, prompt: prompt, files: parseFileScopes(element["files"]),
-                    intent: parseTaskIntent(element))
+                    intent: parseTaskIntent(element),
+                    readOnly: element["read_only"]?.boolValue ?? false)
             }
         }
         var batches: [OrchestraPlanBatch] = []
@@ -5766,7 +5917,8 @@ public actor MCPApprovalServer {
             }
             guard let path = trimmedNonEmpty(element["path"]?.stringValue) else { return nil }
             return OrchestraFileScope(
-                path: path, region: trimmedNonEmpty(element["region"]?.stringValue))
+                path: path, region: trimmedNonEmpty(element["region"]?.stringValue),
+                shared: element["shared"]?.boolValue ?? false)
         }
     }
 

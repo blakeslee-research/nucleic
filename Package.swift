@@ -532,6 +532,7 @@ let crossPlatformTargets: [Target] = [
                 hydrangea("HydrangeaPluginClaude"),
                 hydrangea("HydrangeaTailnet"),
                 hydrangea("HydrangeaCore"),
+                hydrangea("HydrangeaHostSafety"),
                 hydrangea("HydrangeaMesh"),
                 hydrangea("HydrangeaContinuity"),
                 hydrangea("HydrangeaTransfer"),

@@ -2722,9 +2722,113 @@ extension AppStore {
     func installHydrangeaTraceAgentFeed(_ trace: HydrangeaNodeTrace) {
         guard trace.configuration.enabled else { return }
         SessionTraceTap.install { [trace] sessionID, signal, at in
+            // Only a tool call start reads the target, and it is always stated: a call this build
+            // cannot classify is the unresolved value, never an omitted argument.
+            var target: HydrangeaTraceEnvironmentRef?
+            if case .toolCallStarted(_, let toolName) = signal {
+                target = Self.hydrangeaTraceToolTarget(toolName: toolName, sessionID: sessionID)
+            }
             trace.ingest([.agent(
-                sessionID: sessionID, signal: signal, atMs: Self.hydrangeaTraceMs(at))])
+                sessionID: sessionID, signal: signal, atMs: Self.hydrangeaTraceMs(at),
+                environment: target)])
         }
+    }
+
+    /// The environment a tool call runs in, as the trace names it, decided by the tool's name and
+    /// the session (the call's arguments are not known when it starts). The references are the ones
+    /// the environments' own events use, so the summary finds the coverage each one declared. A
+    /// name this build does not know is never taken for a built-in: only a name on an allow-list
+    /// is "own", so a new or renamed tool lands on the safe side (`unknown`) by construction.
+    /// The answer is always stated (never nil): a producer that passes nothing makes the node
+    /// record the call as unresolved.
+    /// - the "own" value (built in one place below, through the public initialiser; the package
+    ///   reads it as the agent's own environment): only the built-in tools of the backends (the
+    ///   names in `builtIns` below, which the plugins report) and the app tools that only ask.
+    ///   Whether the agent runs in the session's container (declared) or on the host is not known
+    ///   here, in a nonisolated function: the summary decides, by whether a container was
+    ///   declared;
+    /// - the host: every app tool that changes something outside the session container (a
+    ///   command on the host, a file copy, a GitHub publish or review draft, a knowledge write, a
+    ///   mesh message, starting or steering another worker, a supervision drain, an Obsidian
+    ///   write) and the ones that read the host's own files (the knowledge graph, the Obsidian
+    ///   vault: a re-run only repeats a read, but the step did touch the host): the host never
+    ///   declares coverage, so the step reads `unknown`;
+    /// - the session's macOS VM or its Linux VM: that environment's reference (the shell feed's);
+    /// - the unresolved value, for everything else: a scratch container, the monitor, any MCP
+    ///   server of another name, a Nucleic tool this build does not classify, a bare name that is
+    ///   not on a list (Grok and ACP name a tool of unknown kind `Tool`), the network built-ins
+    ///   (`WebFetch`, `WebSearch`: they act outside every environment), a call with no name.
+    nonisolated static func hydrangeaTraceToolTarget(
+        toolName: String?, sessionID: SessionID
+    ) -> HydrangeaTraceEnvironmentRef {
+        // Built through the public initialiser: the package's own constants are not visible here,
+        // and the app test pins, through a real node, that the package reads each as intended.
+        let unresolved = HydrangeaTraceEnvironmentRef(kind: .unknown("unresolved"), id: "unresolved")
+        let own = HydrangeaTraceEnvironmentRef(kind: .unknown("own"), id: "own")
+        guard let toolName, !toolName.isEmpty else { return unresolved }
+        // The backends' built-in tools, by the names the plugins report: Claude Code's, Codex's
+        // (`Bash` is its shell item, `commandExecution` / `fileChange` its step names) and the
+        // canonical names Grok and ACP map their tools onto (`GrokToolNames`, `ACPDecoder`).
+        let builtIns: Set<String> = [
+            "Bash", "BashOutput", "KillShell", "KillBash", "Read", "Edit", "Write", "MultiEdit",
+            "NotebookEdit", "NotebookRead", "Grep", "Glob", "LS", "TodoWrite", "Task", "Agent",
+            "ExitPlanMode", "AskUserQuestion", "ToolSearch", "Think", "apply_patch",
+            "commandExecution", "fileChange",
+        ]
+        if builtIns.contains(toolName) { return own }
+        // Nucleic's own tools are known by their server-qualified name only.
+        let prefix = "mcp__nucleic__"
+        guard toolName.hasPrefix(prefix) else { return unresolved }
+        typealias S = MCPApprovalServer
+        let bare = String(toolName.dropFirst(prefix.count))
+        func bareNames(_ qualified: [String]) -> Set<String> {
+            Set(qualified.map(SandboxToolDisplay.bareName))
+        }
+        // Ask, approve, review a plan: nothing outside the session changes, and nothing is read
+        // from the host.
+        let ownEnvironment = bareNames([
+            S.qualifiedToolName, S.askUserToolName, S.planReviewToolName,
+            S.orchestraAskSupervisorToolName,
+        ])
+        // Effects outside the session container, in the app or on the host, and reads of the
+        // host's own files (the knowledge graph, the Obsidian vault): a step that read them
+        // touched the host, though a re-run only repeats a read.
+        let host = bareNames([
+            S.hostExecToolName, S.copyArtifactToolName,
+            GitHubPublishGate.qualifiedToolName, GitPublishGate.qualifiedToolName,
+            S.pullRequestReviewToolName, S.knowledgeAddToolName, S.knowledgeEditToolName,
+            S.knowledgeSearchToolName, S.knowledgeGetToolName,
+            S.meshSendMessageToolName, S.meshSubscribeTopicToolName, S.meshWaitForMessageToolName,
+            S.orchestraWorkerToolName, S.legacyOrchestraWorkerToolName, S.orchestraPlanToolName,
+            S.orchestraSuperviseToolName, S.orchestraReplyToWorkerToolName,
+            S.orchestraArchiveSubsessionToolName, S.orchestraUpdateWorkerToolName,
+            S.obsidianStatusToolName, S.obsidianListToolName, S.obsidianReadToolName,
+            S.obsidianSearchToolName, S.obsidianGraphToolName,
+            S.obsidianWatchToolName, S.obsidianWriteToolName, S.obsidianPatchToolName,
+            S.obsidianMoveToolName, S.obsidianDeleteToolName, S.obsidianOpenToolName,
+            S.obsidianCommandToolName, S.obsidianPluginsToolName,
+        ])
+        let macVM = bareNames([
+            S.macVMExecToolName, S.macVMComputerToolName, S.macVMComputerBatchToolName,
+            S.macVMOperatorToolName, S.macVMClearNotificationsToolName, S.macVMControlToolName,
+        ])
+        let linuxVM = bareNames([
+            S.linuxVMExecToolName, S.linuxVMComputerToolName, S.linuxVMComputerBatchToolName,
+            S.linuxVMControlToolName,
+        ])
+        if ownEnvironment.contains(bare) { return own }
+        if host.contains(bare) { return hydrangeaTraceEnvironment(.host) ?? unresolved }
+        if macVM.contains(bare) {
+            return hydrangeaTraceEnvironment(.macVM(name: MacVMManager.vmName(for: sessionID)))
+                ?? unresolved
+        }
+        if linuxVM.contains(bare) {
+            return hydrangeaTraceEnvironment(.linuxVM(name: MacVMManager.linuxVMName(for: sessionID)))
+                ?? unresolved
+        }
+        // The scratch container and the monitor take their target from an argument; any other
+        // `mcp__nucleic__…` name is a tool this build does not classify.
+        return unresolved
     }
 
     /// The Hydrashell Viewer reads the trace first and `nash_event` for what is not imported yet

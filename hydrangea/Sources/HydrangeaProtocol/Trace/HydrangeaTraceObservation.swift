@@ -87,7 +87,27 @@ public struct HydrangeaTraceResolverAnswer: Sendable, Hashable {
 
 /// A source fact, as the node's ingest queue takes it.
 public enum HydrangeaTraceObservation: Sendable, Equatable {
-    case agent(sessionID: SessionID, signal: HydrangeaTraceAgentSignal, atMs: UInt64)
+    /// A signal of the agent's run. `environment` says where the tool call this signal starts ran
+    /// (it is read for `toolCallStarted` only), and has three meanings:
+    /// - omitted (`nil`, the default): the producer did not say where the call ran. The node
+    ///   treats that exactly as the unresolved value (below): the call may have acted anywhere, so
+    ///   the step can never read as "nothing unobserved". Omitting the argument is never a way to
+    ///   say "harmless".
+    /// - `HydrangeaTraceEnvironmentRef(kind: .unknown("own"), id: "own")`: the call ran in the
+    ///   agent's own environment (a built-in tool, or an app tool that only asks). The step counts
+    ///   nothing extra for it beyond the session's container, which is counted as live anyway; in a
+    ///   session with no declared container the agent runs on the host, so the host counts, and
+    ///   nothing observes it.
+    /// - a real reference (the one the environment's own events use): the tool call ran there, and
+    ///   the step counts that environment at the coverage it declared. The value
+    ///   `HydrangeaTraceEnvironmentRef(kind: .unknown("unresolved"), id: "unresolved")` is the
+    ///   reference to "somewhere nothing can name": the step can never read as "nothing
+    ///   unobserved".
+    /// A trace recorded before this convention holds none of these: its tool-call events carry the
+    /// recording host as a placeholder, and the summary reads those steps by the older rule.
+    case agent(
+        sessionID: SessionID, signal: HydrangeaTraceAgentSignal, atMs: UInt64,
+        environment: HydrangeaTraceEnvironmentRef? = nil)
     /// Shell events in the instrumented shell's wire shape (`ShellObservation.event`).
     case shell(
         sessionID: SessionID, environment: HydrangeaTraceEnvironmentRef, events: [JSONValue],
@@ -106,4 +126,39 @@ public enum HydrangeaTraceObservation: Sendable, Equatable {
     case loss(
         sessionIDs: [SessionID], source: HydrangeaTraceAttribution.Source,
         reason: HydrangeaTraceGap.Reason, count: UInt64, atMs: UInt64)
+}
+
+extension HydrangeaTraceEnvironmentRef {
+    /// The environment a producer reports for a tool call that leaves the agent's own environment
+    /// and whose target it cannot name, and what the node stamps on a tool call whose producer
+    /// passed no environment at all. Not public: the one app producer builds the same value
+    /// through the public initialiser, and a test pins that the two agree.
+    package static let unresolvedToolTarget = HydrangeaTraceEnvironmentRef(
+        kind: .unknown("unresolved"), id: "unresolved")
+
+    /// Whether this is the value of ``unresolvedToolTarget`` (by kind: the id is not read).
+    package var isUnresolvedToolTarget: Bool { kind == Self.unresolvedToolTarget.kind }
+
+    /// What a producer passes, explicitly, for a tool call that ran in the agent's own
+    /// environment. Another open kind, so an old reader keeps it byte for byte. Never a default:
+    /// a producer that passes nothing gets ``unresolvedToolTarget``. The one app producer builds
+    /// the same value through the public initialiser, and a test pins that the two agree.
+    package static let ownToolTarget = HydrangeaTraceEnvironmentRef(
+        kind: .unknown("own"), id: "own")
+
+    /// Whether this is the value of ``ownToolTarget`` (by kind: the id is not read).
+    package var isOwnToolTarget: Bool { kind == Self.ownToolTarget.kind }
+
+    /// What the node stamps on a step START whose call it could not tie to an announcement it
+    /// holds (the call is not in its table of pending calls, or the start names no call). Not a
+    /// place: it says "this build looked and found no tie", which tells a start of this build from
+    /// the older placeholder (an older build stamped nothing). The summary then reads such a start
+    /// as unresolved when the trace holds no tie either, never by the older rule. A third open
+    /// kind, like the two above: an older reader keeps it byte for byte and reads it as an
+    /// undeclared reference, which counts as `unknown`.
+    package static let untiedToolTarget = HydrangeaTraceEnvironmentRef(
+        kind: .unknown("untied"), id: "untied")
+
+    /// Whether this is the value of ``untiedToolTarget`` (by kind: the id is not read).
+    package var isUntiedToolTarget: Bool { kind == Self.untiedToolTarget.kind }
 }

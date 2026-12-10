@@ -57,6 +57,7 @@ extension GrokBuildBackend {
             orchestraReplyToWorkerHandler: resume.orchestraReplyToWorkerHandler,
             orchestraArchiveSubsessionHandler: resume.orchestraArchiveSubsessionHandler,
             orchestraUpdateWorkerHandler: resume.orchestraUpdateWorkerHandler,
+            orchestraLedgerHandler: resume.orchestraLedgerHandler,
             orchestraAskSupervisorHandler: resume.orchestraAskSupervisorHandler,
             meshMessaging: resume.meshMessaging,
             knowledge: resume.knowledge,

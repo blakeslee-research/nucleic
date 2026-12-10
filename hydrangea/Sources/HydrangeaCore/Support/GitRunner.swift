@@ -1,6 +1,9 @@
 // Extraction shim: replaces Sources/NucleicCore/Git/GitRunner.swift for the standalone package.
 import Foundation
 import HydrangeaProtocol
+#if os(Linux)
+@_spi(HostSafety) import HydrangeaHostSafety
+#endif
 
 /// Result of one `git` invocation.
 public struct GitCommandResult: Sendable {

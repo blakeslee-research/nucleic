@@ -126,8 +126,14 @@ final class LiveViewMux: @unchecked Sendable {
         var localTick: Duration = .milliseconds(50)
         var relayedTick: Duration = .milliseconds(200)
         /// Queued `append` bytes per view past which the run is discarded for a resync.
-        var localAppendCap = 256 * 1024
-        var relayedAppendCap = 64 * 1024
+        var localAppendCap = LiveViewAppendCaps.standard.local
+        var relayedAppendCap = LiveViewAppendCaps.standard.relayed
+        /// Namespaces whose views use their own caps instead (internal sizes only; the window
+        /// stays `LiveViewLimits.windowRange`). The workspace lease channel carries build output
+        /// and stdin in bulk (OPT-0.7.6).
+        var namespaceAppendCaps: [String: LiveViewAppendCaps] = [
+            WorkspaceLeaseChannel.namespace: .workspaceLease,
+        ]
         /// Queued bytes across every view past which an emit flushes without waiting for a tick.
         var earlyFlushBytes = 512 * 1024
         /// A flush splits its frames into messages of about this size.
@@ -162,6 +168,8 @@ final class LiveViewMux: @unchecked Sendable {
         var lastInputSeq: UInt64 = 0
         var lastEpoch = ""
         var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+        /// The namespace's own append caps (`Tuning.namespaceAppendCaps`); nil = the mux's.
+        var appendCaps: LiveViewAppendCaps?
 
         init(viewID: String, generation: UInt64, window: Int, paused: Bool, firstSeq: UInt64) {
             self.viewID = viewID
@@ -255,6 +263,7 @@ final class LiveViewMux: @unchecked Sendable {
             let view = View(
                 viewID: request.viewID, generation: nextGeneration, window: window,
                 paused: request.paused, firstSeq: (request.resume?.afterSeq ?? 0) + 1)
+            view.appendCaps = tuning.namespaceAppendCaps[request.namespace]
             views[request.viewID] = view
             order.append(request.viewID)
             return (view, SyncLiveViewRequest(
@@ -378,7 +387,7 @@ final class LiveViewMux: @unchecked Sendable {
                 view.awaitingReplace = false
             case .append:
                 view.pendingAppendBytes += frame.approximateByteCount
-                if view.pendingAppendBytes > appendCapLocked {
+                if view.pendingAppendBytes > appendCapLocked(view) {
                     view.pending.removeAll { $0.mode != .event }
                     view.pendingAppendBytes = 0
                     view.awaitingReplace = true
@@ -555,8 +564,15 @@ final class LiveViewMux: @unchecked Sendable {
         }
     }
 
-    private var appendCapLocked: Int {
-        currentPath.pathClass == .relayed ? tuning.relayedAppendCap : tuning.localAppendCap
+    private func appendCapLocked(_ view: View) -> Int {
+        let relayed = currentPath.pathClass == .relayed
+        if let caps = view.appendCaps { return relayed ? caps.relayed : caps.local }
+        return relayed ? tuning.relayedAppendCap : tuning.localAppendCap
+    }
+
+    /// A view's append cap on the current path (tests).
+    func appendCap(viewID: String) -> Int? {
+        lock.withLock { views[viewID].map { appendCapLocked($0) } }
     }
 
     private var hasBudgetLocked: Bool {
@@ -703,4 +719,24 @@ final class LiveViewMux: @unchecked Sendable {
         }
         return .error
     }
+}
+
+/// Queued `append` bytes a view may hold per path class before the mux discards the run for a
+/// resync (`LiveViewMux.Tuning`). Package-visible so a producer can size its frames to them: a
+/// window of frames must stay under the cap, or a frame at it would re-overflow forever
+/// (`HydrangeaLeaseGrantor.frameBytes(for:)`).
+package struct LiveViewAppendCaps: Sendable, Equatable {
+    package let local: Int
+    package let relayed: Int
+
+    package init(local: Int, relayed: Int) {
+        self.local = local
+        self.relayed = relayed
+    }
+
+    /// Every namespace without its own entry.
+    package static let standard = LiveViewAppendCaps(local: 256 * 1024, relayed: 64 * 1024)
+    /// The workspace lease channel (`WorkspaceLeaseChannel.namespace`; OPT-0.7.6, owner decision
+    /// X-4 "internal sizes only").
+    package static let workspaceLease = LiveViewAppendCaps(local: 1024 * 1024, relayed: 256 * 1024)
 }

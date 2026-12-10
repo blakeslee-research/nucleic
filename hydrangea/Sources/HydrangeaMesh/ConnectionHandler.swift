@@ -1759,7 +1759,7 @@ actor ConnectionHandler {
     /// lane awaiting it (no deadline, never cancelled) would wedge every later reconcile and its
     /// own shutdown. Empty settles the fetch as "this holder reports nothing", which never counts
     /// the host as a holder. Never a partial snapshot: a truncated one reads as heads gone.
-    private func sendHydrangeaHeads(_ reply: HydrangeaHeadsReply, projectUUID: UUID?) {
+    func sendHydrangeaHeads(_ reply: HydrangeaHeadsReply, projectUUID: UUID?) {
         // A newer fetch for the same scope supersedes a stream still paging an older one: the
         // client asking again has stopped waiting for it.
         supersedeHydrangeaHeadsPaging(projectUUID: projectUUID)
@@ -1771,11 +1771,22 @@ actor ConnectionHandler {
             return
         }
         // The common case, a snapshot that fits one page, goes out as it is without being cut.
-        let whole = (try? CBOREncoder(wireDialect: wireDialect).encode(reply).count) ?? .max
-        let pages = whole <= Self.hydrangeaHeadsPageBudget
-            ? [reply]
-            : Self.hydrangeaHeadsPages(
-                reply, budget: Self.hydrangeaHeadsPageBudget, wireDialect: wireDialect)
+        let whole = (try? encodeTally.encode(reply, wireDialect: wireDialect, options: []).count)
+            ?? .max
+        // Each head's encoded size, taken once and shared by the page split and the bound check
+        // below (only a snapshot that needs cutting gets here).
+        var headSizes: [Int?] = []
+        let pages: [HydrangeaHeadsReply]
+        if whole <= Self.hydrangeaHeadsPageBudget {
+            pages = [reply]
+        } else {
+            headSizes = reply.heads.map {
+                try? encodeTally.encode($0, wireDialect: wireDialect, options: []).count
+            }
+            pages = Self.hydrangeaHeadsPages(
+                reply, budget: Self.hydrangeaHeadsPageBudget, wireDialect: wireDialect,
+                headSizes: headSizes, tally: encodeTally)
+        }
         guard pages.count > 1 else {
             if sendChecked(.hydrangeaHeads(reply)) == .refusedOverCap {
                 refuseHydrangeaHeads(reply.requestID)
@@ -1785,8 +1796,9 @@ actor ConnectionHandler {
         // The client drops a fetch past its assembly bound (and would settle it nil), so stop
         // before streaming pages it will discard: refuse at once, as a page over the cap does.
         if Self.exceedsHydrangeaHeadsBound(
-            pages, wireDialect: wireDialect,
-            maxPages: hydrangeaHeadsBound.pages, maxBytes: hydrangeaHeadsBound.bytes)
+            pages, headSizes: headSizes, wireDialect: wireDialect,
+            maxPages: hydrangeaHeadsBound.pages, maxBytes: hydrangeaHeadsBound.bytes,
+            tally: encodeTally)
         {
             noteHeadsOverBound(pageCount: pages.count)
             refuseHydrangeaHeads(reply.requestID)
@@ -1872,15 +1884,103 @@ actor ConnectionHandler {
         _ pages: [HydrangeaHeadsReply], wireDialect: HydrangeaWireDialect,
         maxPages: Int, maxBytes: Int
     ) -> Bool {
+        exceedsHydrangeaHeadsBound(
+            pages, headSizes: [], wireDialect: wireDialect, maxPages: maxPages, maxBytes: maxBytes)
+    }
+
+    /// The same answer as above, with each page's size computed from the encoded sizes of its
+    /// heads (`headSizes`, one per head of `pages` in order; nil where a head did not encode) and
+    /// an encoding of the page with no heads, instead of encoding every page whole. A page is its
+    /// fields around a definite-length array of heads, and an element's encoding does not depend
+    /// on its neighbours, so `size(page) = size(page without heads) - header(0) + header(n) +
+    /// sum of the heads` exactly (`pageSizeFromHeads`; a test compares it with a fresh encode).
+    /// Without usable `headSizes` (empty, or not one per head) each page is encoded whole.
+    static func exceedsHydrangeaHeadsBound(
+        _ pages: [HydrangeaHeadsReply], headSizes: [Int?], wireDialect: HydrangeaWireDialect,
+        maxPages: Int, maxBytes: Int, tally: EncodeTally? = nil
+    ) -> Bool {
         guard pages.count <= maxPages else { return true }
         let encoder = CBOREncoder(wireDialect: wireDialect)
+        let useSizes = headSizes.count == pages.reduce(0) { $0 + $1.heads.count }
+            && !headSizes.isEmpty
         var total = 0
+        var first = 0
         for page in pages {
-            total += (try? encoder.encode(page).count) ?? maxBytes + 1
+            let size: Int?
+            if useSizes {
+                size = pageSizeFromHeads(
+                    page, headSizes: headSizes[first..<(first + page.heads.count)],
+                    wireDialect: wireDialect, tally: tally)
+            } else {
+                tally?.note()
+                size = try? encoder.encode(page).count
+            }
+            first += page.heads.count
+            total += size ?? maxBytes + 1
             if total > maxBytes { return true }
         }
         return false
     }
+
+    /// What `CBOREncoder(wireDialect:).encode(page).count` gives, from the encoded sizes of
+    /// `page`'s heads (nil entries: a head that did not encode) and one encoding of `page`
+    /// without them; nil when the page does not encode. See `exceedsHydrangeaHeadsBound`.
+    ///
+    /// Assumption: a head encodes to the same bytes alone as inside a page. That holds except for
+    /// the encoder's nesting limit (`CBORValue.maximumNestingDepth`): a head measured alone sits
+    /// at depth 1 and inside a page at depth 3, so a head nested 62 or 63 levels deep would encode
+    /// alone and make the whole page throw. Today's `HydrangeaHead` nests only a few levels, so
+    /// this cannot happen; revisit if a head ever carries free-form nested data.
+    static func pageSizeFromHeads(
+        _ page: HydrangeaHeadsReply, headSizes: ArraySlice<Int?>,
+        wireDialect: HydrangeaWireDialect, tally: EncodeTally? = nil
+    ) -> Int? {
+        guard headSizes.count == page.heads.count else { return nil }
+        var heads = 0
+        for size in headSizes {
+            guard let size else { return nil }
+            heads += size
+        }
+        let bare = HydrangeaHeadsReply(
+            requestID: page.requestID, heads: [], appliedProjectPins: page.appliedProjectPins,
+            pageIndex: page.pageIndex, pageCount: page.pageCount,
+            unchangedProjects: page.unchangedProjects)
+        tally?.note()
+        guard let bareSize = try? CBOREncoder(wireDialect: wireDialect).encode(bare).count
+        else { return nil }
+        return bareSize - cborArrayHeaderBytes(count: 0)
+            + cborArrayHeaderBytes(count: page.heads.count) + heads
+    }
+
+    /// Bytes of the head of a CBOR array of `count` items (RFC 8949 §3, the minimal form
+    /// `CBORValue.serialized` writes).
+    static func cborArrayHeaderBytes(count: Int) -> Int {
+        switch count {
+        case ..<24: 1
+        case ..<0x100: 2
+        case ..<0x1_0000: 3
+        case ..<0x1_0000_0000: 5
+        default: 9
+        }
+    }
+
+    /// Counts the encoder calls a connection makes while building what it sends, so a test can
+    /// hold a path to one encode per message. A reference type so the static page helpers can
+    /// count into the connection's tally without touching actor state.
+    final class EncodeTally {
+        private(set) var calls = 0
+        func note() { calls += 1 }
+        func encode<T: Encodable>(
+            _ value: T, wireDialect: HydrangeaWireDialect, options: CBOREncoder.Options
+        ) throws -> Data {
+            calls += 1
+            return try CBOREncoder(wireDialect: wireDialect, options: options).encode(value)
+        }
+    }
+
+    /// Every encode `sendChecked`, the connect-push sizing and the heads paging make. Read by tests.
+    private let encodeTally = EncodeTally()
+    var encodeCalls: Int { encodeTally.calls }
 
     /// How many times this connection logged a snapshot past the paging bound: at most once, so a
     /// peer that asks again on every reconnect does not repeat the line. Read by tests.
@@ -1908,16 +2008,40 @@ actor ConnectionHandler {
     static func hydrangeaHeadsPages(
         _ reply: HydrangeaHeadsReply, budget: Int, wireDialect: HydrangeaWireDialect
     ) -> [HydrangeaHeadsReply] {
+        hydrangeaHeadsPages(
+            reply, budget: budget, wireDialect: wireDialect, headSizes: nil, tally: nil)
+    }
+
+    /// `hydrangeaHeadsPages` given each head's encoded size already (`headSizes`, one per head of
+    /// `reply`, nil where a head did not encode), so no head is encoded again. A `headSizes`
+    /// that is not one per head is ignored and the heads are measured here.
+    static func hydrangeaHeadsPages(
+        _ reply: HydrangeaHeadsReply, budget: Int, wireDialect: HydrangeaWireDialect,
+        headSizes: [Int?]?, tally: EncodeTally?
+    ) -> [HydrangeaHeadsReply] {
         let encoder = CBOREncoder(wireDialect: wireDialect)
-        let pinBytes = reply.appliedProjectPins.reduce(0) {
-            $0 + ((try? encoder.encode($1).count) ?? budget)
-        } + (reply.unchangedProjects.isEmpty
-            ? 0 : (try? encoder.encode(reply.unchangedProjects).count) ?? budget)
+        let known = headSizes?.count == reply.heads.count ? headSizes : nil
+        var pinBytes = 0
+        for pin in reply.appliedProjectPins {
+            tally?.note()
+            pinBytes += (try? encoder.encode(pin).count) ?? budget
+        }
+        if !reply.unchangedProjects.isEmpty {
+            tally?.note()
+            pinBytes += (try? encoder.encode(reply.unchangedProjects).count) ?? budget
+        }
         var groups: [[HydrangeaHead]] = []
         var current: [HydrangeaHead] = []
         var used = 0
-        for head in reply.heads {
-            let size = (try? encoder.encode(head).count) ?? budget
+        for (index, head) in reply.heads.enumerated() {
+            let measured: Int?
+            if let known {
+                measured = known[index]
+            } else {
+                tally?.note()
+                measured = try? encoder.encode(head).count
+            }
+            let size = measured ?? budget
             if !current.isEmpty, used + size > budget {
                 groups.append(current)
                 current = []
@@ -2653,7 +2777,20 @@ actor ConnectionHandler {
 
     /// The size `message` is charged to the cap at: its encoded length.
     private func connectPushSize(_ message: HostMsg) -> Int {
-        (try? CBOREncoder(wireDialect: wireDialect).encode(outboundMessage(message)).count) ?? 0
+        measureConnectPush(message).size
+    }
+
+    /// `connectPushSize`, and, when the frame `sendChecked` will seal for `message` has exactly
+    /// the bytes just measured, those bytes (`encoded`) so it is not encoded a second time. The
+    /// cap is charged at the size of the encoding with no options; a client that negotiated byte
+    /// strings gets a different encoding sealed (`encoderOptions` in `sendChecked`), which is
+    /// not reusable, so for it `encoded` is nil and the charge stays what it always was.
+    func measureConnectPush(_ message: HostMsg) -> (size: Int, encoded: Data?) {
+        guard let outbound = try? outboundMessage(message),
+            let plaintext = try? encodeTally.encode(
+                outbound, wireDialect: wireDialect, options: [])
+        else { return (0, nil) }
+        return (plaintext.count, clientReceivesByteStrings ? nil : plaintext)
     }
 
     /// A push this small is control traffic, not a flood: it goes out while the cap is holding
@@ -2669,7 +2806,7 @@ actor ConnectionHandler {
     ///    when it was released (`agentAuthStatus`, `relayMembership`, `runnerPoolCredential`
     ///    each replace the receiver's copy).
     ///  - Small pushes go out through the hold.
-    private func sendUnsolicited(_ message: HostMsg) {
+    func sendUnsolicited(_ message: HostMsg) {
         let kind = Self.kindName(message)
         if case .credentialRevoked = message {
             send(message)
@@ -2679,16 +2816,20 @@ actor ConnectionHandler {
             connectDeferredPushes.append(message)
             return
         }
+        // Measured once while the window is open: the same size charges the cap below and, for a
+        // client that takes the same encoding, the same bytes are sealed.
+        var measured: (size: Int, encoded: Data?)?
         if connectWindowOpen {
-            let size = connectPushSize(message)
-            if size <= Self.connectSmallPushBytes {
-                connectPushBytes += size
-                send(message)
+            let now = measureConnectPush(message)
+            measured = now
+            if now.size <= Self.connectSmallPushBytes {
+                connectPushBytes += now.size
+                _ = sendChecked(message, encoded: now.encoded)
                 return
             }
         }
-        guard !connectCapAdmits(message) else {
-            send(message)
+        guard !connectCapAdmits(message, bytes: measured?.size) else {
+            _ = sendChecked(message, encoded: measured?.encoded)
             return
         }
         // Every one is kept, in order.
@@ -2962,14 +3103,21 @@ actor ConnectionHandler {
     /// The cap is checked before sealing: a receiver closes the connection on an oversize length
     /// prefix (build 1025: a 17.56 MB heads reply reset every inbound link seconds after its
     /// welcome), and sealing advances the Noise nonce, so a frame cannot be sealed and dropped.
-    private func sendChecked(_ msg: HostMsg) -> SendOutcome {
+    ///
+    /// `encoded`, when a caller already holds it, is the encoding of `outboundMessage(msg)` under
+    /// this connection's own encoder settings (`measureConnectPush` hands it over only when they
+    /// are the ones it measured with): it is sealed as it is instead of encoding the message
+    /// again. The seal, its nonce and the cap check are the same either way, and one frame is
+    /// sealed once.
+    private func sendChecked(_ msg: HostMsg, encoded: Data? = nil) -> SendOutcome {
         guard let session, !shedForBacklog else { return .notSent }
         let frame: Data
         do {
-            frame = try session.seal(
+            let plaintext = try encoded ?? encodeTally.encode(
                 outboundMessage(msg), wireDialect: wireDialect,
-                encoderOptions: clientReceivesByteStrings ? .dataAsByteString : [],
-                maxFrameSize: WireFraming.maxFrameSize)
+                options: clientReceivesByteStrings ? .dataAsByteString : [])
+            frame = try session.seal(
+                plaintext: plaintext, kind: "", maxFrameSize: WireFraming.maxFrameSize)
         } catch let refused as WireFraming.OutboundFrameTooLarge {
             let named = WireFraming.OutboundFrameTooLarge(
                 kind: Self.kindName(msg), size: refused.size, limit: refused.limit)
@@ -3203,9 +3351,14 @@ actor ConnectionHandler {
         "\(deviceID.prefix(16)) (\(connection.peerDescription))"
     }
 
-    /// A message's case name, for the per-kind byte tally.
+    /// A message's case name, for the per-kind byte tally. This is the Swift case name the log
+    /// lines and counters have always carried, read from the wire tag switch (a `Mirror` walk
+    /// allocated on every send): the v2 tags are the case names, bar one, whose frozen wire
+    /// discriminator is the older `transcriptComplete`. `ConnectionHandlerEncodeCountTests` pins
+    /// this against the reflected name for every message kind in the ABI corpus.
     static func kindName(_ msg: HostMsg) -> String {
-        Mirror(reflecting: msg).children.first?.label ?? String(describing: msg)
+        let tag = ProtocolJSON.tag(of: msg, wireDialect: .v2)
+        return tag == "transcriptComplete" ? "transcriptFetchComplete" : tag
     }
 
     /// `kind=bytes` pairs, largest first (ties by name, so the line is stable).
@@ -4047,8 +4200,10 @@ extension ConnectionHandler {
     }
 
     /// A message's case name, the verb in G2.
-    private static func verbName(_ msg: ClientMsg) -> String {
-        Mirror(reflecting: msg).children.first?.label ?? String(describing: msg)
+    /// The v2 wire tag is the Swift case name for every client verb (pinned against the reflected
+    /// name by `ConnectionHandlerEncodeCountTests`).
+    static func verbName(_ msg: ClientMsg) -> String {
+        ProtocolJSON.tag(of: msg, wireDialect: .v2)
     }
 
     /// Re-reads this connection's pin once and closes the connection (G3) when the pin is gone or carries another key

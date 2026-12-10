@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaMesh
 import HydrangeaProtocol
 import HydrangeaWorkspaces
 
@@ -681,7 +682,11 @@ actor HydrangeaLeaseGrantor {
         case .stdin(let stdin):
             guard !process.stdinClosed else { return }
             let bytes = blob ?? Data()
-            let end = stdin.offset + UInt64(bytes.count)
+            // A range that would end beyond UInt64 (an offset a peer chose) is dropped like a gap:
+            // nothing is delivered, the cursor does not move, no EOF acts. The end is computed
+            // with the overflow reported: a trap here would take the whole node down.
+            let (end, overflowed) = stdin.offset.addingReportingOverflow(UInt64(bytes.count))
+            guard !overflowed else { return }
             // Dedupe a re-sent range; a gap is dropped (the borrower re-sends from its position).
             if stdin.offset <= process.stdinReceived, end > process.stdinReceived {
                 let fresh = Data(bytes.dropFirst(Int(process.stdinReceived - stdin.offset)))
@@ -695,7 +700,11 @@ actor HydrangeaLeaseGrantor {
                     try? process.stdinLines.write(fresh, to: handle)
                 }
             }
-            if stdin.eof, stdin.offset + UInt64(bytes.count) >= process.stdinReceived {
+            // The end of stdin closes it only once every byte before it is in. An EOF that crossed
+            // a gap (the chunk before it lost with a connection, or refused as busy) is not acted
+            // on: the borrower sends it again, after the missing bytes, from the heartbeat's
+            // position (OPT-0.7.1; closing here lost those bytes for good).
+            if stdin.eof, process.stdinReceived >= end {
                 if !handle.hasByteStreams { try? process.stdinLines.finish(to: handle) }
                 process.stdinClosed = true
                 handle.closeStdin()
@@ -809,9 +818,11 @@ actor HydrangeaLeaseGrantor {
     /// window, so up to a full window (at most `LiveViewLimits.windowRange.upperBound`) of appends
     /// can queue in the mux between its flush ticks; past the mux's per-path append cap it
     /// discards them all and asks for a resync, and a frame at the cap would re-overflow forever.
-    /// A window of these stays under the cap (256 KiB local, 64 KiB relayed).
+    /// A window of these stays under the cap the mux applies to this namespace (OPT-0.7.6: 1 MiB
+    /// local, 256 KiB relayed, the same constants the mux reads).
     static func frameBytes(for path: LiveViewPath) -> Int {
-        let cap = path.pathClass == .relayed ? 64 * 1024 : 256 * 1024
+        let caps = LiveViewAppendCaps.workspaceLease
+        let cap = path.pathClass == .relayed ? caps.relayed : caps.local
         return cap / (LiveViewLimits.windowRange.upperBound + 2)
     }
 

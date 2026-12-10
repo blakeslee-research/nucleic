@@ -25,6 +25,7 @@ let channelDefine: String = {
 // Windows protocol-only CI leg (the monorepo's docs/WINDOWS_PORT.md §13): `HYDRANGEA_PROTOCOL_ONLY=1`
 // narrows the Windows manifest to HydrangeaProtocol and its tests, because `swift test` builds every
 // declared target. Manifest-evaluation-time env, like NUCLEIC_CHANNEL; ignored on other platforms.
+// HydrangeaProtocol does not depend on HydrangeaHostSafety, so that leaf stays out of this leg too.
 #if os(Windows)
 let protocolOnly = Context.environment["HYDRANGEA_PROTOCOL_ONLY"] == "1"
 #else
@@ -104,10 +105,28 @@ let hydrangeaMeshTarget: Target = .target(
     // LANListener.channelPreferredPort and the tailnet node name read the channel define.
     swiftSettings: [.define(channelDefine)])
 
+// The host-safety leaf (decision H3-D274, hydrangea/docs/HYDRANGEA_HOST_GIT_HARDENING_PLAN.md):
+// the spawn and host-git safety code the package's runners and the embedding app share. It depends
+// on nothing of Hydrangea, and HydrangeaProtocol does not depend on it (the iPhone client never
+// builds it). Not SDK surface: its default access is `package`, and the only declarations visible
+// outside this package are `@_spi(HostSafety) public` ones on the owner's approved list,
+// Sources/HydrangeaHostSafety/SPI-APPROVED.txt, held there by `tools/hydrangea-purity/check.py
+// --surface`. The library product exists only so that the root package can name the module.
+let hostSafetyTarget: Target = .target(
+    name: "HydrangeaHostSafety",
+    dependencies: [],
+    exclude: ["SPI-APPROVED.txt", "README.md"])
+
+let hostSafetyTestsTarget: Target = .testTarget(
+    name: "HydrangeaHostSafetyTests",
+    dependencies: ["HydrangeaHostSafety"])
+
 let hydrangeaCoreTarget: Target = .target(
     name: "HydrangeaCore",
     dependencies: [
         "HydrangeaProtocol",
+        // SpawnSignalMask (GitRunner's posix_spawn path, Linux).
+        "HydrangeaHostSafety",
         .product(
             name: "Crypto", package: "swift-crypto",
             condition: .when(platforms: [.linux, .windows])),
@@ -174,7 +193,7 @@ let projectionStoreTarget: Target = .target(
 // a headless daemon and a test can each host it.
 let runtimeTarget: Target = .target(
     name: "HydrangeaRuntime",
-    dependencies: ["HydrangeaProtocol", "HydrangeaWorkspaces"])
+    dependencies: ["HydrangeaProtocol", "HydrangeaWorkspaces", "HydrangeaHostSafety"])
 
 // The portable workspace model (hydrangea/docs/HYDRANGEA_WORKSPACES_C1_PLAN.md §1, platform plan C1):
 // workspace classes, the host profile, specs, exec attribution, local leases, policy, the
@@ -248,7 +267,7 @@ let workspacesMDMTestsTarget: Target = .testTarget(
 let workspacesLinuxTarget: Target = .target(
     name: "HydrangeaWorkspacesLinux",
     dependencies: [
-        "HydrangeaWorkspaces", "HydrangeaProtocol",
+        "HydrangeaWorkspaces", "HydrangeaProtocol", "HydrangeaHostSafety",
         // [.macOS, .linux], the same list as workspacesDarwinTarget: a product condition is
         // package-wide (see the note in protocolTarget), so the two must not differ.
         .product(
@@ -613,7 +632,7 @@ let hydrangeadCoreTarget: Target = .target(
         "HydrangeaWorkspaces", "HydrangeaRuntime", "HydrangeaNode", "HydrangeaCore",
         "HydrangeaContinuity", "HydrangeaPluginKit", "HydrangeaProtocol", "HydrangeadControl",
         "HydrangeaPluginClaude", "HydrangeaPluginCodex", "HydrangeaPluginGrok",
-        "HydrangeaPluginACP",
+        "HydrangeaPluginACP", "HydrangeaHostSafety",
     ])
 
 let hydrangeadCoreTestsTarget: Target = .testTarget(
@@ -659,6 +678,8 @@ let allProducts: [Product] = [
     .library(name: "HydrangeadControl", targets: ["HydrangeadControl"]),
     .library(name: "HydrangeaVault", targets: ["HydrangeaVault"]),
     .library(name: "HydrangeaVaultExecutorConformance", targets: ["HydrangeaVaultExecutorConformance"]),
+    // Internal: not SDK surface (see `hostSafetyTarget`); for the embedding app's SPI import only.
+    .library(name: "HydrangeaHostSafety", targets: ["HydrangeaHostSafety"]),
     .executable(name: "hydrangead", targets: ["hydrangead"]),
     // Test-only fixtures (see `testSupportTarget`); never linked by a production target.
     .library(name: "HydrangeaTestSupport", targets: ["HydrangeaTestSupport"]),
@@ -666,6 +687,8 @@ let allProducts: [Product] = [
 
 let allTargets: [Target] = [
     protocolTarget,
+    hostSafetyTarget,
+    hostSafetyTestsTarget,
     tailnetTarget,
     hydrangeaTransferTarget,
     hydrangeaMeshTarget,

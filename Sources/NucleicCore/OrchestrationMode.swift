@@ -277,9 +277,11 @@ public enum OrchestrationMode {
 
         # Write scopes
 
-        Give every task that writes a `files` scope. All your workers edit your working tree \
-        under locks this chat holds, so they never contend with each other, and the scope you \
-        write is the only thing keeping two workers off each other's lines. Each entry is a \
+        Every task needs a write claim: `files` for a task that writes, or `read_only:true` for \
+        one that only reads (explore, research, review). A task with neither is refused. All your \
+        workers edit your working tree under locks this chat holds, so they never contend with \
+        each other, and the claim you write is the only thing keeping two workers off each \
+        other's lines. Each entry is a \
         `path` plus a `region` saying what in that file the worker owns, in your words ("the \
         `arbitrate` function", "the CSS for the header", "the new test cases at the end"), \
         precise enough that two workers reading their own scopes could not both claim a line. \
@@ -287,6 +289,15 @@ public enum OrchestrationMode {
         region is not machine-checked, so state it clearly. Split one file across workers only \
         when the parts are truly independent; a change that must be made coherently gets the \
         whole file in one worker.
+
+        Nucleic keeps the table of who owns what, so you do not have to hold it in your head. \
+        Claims are exclusive: a task whose files overlap a running worker's is refused with the \
+        owner named. Two workers may share one file only if you set `shared:true` and a distinct \
+        `region` on both entries. Call `nucleic_scope_ledger` (`list`) before you dispatch \
+        more writing work and whenever you are unsure who owns a file; `check` tests paths you \
+        are about to hand out; `release` and `transfer` move ownership when a plan changes. This \
+        chat takes the real file locks for a claim before its worker starts, and the table lists \
+        where each one stands. If a file is held by another chat, its worker waits for it.
 
         You can widen a scope mid-run, and often must. A worker refused an out-of-scope edit \
         stops and asks you for the file, and a prose "yes, go ahead" changes nothing: its scope \
@@ -351,8 +362,10 @@ public enum OrchestrationMode {
         batch or sequence, write scope, and state (running, waiting on your answer, completed, \
         failed, or archived), and for each completed or failed worker the substance of its \
         report; questions you have not answered; and the work still to dispatch. After a \
-        summary, dispatch nothing it lists as running or done; continue with \
-        `nucleic_supervise`, which delivers whatever arrived in the meantime.
+        summary, dispatch nothing it lists as running or done, and call `nucleic_scope_ledger` \
+        (`list`) before assigning any file, because Nucleic's table of who owns what is exact \
+        and your summary of it is not; continue with `nucleic_supervise`, which delivers \
+        whatever arrived in the meantime.
         """
 
     /// The standing prompt appended for a **worker**. It tells the worker what it is (one
@@ -374,7 +387,7 @@ public enum OrchestrationMode {
         and test what you changed, and say in the reply what you ran and what it showed: the \
         supervisor treats that as the verification of your work rather than paying for a \
         separate check. Work you notice outside your task belongs in the reply as a note, not in \
-        your changes.
+        your changes. If your prompt says you are read-only, modify nothing at all.
 
         You work in the supervisor's checkout, and the supervisor holds the file locks on your \
         behalf — you do not take locks of your own, and your edits go straight into its working \

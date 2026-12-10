@@ -3,6 +3,9 @@ import HydrangeaProtocol
 import HydrangeaRuntime
 import HydrangeaWorkspaceRuntime
 import HydrangeaWorkspaces
+#if os(Linux)
+@_spi(HostSafety) import HydrangeaHostSafety
+#endif
 #if canImport(Glibc)
 import Glibc
 #elseif canImport(Darwin)

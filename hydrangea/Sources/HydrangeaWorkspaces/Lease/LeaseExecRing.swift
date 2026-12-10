@@ -32,14 +32,44 @@ public struct LeaseExecRing: Sendable, Equatable {
     }
 
     private struct Buffer: Sendable, Equatable {
-        /// Stream offset of `bytes.first`: everything before it is acknowledged.
+        /// Stream offset of the first live byte (`bytes` at `head`): everything before it is
+        /// acknowledged.
         var acknowledged: UInt64 = 0
         /// Next offset to send; `acknowledged...written`.
         var sent: UInt64 = 0
         /// Highest offset ever sent, so a re-send can be told from a first send.
         var sentHighWater: UInt64 = 0
+        /// Storage: the `head` leading bytes are acknowledged and dead, the rest are live. An
+        /// acknowledgement moves `head` (O(1)); the dead prefix is dropped only once it is at least
+        /// as large as what is live and past `compactionFloor`, so a byte is moved at most about
+        /// once more on average (OPT-0.7.2: `removeFirst` moved the whole ring on every ack).
         var bytes = Data()
-        var written: UInt64 { acknowledged + UInt64(bytes.count) }
+        var head = 0
+        var written: UInt64 { acknowledged + UInt64(live) }
+        /// Unacknowledged bytes held.
+        var live: Int { bytes.count - head }
+        /// Index of the first live byte.
+        var liveStart: Data.Index { bytes.startIndex + head }
+
+        static let compactionFloor = 64 * 1024
+
+        mutating func dropAcknowledged(_ count: Int) {
+            head += count
+            if head == bytes.count {
+                bytes.removeAll(keepingCapacity: true)
+                head = 0
+            } else if head >= Self.compactionFloor, head >= live {
+                bytes.removeSubrange(bytes.startIndex..<liveStart)
+                head = 0
+            }
+        }
+
+        /// The same stream state: the positions and the live bytes, wherever storage compacted.
+        static func == (lhs: Buffer, rhs: Buffer) -> Bool {
+            lhs.acknowledged == rhs.acknowledged && lhs.sent == rhs.sent
+                && lhs.sentHighWater == rhs.sentHighWater
+                && lhs.bytes[lhs.liveStart...] == rhs.bytes[rhs.liveStart...]
+        }
     }
 
     public let capacity: Int
@@ -53,7 +83,7 @@ public struct LeaseExecRing: Sendable, Equatable {
     }
 
     /// Unacknowledged bytes held, both streams.
-    public var bufferedBytes: Int { stdout.bytes.count + stderr.bytes.count }
+    public var bufferedBytes: Int { stdout.live + stderr.live }
     public var freeBytes: Int { max(capacity - bufferedBytes, 0) }
     /// Whether the command's pipes must not be read until an acknowledgement frees space.
     public var isFull: Bool { freeBytes == 0 }
@@ -89,8 +119,8 @@ public struct LeaseExecRing: Sendable, Equatable {
                 continue
             }
             let start = Int(state.sent - state.acknowledged)
-            let count = min(limit, state.bytes.count - start)
-            let begin = state.bytes.startIndex + start
+            let count = min(limit, state.live - start)
+            let begin = state.liveStart + start
             let bytes = Data(state.bytes[begin..<(begin + count)])
             let chunk = Chunk(
                 stream: stream, offset: state.sent, bytes: bytes,
@@ -113,7 +143,7 @@ public struct LeaseExecRing: Sendable, Equatable {
         modify(stream) { state in
             let target = min(offset, state.written)
             guard target > state.acknowledged else { return }
-            state.bytes.removeFirst(Int(target - state.acknowledged))
+            state.dropAcknowledged(Int(target - state.acknowledged))
             state.acknowledged = target
             state.sent = max(state.sent, target)
         }
@@ -235,11 +265,9 @@ public struct LeaseOutputPump: Sendable, Equatable {
     public mutating func append(
         _ data: Data, to stream: LeaseExecStream, leaseID: UUID, execID: UUID
     ) -> Int {
-        let key = Key(leaseID: leaseID, execID: execID)
-        guard var ring = rings[key] else { return 0 }
-        let taken = ring.append(data, to: stream)
-        rings[key] = ring
-        return taken
+        // In place: a copy out of the dictionary would share the ring's storage, and the append
+        // would then copy every buffered byte (OPT-0.7.2).
+        rings[Key(leaseID: leaseID, execID: execID)]?.append(data, to: stream) ?? 0
     }
 
     public func ring(leaseID: UUID, execID: UUID) -> LeaseExecRing? {
@@ -282,10 +310,8 @@ public struct LeaseOutputPump: Sendable, Equatable {
     /// Apply the borrower's acknowledgement.
     public mutating func acknowledge(_ ack: LeaseChannelAck) {
         for position in ack.outputs {
-            let key = Key(leaseID: position.leaseID, execID: position.execID)
-            guard var ring = rings[key] else { continue }
-            ring.acknowledge(position)
-            rings[key] = ring
+            // In place, as `append`: no copy of the ring's storage per acknowledgement.
+            rings[Key(leaseID: position.leaseID, execID: position.execID)]?.acknowledge(position)
         }
     }
 

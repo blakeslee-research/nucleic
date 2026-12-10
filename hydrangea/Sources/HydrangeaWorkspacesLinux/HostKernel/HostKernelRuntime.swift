@@ -1,6 +1,7 @@
 #if os(Linux)
 import Foundation
 import Glibc
+@_spi(HostSafety) import HydrangeaHostSafety
 import HydrangeaProtocol
 import HydrangeaWorkspaces
 

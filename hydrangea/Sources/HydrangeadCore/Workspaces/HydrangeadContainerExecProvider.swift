@@ -1,5 +1,6 @@
 import Foundation
 import HydrangeaProtocol
+import HydrangeaToolServer
 import HydrangeaWorkspaceRuntime
 import HydrangeaWorkspaces
 #if canImport(Glibc)
@@ -21,12 +22,15 @@ import Darwin
 ///   file that does not exist yet is created empty; an engine that relays after start gets the
 ///   SDK's default order.
 /// - **Stale mounts.** A bind mount names an inode, and a listener that stopped and came back
-///   (the last lease released, the next turn's lease bound) is a new one. A container that is
-///   running without holds, whose relayed socket is no longer the inode it mounted, is stopped and
-///   recreated rather than left pointing at a dead socket.
+///   is a new one (the tool server keeps a container's control socket listening between turns, so
+///   a turn normally finds the same file; a session that ended, or a file replaced under the
+///   listener, does not). A container that is running without holds, whose relayed socket is no
+///   longer the inode it mounted, is stopped and recreated rather than left pointing at a dead
+///   socket.
 /// - **Idle stop.** The last release starts the spec's idle timer; the container stops when it
-///   runs out with no new hold. (The managers' fuller policies are above the engine; the daemon
-///   needs at least this much so a finished session's container does not live forever.)
+///   runs out with no new hold, and the control socket the tool server kept for it stops with it.
+///   (The managers' fuller policies are above the engine; the daemon needs at least this much so a
+///   finished session's container does not live forever.)
 /// - **Loss.** An attached run hears when its container stops or is replaced (polled; the engine
 ///   has no change stream).
 public actor HydrangeadContainerExecProvider: WorkspaceExecProvider {
@@ -36,6 +40,10 @@ public actor HydrangeadContainerExecProvider: WorkspaceExecProvider {
         let onLost: @Sendable () async -> Void
         var task: Task<Void, Never>?
     }
+
+    /// Consecutive polls that must find the container not running before an attached run is told it
+    /// was lost (about three poll intervals): one failed probe must not end a running turn.
+    static let lossReadsRequired = 3
 
     private let engine: any ContainerWorkspaceEngine
     private let gateAttachment: (any ContainerGateAttachment)?
@@ -47,6 +55,9 @@ public actor HydrangeadContainerExecProvider: WorkspaceExecProvider {
     private var mounted: [String: [String: String]] = [:]
     private var idleTimers: [String: Task<Void, Never>] = [:]
     private var attached: [String: Attached] = [:]
+    /// The tool server and relayed control socket path each container's endpoint was last bound
+    /// through: the server keeps that listener between turns, and the idle stop gives it back.
+    private var keptControlSockets: [String: (server: ToolEndpointServer, path: String)] = [:]
 
     /// - Parameter gateAttachment: told of every successful start (idempotent), so the kernel gate
     ///   pushes the container's policy; `nil` runs the container ungated.
@@ -80,6 +91,12 @@ public actor HydrangeadContainerExecProvider: WorkspaceExecProvider {
         guard holds[name]?.isEmpty ?? false else { return }
         holds[name] = nil
         startIdleTimer(name, after: idleTimeouts[name])
+        // A container the engine no longer runs (it was lost while held) has no use for the socket.
+        // One not-running read is not proof (see `confirmedNotRunning`): a probe that failed at
+        // turn end must not give the kept listener up while the container is still there.
+        if keptControlSockets[name] != nil, await confirmedNotRunning(lease.physicalName) {
+            await releaseKeptControlSocket(name)
+        }
     }
 
     public func attach(_ lease: WorkspaceLease, onLost: @escaping @Sendable () async -> Void) async
@@ -96,12 +113,20 @@ public actor HydrangeadContainerExecProvider: WorkspaceExecProvider {
         let engine = self.engine
         let interval = pollInterval
         let task = Task { [weak self] in
+            // The engine's `isRunning` answers `false` both for a container that is stopped or gone
+            // and for a probe that merely failed (the Linux engine's `crun state` returns nothing
+            // when its temp file, its spawn or its output fails), and the two cannot be told apart
+            // here. A loss ends the agent's turn, so it needs `lossReadsRequired` not-running reads
+            // in a row; a running read starts the count again. A replaced container is a fact the
+            // provider itself recorded, not a probe, and is reported at once.
+            var misses = 0
             while !Task.isCancelled {
                 try? await Task.sleep(for: interval)
                 if Task.isCancelled { return }
                 let running = await engine.isRunning(physical)
                 let replaced = await self?.generation(of: name) != generation
-                if !running || replaced {
+                misses = running ? 0 : misses + 1
+                if replaced || misses >= Self.lossReadsRequired {
                     await self?.lost(id)
                     return
                 }
@@ -142,10 +167,30 @@ public actor HydrangeadContainerExecProvider: WorkspaceExecProvider {
                 throw WorkspaceExecError.notListening(path: path)
             }
             socket = path
+            // Only a binder this provider can later tell to let go is asked to keep the listener:
+            // any other binder's socket closes with its last lease, as it always did.
+            if let binder = endpoint.binder as? ToolServerEndpointBinder,
+                await binder.server.retainSocket(path, forToken: endpoint.endpoint.token)
+            {
+                keptControlSockets[container.name] = (binder.server, path)
+            }
         }
-        let lease = try await lease(
-            container, owner: owner, ownerGeneration: ownerGeneration, kind: .run)
-        return WorkspaceAcquisition(lease: lease, hostShellSocketPath: socket)
+        do {
+            let lease = try await lease(
+                container, owner: owner, ownerGeneration: ownerGeneration, kind: .run)
+            return WorkspaceAcquisition(lease: lease, hostShellSocketPath: socket)
+        } catch {
+            // The container did not come up: nothing mounts the socket the bind just kept. The
+            // failed start does not say whether an earlier instance still runs, and one not-running
+            // read is not proof either (see `confirmedNotRunning`): the kept socket is given up
+            // only when the reads agree, and otherwise left to the idle timer and the next turn.
+            if keptControlSockets[container.name] != nil,
+                await confirmedNotRunning(container.name)
+            {
+                await releaseKeptControlSocket(container.name)
+            }
+            throw error
+        }
     }
 
     public func detach(_ attachment: WorkspaceRunAttachment) async {
@@ -250,6 +295,30 @@ public actor HydrangeadContainerExecProvider: WorkspaceExecProvider {
         idleTimers[name] = nil
         guard holds[name]?.isEmpty ?? true else { return }
         await engine.stop(name: name)
+        await releaseKeptControlSocket(name)
+    }
+
+    /// Whether the engine says `physicalName` is not running on `lossReadsRequired` reads in a row,
+    /// a poll interval apart; a running read ends it at once. The engine's `isRunning` answers
+    /// `false` for a probe that merely failed too (the loss poll in `attach` has the details), and
+    /// giving up the kept listener costs the next turn its container, so one such read decides
+    /// nothing. Nothing is held across the waits: the caller re-checks the holds before it acts.
+    private func confirmedNotRunning(_ physicalName: String) async -> Bool {
+        for read in 0..<Self.lossReadsRequired {
+            if read > 0 { try? await Task.sleep(for: pollInterval) }
+            if await engine.isRunning(physicalName) { return false }
+        }
+        return true
+    }
+
+    /// Give back the control socket the tool server kept listening for `name`'s container, which is
+    /// down (or never came up), so it has nothing left to serve. Nothing happens while a lease holds
+    /// the container, and the server itself keeps a socket a live tool lease still holds until that
+    /// lease releases; both only ever cost a later turn the kept socket, never serve a wrong one.
+    private func releaseKeptControlSocket(_ name: String) async {
+        guard holds[name]?.isEmpty ?? true, let kept = keptControlSockets.removeValue(forKey: name)
+        else { return }
+        await kept.server.releaseRetainedSocket(kept.path)
     }
 
     private func lost(_ attachmentID: String) async {
