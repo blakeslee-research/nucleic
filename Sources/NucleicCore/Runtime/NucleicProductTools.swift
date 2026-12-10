@@ -209,7 +209,8 @@ actor NucleicProductTools {
                 let request = OrchestraWorkerRequest(
                     task: call.task, prompt: call.prompt, batch: call.batch, files: call.files,
                     intent: call.intent,
-                    rebindWorkerID: call.rebindWorkerID.map(SessionID.init(rawValue:)))
+                    rebindWorkerID: call.rebindWorkerID.map(SessionID.init(rawValue:)),
+                    readOnly: call.readOnly)
                 return await spawner(request)
             }
         }
@@ -285,6 +286,22 @@ actor NucleicProductTools {
                     scopeMode: call.scopeMode, batch: call.batch,
                     batchPurpose: call.batchPurpose)
                 return await updateWorker(request)
+            }
+        }
+        // Write-scope ledger: `nucleic_scope_ledger`, the supervisor's structured, compaction-proof
+        // record of which worker owns which files (LOCKING §11.8).
+        if run.orchestraActive, let ledger = run.orchestraLedgerHandler {
+            await server.registerOrchestraLedger(token: token) { call in
+                guard let action = OrchestraLedgerAction(rawValue: call.action.lowercased()) else {
+                    return .denied(
+                        message: "Unknown action “\(call.action)”. Use list, check, release, or "
+                            + "transfer.")
+                }
+                return await ledger(
+                    OrchestraLedgerRequest(
+                        action: action, workerID: call.workerID.map(SessionID.init(rawValue:)),
+                        toWorkerID: call.toWorkerID.map(SessionID.init(rawValue:)),
+                        paths: call.paths))
             }
         }
         // Worker-side bridge: `nucleic_ask_supervisor`. Present ONLY for a machine-spawned worker
@@ -640,6 +657,9 @@ extension NucleicProductTools {
         }
         if run.orchestraActive, run.orchestraUpdateWorkerHandler != nil {
             add(S.orchestraUpdateWorkerToolName, S.qualifiedOrchestraUpdateWorkerToolName)
+        }
+        if run.orchestraActive, run.orchestraLedgerHandler != nil {
+            add(S.orchestraLedgerToolName, S.qualifiedOrchestraLedgerToolName)
         }
         if run.orchestraAskSupervisorHandler != nil {
             add(S.orchestraAskSupervisorToolName, S.qualifiedOrchestraAskSupervisorToolName)

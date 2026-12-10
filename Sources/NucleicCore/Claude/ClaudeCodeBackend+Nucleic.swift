@@ -157,6 +157,7 @@ extension ClaudeCodeBackend {
             orchestraReplyToWorkerHandler: resume.orchestraReplyToWorkerHandler,
             orchestraArchiveSubsessionHandler: resume.orchestraArchiveSubsessionHandler,
             orchestraUpdateWorkerHandler: resume.orchestraUpdateWorkerHandler,
+            orchestraLedgerHandler: resume.orchestraLedgerHandler,
             orchestraAskSupervisorHandler: resume.orchestraAskSupervisorHandler,
             meshMessaging: resume.meshMessaging,
             knowledge: resume.knowledge,
@@ -275,6 +276,9 @@ extension ClaudeCodeBackend {
         }
         if run.orchestraActive, run.orchestraUpdateWorkerHandler != nil {
             allowedTools.append(MCPApprovalServer.qualifiedOrchestraUpdateWorkerToolName)
+        }
+        if run.orchestraActive, run.orchestraLedgerHandler != nil {
+            allowedTools.append(MCPApprovalServer.qualifiedOrchestraLedgerToolName)
         }
         // Worker-side ask tool — pre-allowed for a machine-spawned worker.
         if run.orchestraAskSupervisorHandler != nil {

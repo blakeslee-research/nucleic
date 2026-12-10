@@ -17,7 +17,7 @@ struct RunSpecCompatTests {
     enum Field: CaseIterable {
         case orchestraActive, orchestraWorkerSpawner, blockingWorkerSpawner, orchestraPlanHandler
         case orchestraSuperviseHandler, orchestraReplyToWorkerHandler
-        case orchestraArchiveSubsessionHandler, orchestraUpdateWorkerHandler
+        case orchestraArchiveSubsessionHandler, orchestraUpdateWorkerHandler, orchestraLedgerHandler
         case orchestraAskSupervisorHandler, meshMessaging, knowledge, obsidian, obsidianEvents
         case pullRequestReview, monitorEventSink, mcp
 
@@ -32,6 +32,7 @@ struct RunSpecCompatTests {
             case .orchestraArchiveSubsessionHandler:
                 bag.contains(OrchestraArchiveSubsessionHandlerKey.self)
             case .orchestraUpdateWorkerHandler: bag.contains(OrchestraUpdateWorkerHandlerKey.self)
+            case .orchestraLedgerHandler: bag.contains(OrchestraLedgerHandlerKey.self)
             case .orchestraAskSupervisorHandler: bag.contains(OrchestraAskSupervisorHandlerKey.self)
             case .meshMessaging: bag.contains(MeshMessagingKey.self)
             case .knowledge: bag.contains(KnowledgeToolsKey.self)
@@ -80,6 +81,7 @@ struct RunSpecCompatTests {
             orchestraReplyToWorkerHandler: { _ in .unknown(message: "reply") },
             orchestraArchiveSubsessionHandler: { _ in .denied(message: "archive") },
             orchestraUpdateWorkerHandler: { _ in .denied(message: "update") },
+            orchestraLedgerHandler: { _ in .denied(message: "ledger") },
             orchestraAskSupervisorHandler: { _ in .answered("ask") },
             meshMessaging: mesh, knowledge: knowledge, obsidian: obsidian,
             obsidianEvents: { _, _ in }, pullRequestReview: PullRequestReviewHandlers { _ in "pr" },
@@ -107,6 +109,7 @@ struct RunSpecCompatTests {
         #expect(resume.orchestraReplyToWorkerHandler != nil)
         #expect(resume.orchestraArchiveSubsessionHandler != nil)
         #expect(resume.orchestraUpdateWorkerHandler != nil)
+        #expect(resume.orchestraLedgerHandler != nil)
         // Provider-neutral fields stay first-class on the SDK spec.
         #expect(resume.backendSessionID == "native-1")
         #expect(resume.fork)

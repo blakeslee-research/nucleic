@@ -6786,6 +6786,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             orchestraReplyToWorkerHandler: orchestra.replyToWorker,
             orchestraArchiveSubsessionHandler: orchestra.archiveSubsession,
             orchestraUpdateWorkerHandler: orchestra.updateWorker,
+            orchestraLedgerHandler: orchestra.ledger,
             orchestraAskSupervisorHandler: orchestra.askSupervisor,
             meshMessagingHandlers: meshMessagingHandlers(for: session.id),
             monitorEventSink: monitorEventSink(for: session.id),
@@ -16532,6 +16533,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             }
             return await self.updateOrchestraWorker(supervisor: sessionID, request: request)
         }
+        let ledgerHandler: OrchestraLedgerHandler = { [weak self] request in
+            guard let self else {
+                return .denied(message: "Nucleic is no longer available.")
+            }
+            return await self.orchestraLedgerAction(supervisor: sessionID, request: request)
+        }
         // Worker-side Orchestra channel: reach back up to the supervisor. Injected ONLY for a
         // machine-spawned worker (`spawnedBy != nil`); its presence is what marks this run as a
         // worker (drives the worker briefing + the `nucleic_ask_supervisor` tool).
@@ -16568,6 +16575,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             orchestraReplyToWorkerHandler: replyToWorkerHandler,
             orchestraArchiveSubsessionHandler: archiveSubsessionHandler,
             orchestraUpdateWorkerHandler: updateWorkerHandler,
+            orchestraLedgerHandler: ledgerHandler,
             orchestraAskSupervisorHandler: askSupervisorHandler,
             meshMessagingHandlers: meshMessagingHandlers(for: sessionID),
             monitorEventSink: monitorEventSink(for: sessionID),
@@ -16774,19 +16782,20 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
 
     // MARK: Orchestra file scope + supervisor-held locks (LOCKING §11)
 
-    /// The write scope each live Orchestra worker was dispatched with, keyed by WORKER session id
-    /// (LOCKING §11.2). Set at spawn from the supervisor's plan, consulted by `arbitrate` on every
-    /// edit the worker attempts, and dropped when the worker's run task finishes. A worker absent
-    /// from this map (or present with an empty list) is unscoped and may write anything its
-    /// supervisor's locks cover — the pre-scope behavior, kept so a supervisor that names no `files`
-    /// still gets working workers rather than paralyzed ones.
-    private var orchestraWorkerScopes: [SessionID: [OrchestraFileScope]] = [:]
+    /// The write-scope ledger: which Orchestra worker owns which files, for every live fan-out
+    /// (LOCKING §11.2, §11.8). Written at spawn from the supervisor's plan, on re-bind, and by every
+    /// mid-run grant; consulted by `arbitrate` on every edit a worker attempts; readable and
+    /// maintainable by the supervisor through `nucleic_scope_ledger`; and dropped per worker when its
+    /// run task finishes. A worker with NO row (one not dispatched through the ledger) is unscoped
+    /// and may write anything its supervisor's locks cover; a worker WITH a row but nothing claimed is
+    /// read-only and may write nothing.
+    @ObservationIgnored private var orchestraLedger = OrchestraWriteLedger()
 
     /// The supervisor channel each live spawned worker reports to, keyed by WORKER session id — the
     /// worker-side view of `orchestraCoordinators`, which is keyed by supervisor. It exists for the
     /// one path that holds a worker id and nothing else: the `nucleic_monitor` sink waking a worker
     /// whose watch just fired, which has to move it off "monitoring" before its turn starts. Set and
-    /// cleared alongside `orchestraWorkerScopes`, so it never outlives the run.
+    /// cleared alongside the worker's ledger row, so it never outlives the run.
     private var orchestraWorkerChannels: [SessionID: OrchestraWorkerCoordinator] = [:]
 
     /// Whether `supervisor` still has Orchestra workers with a live run task — spawned and not yet
@@ -16852,8 +16861,18 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// again here — and the supervisor's disjoint-region discipline is what keeps two workers in one
     /// file apart. That is the deliberate trade for letting them share the file at all.
     private func orchestraScopeDenial(_ sessionID: SessionID, files: [String]) -> String? {
-        let scope = orchestraWorkerScopes[sessionID] ?? []
-        guard !scope.isEmpty else { return nil }
+        guard let entry = orchestraLedger.entry(for: sessionID) else { return nil }
+        let scope = entry.scope
+        guard !scope.isEmpty else {
+            // A ledger row with nothing claimed is the read-only declaration (LOCKING §11.8): the
+            // supervisor said this worker writes nothing, so a write is out of scope by definition.
+            return """
+                Out of scope: this worker is read-only — its supervisor assigned it no files to \
+                modify, so it may not modify \(Self.lockPathList(files)). If the task genuinely \
+                needs to write, call `nucleic_ask_supervisor` to ask for the file rather than \
+                editing anyway; the supervisor can claim it for you.
+                """
+        }
         let allowed = scope.map { ConflictDetector.normalize($0.path) }
         let outside = files.filter { candidate in
             !allowed.contains { ConflictDetector.pathsOverlap($0, candidate) }
@@ -16883,9 +16902,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// `.replace` returns the grant verbatim — full reassignment, including handing a worker a
     /// strictly *smaller* scope, which the additive form deliberately cannot express.
     ///
-    /// Note that replacing with an EMPTY list makes the worker unscoped rather than frozen: an empty
-    /// scope means "unscoped" everywhere else in this file (`orchestraScopeDenial` returns nil), and
-    /// this stays consistent with that rather than inventing a second meaning for the same value.
+    /// Replacing with an EMPTY list makes the worker read-only (LOCKING §11.8): a ledger row with
+    /// nothing claimed is the "writes nothing" declaration, and `orchestraScopeDenial` refuses every
+    /// write for it. (Before the ledger an empty scope meant "unrestricted"; that now only describes
+    /// a worker with no row at all.)
     static func mergedOrchestraScope(
         _ existing: [OrchestraFileScope], with granted: [OrchestraFileScope],
         mode: OrchestraScopeMode
@@ -16927,6 +16947,245 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             needs another file, ask for it with `nucleic_ask_supervisor` instead of working around \
             the refusal.
             """
+    }
+
+    // MARK: Orchestra write-scope ledger (LOCKING §11.8)
+
+    /// What a read-only worker is told in place of a scope block. It claims no files, so Nucleic
+    /// refuses every write it attempts (`orchestraScopeDenial`); saying so up front spares it
+    /// discovering that from a refusal.
+    static let orchestraReadOnlyBriefing = """
+        You are a READ-ONLY worker for this task: your supervisor assigned you no files to modify, \
+        and Nucleic refuses every edit you attempt. Read, search, run commands that do not change \
+        the working tree, and report what you find. If the task genuinely needs a change, say so \
+        in your reply, or ask with `nucleic_ask_supervisor` — the supervisor can claim the file \
+        for you.
+        """
+
+    /// Why a dispatch with no claim at all is refused.
+    private static let orchestraMissingClaimMessage = """
+        This worker has no write claim, so it was not dispatched. Every Orchestra worker is \
+        dispatched with one: pass `files` (the paths it may modify, each with a `region`) if it \
+        will edit anything, or `read_only:true` if it only reads (explore, research, review). This \
+        chat holds the file locks for the claim and Nucleic refuses a second worker the same files, \
+        so say what this worker owns. `nucleic_scope_ledger` {action:"list"} shows what is already \
+        assigned.
+        """
+
+    /// Validate a dispatch's write claim and reserve it in the ledger under `worker` (LOCKING §11.8).
+    /// Returns the refusal text, or `nil` when the claim is now recorded.
+    ///
+    /// Synchronous on purpose: the check and the insert must not be separated by a suspension point,
+    /// or two dispatches in flight could both pass the check and both claim the same file.
+    /// `excluding` names workers whose claims don't count against this one — the earlier steps of the
+    /// same sequence, which run strictly before it and so cannot overlap it in time.
+    private func reserveOrchestraClaim(
+        worker: SessionID, supervisor: SessionID, task: String, files: [OrchestraFileScope],
+        readOnly: Bool, excluding: Set<SessionID> = []
+    ) -> String? {
+        if readOnly, !files.isEmpty {
+            return "`read_only:true` and `files` contradict each other: a worker that writes "
+                + "claims files, and a read-only one claims none. Drop one of them."
+        }
+        if files.isEmpty, !readOnly { return Self.orchestraMissingClaimMessage }
+        if let problem = OrchestraWriteLedger.shapeProblem(in: files) { return problem }
+        let clashes = orchestraLedger.conflicts(
+            supervisor: supervisor, proposing: files, excluding: excluding.union([worker]))
+        if !clashes.isEmpty { return OrchestraWriteLedger.message(for: clashes) }
+        orchestraLedger.claim(
+            worker: worker, supervisor: supervisor,
+            task: task.trimmingCharacters(in: .whitespacesAndNewlines), scope: files)
+        return nil
+    }
+
+    /// Take the supervisor's lock on everything `workerID` has claimed, before the worker's first
+    /// turn (LOCKING §11.8). Runs inside the worker's own run task, so a contended file parks THIS
+    /// task — visible on the worker's row and transcript as a lock wait — and never the supervisor's
+    /// dispatch call, which has already returned. It goes through `arbitrate`, so the holder is the
+    /// supervisor, the wait is the ordinary queue, and update-on-grant runs exactly as for an edit.
+    ///
+    /// `nil` when the locks are held (or the claim is empty / the project has no file locking);
+    /// otherwise the reason the worker must not start.
+    private func acquireOrchestraClaimLocks(worker workerID: SessionID, task: String) async -> String? {
+        guard let entry = orchestraLedger.entry(for: workerID), !entry.scope.isEmpty else {
+            return nil
+        }
+        let outcome = await arbitrate(
+            sessionID: workerID, task: task, files: entry.scope.map(\.path))
+        guard outcome.resolution == .cancelled || outcome.resolution == .deferred else { return nil }
+        return outcome.denialNotice
+            ?? "Could not take this chat's file lock for the worker's claim "
+                + "(\(Self.lockPathList(entry.scope.map(\.path)))), so it was not started."
+    }
+
+    /// Where a claim's lock stands right now, for `nucleic_scope_ledger`.
+    private func orchestraClaimLockStates(
+        supervisor: SessionID, claims: [OrchestraFileScope]
+    ) async -> [String: String] {
+        guard !claims.isEmpty else { return [:] }
+        guard let controller = controllers[supervisor] else { return [:] }
+        let session = await controller.snapshot.session
+        guard let domain = lockDomain(for: session) else {
+            return Dictionary(
+                claims.map { ($0.path, "this project has no file locking") },
+                uniquingKeysWith: { first, _ in first })
+        }
+        let state = await lockManager.state(in: domain)
+        let mine = state.holders.first { $0.session == supervisor }?.paths ?? []
+        var states: [String: String] = [:]
+        for claim in claims {
+            let wanted = ConflictDetector.normalize(claim.path)
+            let covering = mine.contains { held in
+                let h = ConflictDetector.normalize(held)
+                return h == wanted || wanted.hasPrefix(h + "/")
+            }
+            if covering {
+                states[claim.path] = "held by this chat"
+            } else if mine.contains(where: {
+                ConflictDetector.pathsOverlap(ConflictDetector.normalize($0), wanted)
+            }) {
+                states[claim.path] = "partly held by this chat"
+            } else if let other = state.holders.first(where: { holder in
+                holder.session != supervisor
+                    && holder.paths.contains {
+                        ConflictDetector.pathsOverlap(ConflictDetector.normalize($0), wanted)
+                    }
+            }) {
+                let title = lockWaitHolder(other.session).title
+                states[claim.path] = "blocked: held by “\(title)”"
+            } else if state.waiters.contains(where: { waiter in
+                waiter.session == supervisor
+                    && waiter.delta.contains {
+                        ConflictDetector.pathsOverlap(ConflictDetector.normalize($0), wanted)
+                    }
+            }) {
+                states[claim.path] = "queued for the lock"
+            } else {
+                states[claim.path] = "not yet taken (taken when the worker starts)"
+            }
+        }
+        return states
+    }
+
+    /// Supervisor side (`nucleic_scope_ledger`): read and maintain the write-scope ledger.
+    func orchestraLedgerAction(
+        supervisor: SessionID, request: OrchestraLedgerRequest
+    ) async -> OrchestraLedgerResult {
+        switch request.action {
+        case .list:
+            let entries = orchestraLedger.entries(of: supervisor)
+            var rows: [JSONValue] = []
+            for entry in entries {
+                let lockStates = await orchestraClaimLockStates(
+                    supervisor: supervisor, claims: entry.scope)
+                let summary = summaries.first { $0.id == entry.workerID }
+                let state: String
+                if sessionsWaitingForAccess.contains(entry.workerID) {
+                    state = "waiting for a file lock"
+                } else if let summary {
+                    state = ConversationCompactionPrompt.rosterState(
+                        status: summary.status, archived: summary.archived)
+                } else {
+                    state = "starting"
+                }
+                rows.append(
+                    .object([
+                        "worker_id": .string(entry.workerID.rawValue),
+                        "task": .string(entry.task),
+                        "state": .string(state),
+                        "read_only": .bool(entry.isReadOnly),
+                        "claims": .array(
+                            entry.scope.map { claim in
+                                guard case .object(var object) = claim.wireJSON() else {
+                                    return claim.wireJSON()
+                                }
+                                object["lock"] = .string(lockStates[claim.path] ?? "unknown")
+                                return .object(object)
+                            }),
+                    ]))
+            }
+            return .ok(
+                .object([
+                    "workers": .array(rows),
+                    "note": .string(
+                        rows.isEmpty
+                            ? "No live worker holds a claim."
+                            : "Only live workers appear: a worker's claim ends with its run. The "
+                                + "file locks themselves stay with this chat until the work lands."),
+                ]))
+
+        case .check:
+            guard !request.paths.isEmpty else {
+                return .denied(message: "Name the `paths` to check.")
+            }
+            let rows: [JSONValue] = orchestraLedger.owners(
+                of: request.paths, supervisor: supervisor
+            ).map { result in
+                .object([
+                    "path": .string(result.path),
+                    "free": .bool(result.owners.isEmpty),
+                    "owners": .array(
+                        result.owners.map { owner in
+                            var object: [String: JSONValue] = [
+                                "worker_id": .string(owner.entry.workerID.rawValue),
+                                "task": .string(owner.entry.task),
+                                "claim_path": .string(owner.claim.path),
+                                "shared": .bool(owner.claim.shared),
+                            ]
+                            if let region = owner.claim.region { object["region"] = .string(region) }
+                            return .object(object)
+                        }),
+                ])
+            }
+            return .ok(.object(["paths": .array(rows)]))
+
+        case .release, .transfer:
+            guard let workerID = request.workerID, let owner = orchestraLedger.entry(for: workerID),
+                owner.supervisorID == supervisor
+            else {
+                return .denied(
+                    message: "`worker_id` must name one of your live workers "
+                        + "(`nucleic_scope_ledger` {action:\"list\"} shows them).")
+            }
+            if request.action == .release {
+                switch orchestraLedger.release(worker: workerID, paths: request.paths) {
+                case .failure(let failure): return .denied(message: failure.message)
+                case .success(let released):
+                    return .ok(
+                        .object([
+                            "released": .array(released.map { $0.wireJSON() }),
+                            "remaining": .array(
+                                (orchestraLedger.entry(for: workerID)?.scope ?? []).map {
+                                    $0.wireJSON()
+                                }),
+                            "note": .string(
+                                "The assignment is free to give to another worker. This chat's "
+                                    + "file lock on those paths stays until the work lands."),
+                        ]))
+                }
+            }
+            guard let targetID = request.toWorkerID,
+                let target = orchestraLedger.entry(for: targetID), target.supervisorID == supervisor
+            else {
+                return .denied(
+                    message: "`to_worker_id` must name another of your live workers.")
+            }
+            switch orchestraLedger.transfer(paths: request.paths, from: workerID, to: targetID) {
+            case .failure(let failure): return .denied(message: failure.message)
+            case .success(let moved):
+                return .ok(
+                    .object([
+                        "moved": .array(moved.map { $0.wireJSON() }),
+                        "from_remaining": .array(
+                            (orchestraLedger.entry(for: workerID)?.scope ?? []).map { $0.wireJSON() }),
+                        "to_scope": .array(
+                            (orchestraLedger.entry(for: targetID)?.scope ?? []).map { $0.wireJSON() }),
+                        "note": .string(
+                            "Both workers are enforced against their new claims on their next edit; "
+                                + "tell the receiving worker what it now owns."),
+                    ]))
+            }
+        }
     }
 
     /// The model + stored effort an Orchestra **supervisor** runs at: the choice in Settings ›
@@ -17053,12 +17312,27 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     private func prepareOrchestraWorker(
         _ request: OrchestraWorkerRequest, parent: Session, project: Project,
         sequence: OrchestraSequencePlacement? = nil,
-        batch: OrchestraBatchPlacement? = nil
+        batch: OrchestraBatchPlacement? = nil,
+        precedingSequenceWorkers: Set<SessionID> = []
     ) async -> (worker: PreparedOrchestraWorker?, error: String?) {
         let prompt = request.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { return (nil, "Worker prompt is required.") }
 
-        let briefing = Self.orchestraScopeBriefing(request.files)
+        // The write claim comes first, before any session is created: a refused assignment must not
+        // leave a worker behind. The claim is reserved under a placeholder id because the real one
+        // doesn't exist until `createSession` returns, and `createSession` suspends — a second
+        // dispatch in flight must already see this claim when it runs its own check.
+        let placeholder = SessionID(rawValue: "ledger-pending-\(UUID().uuidString)")
+        if let refusal = reserveOrchestraClaim(
+            worker: placeholder, supervisor: parent.id, task: request.task,
+            files: request.files, readOnly: request.readOnly,
+            excluding: precedingSequenceWorkers)
+        {
+            return (nil, refusal)
+        }
+
+        let briefing = request.readOnly
+            ? Self.orchestraReadOnlyBriefing : Self.orchestraScopeBriefing(request.files)
         let briefedPrompt = briefing.isEmpty ? prompt : "\(briefing)\n\n\(prompt)"
         let selection = orchestraWorkerSelection(
             task: request.task, prompt: prompt, parent: parent,
@@ -17081,15 +17355,19 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 // as the supervisor wrote it, so a denial can quote it back verbatim.
                 orchestraTask: request.task.trimmingCharacters(in: .whitespacesAndNewlines))
         } catch {
+            orchestraLedger.remove(worker: placeholder)
             return (nil, "Worker session could not be created: \(error)")
         }
         guard let controller = controllers[workerID] else {
+            orchestraLedger.remove(worker: placeholder)
             return (nil, "Worker session was created but its controller is unavailable.")
         }
-        // Set all three before any run task can start. The coordinator counts a prepared dependent as
-        // outstanding, so waiting on its sequence does not return after only the first step; the
-        // queued mark is what keeps the UI from reporting an unstarted worker as working.
-        orchestraWorkerScopes[workerID] = request.files
+        // The claim now belongs to the real session. This is synchronous with the registration below
+        // and before any run task can start, so the worker's first edit already finds its scope.
+        // The coordinator counts a prepared dependent as outstanding, so waiting on its sequence does
+        // not return after only the first step; the queued mark is what keeps the UI from reporting
+        // an unstarted worker as working.
+        orchestraLedger.rekey(from: placeholder, to: workerID)
         orchestraWorkerChannels[workerID] = coordinator
         await markOrchestraWorkerQueuedAndWait(workerID)
         await coordinator.register(
@@ -17207,10 +17485,18 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                     + "it needs from “\(named)” in its prompt.")
         }
 
-        let briefing = Self.orchestraScopeBriefing(request.files)
+        // A re-bound worker is claimed exactly like a fresh one (LOCKING §11.8): its previous claim
+        // ended with its previous run, and the files may have been handed to someone else since.
+        if let refusal = reserveOrchestraClaim(
+            worker: workerID, supervisor: parent.id, task: task, files: request.files,
+            readOnly: request.readOnly)
+        {
+            return .denied(message: refusal)
+        }
+        let briefing = request.readOnly
+            ? Self.orchestraReadOnlyBriefing : Self.orchestraScopeBriefing(request.files)
         let briefedPrompt = briefing.isEmpty ? prompt : "\(briefing)\n\n\(prompt)"
         let coordinator = orchestraCoordinator(for: parent.id)
-        orchestraWorkerScopes[workerID] = request.files
         orchestraWorkerChannels[workerID] = coordinator
         // A re-bound worker parks on the same cap as a fresh one, and its session still carries the
         // *previous* turn's settled status until `sendInput` lands — so until it holds a slot it is
@@ -17262,7 +17548,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 let result = await spawnOrchestraWorker(
                     OrchestraWorkerRequest(
                         task: task.task, prompt: task.prompt, batch: batch.name, files: task.files,
-                        intent: task.intent),
+                        intent: task.intent, readOnly: task.readOnly),
                     parent: parent, project: project, batch: placement)
                 switch result {
                 case .spawned(let workerID, _, _):
@@ -17289,11 +17575,14 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                     id: sequenceID, name: sequence.name, purpose: sequence.purpose,
                     step: index + 1, count: sequence.tasks.count,
                     dependsOnWorkerID: predecessor)
+                // The earlier steps of this chain run strictly before this one, so their claims
+                // don't count against it: a sequence legitimately has step 2 refine step 1's file.
                 let prepared = await prepareOrchestraWorker(
                     OrchestraWorkerRequest(
                         task: task.task, prompt: task.prompt, batch: sequence.name,
-                        files: task.files, intent: task.intent),
-                    parent: parent, project: project, sequence: placement)
+                        files: task.files, intent: task.intent, readOnly: task.readOnly),
+                    parent: parent, project: project, sequence: placement,
+                    precedingSequenceWorkers: Set(preparedWorkers.map(\.workerID)))
                 guard let worker = prepared.worker else {
                     rejected.append(
                         OrchestraRejectedTask(
@@ -17369,7 +17658,14 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // chain is the only place that knows the whole set, so it sweeps on the way out too. A step
         // this loop never reaches (a future early exit on cancellation) would otherwise be described
         // as queued for the rest of the app's life.
-        defer { for worker in workers { clearOrchestraWorkerQueued(worker.workerID) } }
+        // Same sweep for the ledger: a step this loop never reaches was claimed at preparation, and
+        // a claim nothing will ever release would refuse every later assignment of those files.
+        defer {
+            for worker in workers {
+                clearOrchestraWorkerQueued(worker.workerID)
+                orchestraLedger.remove(worker: worker.workerID)
+            }
+        }
         var predecessor: (task: String, report: OrchestraWorkerTerminalReport)?
         for worker in workers {
             let prompt: String
@@ -17406,13 +17702,22 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let coordinator = worker.coordinator
         defer {
             orchestraWorkerRunTasks[workerID] = nil
-            // The scope outlives nothing: once the worker's run is over it can't edit again, and a
-            // stale entry would only refuse edits for a session id that no longer writes.
-            orchestraWorkerScopes[workerID] = nil
+            // The claim outlives nothing: once the worker's run is over it can't edit again, and a
+            // stale row would only refuse edits for a session id that no longer writes — and
+            // refuse the files to whoever the supervisor assigns them to next.
+            orchestraLedger.remove(worker: workerID)
             orchestraWorkerChannels[workerID] = nil
             // Belt and braces for the paths that never reach `start` below (a cancelled park, an
             // early return): a worker that will never run must not be left described as queued.
             clearOrchestraWorkerQueued(workerID)
+        }
+        // Take this chat's lock on the worker's claim BEFORE it holds a slot or starts a turn
+        // (LOCKING §11.8): a file an outside chat is editing parks the worker here, in the lock
+        // queue, rather than letting it start and stall on its first edit with a slot occupied.
+        if let failure = await acquireOrchestraClaimLocks(worker: workerID, task: worker.task) {
+            await coordinator.fail(workerID: workerID, message: failure)
+            await controller.setUnstartedSubsessionInterrupted()
+            return .failed(failure)
         }
         // Park for a slot. Cancelled while queued (supervisor's run ended) → never start the worker.
         guard await acquireOrchestraWorkerSlot() else {
@@ -17496,9 +17801,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     ) async {
         defer {
             orchestraWorkerRunTasks[workerID] = nil
-            orchestraWorkerScopes[workerID] = nil
+            orchestraLedger.remove(worker: workerID)
             orchestraWorkerChannels[workerID] = nil
             clearOrchestraWorkerQueued(workerID)
+        }
+        // Same eager lock as a fresh worker (LOCKING §11.8), ahead of the slot.
+        let reboundTask = orchestraLedger.entry(for: workerID)?.task ?? "Re-bound worker"
+        if let failure = await acquireOrchestraClaimLocks(worker: workerID, task: reboundTask) {
+            await coordinator.fail(workerID: workerID, message: failure)
+            return
         }
         guard await acquireOrchestraWorkerSlot() else {
             await coordinator.fail(
@@ -17743,11 +18054,38 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                     + "still be changed.")
         }
 
-        var scope = orchestraWorkerScopes[workerID] ?? []
+        var scope = orchestraLedger.entry(for: workerID)?.scope ?? []
         if !request.files.isEmpty || request.scopeMode == .replace {
+            // The grant goes through the ledger's conflict check like any other assignment
+            // (LOCKING §11.8): "yes, also take that file" must not hand a worker a file another
+            // running worker owns. Only what the grant NAMES is checked — what the worker already
+            // held was cleared when it was assigned.
+            if let problem = OrchestraWriteLedger.shapeProblem(in: request.files) {
+                return .denied(message: problem)
+            }
+            let clashes = orchestraLedger.conflicts(
+                supervisor: supervisor, proposing: request.files, excluding: [workerID])
+            guard clashes.isEmpty else {
+                return .denied(message: OrchestraWriteLedger.message(for: clashes))
+            }
+            let before = Set(scope.map { ConflictDetector.normalize($0.path) })
             scope = Self.mergedOrchestraScope(
                 scope, with: request.files, mode: request.scopeMode)
-            orchestraWorkerScopes[workerID] = scope
+            if orchestraLedger.entry(for: workerID) == nil {
+                orchestraLedger.claim(
+                    worker: workerID, supervisor: supervisor, task: summary.title, scope: scope)
+            } else {
+                orchestraLedger.setScope(worker: workerID, scope: scope)
+            }
+            // Take the lock for what was just granted without waiting for the worker's first edit
+            // to it, off this call: a contended file parks the lock task, not the supervisor.
+            let added = scope.map(\.path).filter { !before.contains(ConflictDetector.normalize($0)) }
+            if !added.isEmpty {
+                let task = summary.title
+                Task { [weak self] in
+                    _ = await self?.arbitrate(sessionID: workerID, task: task, files: added)
+                }
+            }
         }
 
         var placedBatch: String?
@@ -17840,11 +18178,17 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// its supervise loop. Internal (not private) so tests can drive teardown without running a full
     /// supervisor turn to `.runFinished`.
     func teardownOrchestra(supervisor: SessionID) async {
-        guard let coordinator = orchestraCoordinators.removeValue(forKey: supervisor) else { return }
+        guard let coordinator = orchestraCoordinators.removeValue(forKey: supervisor) else {
+            orchestraLedger.removeAll(supervisor: supervisor)
+            return
+        }
         let liveWorkers = await coordinator.teardown()
         for workerID in liveWorkers {
             orchestraWorkerRunTasks[workerID]?.cancel()
         }
+        // The fan-out ends with the turn, so its claims do too — including a prepared sequence step
+        // whose run task never started and so has no `defer` of its own to clear it.
+        orchestraLedger.removeAll(supervisor: supervisor)
     }
 
     /// Whether two Orchestra task labels name the same task (LOCKING §11.6). Deliberately an
@@ -23464,7 +23808,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 return ConversationCompactionPrompt.OrchestraRosterEntry(
                     workerID: worker.id.rawValue, task: worker.title, group: group,
                     state: ConversationCompactionPrompt.rosterState(
-                        status: worker.status, archived: worker.archived))
+                        status: worker.status, archived: worker.archived),
+                    claims: orchestraLedger.entry(for: worker.id)?.scope.map(\.path) ?? [])
             }
     }
 

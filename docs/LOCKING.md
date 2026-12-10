@@ -1039,6 +1039,7 @@ Built on the existing hermetic git-temp-repo harness (`AppStoreTests`, `Autoship
 | 18d | Orchestra release fail-closed | A supervisor whose turn ended with live workers keeps its locks; a worker reaching Done or later archived by `archive_subsession` releases nothing (it held nothing) (§11.1) |
 | 18e | Orchestra worktree inheritance | A spawned worker's `worktreePath`/`branch`/`parentRef`/`rootRef` equal its supervisor's, its `baseSHA` is `nil`, and no worktree is cut for it — so discard/reclaim paths skip it (§11.1) |
 | 18f | **Subagent work goes home** (2026-08-05) | A blocking subagent's edit is in the *parent's* worktree, on the parent's branch, when its run returns, and the parent's tool result says where it landed; the worker forked from the parent branch with `shipBranch`/`parentRef`/`rootRef`/`parentSessionID` wired to it; a subagent that edited nothing merges nothing; an inheriting Orchestra worker's handoff is a no-op even with edits in the shared checkout; a parent branch that moved under the subagent yields a reported conflict with both branches intact and the parent's tree clean (§11.4) |
+| 18g | **Orchestra write-scope ledger** (2026-12-10) | An overlapping claim is refused with the owner named and creates no session; `shared:true` + a `region` on both sides is the only way two claims coexist; a dispatch with neither `files` nor `read_only` is refused; a read-only worker is refused every write; the supervisor holds the lock for a claim before the worker starts, and a claim on a file an outside chat holds parks the worker (not the dispatch); `check`/`transfer`/`release` maintain the table; sequence steps may share a file, batch tasks may not; teardown clears every row (§11.8) |
 | 19 | Codex gate fail-closed | A wired hook whose gate is unreachable / answers 401 denies the call (patch NOT applied, model told to retry); an unwired hook allows |
 | 20 | **Re-routed edit still acquires** (2026-08-04) | The same edit written any other way — `apply_patch <<'EOF'` in a shell command, `cp`/`mv` over the file, `git restore` of it, `python3 -c "open(…,'w')"`, `bash -c` around any of them — locks the same paths the structured edit would; what still can't be named (`git apply`, `cp -r`, a runtime-built path) is denied, not waved through |
 | 21 | **No denial says "stop"** (2026-08-07) | Every generic `.deferred`/`.cancelled` text — at the shared shell gate and the Codex patch gate, and matched at the Claude/Grok edit gates — names what didn't happen, says what to tell the user, and ends "carry on with the rest of your task", with no stop directive anywhere; a refusal carrying a `denialNotice` is relayed verbatim instead (§4.6) |
@@ -1367,6 +1368,55 @@ worker, so answering from a supervisor projection reaches the correct blocked wo
 Older hosts without `canServeUnifiedProjection` contribute no tree or lock rows. This is a render
 compatibility gate only: it does not change the lock authority, supervisor-held scope, release
 fence, or worker write enforcement specified above.
+
+### 11.8 The write-scope ledger (2026-12-10)
+
+**Who owns which files is a structured table Nucleic keeps, not something the supervisor
+remembers.** §11.2–11.5 made the per-worker `files` scope the only thing separating sibling workers,
+but the only durable copy of "worker A owns X" was the supervisor's context window (rewritten by
+compaction, diluted by inattention) and a private in-memory map the supervisor could not read back.
+A supervisor that lost track could hand one section to two workers, and nothing noticed. The ledger
+(`OrchestraWriteLedger`, a pure value type; the one live instance is `AppStore.orchestraLedger`)
+replaces that map and makes every assignment go through one checked path. It changes nothing about
+who holds the *locks* — still the supervisor (§11.1), never a worker.
+
+- **Claims are required.** A dispatch (`nucleic_worker`, `nucleic_delegate_plan` task, or a re-bind)
+  must carry `files` (it writes) or `read_only:true` (it doesn't). Neither is refused; both is refused.
+  This closes the old hole where omitting `files` produced an unrestricted worker. A ledger row with
+  nothing claimed is the read-only declaration, and `orchestraScopeDenial` refuses every write for it
+  (an empty scope used to mean *unrestricted*; that now describes only a worker with no row at all).
+- **Exclusive by path, explicit opt-in to share.** A claim overlapping another running worker's
+  (`ConflictDetector.pathsOverlap`: a directory claim covers the files beneath it, `src` never
+  matches `src2`) is refused with the owner's worker id, task and region named. Two claims coexist
+  only if **both** entries set `shared:true` **and** both name a `region`; a whole-file claim cannot be
+  shared. Claims only conflict within one supervisor — two fan-outs contend through the lock system.
+- **One checked path.** The same check guards spawn, re-bind, `nucleic_update_worker` and the
+  `files` grant on `nucleic_reply_to_worker`. The claim is reserved synchronously under a placeholder
+  id *before* `createSession` suspends, so two dispatches in flight cannot both pass the check; a
+  refusal creates no session. Steps of one sequence don't count against each other (they run in
+  order); tasks of one batch do.
+- **The supervisor takes the real lock at claim time.** Before a worker's slot or first turn, its run
+  task calls `arbitrate` for the claimed paths, so the holder of record is the supervisor and the wait
+  (if an outside chat holds a file) is the ordinary lock queue — inside the *worker's* run task, so the
+  supervisor's dispatch call has already returned. A mid-run grant starts the same acquisition for the
+  added paths. Release is unchanged (§4.4): a claim ends with the worker's run, but the lock stays
+  with the supervisor until the work lands.
+- **`nucleic_scope_ledger`** (supervisor only): `list` (every live worker, state, claims, and where
+  each claim's lock stands — held by this chat / blocked by “X” / queued / not yet taken), `check`
+  (dry run: who owns these paths), `release` (free paths from a worker's claim) and `transfer` (move
+  paths between two workers in one step). A claim moves or frees whole: naming one file of a directory
+  claim is refused. Only the owning supervisor may maintain its table.
+- **Compaction.** The Compact-button roster carries each worker's claimed files, and the supervisor
+  prompt tells it to call `list` after a summary rather than trust it. The table itself lives in the
+  app, so Claude's auto-compaction cannot lose it.
+- **Lifetime.** Rows are in memory only, like the scope map they replace: a row ends with its worker's
+  run (including a prepared sequence step that never started) and all of a supervisor's rows end at
+  turn teardown, because the fan-out does.
+
+Limits: `region` is still advisory prose (§11.2). Eager locking means a directory claim locks the
+whole directory for outside chats, so claim files unless a worker truly owns the area. The lock state
+in `list` reads the local lock manager; a project whose lock authority is another device reports
+"not yet taken".
 
 ---
 

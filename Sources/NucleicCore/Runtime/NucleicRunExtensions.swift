@@ -37,6 +37,9 @@ public enum OrchestraArchiveSubsessionHandlerKey: RunExtensionKey {
 public enum OrchestraUpdateWorkerHandlerKey: RunExtensionKey {
     public static let defaultValue: OrchestraUpdateWorkerHandler? = nil
 }
+public enum OrchestraLedgerHandlerKey: RunExtensionKey {
+    public static let defaultValue: OrchestraLedgerHandler? = nil
+}
 public enum OrchestraAskSupervisorHandlerKey: RunExtensionKey {
     public static let defaultValue: OrchestraAskSupervisorHandler? = nil
 }
@@ -74,6 +77,7 @@ extension RunExtensions {
         orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler?,
         orchestraArchiveSubsessionHandler: OrchestraArchiveSubsessionHandler?,
         orchestraUpdateWorkerHandler: OrchestraUpdateWorkerHandler?,
+        orchestraLedgerHandler: OrchestraLedgerHandler? = nil,
         orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler?,
         meshMessaging: MeshMessagingHandlers?,
         knowledge: KnowledgeToolHandlers?,
@@ -99,6 +103,9 @@ extension RunExtensions {
         }
         if let orchestraUpdateWorkerHandler {
             bag[OrchestraUpdateWorkerHandlerKey.self] = orchestraUpdateWorkerHandler
+        }
+        if let orchestraLedgerHandler {
+            bag[OrchestraLedgerHandlerKey.self] = orchestraLedgerHandler
         }
         if let orchestraAskSupervisorHandler {
             bag[OrchestraAskSupervisorHandlerKey.self] = orchestraAskSupervisorHandler
@@ -164,6 +171,10 @@ extension NucleicRunExtensionReading {
     /// Supervisor-side live worker reconfiguration: exposes `nucleic_update_worker`.
     public var orchestraUpdateWorkerHandler: OrchestraUpdateWorkerHandler? {
         extensions[OrchestraUpdateWorkerHandlerKey.self]
+    }
+    /// Supervisor-side write-scope ledger: exposes `nucleic_scope_ledger` (LOCKING §11.8).
+    public var orchestraLedgerHandler: OrchestraLedgerHandler? {
+        extensions[OrchestraLedgerHandlerKey.self]
     }
     /// Worker-side Orchestra handler: exposes `nucleic_ask_supervisor`. Present *only* for a
     /// machine-spawned worker run — its presence is what tells the backend this run is a worker.
@@ -243,6 +254,7 @@ extension RunSpec {
         orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler? = nil,
         orchestraArchiveSubsessionHandler: OrchestraArchiveSubsessionHandler? = nil,
         orchestraUpdateWorkerHandler: OrchestraUpdateWorkerHandler? = nil,
+        orchestraLedgerHandler: OrchestraLedgerHandler? = nil,
         orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
         meshMessaging: MeshMessagingHandlers? = nil,
         knowledge: KnowledgeToolHandlers? = nil,
@@ -272,6 +284,7 @@ extension RunSpec {
                 orchestraReplyToWorkerHandler: orchestraReplyToWorkerHandler,
                 orchestraArchiveSubsessionHandler: orchestraArchiveSubsessionHandler,
                 orchestraUpdateWorkerHandler: orchestraUpdateWorkerHandler,
+                orchestraLedgerHandler: orchestraLedgerHandler,
                 orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
                 meshMessaging: meshMessaging, knowledge: knowledge, obsidian: obsidian,
                 obsidianEvents: obsidianEvents, pullRequestReview: pullRequestReview,
@@ -297,6 +310,7 @@ extension ResumeSpec {
         orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler? = nil,
         orchestraArchiveSubsessionHandler: OrchestraArchiveSubsessionHandler? = nil,
         orchestraUpdateWorkerHandler: OrchestraUpdateWorkerHandler? = nil,
+        orchestraLedgerHandler: OrchestraLedgerHandler? = nil,
         orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
         meshMessaging: MeshMessagingHandlers? = nil,
         knowledge: KnowledgeToolHandlers? = nil,
@@ -323,6 +337,7 @@ extension ResumeSpec {
                 orchestraReplyToWorkerHandler: orchestraReplyToWorkerHandler,
                 orchestraArchiveSubsessionHandler: orchestraArchiveSubsessionHandler,
                 orchestraUpdateWorkerHandler: orchestraUpdateWorkerHandler,
+                orchestraLedgerHandler: orchestraLedgerHandler,
                 orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
                 meshMessaging: meshMessaging, knowledge: knowledge, obsidian: obsidian,
                 obsidianEvents: obsidianEvents, pullRequestReview: pullRequestReview,

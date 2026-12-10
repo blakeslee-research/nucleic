@@ -61,7 +61,8 @@ struct UnifiedProjectionEndToEndTests {
             // an approval; the second is therefore queued by prepareOrchestraWorker itself.
             let approvalSpawn = await owner.spawnOrchestraWorker(
                 OrchestraWorkerRequest(
-                    task: "approval worker", prompt: "raise a write approval"),
+                    task: "approval worker", prompt: "raise a write approval",
+                    readOnly: true),
                 parent: parent, project: project)
             let approvalWorker = try spawnedWorkerID(approvalSpawn)
             try await requireEventually("the first worker never raised its approval") {
@@ -69,7 +70,8 @@ struct UnifiedProjectionEndToEndTests {
             }
 
             let queuedSpawn = await owner.spawnOrchestraWorker(
-                OrchestraWorkerRequest(task: "queued worker", prompt: "wait for the slot"),
+                OrchestraWorkerRequest(
+                    task: "queued worker", prompt: "wait for the slot", readOnly: true),
                 parent: parent, project: project)
             let queuedWorker = try spawnedWorkerID(queuedSpawn)
             let workerIDs: Set<SessionID> = [approvalWorker, queuedWorker]

@@ -88,7 +88,8 @@ struct OrchestraRestartRecoveryTests {
             }
             let supervisor = try #require(await store.liveSnapshot(supervisorID)).session
             let spawned = await store.spawnOrchestraWorker(
-                OrchestraWorkerRequest(task: "audit the parser", prompt: "find the bugs"),
+                OrchestraWorkerRequest(
+                    task: "audit the parser", prompt: "find the bugs", readOnly: true),
                 parent: supervisor, project: project)
             guard case .spawned(let id, _, _) = spawned else {
                 Issue.record("expected a worker spawn, got \(spawned)")

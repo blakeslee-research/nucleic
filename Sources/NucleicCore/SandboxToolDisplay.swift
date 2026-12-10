@@ -72,6 +72,7 @@ public enum SandboxToolDisplay {
         case MCPApprovalServer.orchestraReplyToWorkerToolName:  "Reply to subagent"
         case MCPApprovalServer.orchestraArchiveSubsessionToolName: "Archive subagent"
         case MCPApprovalServer.orchestraUpdateWorkerToolName:  "Update subagent"
+        case MCPApprovalServer.orchestraLedgerToolName:         "File ownership"
         case MCPApprovalServer.orchestraAskSupervisorToolName:  "Question for supervisor"
         case MCPApprovalServer.askUserToolName:                 "Question for you"
         case MCPApprovalServer.planReviewToolName:              "Plan review"
@@ -137,6 +138,7 @@ public enum SandboxToolDisplay {
         case MCPApprovalServer.orchestraReplyToWorkerToolName:  "Replying to a subagent…"
         case MCPApprovalServer.orchestraArchiveSubsessionToolName: "Archiving a subagent…"
         case MCPApprovalServer.orchestraUpdateWorkerToolName:  "Updating a subagent…"
+        case MCPApprovalServer.orchestraLedgerToolName:         "Checking file ownership…"
         case MCPApprovalServer.orchestraAskSupervisorToolName:  "Asking the supervisor…"
         // Both of these park the session on a human, which is the one thing a "working" row that
         // said "Running…" would hide: nothing is going to move until someone answers.
@@ -199,6 +201,7 @@ public enum SandboxToolDisplay {
         case MCPApprovalServer.orchestraReplyToWorkerToolName:  ("replytoworker", "Replied to a subagent")
         case MCPApprovalServer.orchestraArchiveSubsessionToolName: ("archivesubsession", "Archived a subagent")
         case MCPApprovalServer.orchestraUpdateWorkerToolName:  ("updateworker", "Updated a subagent")
+        case MCPApprovalServer.orchestraLedgerToolName:         ("scopeledger", "Checked file ownership")
         case MCPApprovalServer.orchestraAskSupervisorToolName:  ("asksupervisor", "Asked the supervisor")
         case MCPApprovalServer.askUserToolName:                 ("askuser", "Asked you")
         case MCPApprovalServer.planReviewToolName:              ("planreview", "Presented a plan")
@@ -254,6 +257,7 @@ public enum SandboxToolDisplay {
         case MCPApprovalServer.orchestraReplyToWorkerToolName:  "arrowshape.turn.up.left"
         case MCPApprovalServer.orchestraArchiveSubsessionToolName: "archivebox"
         case MCPApprovalServer.orchestraUpdateWorkerToolName:  "slider.horizontal.3"
+        case MCPApprovalServer.orchestraLedgerToolName:         "tablecells"
         case MCPApprovalServer.orchestraAskSupervisorToolName:  "questionmark.bubble"
         // Distinct from the supervisor's bubble: this one is pointed at a person.
         case MCPApprovalServer.askUserToolName:                 "person.crop.circle.badge.questionmark"
@@ -368,6 +372,12 @@ public enum SandboxToolDisplay {
             ].compactMap { $0 }
             return parts.isEmpty
                 ? arg("worker_id").map(singleLine) : parts.joined(separator: " ")
+
+        // The action is the whole story for a read; a change leads with the paths it touches.
+        case MCPApprovalServer.orchestraLedgerToolName:
+            let paths = (input["paths"]?.arrayValue ?? []).compactMap { $0.stringValue }
+            let action = arg("action") ?? "list"
+            return paths.isEmpty ? action : "\(action) \(paths.joined(separator: ", "))"
 
         case MCPApprovalServer.orchestraAskSupervisorToolName:
             return arg("question").map(singleLine)
