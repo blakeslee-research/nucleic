@@ -26,6 +26,10 @@ public actor WorkspaceLeaseServer: WorkspaceLeaseServing {
         let provider: any WorkspaceExecProvider
         var local: WorkspaceLease?
         var acquiring: Task<WorkspaceLease, Error>?
+        /// The capacity a deferred hold reserved (OPT-0.7.3). The deferred acquire presents it, and
+        /// a successful one turns it into the provider's hold (it is gone from here then); a failed
+        /// one leaves it (the first command retries); releasing the lease gives it back.
+        var reservation: (any WorkspaceCapacityReserving)?
     }
     private var entries: [UUID: Entry] = [:]
     private var runFactory: (any WorkspaceRunBackendFactory)?
@@ -105,11 +109,26 @@ public actor WorkspaceLeaseServer: WorkspaceLeaseServing {
                 spec: spec, architecture: resolution.architecture, emulated: resolution.emulated,
                 guestWorktreePath: worktree.guestPath))
         }
+        // The checkout is deferred (C5 P8), the capacity is not (OPT-0.7.3): a provider that has a
+        // limit reserves room for this lease now, or the lease is refused here and the borrower
+        // fails over at once instead of finding out at its first command.
+        let reservation = provider as? any WorkspaceCapacityReserving
+        if let reservation {
+            guard await reservation.reserveCapacity(for: resolution.spec, leaseID: offer.leaseID) else {
+                throw WorkspaceLeaseRefusalError(.capacity)
+            }
+            if Task.isCancelled {
+                // The admission was abandoned while reserving: nothing will hold the room.
+                await reservation.releaseReservation(leaseID: offer.leaseID)
+                throw CancellationError()
+            }
+        }
         let hold = WorkspaceLease(
             id: offer.leaseID, workspace: WorkspaceID(name: offer.spec.logicalName, workspaceClass: kind),
             physicalName: offer.spec.logicalName, generation: 0, owner: offer.sessionID,
             ownerGeneration: offer.ownerGeneration, acquiredAt: Date())
-        entries[hold.id] = Entry(offer: offer, resolution: resolution, provider: provider)
+        entries[hold.id] = Entry(
+            offer: offer, resolution: resolution, provider: provider, reservation: reservation)
         return (hold, WorkspaceLeaseResolution(
             spec: resolution.spec, architecture: resolution.architecture, emulated: resolution.emulated,
             guestWorktreePath: offer.spec.worktree?.guestPath ?? resolution.guestWorktreePath))
@@ -154,6 +173,13 @@ public actor WorkspaceLeaseServer: WorkspaceLeaseServing {
                     }
                     spec = try Self.mount(spec, tree: tree, guestPath: worktree.guestPath)
                 }
+                // The reserved lease's own acquire presents its reservation, so the provider turns
+                // that room into the hold; any other acquire counts the reservation as taken.
+                if let reservation = entry.reservation {
+                    return try await reservation.acquireReserved(
+                        leaseID: lease.id, spec, for: lease.owner,
+                        ownerGeneration: lease.ownerGeneration, kind: .run)
+                }
                 return try await entry.provider.acquire(
                     spec, for: lease.owner, ownerGeneration: lease.ownerGeneration, kind: .run)
             }
@@ -163,19 +189,34 @@ public actor WorkspaceLeaseServer: WorkspaceLeaseServing {
         do { local = try await task.value }
         catch {
             entries[lease.id]?.acquiring = nil
+            // The deferred acquire failed (no checkout, a provider error), but the lease is still
+            // granted and its first command retries: the reservation stays, or another lease could
+            // take the room and the retry would be refused. It goes when the lease is released.
             throw error
         }
         guard entries[lease.id] != nil else { throw WorkspaceExecError.unknownLease }
         entries[lease.id]?.local = local
         entries[lease.id]?.acquiring = nil
+        // The provider turned the reservation into its own hold: nothing is left to give back.
+        entries[lease.id]?.reservation = nil
         return local
     }
 
     public func release(_ lease: WorkspaceLease) async {
         guard let entry = entries.removeValue(forKey: lease.id) else { return }
         if let local = entry.local { await entry.provider.release(local) }
-        else if let task = entry.acquiring, let local = try? await task.value {
-            await entry.provider.release(local)
+        else if let task = entry.acquiring {
+            // The deferred acquire is in flight: let it end first (the room is not free while the
+            // guest comes up). A success consumed the reservation and the hold is released; a
+            // failure left it, and it goes back now.
+            let local = try? await task.value
+            if let reservation = entry.reservation {
+                await reservation.releaseReservation(leaseID: lease.id)
+            }
+            if let local { await entry.provider.release(local) }
+        } else if let reservation = entry.reservation {
+            // Released before any command acquired: the room goes back.
+            await reservation.releaseReservation(leaseID: lease.id)
         }
     }
 
@@ -245,4 +286,39 @@ private final class ObservedExecHandle: ProcessHandle, @unchecked Sendable {
         }
         return code
     }
+}
+
+/// A lease provider with a limited number of workspaces (OPT-0.7.3). A worktree lease whose
+/// checkout is not there yet is granted as a logical hold and acquired at its first command (C5
+/// P8); without a reservation a full grantor would grant it anyway and fail that command, too late
+/// for the borrower to place the lease elsewhere. ``WorkspaceLeaseServer`` reserves when it grants
+/// such a hold and refuses the lease (`.capacity`) when the provider has no room.
+///
+/// A reservation is identified by the lease id it was made for, and the reserved lease's own
+/// deferred acquire presents that id (``acquireReserved(leaseID:_:for:ownerGeneration:kind:)``), so
+/// the provider turns that very room into the hold. The provider's ordinary
+/// `WorkspaceLeasing.acquire` is any other acquire: it counts every outstanding reservation as
+/// taken. A reservation ends exactly once: consumed by a successful ``acquireReserved``, or given
+/// back by ``releaseReservation(leaseID:)`` (the lease was released first). A failed
+/// ``acquireReserved`` leaves it, because the lease is still granted and its first command retries.
+///
+/// `package`: no provider in this package adopts it yet. The app's providers live in another
+/// package and cannot, until the owner decides to publish it.
+package protocol WorkspaceCapacityReserving: Sendable {
+    /// Reserve room for one workspace of `spec` for the lease `leaseID`; false when there is none.
+    /// While the reservation stands, every acquire other than the lease's own counts the room as
+    /// taken.
+    func reserveCapacity(for spec: WorkspaceSpec, leaseID: UUID) async -> Bool
+    /// The acquire of the reserved lease `leaseID`: the provider's ordinary acquire, admitted on
+    /// that lease's reservation. On success the reservation becomes the returned hold (the provider
+    /// counts the hold from then on, with no moment in which both count, or neither). On failure
+    /// the reservation stays, so a retry finds its room. When `leaseID` holds no reservation (it was
+    /// released meanwhile) this is an ordinary acquire.
+    func acquireReserved(
+        leaseID: UUID, _ spec: WorkspaceSpec, for owner: SessionID, ownerGeneration: UInt64?,
+        kind: WorkspaceLease.Kind
+    ) async throws -> WorkspaceLease
+    /// Give back `leaseID`'s reservation. Idempotent, and a no-op once ``acquireReserved`` consumed
+    /// it or for an id that never reserved.
+    func releaseReservation(leaseID: UUID) async
 }

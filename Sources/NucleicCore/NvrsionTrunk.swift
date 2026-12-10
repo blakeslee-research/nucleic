@@ -1,5 +1,8 @@
 import Foundation
 import HydrangeaCore
+#if os(Linux)
+@_spi(HostSafety) import HydrangeaHostSafety
+#endif
 
 // os.Logger on Darwin; the stderr shim in LinuxSupport.swift elsewhere.
 #if canImport(os)

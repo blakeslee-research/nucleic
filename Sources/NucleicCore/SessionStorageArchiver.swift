@@ -10,6 +10,9 @@ import Darwin
 #elseif canImport(Glibc)
 import Glibc
 #endif
+#if os(Linux)
+@_spi(HostSafety) import HydrangeaHostSafety
+#endif
 
 /// Compresses one session's on-disk storage — the `…/sessions/<id>/` directory holding the
 /// canonical `transcript.jsonl`, its render sidecars, and the agent home (`claude-home/`) — into

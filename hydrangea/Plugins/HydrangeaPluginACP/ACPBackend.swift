@@ -94,12 +94,10 @@ public actor ACPBackend: AgentBackend {
     /// `teardownTurn()` releases it, which arms the container's idle timer.
     private var runWorkspaces: (any HydrangeaWorkspaceExecPort)?
     private var runWorkspace: PreparedWorkspace?
-    #if os(macOS)
     /// The run's generation-scoped attachment; the host settles an emergency stop through it.
     private var runAttachment: WorkspaceRunAttachment?
     /// The attachment's turn-activity feed (D2's 90-second expected-activity lease, host-owned).
     private var containerTurnActivityPublisher: WorkspaceRunActivity?
-    #endif
 
     private var handle: (any ProcessHandle)?
     private var rpc: JSONRPCConnection?
@@ -295,7 +293,6 @@ public actor ACPBackend: AgentBackend {
                     .container(cspec), session: run.sessionID, endpoint: lease)
                 runWorkspace = workspace
                 activeContainerName = workspace.containerName ?? cspec.name
-                #if os(macOS)
                 let attachment = await workspaces.attachRun(workspace) { [weak self] loss in
                     await self?.deliverWorkspaceRunLoss(loss)
                 }
@@ -303,7 +300,6 @@ public actor ACPBackend: AgentBackend {
                 containerTurnActivityPublisher = attachment.map {
                     WorkspaceRunActivity(workspaces: workspaces, attachment: $0)
                 }
-                #endif
                 var env = cspec.env.merging(run.extraEnv) { _, new in new }
                 // Git/gh/command interceptor: Grok's in-container shims POST observed ops to the
                 // shared per-container approval server (over the relayed socket, via the in-guest
@@ -404,9 +400,7 @@ public actor ACPBackend: AgentBackend {
             // 5. Run the turn. ACP's terminal is the session/prompt *response* (a stopReason), not
             //    a notification — so await it, then end the notification stream and let the drain
             //    deliver every buffered update before we settle (no trailing chunk dropped).
-            #if os(macOS)
             containerTurnActivityPublisher?.publish(.modelStreamOpen, expectsActivity: true)
-            #endif
             let promptResult = try? await rpc.request(
                 "session/prompt",
                 params: .object([
@@ -562,7 +556,6 @@ public actor ACPBackend: AgentBackend {
     /// isolation boundary).
     private func handleNotification(_ note: JSONRPCConnection.Notification) {
         for decoded in decoder.decode(method: note.method, params: note.params) {
-            #if os(macOS)
             let decodedAt = DispatchTime.now().uptimeNanoseconds
             containerTurnActivityPublisher?.publish(.decodedEvent, at: decodedAt)
             switch decoded.kind {
@@ -578,7 +571,6 @@ public actor ACPBackend: AgentBackend {
             default:
                 break
             }
-            #endif
             emit(decoded.kind, nativeType: decoded.nativeType)
         }
     }
@@ -602,17 +594,14 @@ public actor ACPBackend: AgentBackend {
     /// Tear down the just-finished turn's process + connection. `acpSessionID`/`backendSessionID`
     /// persist so the next `resume` reattaches the same session.
     private func teardownTurn() async {
-        var attachment: WorkspaceRunAttachment?
-        #if os(macOS)
         // Detach first, as the registration was dropped first: no restart outcome reaches a turn
         // that is tearing its process down.
-        attachment = runAttachment
+        let attachment = runAttachment
         containerTurnActivityPublisher = nil
         runAttachment = nil
         if let workspaces = runWorkspaces, let workspace = runWorkspace, let attachment {
             await workspaces.detachRun(workspace, attachment: attachment)
         }
-        #endif
         if let rpc { await rpc.close() }
         self.rpc = nil
         if let handle {
@@ -638,7 +627,6 @@ public actor ACPBackend: AgentBackend {
         activeContainerName = nil
     }
 
-    #if os(macOS)
     /// Settle an emergency container replacement on the ordinary ACP event surface.
     private func deliverWorkspaceRunLoss(_ loss: WorkspaceRunLoss) {
         guard loss.attachment == runAttachment, loss.isCurrent(),
@@ -653,7 +641,6 @@ public actor ACPBackend: AgentBackend {
             nativeType: nil)
         finishRun(outcome: .errored)
     }
-    #endif
 
     /// Cooperatively cancel the in-flight turn: ACP `session/cancel` (a notification); the agent
     /// halts and answers the outstanding `session/prompt` with `stopReason:"cancelled"`.
@@ -681,9 +668,7 @@ public actor ACPBackend: AgentBackend {
         guard let rpc else { return }
         switch request.method {
         case "session/request_permission":
-            #if os(macOS)
             containerTurnActivityPublisher?.publish(.pendingControl, expectsActivity: false)
-            #endif
             await handlePermissionRequest(request, rpc: rpc)
         case "fs/read_text_file", "fs/write_text_file":
             // We advertised clientCapabilities.fs = false, so the agent shouldn't call these; if it
@@ -860,7 +845,6 @@ public actor ACPBackend: AgentBackend {
     }
 
     private func emit(_ kind: AgentEvent.Kind, nativeType: String?) {
-        #if os(macOS)
         switch kind {
         case .approvalRequested:
             containerTurnActivityPublisher?.publish(.pendingControl, expectsActivity: false)
@@ -869,7 +853,6 @@ public actor ACPBackend: AgentBackend {
         default:
             break
         }
-        #endif
         provisionalSeq += 1
         continuation?.yield(
             AgentEvent(

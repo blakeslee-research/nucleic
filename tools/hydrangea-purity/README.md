@@ -25,6 +25,54 @@ There is no baseline allowance under `hydrangea/Plugins`: `baseline.json` carrie
 hit there prints as `UNCLASSIFIED` and fails `--strict-baseline` and `--mode fail`. The production
 baseline is unchanged by the root (178 hits, 8 of them `UNCLASSIFIED`, as before the root was added).
 
+The shared host-safety leaf (`HydrangeaHostSafety`, decision H3-D274 of
+[`HYDRANGEA_HOST_GIT_HARDENING_PLAN.md`](../../hydrangea/docs/HYDRANGEA_HOST_GIT_HARDENING_PLAN.md)) and
+its test target `HydrangeaHostSafetyTests` are brand-gated the same way, by exact directory name.
+
+## Surface mode (`--surface`)
+
+A second, independent gate on the public surface of `hydrangea/Sources` (H3-D274, H3-D282):
+
+```sh
+python3 tools/hydrangea-purity/check.py --surface
+# Also check the compiler's view of the module (symbol graphs made with -include-spi-symbols):
+python3 tools/hydrangea-purity/check.py --surface --symbol-graph <dir with HydrangeaHostSafety.symbols.json>
+# Regenerate the frozen surface (review the diff; it must not grow without the owner's approval):
+python3 tools/hydrangea-purity/check.py --surface --generate-baseline tools/hydrangea-purity/surface-baseline.json
+```
+
+It fails when:
+
+1. a declaration in `HydrangeaHostSafety` carries `public` without its own `@_spi(HostSafety)` (a
+   member of an SPI type needs its own attribute too), or the module contains `open`, a `public`
+   extension, `@usableFromInline`, `@inlinable`, `@_alwaysEmitIntoClient` or `@_exported import`;
+2. a declaration anywhere in `hydrangea/Sources` carries `@_spi(HostSafety)` and matches no entry of
+   `hydrangea/Sources/HydrangeaHostSafety/SPI-APPROVED.txt`, or carries `@_spi` with another group
+   name (an `@_spi(G) import` of another package is a consumer import and is not checked). An entry
+   matches by kind, qualified name and argument labels (`func SpawnSignalMask.applyEmptyMask(to:)`);
+   where the approved text spells exactly one full signature, the normalized signature (parameter
+   names dropped, spacing canonical) must be equal too. Implicit members (enum cases, protocol
+   requirements) are covered by their type's entry. An approved entry that no code declares yet is
+   fine;
+3. outside the module, a key of [`surface-baseline.json`](surface-baseline.json) grows: a new public
+   or open declaration (explicit, or implicit as a member of a `public extension` or a public
+   protocol, or a case of a public enum), a new overload of an existing name, a `public` member of a
+   non-public type (counted by its token, conservatively), a new `@usableFromInline`/`@inlinable`
+   declaration or a new `@_exported import`. Keys are per target, `<kind> <Qualified.name>(labels:)`,
+   with a count, so line movement causes no churn; a shrinking count prints a `NOTE` only;
+4. the scanner cannot attach a `public` token to a declaration (for example `public` inside a body),
+   or a file's braces do not balance. It fails closed rather than guess.
+
+The scanner is brace-aware over this tool's lexer (comments and strings blanked). Every `#if` branch
+is read (over-approximating), and the scope stack is restored at each `#elseif`/`#else`, so a header
+spelled differently per branch keeps the braces balanced. On `hydrangea/Sources` it attaches every
+`public` token to a declaration on the same line. The compiler's symbol graph stays the authority for
+the module: `--symbol-graph` reports any non-SPI symbol and any SPI symbol with no approved entry.
+
+The baseline is generated from a clean tree (`HEAD` plus the change under review, never a working
+tree with other people's uncommitted files). Regenerate it whenever an approved change moves the
+surface, and review that its diff only shrinks or carries the approved additions.
+
 The scan's own behavior is covered by a stdlib self-test:
 
 ```sh

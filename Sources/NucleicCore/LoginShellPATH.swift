@@ -1,4 +1,7 @@
 import Foundation
+#if os(Linux)
+@_spi(HostSafety) import HydrangeaHostSafety
+#endif
 
 /// Recovers the user's *login-shell* `PATH` so a GUI-launched app spawns CLIs the same way a
 /// Terminal launch would.

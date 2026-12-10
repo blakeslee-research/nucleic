@@ -2181,12 +2181,16 @@ public actor MCPApprovalServer {
         // Unlike an ordinary request/response, an SSE stream has no useful cancellation reply:
         // token teardown must close it immediately without waiting for a final flush (§6.A1).
         writer.closeImmediatelyOnTokenCancellation()
+        // The stream has no length: the transport frames it with chunked transfer encoding (it adds
+        // that to a head with no `Content-Length`) and the terminating chunk ends it, so the
+        // connection serves the client's next request unless the client asked to close.
+        let close = request.headers["connection"]?.lowercased() == "close"
         try? await writer.writeHead(
             status: 200, reason: "OK",
             headers: [
                 ("Content-Type", "text/event-stream"),
                 ("Cache-Control", "no-cache"),
-                ("Connection", "close"),
+                ("Connection", close ? "close" : "keep-alive"),
             ])
         let keepaliveFrame = Data(": keepalive\n\n".utf8)
         try? await writer.writeBody(keepaliveFrame)
@@ -2202,7 +2206,7 @@ public actor MCPApprovalServer {
         event.append(response.body)
         event.append(Data("\n\n".utf8))
         try? await writer.writeBody(event)
-        await writer.finish(close: true)
+        await writer.finish(close: close)
     }
 
     // MARK: - MCP / JSON-RPC dispatch

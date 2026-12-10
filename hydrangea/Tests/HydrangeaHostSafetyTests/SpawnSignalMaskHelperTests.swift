@@ -3,7 +3,7 @@ import Foundation
 import Glibc
 import Testing
 
-@testable import HydrangeaProtocol
+@_spi(HostSafety) import HydrangeaHostSafety
 
 /// `SpawnSignalMask` is what gives a spawned child an empty signal mask on Linux. A child takes the
 /// mask of the thread that spawns it, and every thread but the main one blocks SIGHUP, SIGINT and

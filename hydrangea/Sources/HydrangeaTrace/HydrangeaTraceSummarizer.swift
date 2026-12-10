@@ -118,19 +118,253 @@ public struct HydrangeaTraceSummarizer: Sendable {
             }
         }
 
-        // Environments active in the slice: those its events came from, and every environment
-        // attached to the session by the slice's end, each at its newest declared coverage.
-        var coverageByEnvironment: [String: HydrangeaTraceCoverage] = [:]
+        // Environments active in the slice (owner's ruling X-8, "only what the step used"), each at
+        // its newest declared coverage from the `environment` events before the window's end:
+        //  (i)   an environment that produced a non-agent event in the slice;
+        //  (ii)  the place the step's tool call ran, as the producer stated it on the call's event
+        //        or on the event that started the step (see "Agent events" below);
+        //  (iii) the session's container environments as of the window's end: the newest declared
+        //        container, and any other container still live (declared coverage other than
+        //        `none`, the stop mark). A live container a newer one has shadowed stays counted,
+        //        so dropping it can never turn a step that acted there, unobserved, into
+        //        `notObserved`.
+        // An environment attached earlier and not used in the step (a `host_exec` in turn 0, a
+        // macOS VM) no longer taints it. The wire has no detach event, so a background process an
+        // earlier step left running in such an environment is not seen (the ruling's accepted risk).
+        //
+        // **Agent events.** A tool call is tied to its step by its call id, never by the order of
+        // events: the adapters announce a call (`toolCallStarted`) before the event that starts
+        // its step, so the announcement lands in the previous step while the step's own start
+        // carries the same target (the node stamps both). A call event whose call id a stamped
+        // start in ANOTHER step names is counted there only; one with no such start counts where
+        // it was placed. A step start the node could not stamp (its in-memory table of pending
+        // calls had lost the call: a paused and continued turn, a restart, more than 64 pending
+        // calls; or the call was never announced: a Codex `fileChange`) is tied here instead (see
+        // `tie`): to the stamped announcement of the same call id in this step, or else to the
+        // newest one earlier in the trace that no step start of that id has followed yet (a call
+        // id may be reused), unresolved when such announcements disagree; that stamp is counted
+        // in this step. A start this build could not tie carries the "untied" value and is never
+        // read by the older rule: with no tie it is unresolved. Each event that states a place is
+        // read as one of:
+        //  - a reference: that environment, at its declared coverage (`unknown` when it never
+        //    declared one);
+        //  - "own": the agent's own environment. Nothing extra only when a declared, live
+        //    container carries the agent marker (the agent's pid on its `environment` event: the
+        //    container that runs THIS session's agent; a scratch box never has one). Otherwise the
+        //    agent may be running on the host, so the host is counted at its declared coverage
+        //    (`unknown`: nothing observes it);
+        //  - "unresolved": the call left the agent's own environment, to somewhere nothing can
+        //    name. One environment that can never be covered is counted, so the step reads
+        //    `unknown` whatever else was declared;
+        //  - the producer's own host, with no declared coverage and none on the event (the
+        //    placeholder): the event was recorded before places were stated. Such a step is read
+        //    by the older rule: every environment declared before the window's end counts, at its
+        //    declared coverage. The same holds for a step with nothing stating a place, unless a
+        //    stamped event before the window proves the trace is newer (a step with no tool call
+        //    at all). The decision is per step: a trace that continued across an upgrade has both
+        //    kinds.
+        // The older rule counts only environments that DECLARED themselves, and the host and the
+        // unresolved value never do. So wherever it is applied to a step of a trace that states
+        // places (a stamped event precedes the step) the host is counted too, at its declared
+        // coverage or `unknown`. And a step start that stays untied in a trace that states places
+        // (a stamped event precedes it) is never read by it: the call it started may have acted
+        // anywhere, so it adds the unresolved environment. Every one of these can only turn a
+        // `notObserved` into an `unknown`: a prompt too many, never one too few. A trace recorded
+        // entirely by the older build (every tool-call event a placeholder, none stamped) reads
+        // exactly as before, whatever is declared (the owner's decision: keep the old rule for
+        // old traces).
+        var declared: [String: HydrangeaTraceCoverage] = [:]
+        var containers: [String] = []
+        // The containers whose declaration carried the agent's pid: they run this session's agent.
+        var agentContainers = Set<String>()
         for event in events {
             if let windowEnd, event.cursor >= windowEnd { break }
-            if case .environment(let environment) = event.body {
-                coverageByEnvironment[environment.environment.id] = environment.coverage
+            guard case .environment(let environment) = event.body else { continue }
+            let id = environment.environment.id
+            declared[id] = environment.coverage
+            if environment.environment.kind.known == .container {
+                containers.removeAll { $0 == id }
+                containers.append(id)
+                if environment.agentPid != nil { agentContainers.insert(id) }
+            }
+        }
+        var coverageByEnvironment: [String: HydrangeaTraceCoverage] = [:]
+        for id in containers {
+            if id == containers.last || declared[id] != HydrangeaTraceCoverage.none {
+                coverageByEnvironment[id] = declared[id]
             }
         }
         for event in slice where event.attribution.source != .agent {
             let id = event.attribution.environment.id
-            let declared = coverageByEnvironment[id] ?? event.attribution.coverage
-            coverageByEnvironment[id] = declared.intersection(event.attribution.coverage)
+            let known = coverageByEnvironment[id] ?? declared[id] ?? event.attribution.coverage
+            coverageByEnvironment[id] = known.intersection(event.attribution.coverage)
+        }
+
+        enum Stamp { case placeholder, untied, own, unresolved, reference }
+        func stamp(_ event: HydrangeaTraceEvent) -> Stamp {
+            let attribution = event.attribution
+            if attribution.environment.isUntiedToolTarget { return .untied }
+            if attribution.environment.isUnresolvedToolTarget { return .unresolved }
+            if attribution.environment.isOwnToolTarget { return .own }
+            let producer = HydrangeaTraceEnvironmentRef(.host, id: attribution.host)
+            let unattributed = attribution.environment == producer
+                && declared[attribution.environment.id] == nil && !attribution.coverage.isKnown
+            return unattributed ? .placeholder : .reference
+        }
+        func agentStep(_ event: HydrangeaTraceEvent) -> HydrangeaTraceAgentStep? {
+            guard event.attribution.source == .agent, case .agentStep(let agent) = event.body
+            else { return nil }
+            return agent
+        }
+        // The calls whose own step start (another step than this one) states a place.
+        var startedElsewhere: [String: HydrangeaTraceEnvironmentRef] = [:]
+        for event in events where event.attribution.turn == turn {
+            guard let agent = agentStep(event), agent.phase == .stepStarted,
+                let callID = agent.toolCallID, let index = agent.stepIndex, index != step,
+                stamp(event) != .placeholder, stamp(event) != .untied
+            else { continue }
+            startedElsewhere[callID] = event.attribution.environment
+        }
+        /// Whether an event that started a step or announced a call, and states a place, comes
+        /// before `limit` (any such event when `limit` is nil): the trace states places from there on.
+        func statedBefore(_ limit: HydrangeaTraceCursor?) -> Bool {
+            events.contains { event in
+                guard limit.map({ event.cursor < $0 }) ?? true, let agent = agentStep(event),
+                    agent.phase == .toolCall || agent.phase == .stepStarted
+                else { return false }
+                return stamp(event) != .placeholder
+            }
+        }
+        /// A stamped event that announces call `callID` (a placeholder, an untied or a start never does).
+        func announcement(_ candidate: HydrangeaTraceEvent, _ callID: String) -> Bool {
+            guard let other = agentStep(candidate), other.phase == .toolCall,
+                other.toolCallID == callID
+            else { return false }
+            switch stamp(candidate) {
+            case .placeholder, .untied: return false
+            case .own, .unresolved, .reference: return true
+            }
+        }
+        enum Tie { case announced(HydrangeaTraceEvent), ambiguous, none }
+        /// The announcement a step start whose call the node could not tie is this step's. A call
+        /// id is not trusted to be unique, so:
+        ///  - an announcement INSIDE this step, placed after the start (the call announced after
+        ///    its step started), is this step's, whatever older announcements of the id exist,
+        ///    unless a step start of the same id in another step (stamped or not) follows it: then
+        ///    it is that later start's (a reused id announced early, before its own step started;
+        ///    review 6 F2). Two of this step's that disagree cannot be told apart: ambiguous;
+        ///  - otherwise one announced earlier in the trace, but never one a step start of the same
+        ///    id (another step, stamped or not) already followed: that announcement belonged to
+        ///    that start. Of the announcements since the newest such start, the newest is this
+        ///    step's; when they disagree about the place it cannot be told which: ambiguous.
+        func tie(_ start: HydrangeaTraceEvent, _ agent: HydrangeaTraceAgentStep) -> Tie {
+            guard let callID = agent.toolCallID else { return .none }
+            /// A start of call `callID` in another step than this one.
+            func startsAnotherStep(_ event: HydrangeaTraceEvent) -> Bool {
+                guard let other = agentStep(event), other.phase == .stepStarted,
+                    other.toolCallID == callID
+                else { return false }
+                return !(event.attribution.turn == turn
+                    && (other.stepIndex ?? event.attribution.step.index) == step)
+            }
+            let later = slice.filter { candidate in
+                candidate.cursor > start.cursor && announcement(candidate, callID)
+                    && !events.contains { $0.cursor > candidate.cursor && startsAnotherStep($0) }
+            }
+            if let first = later.first {
+                return later.allSatisfy { $0.attribution.environment == first.attribution.environment }
+                    ? .announced(first) : .ambiguous
+            }
+            var candidates: [HydrangeaTraceEvent] = []
+            for event in events where event.cursor < start.cursor {
+                guard let other = agentStep(event), other.toolCallID == callID else { continue }
+                if other.phase == .stepStarted {
+                    guard startsAnotherStep(event) else { continue }
+                    candidates.removeAll()
+                } else if announcement(event, callID) {
+                    candidates.append(event)
+                }
+            }
+            guard let newest = candidates.last else { return .none }
+            return candidates.allSatisfy {
+                $0.attribution.environment == newest.attribution.environment
+            } ? .announced(newest) : .ambiguous
+        }
+        var stated: [(event: HydrangeaTraceEvent, stamp: Stamp)] = []
+        var placeholderToolCall = false
+        var placeholderStart = false
+        for event in slice {
+            guard let agent = agentStep(event) else { continue }
+            let kind = stamp(event)
+            if kind != .placeholder, agent.phase == .toolCall, let callID = agent.toolCallID,
+                startedElsewhere[callID] == event.attribution.environment
+            {
+                continue
+            }
+            if kind == .placeholder, agent.phase == .toolCall { placeholderToolCall = true }
+            if kind == .placeholder || kind == .untied, agent.phase == .stepStarted {
+                // A step start nothing stamped (the older placeholder), or that this build stamped
+                // "untied". Tied first through the trace, to the stamped announcement of its call
+                // id that is its own (see `tie`), which counts as this step's.
+                switch tie(event, agent) {
+                case .announced(let announced):
+                    stated.append((announced, stamp(announced)))
+                    continue
+                case .ambiguous:
+                    stated.append((event, .unresolved))
+                    continue
+                case .none:
+                    break
+                }
+                // Untied. A start of this build says so ("untied"): the call may have acted
+                // anywhere, whatever precedes it. A start of an older build (the placeholder),
+                // in a trace that already states places, is read the same way; with nothing
+                // stated before it, it keeps the older rule.
+                if kind == .untied || statedBefore(event.cursor) {
+                    stated.append((event, .unresolved))
+                    continue
+                }
+                placeholderStart = true
+            }
+            stated.append((event, kind))
+        }
+        let stampedInStep = stated.contains { $0.stamp != .placeholder }
+        let stampedBefore = statedBefore(windowEnd)
+        let olderRule = placeholderToolCall
+            || (!stampedInStep && (placeholderStart || !stampedBefore))
+        // Where an agent that is not in a container runs: the host. Its id is the one the shell
+        // feed and the app's host reference use.
+        let hostID = "host"
+        func countHost() {
+            if coverageByEnvironment[hostID] == nil {
+                coverageByEnvironment[hostID] = declared[hostID] ?? .unknown
+            }
+        }
+        if olderRule {
+            for (id, declaredCoverage) in declared where coverageByEnvironment[id] == nil {
+                coverageByEnvironment[id] = declaredCoverage
+            }
+            // The host never declares, so the older rule alone would leave it out.
+            if statedBefore(windowStart) { countHost() }
+        }
+        // A declared, live container that runs this session's agent: where "own" calls ran.
+        let agentRunsInAContainer = containers.contains {
+            agentContainers.contains($0) && declared[$0] != HydrangeaTraceCoverage.none
+        }
+        for (event, kind) in stated {
+            switch kind {
+            case .placeholder:
+                break
+            case .own:
+                if !agentRunsInAContainer { countHost() }
+            case .unresolved, .untied:
+                coverageByEnvironment[HydrangeaTraceEnvironmentRef.unresolvedToolTarget.id] = .unknown
+            case .reference:
+                let id = event.attribution.environment.id
+                if coverageByEnvironment[id] == nil {
+                    coverageByEnvironment[id] = declared[id] ?? event.attribution.coverage
+                }
+            }
         }
         let environments = coverageByEnvironment.keys.sorted()
         let coverage = environments.isEmpty

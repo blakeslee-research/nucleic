@@ -174,6 +174,10 @@ public actor HydrangeaNodeTrace {
     }
     /// Per environment id: its latest coverage.
     private var coverage: [String: HydrangeaTraceCoverage] = [:]
+    /// Per session, the targets stated for this turn's tool calls (newest last, bounded): what the
+    /// step start with the same call id is stamped with.
+    private var toolTargets: [SessionID: [(callID: String, target: HydrangeaTraceEnvironmentRef)]] = [:]
+    private static let maxToolTargets = 64
     /// Per environment id: the backend CLI's init-namespace tgid of each session running in it. A
     /// shared container serves several sessions, each with its own CLI, so a bare per-container
     /// pid would let the last session's CLI replace the others'. A session's entry is replaced by
@@ -362,15 +366,54 @@ public actor HydrangeaNodeTrace {
             _ = await open(sessionID)
         }
         switch observation {
-        case .agent(let sessionID, let signal, let atMs):
+        case .agent(let sessionID, let signal, let atMs, let reported):
             if signal == .runFinished { forgetAgentPid(sessionID) }
             let placed = correlator.apply(signal, sessionID: sessionID, atMs: atMs)
+            // Where the tool call ran, stated on every tool call this build records: the
+            // producer's reference (the explicit "own" value and the unresolved value are
+            // references), or the UNRESOLVED value when the producer reported nothing (`nil`):
+            // a producer that does not say where a call ran never makes it read as harmless.
+            // The step's start carries the target of the SAME call id:
+            // the adapters announce a call (`toolCallStarted`) before the hook or item that starts
+            // its step, so the call event is placed in the previous step and only the call id ties
+            // it to the step it belongs to. Everything else keeps the producer's own host as a
+            // placeholder, which the summary reads as "recorded before targets were stated".
+            var target: HydrangeaTraceEnvironmentRef?
+            switch signal {
+            case .toolCallStarted(let callID, _):
+                let stated = reported ?? .unresolvedToolTarget
+                target = stated
+                var list = toolTargets[sessionID] ?? []
+                list.removeAll { $0.callID == callID }
+                list.append((callID, stated))
+                if list.count > Self.maxToolTargets { list.removeFirst(list.count - Self.maxToolTargets) }
+                toolTargets[sessionID] = list
+            case .stepStarted(let marker):
+                // A start this build could not tie (no call id, or a call that is not in the
+                // table: never announced, announced in an earlier turn, or pushed out) is stamped
+                // "untied": the summary then never reads it by the older rule, which an older
+                // build's unstamped start is read by.
+                // The start CONSUMES its call's entry (review 6 F3): a call id is not trusted to be
+                // unique, so a later start of the same id that nothing announced again reads
+                // untied instead of taking this call's target.
+                if let callID = marker.toolCallID,
+                    let index = toolTargets[sessionID]?.lastIndex(where: { $0.callID == callID })
+                {
+                    target = toolTargets[sessionID]?.remove(at: index).target
+                }
+                if target == nil { target = .untiedToolTarget }
+            case .runStarted, .turnStarted, .turnCompleted, .runFinished:
+                toolTargets[sessionID] = nil
+            case .toolResult, .stepCompleted, .paused:
+                break
+            }
             return [(sessionID, HydrangeaTraceEvent(
                 seq: 0, generation: 0, atMs: atMs, sessionID: sessionID,
                 attribution: HydrangeaTraceAttribution(
                     turn: placed.turn, step: placed.step, host: host,
-                    environment: HydrangeaTraceEnvironmentRef(.host, id: host),
-                    source: .known(.agent), coverage: .unknown),
+                    environment: target ?? HydrangeaTraceEnvironmentRef(.host, id: host),
+                    source: .known(.agent),
+                    coverage: target.flatMap { coverage[$0.id] } ?? .unknown),
                 body: .agentStep(placed.body)))]
 
         case .shell(let sessionID, let environment, let wireEvents, let atMs):
@@ -476,7 +519,7 @@ public actor HydrangeaNodeTrace {
     /// The sessions an observation files events under.
     private static func filedSessions(_ observation: HydrangeaTraceObservation) -> [SessionID] {
         switch observation {
-        case .agent(let sessionID, _, _), .shell(let sessionID, _, _, _),
+        case .agent(let sessionID, _, _, _), .shell(let sessionID, _, _, _),
             .environment(let sessionID, _, _), .brokerCredentialRead(let sessionID, _, _, _):
             [sessionID]
         case .kernel(_, _, let records, _):

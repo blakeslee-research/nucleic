@@ -52,12 +52,24 @@ public actor ToolEndpointServer: HydrangeaToolEndpointPort, ToolEndpointServerHa
     public nonisolated let configuration: ToolServerConfiguration
     private var registry: HostToolRegistry
     private var bindings: [String: Binding] = [:]
+    /// The tokens of the live leases, readable from a listener's event loop without awaiting this
+    /// actor: the admission resolver of every listener refuses any other token before a handler is
+    /// reserved or a body is read. Updated in step with `bindings` (see `lease`, `revoke`, `stop`).
+    private nonisolated let liveTokens = LiveTokens()
     private var loopback: ControlSocketServer?
     private var loopbackPort: UInt16?
     private var loopbackStart: Task<UInt16, Error>?
     private var unixListeners: [String: ControlSocketServer] = [:]
-    /// Leases holding each binder-bound socket; the socket closes when the last one releases.
+    /// Leases holding each binder-bound socket.
     private var socketHolders: [String: Set<String>] = [:]
+    /// Binder-bound sockets their owner retained (``retainSocket(_:forToken:)``): they stay listening
+    /// while no lease holds them, with the session that bound each. A workspace bind-mounts the
+    /// socket file into its container by inode, and the container outlives a turn, so the listener
+    /// (and with it the file) must too. It ends when the container does
+    /// (``releaseRetainedSocket(_:)``), with the owning session (`endSession`), or with the server.
+    /// With no lease held a retained socket serves no token, so every request on it is refused
+    /// exactly as an unknown token is.
+    private var retainedSockets: [String: SessionID] = [:]
     private var stopped = false
 
     public init(configuration: ToolServerConfiguration, tools: HostToolRegistry = HostToolRegistry())
@@ -130,6 +142,7 @@ public actor ToolEndpointServer: HydrangeaToolEndpointPort, ToolEndpointServerHa
             return try await listener.startUnix(path: path)
         } catch {
             unixListeners.removeValue(forKey: path)
+            retainedSockets.removeValue(forKey: path)
             throw ToolServerError.listenerDidNotBind(String(describing: error))
         }
     }
@@ -138,15 +151,31 @@ public actor ToolEndpointServer: HydrangeaToolEndpointPort, ToolEndpointServerHa
     public func stopListening(unixSocketPath path: String) {
         unixListeners.removeValue(forKey: path)?.stop()
         socketHolders.removeValue(forKey: path)
+        retainedSockets.removeValue(forKey: path)
+    }
+
+    /// The container a binder-bound socket was relayed into has stopped, so the socket no longer
+    /// has to outlive a turn: stop it now when no lease holds it, else when the last holder
+    /// releases. A path that was never retained is left alone.
+    package func releaseRetainedSocket(_ path: String) {
+        guard retainedSockets.removeValue(forKey: path) != nil else { return }
+        if socketHolders[path]?.isEmpty ?? true { stopListening(unixSocketPath: path) }
     }
 
     public func isListening(unixSocketPath path: String) -> Bool {
         unixListeners[path]?.isUnixListening(at: path) == true
     }
 
+    /// The Unix listener's connection and handler counters (active and peak), for tests that watch
+    /// whether a request reached a handler slot.
+    package func listenerStats(unixSocketPath path: String) -> ControlSocketTelemetrySnapshot? {
+        unixListeners[path]?.telemetry.snapshot()
+    }
+
     /// Stop every listener and revoke every lease. Blocked calls see their connection close.
     public func stop() {
         stopped = true
+        liveTokens.removeAll()
         for token in bindings.keys { cancelEverywhere(token: token) }
         bindings.removeAll()
         loopback?.stop()
@@ -155,12 +184,14 @@ public actor ToolEndpointServer: HydrangeaToolEndpointPort, ToolEndpointServerHa
         for listener in unixListeners.values { listener.stop() }
         unixListeners.removeAll()
         socketHolders.removeAll()
+        retainedSockets.removeAll()
     }
 
     // MARK: Binder support
 
     /// Bind `token`'s run to a Unix socket a workspace relays into its guest. The socket stays up
-    /// while any lease that bound it is live.
+    /// while any lease that bound it is live, and closes when the last one releases unless its
+    /// owner retained it (``retainSocket(_:forToken:)``).
     func bind(token: String, unixSocketPath path: String) async throws -> String {
         guard bindings[token] != nil else { throw ToolServerError.unknownEndpoint }
         let bound = try await listen(unixSocketPath: path)
@@ -174,14 +205,40 @@ public actor ToolEndpointServer: HydrangeaToolEndpointPort, ToolEndpointServerHa
         return bound
     }
 
+    /// Keep `path`, which `token`'s lease bound, listening after the last lease releases it: the
+    /// container it is relayed into outlives a turn and mounts the socket file by inode. Only a
+    /// caller that will also give the socket back (``releaseRetainedSocket(_:)``, when that
+    /// container stops) retains one; every other bound socket closes with its last lease. Returns
+    /// whether the socket is retained now (it is not when the lease is gone or the socket is not
+    /// the one this server is listening on).
+    @discardableResult
+    package func retainSocket(_ path: String, forToken token: String) -> Bool {
+        guard let binding = bindings[token], binding.boundSockets.contains(path),
+            unixListeners[path]?.isUnixListening(at: path) == true
+        else { return false }
+        retainedSockets[path] = binding.context.sessionID
+        return true
+    }
+
     /// Note the relayed control socket's host path for `token`'s run.
     func noteHostShellSocket(token: String, path: String?) {
         bindings[token]?.hostShellSocketPath = path
     }
 
+    /// `token` no longer holds `path`. The last holder leaving stops a listener nothing retained
+    /// (a bind that lost its lease while it bound); a retained one keeps listening with no holder.
     private func releaseSocket(_ path: String, from token: String) {
         socketHolders[path]?.remove(token)
-        if socketHolders[path]?.isEmpty ?? true { stopListening(unixSocketPath: path) }
+        guard socketHolders[path]?.isEmpty ?? true else { return }
+        if retainedSockets[path] == nil {
+            stopListening(unixSocketPath: path)
+        } else {
+            socketHolders.removeValue(forKey: path)
+            // The listener (and its file) stays for the container's next turn, but nothing that
+            // connected under the finished turn may linger into the idle period: close what is
+            // open, not the listening socket.
+            unixListeners[path]?.closeConnections()
+        }
     }
 
     // MARK: HydrangeaToolEndpointPort
@@ -236,6 +293,8 @@ public actor ToolEndpointServer: HydrangeaToolEndpointPort, ToolEndpointServerHa
                 placement: request.placement, token: token, emit: callbacks.emit,
                 cancelRun: callbacks.cancelRun),
             callbacks: callbacks, tools: offered)
+        // Admitted from here on, and before the caller can hand the token to anyone.
+        liveTokens.insert(token)
         return lease
     }
 
@@ -257,9 +316,16 @@ public actor ToolEndpointServer: HydrangeaToolEndpointPort, ToolEndpointServerHa
         for (token, binding) in bindings where binding.context.sessionID == session {
             revoke(token: token)
         }
+        // The session is over: its retained sockets go with it (the container may idle on, but no
+        // later turn of this session will bind its file again).
+        for (path, owner) in retainedSockets where owner == session {
+            releaseRetainedSocket(path)
+        }
     }
 
     private func revoke(token: String) {
+        // Refused at the door from this line on, before anything else is torn down.
+        liveTokens.remove(token)
         guard let binding = bindings.removeValue(forKey: token) else { return }
         cancelEverywhere(token: token)
         for path in binding.boundSockets { releaseSocket(path, from: token) }
@@ -273,13 +339,40 @@ public actor ToolEndpointServer: HydrangeaToolEndpointPort, ToolEndpointServerHa
     // MARK: Serving
 
     private nonisolated func makeListener() -> ControlSocketServer {
-        ControlSocketServer(policy: .approval) { [weak self] request, writer in
-            guard let self else {
-                await writer.finish(close: true)
-                return
-            }
-            await self.serve(request, writer: writer)
-        }
+        let live = liveTokens
+        return ControlSocketServer(
+            policy: .approval, label: "tool-server",
+            handler: { [weak self] request, writer in
+                guard let self else {
+                    await writer.finish(close: true)
+                    return
+                }
+                await self.serve(request, writer: writer)
+            },
+            // A request whose bearer token names no live lease is refused before a handler is
+            // reserved (the handler budget is process-wide) and before any body is read, so a
+            // process in a long-lived container cannot hold slots with made-up tokens. The status
+            // is the one `respond` gives such a request: 405 for a method other than POST, else 401.
+            admissionResolver: { method, _, headers in
+                let authorization = headers["authorization"] ?? ""
+                let token =
+                    authorization.hasPrefix("Bearer ") ? String(authorization.dropFirst(7)) : ""
+                if live.contains(token) { return .key(token) }
+                return .refuse(
+                    status: method == "POST" ? 401 : 405, reason: .unauthenticated,
+                    detail: token.isEmpty ? "absent" : "unknown")
+            })
+    }
+
+    /// What a listener's event loop sees of the live leases.
+    private final class LiveTokens: @unchecked Sendable {
+        private let lock = NSLock()
+        private var tokens: Set<String> = []
+
+        func insert(_ token: String) { lock.withLock { _ = tokens.insert(token) } }
+        func remove(_ token: String) { lock.withLock { _ = tokens.remove(token) } }
+        func removeAll() { lock.withLock { tokens.removeAll() } }
+        func contains(_ token: String) -> Bool { lock.withLock { tokens.contains(token) } }
     }
 
     private func binding(forToken token: String) -> Binding? { bindings[token] }
@@ -323,7 +416,8 @@ public actor ToolEndpointServer: HydrangeaToolEndpointPort, ToolEndpointServerHa
             && (incoming.headers["accept"] ?? "").contains("text/event-stream")
             && binding?.servesMCP == true && message?["method"]?.stringValue == "tools/call"
         if streams, let binding, let message {
-            await streamToolCall(message, binding: binding, writer: writer)
+            await streamToolCall(
+                message, binding: binding, writer: writer, close: incoming.requestsConnectionClose)
             return
         }
         let response = await respond(
@@ -341,15 +435,20 @@ public actor ToolEndpointServer: HydrangeaToolEndpointPort, ToolEndpointServerHa
     /// A gated call can block for minutes (a person answering a card). An HTTP client aborts a
     /// response that stays byte-silent past its own timeout, so an SSE-capable client gets the head
     /// at once, keepalive comments while the call blocks, then the result as one `data:` event.
+    ///
+    /// The stream has no length, so it is framed by chunked transfer encoding (the transport adds it
+    /// to a response head with no `Content-Length`) and ends with the terminating chunk; the
+    /// connection then serves the client's next request unless the client asked to close. A token
+    /// cancelled mid-stream still closes the connection at once.
     private nonisolated func streamToolCall(
-        _ message: JSONValue, binding: Binding, writer: ControlSocketResponseWriter
+        _ message: JSONValue, binding: Binding, writer: ControlSocketResponseWriter, close: Bool
     ) async {
         writer.closeImmediatelyOnTokenCancellation()
         try? await writer.writeHead(
             status: 200, reason: "OK",
             headers: [
                 ("Content-Type", "text/event-stream"), ("Cache-Control", "no-cache"),
-                ("Connection", "close"),
+                ("Connection", close ? "close" : "keep-alive"),
             ])
         let keepaliveFrame = Data(": keepalive\n\n".utf8)
         try? await writer.writeBody(keepaliveFrame)
@@ -363,7 +462,7 @@ public actor ToolEndpointServer: HydrangeaToolEndpointPort, ToolEndpointServerHa
         event.append((try? reply.encodedData()) ?? Data())
         event.append(Data("\n\n".utf8))
         try? await writer.writeBody(event)
-        await writer.finish(close: true)
+        await writer.finish(close: close)
     }
 
     private nonisolated func respond(

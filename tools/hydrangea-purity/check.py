@@ -63,6 +63,10 @@ PLUGIN_BRAND_STEMS = ("nucleic",)
 # gated from their first file, in both hydrangea/Sources and hydrangea/Tests.
 WORKSPACE_PARENT_ROOTS = ("hydrangea/Sources", "hydrangea/Tests")
 WORKSPACE_TARGET_PREFIX = "HydrangeaWorkspace"
+# hydrangea/docs/HYDRANGEA_HOST_GIT_HARDENING_PLAN.md H3-D274 (owner decision, 2026-12-08): the shared
+# host-safety leaf serves any host, so it is gated like the workspace targets (the embedding host's
+# names, paths and texts arrive as values). Exact directory names, in Sources and Tests alike.
+BRAND_GATED_TARGETS = ("HydrangeaHostSafety", "HydrangeaHostSafetyTests")
 
 
 def _is_brand_gated(relative_path: str) -> bool:
@@ -71,7 +75,7 @@ def _is_brand_gated(relative_path: str) -> bool:
     for parent in WORKSPACE_PARENT_ROOTS:
         if relative_path.startswith(parent + "/"):
             target = relative_path[len(parent) + 1 :].split("/", 1)[0]
-            return target.startswith(WORKSPACE_TARGET_PREFIX)
+            return target.startswith(WORKSPACE_TARGET_PREFIX) or target in BRAND_GATED_TARGETS
     return False
 
 
@@ -395,8 +399,835 @@ def load_baseline(path: Path) -> dict[str, dict[str, object]]:
     return entries
 
 
+# --------------------------------------------------------------------------------------------------
+# --surface: the public-surface gate (H3-D274, H3-D282; opt-2.6 plan §2.2).
+#
+# 1. In HydrangeaHostSafety every declaration that carries `public` must also carry its own
+#    `@_spi(HostSafety)`; `open`, `public extension`, ABI-exposing attributes and `@_exported import`
+#    are refused there outright.
+# 2. Every declaration carrying `@_spi(HostSafety)`, anywhere in hydrangea/Sources, matches an entry
+#    of SPI-APPROVED.txt (an entry may be approved but not yet written; never the other way round).
+#    `@_spi` with any other group name on a declaration is refused (an `@_spi(G) import` of another
+#    package is a consumer import, not a declaration, and is ignored).
+# 3. The rest of hydrangea/Sources is frozen against surface-baseline.json: a key whose count grows
+#    (a new public declaration, a new overload, a new `@usableFromInline`, a new `@_exported import`)
+#    fails; a shrinking count is reported, not failed.
+# 4. Fail closed: a `public` token the scanner cannot attach to a declaration fails, and so does a
+#    file whose braces do not balance (the attribution of its declarations is not trustworthy).
+#
+# The scanner is brace-aware over check.py's own lexer (comments and strings blanked). It reads
+# every `#if` branch (over-approximating, the safe direction) and restores the scope stack at each
+# `#elseif`/`#else`, so a header written differently per branch keeps the braces balanced. The
+# compiler's symbol graph is the authority for the module (--symbol-graph); the scan is the gate
+# that runs everywhere without a build.
+
+SURFACE_ROOT = "hydrangea/Sources"
+HOST_SAFETY_TARGET = "HydrangeaHostSafety"
+HOST_SAFETY_GROUP = "HostSafety"
+APPROVED_RELATIVE = f"{SURFACE_ROOT}/{HOST_SAFETY_TARGET}/SPI-APPROVED.txt"
+DEFAULT_SURFACE_BASELINE = Path(__file__).with_name("surface-baseline.json")
+
+_ACCESS = ("public", "open", "package", "internal", "fileprivate", "private")
+_MODIFIERS = frozenset(
+    _ACCESS
+    + (
+        "static", "final", "override", "required", "convenience", "mutating", "nonmutating", "lazy",
+        "weak", "unowned", "dynamic", "indirect", "nonisolated", "prefix", "postfix", "infix",
+        "distributed", "optional", "consuming", "borrowing",
+    )
+)
+_TYPE_KEYWORDS = frozenset(("struct", "class", "enum", "protocol", "actor", "extension"))
+_MEMBER_KEYWORDS = frozenset(
+    ("func", "init", "deinit", "subscript", "var", "let", "case", "typealias", "associatedtype",
+     "macro", "operator", "precedencegroup")
+)
+_DECL_KEYWORDS = _TYPE_KEYWORDS | _MEMBER_KEYWORDS | {"import"}
+# Attributes that publish an implementation into clients (ABI): refused in the module, frozen elsewhere.
+_ABI_ATTRIBUTES = ("usableFromInline", "inlinable", "_alwaysEmitIntoClient")
+_CONTINUATION = frozenset(("->", ",", ":", "&", "=", ".", "where", "(", "[", "<"))
+_SURFACE_TOKEN_RE = re.compile(r"`[A-Za-z_][A-Za-z0-9_]*`|[A-Za-z_][A-Za-z0-9_]*|[0-9][A-Za-z0-9_.]*|->|\S")
+
+
+@dataclass(frozen=True)
+class _Tok:
+    text: str
+    start: int
+    end: int
+    line: int
+    escaped: bool
+
+
+@dataclass(frozen=True)
+class _Scope:
+    kind: str  # file | type | extension | opaque
+    path: tuple[str, ...]
+    type_kind: str = ""
+    members_public: bool = False  # implicit members are public (public extension/protocol, enum cases)
+    spi: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
+class SurfaceDecl:
+    path: str
+    line: int
+    target: str
+    kind: str
+    qualified: str
+    labels: str
+    access: str | None  # the explicit access modifier, if any
+    surface: bool  # explicitly or implicitly public/open
+    own_spi: tuple[str, ...]
+    inherited_spi: tuple[str, ...]
+    attributes: tuple[str, ...]
+    signature: str
+    note: str = ""
+
+    @property
+    def approval_key(self) -> str:
+        kind = "property" if self.kind in ("var", "let") else self.kind
+        return f"{kind} {self.qualified}{self.labels}"
+
+    @property
+    def baseline_key(self) -> str:
+        if self.kind == "exported-import":
+            return f"@_exported import {self.qualified}"
+        key = f"{self.kind} {self.qualified}{self.labels}"
+        abi = [name for name in _ABI_ATTRIBUTES if name in self.attributes]
+        return (f"@{abi[0]} " + key) if abi and not self.surface else key
+
+
+@dataclass(frozen=True)
+class SurfaceProblem:
+    path: str
+    line: int
+    reason: str
+
+
+def _surface_tokens(masked: str) -> list[_Tok]:
+    tokens = []
+    line = 1
+    last = 0
+    for match in _SURFACE_TOKEN_RE.finditer(masked):
+        line += masked.count("\n", last, match.start())
+        last = match.start()
+        text = match.group(0)
+        escaped = text.startswith("`")
+        tokens.append(_Tok(text[1:-1] if escaped else text, match.start(), match.end(), line, escaped))
+    return tokens
+
+
+def _skip_balanced(tokens: list[_Tok], index: int) -> int:
+    pairs = {"(": ")", "[": "]"}
+    opener = tokens[index].text
+    closer = pairs[opener]
+    depth = 0
+    while index < len(tokens):
+        text = tokens[index].text
+        if text == opener:
+            depth += 1
+        elif text == closer:
+            depth -= 1
+            if depth == 0:
+                return index + 1
+        elif text in ("{", "}"):
+            return index  # never cross a brace: an unclosed paren must not swallow a scope
+        index += 1
+    return index
+
+
+def _word(token: _Tok) -> bool:
+    return token.escaped or bool(re.match(r"[A-Za-z_]", token.text))
+
+
+def _keyword(tokens: list[_Tok], index: int, words: Iterable[str]) -> bool:
+    if index >= len(tokens):
+        return False
+    token = tokens[index]
+    if token.escaped or token.text not in words:
+        return False
+    return not (index > 0 and tokens[index - 1].text == "." and tokens[index - 1].end == token.start)
+
+
+def _starts_new_line_declaration(tokens: list[_Tok], index: int) -> bool:
+    token = tokens[index]
+    if index == 0 or token.line == tokens[index - 1].line:
+        return False
+    if tokens[index - 1].text in _CONTINUATION:
+        return False
+    return token.text in ("@", "}", "#") or (not token.escaped and token.text in (_DECL_KEYWORDS | _MODIFIERS))
+
+
+def _parameter_labels(tokens: list[_Tok], index: int, subscript: bool) -> str:
+    """`(a b: T, _ c: U)` at `index` -> `(a:_:)`; empty when there is no parameter clause."""
+    if index >= len(tokens) or tokens[index].text != "(":
+        return ""
+    end = _skip_balanced(tokens, index)
+    labels: list[str] = []
+    segment: list[_Tok] = []
+    depth = 0
+    for token in tokens[index + 1 : end - 1] + [_Tok(",", 0, 0, 0, False)]:
+        if token.text in ("(", "[", "<") and not token.escaped:
+            depth += 1
+        elif token.text in (")", "]", ">") and not token.escaped:
+            depth -= 1
+        if token.text == "," and depth == 0 and not token.escaped:
+            head = []
+            for item in segment:
+                if item.text == ":" and not item.escaped:
+                    break
+                head.append(item)
+            names = [item.text for item in head if _word(item)]
+            if names:
+                labels.append(names[0] if (len(names) > 1 or not subscript) else "_")
+            segment = []
+            continue
+        segment.append(token)
+    return "(" + "".join(f"{label}:" for label in labels) + ")"
+
+
+def normalize_signature(text: str) -> str:
+    """One spelling per signature: internal parameter names dropped, spacing canonical."""
+    text = re.sub(r"\s+", " ", text.strip())
+    open_index = text.find("(")
+    if open_index >= 0:
+        depth = 0
+        close_index = -1
+        for index in range(open_index, len(text)):
+            if text[index] == "(":
+                depth += 1
+            elif text[index] == ")":
+                depth -= 1
+                if depth == 0:
+                    close_index = index
+                    break
+        if close_index > 0:
+            params, depth, current = [], 0, ""
+            for char in text[open_index + 1 : close_index]:
+                if char in "([<":
+                    depth += 1
+                elif char in ")]>":
+                    depth -= 1
+                if char == "," and depth == 0:
+                    params.append(current)
+                    current = ""
+                else:
+                    current += char
+            if current.strip():
+                params.append(current)
+            rewritten = []
+            for param in params:
+                head, colon, rest = param.partition(":")
+                names = head.split()
+                if colon and len(names) == 2:
+                    head = names[0]
+                rewritten.append(head.strip() + colon + rest)
+            text = text[: open_index + 1] + ",".join(rewritten) + text[close_index:]
+    text = re.sub(r"\s*([(),:<>\[\]{}&=?!]|->)\s*", r"\1", text)
+    return text.strip()
+
+
+def scan_surface_source(source: str, relative: str) -> tuple[list[SurfaceDecl], list[SurfaceProblem]]:
+    lexemes, masked = lex_swift(source)
+    # A blanked string literal must still read as a value: `let x = "..."` ends there, and the next
+    # line's declaration must not look like the continuation of a dangling `=`.
+    marked = list(masked)
+    for lexeme in lexemes:
+        if lexeme.kind == "string" and lexeme.start > 0:
+            marked[lexeme.start - 1] = '"'
+    masked = "".join(marked)
+    tokens = _surface_tokens(masked)
+    parts = relative.split("/")
+    target = parts[2] if len(parts) > 3 and relative.startswith(SURFACE_ROOT + "/") else "<root>"
+    decls: list[SurfaceDecl] = []
+    problems: list[SurfaceProblem] = []
+    # A single-line string literal that runs across a newline is not Swift. It is what a bare regex
+    # literal with an odd number of quotes (`/"/`) looks like to this lexer, which would then read the
+    # code after it as string content and never see its declarations: refused, never skipped.
+    for lexeme in lexemes:
+        if lexeme.kind == "string" and "\n" in lexeme.text and source[lexeme.start - 3 : lexeme.start] != '"""':
+            problems.append(SurfaceProblem(
+                relative, source.count("\n", 0, lexeme.start) + 1,
+                "a single-line string literal runs across a newline (an unbalanced quote, or a regex "
+                "literal the scanner cannot read): the declarations after it would be hidden"))
+    stack: list[_Scope] = [_Scope("file", ())]
+    # One entry per open #if: (the stack at the #if, the stack at the end of its first branch).
+    directives: list[tuple[list[_Scope], list[_Scope] | None]] = []
+    count = len(tokens)
+    index = 0
+
+    def problem(token: _Tok, reason: str) -> None:
+        problems.append(SurfaceProblem(relative, token.line, reason))
+
+    while index < count:
+        token = tokens[index]
+        scope = stack[-1]
+        if token.text == "#" and not token.escaped and (index == 0 or tokens[index - 1].line < token.line):
+            word = tokens[index + 1].text if index + 1 < count and tokens[index + 1].line == token.line else ""
+            if word == "if":
+                directives.append((list(stack), None))
+            elif word in ("elseif", "else") and directives:
+                at_if, first_end = directives[-1]
+                directives[-1] = (at_if, first_end if first_end is not None else list(stack))
+                stack = list(at_if)
+            elif word == "endif" and directives:
+                at_if, first_end = directives.pop()
+                if first_end is not None:
+                    stack = first_end
+            while index < count and tokens[index].line == token.line:
+                index += 1
+            continue
+        if token.text == "{" and not token.escaped:
+            stack.append(_Scope("opaque", scope.path, spi=scope.spi))
+            index += 1
+            continue
+        if token.text == "}" and not token.escaped:
+            if len(stack) > 1:
+                stack.pop()
+            else:
+                problem(token, "unbalanced braces: a `}` closes no scope")
+            index += 1
+            continue
+        if scope.kind == "opaque":
+            if _keyword(tokens, index, ("public",)):
+                problem(token, "unattributed `public` (inside a body, not on a declaration the scanner can attach)")
+            elif _keyword(tokens, index, ("open",)) and index + 1 < count and (
+                tokens[index + 1].text in (_DECL_KEYWORDS | _MODIFIERS)
+            ):
+                problem(token, "unattributed `open` (inside a body)")
+            index += 1
+            continue
+        if token.text in ("(", "[") and not token.escaped:
+            index = max(_skip_balanced(tokens, index), index + 1)
+            continue
+        starts = token.text == "@" or _keyword(tokens, index, _MODIFIERS | _DECL_KEYWORDS)
+        if not starts:
+            index += 1
+            continue
+
+        # Attributes and modifiers, then the declaration keyword.
+        cursor = index
+        attributes: list[str] = []
+        own_spi: list[str] = []
+        modifiers: list[tuple[str, bool]] = []  # (word, has an argument such as `(set)`)
+        while cursor < count:
+            current = tokens[cursor]
+            if current.text == "@" and not current.escaped and cursor + 1 < count and _word(tokens[cursor + 1]):
+                name = tokens[cursor + 1].text
+                cursor += 2
+                while (
+                    cursor + 1 < count and tokens[cursor].text == "." and tokens[cursor].start == tokens[cursor - 1].end
+                ):
+                    name += "." + tokens[cursor + 1].text
+                    cursor += 2
+                if cursor < count and tokens[cursor].text == "(" and tokens[cursor].start == tokens[cursor - 1].end:
+                    end = _skip_balanced(tokens, cursor)
+                    if name == "_spi":
+                        own_spi += [item.text for item in tokens[cursor + 1 : end - 1] if _word(item)]
+                    cursor = end
+                attributes.append(name)
+                continue
+            if _keyword(tokens, cursor, _MODIFIERS) or (
+                _keyword(tokens, cursor, ("class",))
+                and cursor + 1 < count
+                and (tokens[cursor + 1].text in (_DECL_KEYWORDS | _MODIFIERS) or tokens[cursor + 1].text == "@")
+                and not tokens[cursor + 1].escaped
+            ):
+                has_argument = (
+                    cursor + 1 < count
+                    and tokens[cursor + 1].text == "("
+                    and tokens[cursor + 1].start == current.end
+                )
+                modifiers.append((current.text, has_argument))
+                cursor = _skip_balanced(tokens, cursor + 1) if has_argument else cursor + 1
+                continue
+            break
+        access = next((word for word, has_argument in modifiers if word in _ACCESS and not has_argument), None)
+        if not _keyword(tokens, cursor, _DECL_KEYWORDS):
+            if access == "public":
+                problem(tokens[index], "unattributed `public` (no declaration keyword follows its modifiers)")
+            elif access == "open" and len(modifiers) > 1:
+                problem(tokens[index], "unattributed `open` (no declaration keyword follows its modifiers)")
+            index = cursor if cursor > index else index + 1
+            continue
+
+        keyword = tokens[cursor].text
+        line = tokens[cursor].line
+        inherited = tuple(sorted(scope.spi))
+        if keyword == "import":
+            end = cursor + 1
+            while end < count and tokens[end].line == line:
+                end += 1
+            module = "".join(item.text for item in tokens[cursor + 1 : end] if item.text not in ("struct", "class", "enum", "func", "var", "let", "protocol", "typealias"))
+            if "_exported" in attributes:
+                decls.append(
+                    SurfaceDecl(relative, line, target, "exported-import", module, "", access, False,
+                                tuple(own_spi), inherited, tuple(attributes), "")
+                )
+            index = end
+            continue
+
+        explicit_public = access in ("public", "open")
+        implicit_public = False
+        if access is None:
+            if scope.kind == "extension" and scope.members_public:
+                implicit_public = True
+            elif scope.kind == "type" and scope.type_kind == "protocol" and scope.members_public:
+                implicit_public = True
+            elif keyword == "case" and scope.kind == "type" and scope.type_kind == "enum" and scope.members_public:
+                implicit_public = True
+        surface = explicit_public or implicit_public
+
+        def record(kind: str, name: str, labels: str = "", signature: str = "", note: str = "") -> None:
+            if not (surface or own_spi or any(name_ in attributes for name_ in _ABI_ATTRIBUTES)):
+                return
+            qualified = ".".join(scope.path + (name,)) if kind != "extension" else name
+            decls.append(
+                SurfaceDecl(relative, line, target, kind, qualified, labels, access, surface,
+                            tuple(own_spi), inherited, tuple(attributes), signature, note)
+            )
+
+        if keyword in _TYPE_KEYWORDS:
+            name_index = cursor + 1
+            if keyword == "extension":
+                name_parts = []
+                while name_index < count and (
+                    _word(tokens[name_index]) or tokens[name_index].text == "."
+                ) and tokens[name_index].text not in ("where",):
+                    name_parts.append(tokens[name_index].text)
+                    name_index += 1
+                name = "".join(name_parts)
+            else:
+                name = tokens[name_index].text if name_index < count else "?"
+                name_index += 1
+            brace = name_index
+            while brace < count and tokens[brace].text != "{":
+                if tokens[brace].text in ("(", "["):
+                    brace = max(_skip_balanced(tokens, brace), brace + 1)
+                    continue
+                if tokens[brace].text in ("}", ";"):
+                    break
+                brace += 1
+            if brace >= count or tokens[brace].text != "{":
+                problem(tokens[cursor], f"`{keyword} {name}` has no body the scanner can find")
+                index = brace
+                continue
+            spi = scope.spi | frozenset(own_spi)
+            if keyword == "extension":
+                if explicit_public or own_spi or access is not None:
+                    decls.append(
+                        SurfaceDecl(relative, line, target, "extension", name, "", access, explicit_public,
+                                    tuple(own_spi), inherited, tuple(attributes), "")
+                    )
+                stack.append(_Scope("extension", tuple(name.split(".")), "extension", explicit_public, spi))
+            else:
+                record(keyword, name)
+                members = surface if keyword in ("protocol", "enum") else False
+                stack.append(_Scope("type", scope.path + (name,), keyword, members, spi))
+            index = brace + 1
+            continue
+
+        name_index = cursor + 1
+        if keyword in ("func", "macro"):
+            start = tokens[name_index] if name_index < count else None
+            name = start.text if start else "?"
+            name_index += 1
+            if start is not None and not _word(start):  # an operator: the run of adjacent punctuation
+                while (
+                    name_index < count
+                    and not _word(tokens[name_index])
+                    and tokens[name_index].text not in ("(", "<")
+                    and tokens[name_index].start == tokens[name_index - 1].end
+                ):
+                    name += tokens[name_index].text
+                    name_index += 1
+        elif keyword in ("init", "deinit", "subscript"):
+            name = keyword
+            while name_index < count and tokens[name_index].text in ("?", "!") and tokens[name_index].start == tokens[name_index - 1].end:
+                name_index += 1
+        elif keyword == "case":
+            names = []
+            probe, depth = cursor + 1, 0
+            expect_name = True
+            while probe < count:
+                current = tokens[probe]
+                if probe > cursor + 1 and depth == 0 and _starts_new_line_declaration(tokens, probe):
+                    break
+                if current.text in ("(", "["):
+                    probe = max(_skip_balanced(tokens, probe), probe + 1)
+                    expect_name = False
+                    continue
+                if current.text in ("{", "}", ";"):
+                    break
+                if current.text == ",":
+                    expect_name = True
+                elif expect_name and _word(current):
+                    names.append(current.text)
+                    expect_name = False
+                else:
+                    expect_name = False
+                probe += 1
+            for case_name in names:
+                record("case", case_name)
+            index = probe
+            continue
+        elif keyword in ("var", "let"):
+            names = []
+            probe = cursor + 1
+            if probe < count and tokens[probe].text == "(":
+                end = _skip_balanced(tokens, probe)
+                names = [item.text for item in tokens[probe + 1 : end - 1] if _word(item)]
+                probe = end
+            elif probe < count:
+                names = [tokens[probe].text]
+                probe += 1
+            depth = 0
+            while probe < count:
+                current = tokens[probe]
+                if current.text in ("{", "}", ";") or (depth == 0 and _starts_new_line_declaration(tokens, probe)):
+                    break
+                if current.text in ("(", "["):
+                    probe = max(_skip_balanced(tokens, probe), probe + 1)
+                    continue
+                if (
+                    current.text == ","
+                    and probe + 2 < count
+                    and _word(tokens[probe + 1])
+                    and tokens[probe + 2].text in (":", "=")
+                ):
+                    names.append(tokens[probe + 1].text)
+                probe += 1
+            for binding in names:
+                record(keyword, binding)
+            index = probe
+            continue
+        else:  # typealias, associatedtype, operator, precedencegroup
+            name = tokens[name_index].text if name_index < count else "?"
+            name_index += 1
+
+        labels = ""
+        signature = ""
+        if keyword in ("func", "init", "subscript", "macro"):
+            probe = name_index
+            if probe < count and tokens[probe].text == "<":
+                depth = 0
+                while probe < count:
+                    if tokens[probe].text == "<":
+                        depth += 1
+                    elif tokens[probe].text == ">":
+                        depth -= 1
+                        if depth == 0:
+                            probe += 1
+                            break
+                    elif tokens[probe].text in ("{", "}", "("):
+                        break
+                    probe += 1
+            # Subscript and operator parameters take no argument label unless one is spelled.
+            labels = _parameter_labels(tokens, probe, keyword == "subscript" or not re.match(r"[A-Za-z_]", name))
+            # The header text: the non-access modifiers, the keyword, up to the body or the next declaration.
+            end = probe
+            while end < count:
+                current = tokens[end]
+                if current.text in ("{", "}", ";") or (end > probe and _starts_new_line_declaration(tokens, end)):
+                    break
+                if current.text in ("(", "["):
+                    end = max(_skip_balanced(tokens, end), end + 1)
+                    continue
+                end += 1
+            words = [word for word, has_argument in modifiers if word not in _ACCESS]
+            header_end = tokens[end - 1].end if end > cursor else tokens[cursor].end
+            signature = normalize_signature(" ".join(words + [masked[tokens[cursor].start : header_end]]))
+        record(keyword, name, labels, signature)
+        index = name_index
+
+    if len(stack) != 1:
+        problems.append(SurfaceProblem(relative, tokens[-1].line if tokens else 1,
+                                       f"unbalanced braces: {len(stack) - 1} scope(s) still open at the end of the file"))
+    return decls, problems
+
+
+def split_approval_key(key: str) -> tuple[str, str, str]:
+    """(target, kind, rest) of an approval key. A key names the target its declaration lives in with
+    an optional `<Target>:` prefix glued to the kind; without one the target is HydrangeaHostSafety."""
+    head, _, rest = key.partition(" ")
+    target, colon, kind = head.rpartition(":")
+    if not colon:
+        return HOST_SAFETY_TARGET, head, rest
+    return target, kind, rest
+
+
+@dataclass(frozen=True)
+class ApprovedEntry:
+    ident: str
+    keys: tuple[str, ...]
+    text: str
+
+    @property
+    def signature(self) -> str | None:
+        """The one full signature an entry spells, compared with the code's; None for the rest."""
+        spans = re.findall(r"`([^`]+)`", self.text)
+        if len(self.keys) != 1 or len(spans) != 1:
+            return None
+        _, kind, _ = split_approval_key(self.keys[0])
+        if kind not in ("func", "init", "subscript") or "(" not in spans[0]:
+            return None
+        return normalize_signature(spans[0])
+
+
+_APPROVED_KINDS = frozenset(
+    ("type", "enum", "struct", "class", "actor", "protocol", "typealias", "func", "init", "subscript",
+     "property", "case", "associatedtype")
+)
+
+
+def load_approved(path: Path) -> list[ApprovedEntry]:
+    """`<id> TAB <key>[; <key>...] TAB <the approved declaration, verbatim>`; `#` starts a comment line."""
+    entries = []
+    for number, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        fields = raw.split("\t")
+        if len(fields) != 3:
+            raise ValueError(f"{path}:{number}: expected 3 tab-separated fields, found {len(fields)}")
+        # `-`: an approved item that is not a declaration (a removal), so nothing can match it.
+        keys = () if fields[1].strip() == "-" else tuple(key.strip() for key in fields[1].split(";") if key.strip())
+        for key in keys:
+            target, kind, rest = split_approval_key(key)
+            if not target or kind not in _APPROVED_KINDS or not rest or " " in rest:
+                raise ValueError(f"{path}:{number}: malformed key {key!r}")
+        entries.append(ApprovedEntry(fields[0].strip(), keys, fields[2].strip()))
+    return entries
+
+
+def _approval_matches(key: str, decl: SurfaceDecl) -> bool:
+    """Whether the approval `key` approves `decl`: the same target, kind, qualified name and labels."""
+    target, kind, rest = split_approval_key(key)
+    if target != decl.target:
+        return False
+    if kind == "type":
+        return decl.kind in ("enum", "struct", "class", "actor", "protocol", "typealias") and rest == decl.qualified
+    return f"{kind} {rest}" == decl.approval_key
+
+
+def scan_surface(root: Path) -> tuple[list[SurfaceDecl], list[SurfaceProblem], int]:
+    base = root / SURFACE_ROOT
+    paths = sorted(base.rglob("*.swift")) if base.is_dir() else []
+    decls: list[SurfaceDecl] = []
+    problems: list[SurfaceProblem] = []
+    for path in paths:
+        found, trouble = scan_surface_source(path.read_text(encoding="utf-8"), path.relative_to(root).as_posix())
+        decls += found
+        problems += trouble
+    return decls, problems, len(paths)
+
+
+def surface_counts(decls: list[SurfaceDecl]) -> dict[str, dict[str, int]]:
+    """The frozen surface outside the module: per target, key -> occurrences."""
+    counts: dict[str, Counter[str]] = defaultdict(Counter)
+    for decl in decls:
+        if decl.target == HOST_SAFETY_TARGET or decl.own_spi or decl.inherited_spi:
+            continue
+        if decl.kind == "extension":
+            continue  # its members are counted (implicitly public ones too)
+        counts[decl.target][decl.baseline_key] += 1
+    return {target: dict(sorted(counter.items())) for target, counter in sorted(counts.items())}
+
+
+def surface_findings(
+    decls: list[SurfaceDecl], problems: list[SurfaceProblem], approved: list[ApprovedEntry],
+    baseline: dict[str, dict[str, int]], files: int | None = None,
+) -> tuple[list[str], list[str]]:
+    """(failures, notes) of the four rules above. `files` is the number of Swift files scanned, when
+    the caller knows it: a scan that read nothing proves nothing, so it fails."""
+    failures = [f"{item.path}:{item.line}: {item.reason}" for item in problems]
+    notes: list[str] = []
+    if files == 0:
+        failures.append(
+            f"no Swift file was scanned under {SURFACE_ROOT} (wrong repository root, or the folder was renamed)"
+        )
+    for decl in decls:
+        where = f"{decl.path}:{decl.line}: {decl.kind} {decl.qualified}{decl.labels}"
+        foreign = [group for group in decl.own_spi if group != HOST_SAFETY_GROUP]
+        if foreign:
+            failures.append(f"{where}: `@_spi({', '.join(foreign)})`: the only SPI group is {HOST_SAFETY_GROUP}")
+        in_module = decl.target == HOST_SAFETY_TARGET
+        if in_module:
+            if decl.kind == "exported-import":
+                failures.append(f"{where}: `@_exported import` in {HOST_SAFETY_TARGET}")
+                continue
+            if decl.access == "open":
+                failures.append(f"{where}: `open` in {HOST_SAFETY_TARGET}")
+            if decl.kind == "extension" and decl.access in ("public", "open"):
+                failures.append(f"{where}: a public extension in {HOST_SAFETY_TARGET} (members must each carry their own attribute)")
+            elif decl.access in ("public", "open") and HOST_SAFETY_GROUP not in decl.own_spi:
+                failures.append(f"{where}: plain `public` in {HOST_SAFETY_TARGET} (needs its own `@_spi({HOST_SAFETY_GROUP})`)")
+            abi = [name for name in _ABI_ATTRIBUTES if name in decl.attributes]
+            if abi:
+                failures.append(f"{where}: `@{abi[0]}` in {HOST_SAFETY_TARGET}")
+        elif (
+            HOST_SAFETY_GROUP in decl.inherited_spi
+            and decl.access in ("public", "open")
+            and HOST_SAFETY_GROUP not in decl.own_spi
+        ):
+            # The same rule as in the module, for a type that carries the SPI in any other target: the
+            # app reaches every `public` member of it through `@_spi(HostSafety) import`, so each member
+            # needs its own attribute and its own approval key, which names its target.
+            failures.append(
+                f"{where}: plain `{decl.access}` member of an `@_spi({HOST_SAFETY_GROUP})` scope in "
+                f"{decl.target} (needs its own `@_spi({HOST_SAFETY_GROUP})` and an approval key)"
+            )
+        if HOST_SAFETY_GROUP in decl.own_spi and decl.kind != "extension":
+            entry = next((entry for entry in approved for key in entry.keys if _approval_matches(key, decl)), None)
+            if entry is None:
+                failures.append(
+                    f"{where}: `@_spi({HOST_SAFETY_GROUP})` declaration not in {APPROVED_RELATIVE} "
+                    f"for target {decl.target}"
+                )
+            elif entry.signature is not None and decl.signature != entry.signature:
+                failures.append(
+                    f"{where}: signature {decl.signature!r} differs from approved {entry.ident} {entry.signature!r}"
+                )
+        elif HOST_SAFETY_GROUP in decl.own_spi:
+            failures.append(f"{where}: an `@_spi({HOST_SAFETY_GROUP})` extension (members must each carry their own attribute)")
+    current = surface_counts(decls)
+    if not any(current.values()) and any(baseline.values()):
+        failures.append(
+            f"the scan found no public surface, but the baseline holds "
+            f"{sum(sum(keys.values()) for keys in baseline.values())} declarations "
+            f"(wrong repository root, or a folder was renamed)"
+        )
+    for target, keys in current.items():
+        frozen = baseline.get(target, {})
+        for key, number in keys.items():
+            allowed = frozen.get(key, 0)
+            if number > allowed:
+                failures.append(f"{SURFACE_ROOT}/{target}: new surface `{key}` ({allowed} -> {number}) against the baseline")
+    for target, keys in baseline.items():
+        for key, number in keys.items():
+            now = current.get(target, {}).get(key, 0)
+            if now < number:
+                notes.append(f"{SURFACE_ROOT}/{target}: `{key}` shrank ({number} -> {now}); regenerate the baseline")
+    return failures, notes
+
+
+def load_surface_baseline(path: Path) -> dict[str, dict[str, int]]:
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise ValueError(f"cannot read surface baseline {path}: {error}") from error
+    if document.get("version") != 1 or not isinstance(document.get("targets"), dict):
+        raise ValueError(f"{path}: expected surface baseline version 1 with a targets object")
+    return document["targets"]
+
+
+_SYMBOL_KINDS = {
+    "swift.enum": "enum", "swift.struct": "struct", "swift.class": "class", "swift.actor": "actor",
+    "swift.protocol": "protocol", "swift.typealias": "typealias", "swift.func": "func",
+    "swift.method": "func", "swift.type.method": "func", "swift.func.op": "func", "swift.init": "init",
+    "swift.subscript": "subscript", "swift.type.subscript": "subscript", "swift.property": "property",
+    "swift.type.property": "property", "swift.var": "property", "swift.enum.case": "case",
+    "swift.associatedtype": "associatedtype",
+}
+
+
+def symbol_graph_findings(directory: Path, approved: list[ApprovedEntry]) -> list[str]:
+    """The compiler's view of the module (`-include-spi-symbols -skip-synthesized-members`)."""
+    graphs = sorted(directory.glob(f"{HOST_SAFETY_TARGET}.symbols.json")) + sorted(
+        directory.glob(f"{HOST_SAFETY_TARGET}@*.symbols.json")
+    )
+    if not graphs:
+        return [f"{directory}: no {HOST_SAFETY_TARGET}.symbols.json"]
+    failures = []
+    for graph in graphs:
+        document = json.loads(graph.read_text(encoding="utf-8"))
+        symbols = document.get("symbols", [])
+        by_path = {tuple(symbol.get("pathComponents", [])): symbol for symbol in symbols}
+        for symbol in symbols:
+            components = symbol.get("pathComponents", [])
+            kind = _SYMBOL_KINDS.get(symbol.get("kind", {}).get("identifier", ""), "?")
+            title = symbol.get("names", {}).get("title", components[-1] if components else "?")
+            labels = title[title.find("(") :] if "(" in title and kind in ("func", "init", "subscript") else ""
+            qualified = ".".join(components[:-1] + [title[: title.find("(")] if labels else components[-1]])
+            access = symbol.get("accessLevel", "")
+            name = f"{kind} {qualified}{labels}"
+            if not symbol.get("spi", False):
+                failures.append(f"{graph.name}: {name}: {access} without `@_spi({HOST_SAFETY_GROUP})`")
+                continue
+            parent = by_path.get(tuple(components[:-1]))
+            parent_kind = _SYMBOL_KINDS.get((parent or {}).get("kind", {}).get("identifier", ""), "")
+            implicit = kind == "case" or parent_kind == "protocol"
+            probe = SurfaceDecl("", 0, HOST_SAFETY_TARGET, kind, qualified, labels, access, True, (HOST_SAFETY_GROUP,), (), (), "")
+            if implicit and parent is not None:
+                continue  # covered by the enum's or the protocol's own entry, which the parent symbol is checked against
+            if not any(_approval_matches(key, probe) for entry in approved for key in entry.keys):
+                failures.append(f"{graph.name}: {name}: SPI symbol not in {APPROVED_RELATIVE}")
+    return failures
+
+
+def surface_main(args: argparse.Namespace) -> int:
+    decls, problems, file_count = scan_surface(REPO_ROOT)
+    if args.generate_baseline is not None:
+        if file_count == 0:
+            print(f"ERROR no Swift file under {REPO_ROOT / SURFACE_ROOT}: refusing to write an empty baseline",
+                  file=sys.stderr)
+            return 2
+        document = {
+            "version": 1,
+            "scope": f"{SURFACE_ROOT} except {HOST_SAFETY_TARGET} and SPI declarations",
+            "note": (
+                "Generated by check.py --surface --generate-baseline. Per target, every public/open "
+                "declaration (explicit, or implicit in a public extension, protocol or enum) and every "
+                "@usableFromInline/@inlinable/@_exported import, keyed without line numbers, with its count."
+            ),
+            "targets": surface_counts(decls),
+        }
+        rendered = json.dumps(document, indent=1, ensure_ascii=False, sort_keys=False) + "\n"
+        if args.generate_baseline == "-":
+            sys.stdout.write(rendered)
+        else:
+            Path(args.generate_baseline).write_text(rendered, encoding="utf-8")
+            total = sum(sum(keys.values()) for keys in document["targets"].values())
+            print(f"WROTE {args.generate_baseline}: {total} surface declarations")
+        for item in problems:
+            print(f"PROBLEM {item.path}:{item.line}: {item.reason}")
+        return 1 if problems else 0
+    try:
+        approved = load_approved(REPO_ROOT / APPROVED_RELATIVE)
+        baseline = load_surface_baseline(args.surface_baseline)
+    except (OSError, ValueError) as error:
+        print(f"ERROR {error}", file=sys.stderr)
+        return 2
+    failures, notes = surface_findings(decls, problems, approved, baseline, files=file_count)
+    if args.symbol_graph is not None:
+        failures += symbol_graph_findings(args.symbol_graph, approved)
+    for line in failures:
+        print(f"FAIL {line}")
+    for line in notes:
+        print(f"NOTE {line}")
+    spi = [decl for decl in decls if HOST_SAFETY_GROUP in decl.own_spi]
+    present = {entry.ident for entry in approved for decl in spi for key in entry.keys if _approval_matches(key, decl)}
+    print(
+        f"SURFACE files={file_count} declarations={sum(1 for decl in decls if decl.surface)} "
+        f"spi={len(spi)} approved={len(approved)} approved_present={len(present)} "
+        f"failures={len(failures)} notes={len(notes)}"
+    )
+    print("FAIL surface" if failures else "PASS surface")
+    return 1 if failures else 0
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--surface",
+        action="store_true",
+        help="check the public surface of hydrangea/Sources instead of product vocabulary",
+    )
+    parser.add_argument("--surface-baseline", type=Path, default=DEFAULT_SURFACE_BASELINE)
+    parser.add_argument(
+        "--symbol-graph",
+        type=Path,
+        metavar="DIR",
+        help="with --surface: also check the module's symbol graph (-include-spi-symbols) in DIR",
+    )
     parser.add_argument("--include-tests", action="store_true", help="also scan hydrangea/Tests")
     parser.add_argument("--mode", choices=("warn", "fail"), default="warn")
     parser.add_argument("--strict-baseline", action="store_true", help="fail warn mode on unclassified hits")
@@ -414,6 +1245,8 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+    if args.surface:
+        return surface_main(args)
     hits, file_count = scan(args.include_tests)
     if args.generate_baseline is not None:
         rendered = json.dumps(skeleton(hits, args.include_tests), indent=2, ensure_ascii=False) + "\n"

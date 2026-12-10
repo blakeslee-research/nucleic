@@ -569,12 +569,10 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
     /// `teardownRun()` releases it, which arms the container's idle timer.
     private var runWorkspaces: (any HydrangeaWorkspaceExecPort)?
     private var runWorkspace: PreparedWorkspace?
-    #if os(macOS)
     /// The run's generation-scoped attachment; the host settles an emergency stop through it.
     private var runAttachment: WorkspaceRunAttachment?
     /// The attachment's turn-activity feed (D2's 90-second expected-activity lease, host-owned).
     private var containerTurnActivityPublisher: WorkspaceRunActivity?
-    #endif
     private var continuation: AsyncThrowingStream<AgentEvent, Error>.Continuation? {
         didSet { platformEventPort.setContinuation(continuation) }
     }
@@ -1037,7 +1035,6 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
                 #endif
                 runWorkspace = ready
                 activeContainerName = ready.containerName ?? cspec.name
-                #if os(macOS)
                 // The attachment stamps the spawn attempt with its generation as the exec starts.
                 let attachment = await workspaces.attachRun(ready) { [weak self] loss in
                     await self?.deliverWorkspaceRunLoss(loss)
@@ -1046,7 +1043,6 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
                 containerTurnActivityPublisher = attachment.map {
                     WorkspaceRunActivity(workspaces: workspaces, attachment: $0)
                 }
-                #endif
             }
 
             // 1. Transport: a containerized child rides the per-platform control plane bound above
@@ -1340,11 +1336,9 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
             if configuration.closeStdinAfterPrompt {
                 handle.closeStdin()
             }
-            #if os(macOS)
             // The prompt is in flight: the next expected progress is the model stream. This state,
             // not generic output-idleness, is what makes the 90-second lease eligible to expire.
             containerTurnActivityPublisher?.publish(.modelStreamOpen, expectsActivity: true)
-            #endif
 
             // 4. stderr tail for diagnostics.
             let stderrTail = StderrTail()
@@ -1420,7 +1414,6 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
                         default: break
                         }
                     }
-                    #if os(macOS)
                     let decodedAt = DispatchTime.now().uptimeNanoseconds
                     containerTurnActivityPublisher?.publish(.decodedEvent, at: decodedAt)
                     switch decoded.kind {
@@ -1436,7 +1429,6 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
                     default:
                         break
                     }
-                    #endif
                     if case .sessionStarted(let started) = decoded.kind {
                         backendSessionID = started.backendSessionID
                     }
@@ -1799,17 +1791,14 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
     private func teardownRun() async {
         spawnAttempt?.release()
         spawnAttempt = nil
-        var attachment: WorkspaceRunAttachment?
-        #if os(macOS)
         // Detach first, as the registration was dropped first: no restart outcome reaches a run
         // that is tearing down.
-        attachment = runAttachment
+        let attachment = runAttachment
         containerTurnActivityPublisher = nil
         runAttachment = nil
         if let workspaces = runWorkspaces, let workspace = runWorkspace, let attachment {
             await workspaces.detachRun(workspace, attachment: attachment)
         }
-        #endif
         if let endpoint = leasedEndpoint, let lease = activeLease {
             // Release only this run's lease: its token is unregistered (which cancels the in-flight
             // handlers and cascades into the bridged namespace), and a shared control-container server
@@ -1831,7 +1820,6 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
         self.handle = nil
     }
 
-    #if os(macOS)
     /// Manager-owned emergency replacement settles through the same provider event surface as a
     /// spawn watchdog. The guard makes delivery idempotent against a concurrently settling run.
     private func deliverWorkspaceRunLoss(_ loss: WorkspaceRunLoss) {
@@ -1848,7 +1836,6 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
         sawRunFinished = true
         emit(.runFinished(RunFinished(outcome: .errored)), nativeType: nil)
     }
-    #endif
 
     /// Typed macOS phase watchdog. Containment and retryable error delivery happen before the
     /// timeout event and before any best-effort status/control-plane diagnostic.
@@ -1981,12 +1968,10 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
     // MARK: - Approval bridge
 
     private func handleApprovalCall(_ call: PermissionPromptCall) async -> PermissionPromptReply {
-        #if os(macOS)
         // The control request reached the host, so transport progress occurred. Its handler may
         // legitimately wait for a human, and the approved tool may itself be quiet for a long time,
         // so output silence is not leaseable again until a decoded tool result reopens the model.
         containerTurnActivityPublisher?.publish(.pendingControl, expectsActivity: false)
-        #endif
         // Provider-native asynchronous tools feed a synthetic task notification back into the
         // still-open `claude -p` process. If the model has already delivered what reads as its final
         // answer, that late notification starts another model pass and makes the session appear to

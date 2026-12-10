@@ -119,9 +119,17 @@ public final class SecureSession {
     ) throws -> Data {
         let plaintext = try CBOREncoder(wireDialect: wireDialect, options: encoderOptions)
             .encode(message)
+        return try seal(plaintext: plaintext, kind: "", maxFrameSize: maxFrameSize)
+    }
+
+    /// The tail of `seal(_:wireDialect:encoderOptions:maxFrameSize:)` for a caller that already
+    /// holds the message's encoding (`plaintext`, from the same `CBOREncoder` settings that call
+    /// would have used): the same size check, then the same encryption, so the sealed bytes and the
+    /// nonce they use are the ones `seal` gives. `kind` names the message in the refusal.
+    package func seal(plaintext: Data, kind: String, maxFrameSize: Int) throws -> Data {
         let size = plaintext.count + Self.aeadTagBytes
         guard size <= maxFrameSize else {
-            throw WireFraming.OutboundFrameTooLarge(kind: "", size: size, limit: maxFrameSize)
+            throw WireFraming.OutboundFrameTooLarge(kind: kind, size: size, limit: maxFrameSize)
         }
         return try send.encrypt(ad: Data(), plaintext: plaintext)
     }

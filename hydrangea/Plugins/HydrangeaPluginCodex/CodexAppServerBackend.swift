@@ -91,12 +91,10 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
     /// teardown releases it, which arms the container's idle timer.
     private var runWorkspaces: (any HydrangeaWorkspaceExecPort)?
     private var runWorkspace: PreparedWorkspace?
-    #if os(macOS)
     /// The run's generation-scoped attachment; the host settles an emergency stop through it.
     private var runAttachment: WorkspaceRunAttachment?
     /// The attachment's turn-activity feed (D2's 90-second expected-activity lease, host-owned).
     private var containerTurnActivityPublisher: WorkspaceRunActivity?
-    #endif
     /// The lock system as the SDK port. Joins Codex to the host's lock/arbitration system: the
     /// container's `PreToolUse` hook (the host's edit gate, docs/LOCKING.md §4.6) acquires locks on
     /// the paths each `apply_patch`/`Bash` call writes *before* it runs — the gate that actually
@@ -534,7 +532,6 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
                     .container(cspec), session: run.sessionID, endpoint: lease)
                 runWorkspace = workspace
                 activeContainerName = workspace.containerName ?? cspec.name
-                #if os(macOS)
                 let attachment = await workspaces.attachRun(workspace) { [weak self] loss in
                     await self?.deliverWorkspaceRunLoss(loss)
                 }
@@ -542,7 +539,6 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
                 containerTurnActivityPublisher = attachment.map {
                     WorkspaceRunActivity(workspaces: workspaces, attachment: $0)
                 }
-                #endif
                 var env = cspec.env.merging(run.extraEnv) { _, new in new }
                 let externalMCPArgs = backendHost.policy.allowsExternalMCP(run.model)
                     ? []
@@ -730,9 +726,7 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
             // session's current model, so moving the Intelligence rail between turns can't be
             // outlived by whatever model the thread's rollout was recorded with.
             if let model = run.model { turnParams["model"] = .string(model) }
-            #if os(macOS)
             containerTurnActivityPublisher?.publish(.modelStreamOpen, expectsActivity: true)
-            #endif
             let turnResult = try await rpc.request("turn/start", params: .object(turnParams))
             currentTurnID = (turnResult["turn"] ?? turnResult)["id"]?.stringValue
 
@@ -762,7 +756,6 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
                     fileChangePathsByItem[id] = paths
                 }
                 for decoded in decoder.decode(method: note.method, params: note.params) {
-                    #if os(macOS)
                     let decodedAt = DispatchTime.now().uptimeNanoseconds
                     containerTurnActivityPublisher?.publish(.decodedEvent, at: decodedAt)
                     switch decoded.kind {
@@ -778,7 +771,6 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
                     default:
                         break
                     }
-                    #endif
                     emit(decoded.kind, nativeType: decoded.nativeType)
                 }
                 if var tracker = stepTracker {
@@ -892,17 +884,14 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
     /// Tear down the just-finished turn's process + JSON-RPC connection. `currentThreadID`
     /// and `backendSessionID` persist so the next `resume` reattaches the same thread.
     private func teardownTurn() async {
-        var attachment: WorkspaceRunAttachment?
-        #if os(macOS)
         // Detach first, as the registration was dropped first: no restart outcome reaches a turn
         // that is tearing its process down.
-        attachment = runAttachment
+        let attachment = runAttachment
         containerTurnActivityPublisher = nil
         runAttachment = nil
         if let workspaces = runWorkspaces, let workspace = runWorkspace, let attachment {
             await workspaces.detachRun(workspace, attachment: attachment)
         }
-        #endif
         if let rpc { await rpc.close() }
         self.rpc = nil
         if let handle {
@@ -1063,7 +1052,6 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
         stepCheckpoint = nil
     }
 
-    #if os(macOS)
     /// Settle an emergency container replacement on the ordinary Codex event surface.
     private func deliverWorkspaceRunLoss(_ loss: WorkspaceRunLoss) {
         guard loss.attachment == runAttachment, loss.isCurrent(),
@@ -1078,7 +1066,6 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
             nativeType: nil)
         finishRun(outcome: .errored)
     }
-    #endif
 
     // MARK: - Edit gate (codex PreToolUse hook — LOCKING §4.6)
 
@@ -1121,20 +1108,14 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
         guard let rpc else { return }
         switch request.method {
         case "item/commandExecution/requestApproval", "item/fileChange/requestApproval":
-            #if os(macOS)
             containerTurnActivityPublisher?.publish(.pendingControl, expectsActivity: false)
-            #endif
             await handleReviewApproval(request, rpc: rpc, legacy: false)
         case "execCommandApproval", "applyPatchApproval":
             // Deprecated v1 surface — answered defensively with the v1 `ReviewDecision` enum.
-            #if os(macOS)
             containerTurnActivityPublisher?.publish(.pendingControl, expectsActivity: false)
-            #endif
             await handleReviewApproval(request, rpc: rpc, legacy: true)
         case "item/permissions/requestApproval":
-            #if os(macOS)
             containerTurnActivityPublisher?.publish(.pendingControl, expectsActivity: false)
-            #endif
             await handlePermissionsApproval(request, rpc: rpc)
         default:
             // Unknown server request — answer with an error so the server never hangs on us.
@@ -1459,7 +1440,6 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
     }
 
     private func emit(_ kind: AgentEvent.Kind, nativeType: String?) {
-        #if os(macOS)
         switch kind {
         case .approvalRequested:
             containerTurnActivityPublisher?.publish(.pendingControl, expectsActivity: false)
@@ -1468,7 +1448,6 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
         default:
             break
         }
-        #endif
         provisionalSeq += 1
         continuation?.yield(
             AgentEvent(

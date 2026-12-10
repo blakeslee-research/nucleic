@@ -20,9 +20,25 @@ public enum WireFraming {
 
 /// Reassembles whole frames from arbitrarily-chunked stream reads. Not thread-safe by
 /// itself — drive it from the transport's serial receive path.
+///
+/// Consumed bytes are skipped with a read offset instead of being cut from the front of the
+/// buffer after every frame (that made one push of many small frames quadratic: each removal
+/// moved everything still buffered). The consumed prefix is cut off only once it is worth a move
+/// (`compactIfWorthwhile`), so each byte is moved a constant number of times and the buffer is at
+/// most twice what is unconsumed plus one compaction floor. The frames returned, their order,
+/// `frameTooLarge` and the bytes that stay buffered after it are exactly what the
+/// cut-after-every-frame form gave.
 public final class FrameAccumulator {
     private var buffer = Data()
+    /// Bytes of `buffer` already handed out as frames. Always in `0...buffer.count`.
+    private var readOffset = 0
     private let maxFrameSize: Int
+
+    /// The consumed prefix is cut off once it reaches this and is at least half the buffer.
+    private static let compactionFloor = 64 * 1024
+    /// A buffer that held more than this and has shrunk to a quarter of it or less is copied
+    /// into a fresh allocation, so one large frame does not pin its high-water mark for good.
+    private static let releaseThreshold = 256 * 1024
 
     public init(maxFrameSize: Int = WireFraming.maxFrameSize) {
         self.maxFrameSize = maxFrameSize
@@ -30,22 +46,56 @@ public final class FrameAccumulator {
 
     public enum FramingError: Error, Equatable { case frameTooLarge(Int) }
 
+    /// Bytes the accumulator currently holds, consumed prefix included. Read by tests: it stays
+    /// within twice what is still unconsumed plus `compactionFloor`.
+    package var heldByteCount: Int { buffer.count }
+    /// `compactionFloor`, for the same tests.
+    package static var heldByteSlack: Int { compactionFloor }
+
     /// Append freshly-received bytes and return every complete frame now available.
     public func push(_ data: Data) throws -> [Data] {
         buffer.append(data)
         var frames: [Data] = []
+        defer { compactIfWorthwhile() }
         while true {
-            guard buffer.count >= 4 else { break }
-            let len = buffer.prefix(4).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+            let available = buffer.count - readOffset
+            guard available >= 4 else { break }
+            let base = buffer.startIndex + readOffset
+            var len: UInt32 = 0
+            for index in base..<(base + 4) { len = (len << 8) | UInt32(buffer[index]) }
             let length = Int(len)
             if length > maxFrameSize { throw FramingError.frameTooLarge(length) }
-            guard buffer.count >= 4 + length else { break }
-            let start = buffer.index(buffer.startIndex, offsetBy: 4)
-            let end = buffer.index(start, offsetBy: length)
-            frames.append(Data(buffer[start..<end]))
-            buffer.removeSubrange(buffer.startIndex..<end)
+            guard available - 4 >= length else { break }
+            let start = base + 4
+            frames.append(buffer.subdata(in: start..<(start + length)))
+            readOffset += 4 + length
         }
         return frames
+    }
+
+    /// Drops the consumed prefix once all of the buffer is consumed, or once the prefix is both at
+    /// least `compactionFloor` and at least half the buffer. After a large buffer has shrunk to a
+    /// quarter or less the remainder is copied out and the large allocation released.
+    private func compactIfWorthwhile() {
+        guard readOffset > 0 else { return }
+        let before = buffer.count
+        if readOffset == before {
+            if before > Self.releaseThreshold {
+                buffer = Data()
+            } else {
+                buffer.removeAll(keepingCapacity: true)
+            }
+            readOffset = 0
+            return
+        }
+        guard readOffset >= Self.compactionFloor, readOffset * 2 >= before else { return }
+        let first = buffer.startIndex + readOffset
+        if before > Self.releaseThreshold, (before - readOffset) * 4 <= before {
+            buffer = buffer.subdata(in: first..<(buffer.startIndex + before))
+        } else {
+            buffer.removeSubrange(buffer.startIndex..<first)
+        }
+        readOffset = 0
     }
 }
 

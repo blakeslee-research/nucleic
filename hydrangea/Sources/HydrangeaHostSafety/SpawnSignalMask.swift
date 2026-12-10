@@ -20,10 +20,14 @@ import Glibc
 /// needs default dispositions sets them itself in its spawn attributes (decision H3-D153). Darwin
 /// children already start unblocked, so the whole file is Linux-only and the call sites are
 /// `#if os(Linux)`.
-package enum SpawnSignalMask {
+///
+/// Visibility: the type and two of its functions are `HostSafety` SPI (approved list entries A1 to A3
+/// in `SPI-APPROVED.txt`), so the embedding host reaches them with
+/// `@_spi(HostSafety) import HydrangeaHostSafety`; `withEmptyMaskAttributes` stays `package`.
+@_spi(HostSafety) public enum SpawnSignalMask {
     /// Sets `POSIX_SPAWN_SETSIGMASK` with an empty set on `attributes`, keeping whatever flags the
     /// attributes already carry (`POSIX_SPAWN_SETPGROUP`, ...). Returns 0 or the `errno` value.
-    package static func applyEmptyMask(to attributes: inout posix_spawnattr_t) -> Int32 {
+    @_spi(HostSafety) public static func applyEmptyMask(to attributes: inout posix_spawnattr_t) -> Int32 {
         var empty = sigset_t()
         guard sigemptyset(&empty) == 0 else { return errno }
         var code = posix_spawnattr_setsigmask(&attributes, &empty)
@@ -59,7 +63,7 @@ package enum SpawnSignalMask {
     /// is delivered to *some* thread that does not block it (the main thread never blocks them) and
     /// runs the same handler. Keep `body` to the spawn itself: a thread created inside it inherits
     /// the open mask.
-    package static func withEmptyMaskForSpawn<T>(_ body: () throws -> T) rethrows -> T {
+    @_spi(HostSafety) public static func withEmptyMaskForSpawn<T>(_ body: () throws -> T) rethrows -> T {
         var empty = sigset_t()
         sigemptyset(&empty)
         var saved = sigset_t()

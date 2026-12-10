@@ -608,6 +608,178 @@ import HydrangeaTestSupport
 
     // MARK: - SSE keepalive for long-running tool calls
 
+    /// One raw AF_UNIX client connection that stays open across exchanges (the other helpers here
+    /// send one `Connection: close` request). Blocking reads run on a dispatch queue, with a timeout.
+    private final class RawStream: @unchecked Sendable {
+        private let descriptor: Int32
+        private let lock = NSLock()
+        private var received = Data()
+
+        init(socketPath: String) throws {
+            descriptor = socket(AF_UNIX, SOCK_STREAM, 0)
+            guard descriptor >= 0 else { throw POSIXError(.EIO) }
+            // A write to a connection the server closed fails instead of raising SIGPIPE.
+            var noSigPipe: Int32 = 1
+            setsockopt(
+                descriptor, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe,
+                socklen_t(MemoryLayout<Int32>.size))
+            var addr = sockaddr_un()
+            addr.sun_family = sa_family_t(AF_UNIX)
+            let pathBytes = Array(socketPath.utf8)
+            let capacity = MemoryLayout.size(ofValue: addr.sun_path)
+            withUnsafeMutablePointer(to: &addr.sun_path) { raw in
+                raw.withMemoryRebound(to: CChar.self, capacity: capacity) { dst in
+                    for (i, b) in pathBytes.enumerated() { dst[i] = CChar(bitPattern: b) }
+                    dst[pathBytes.count] = 0
+                }
+            }
+            let rc = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    connect(descriptor, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+                }
+            }
+            guard rc == 0 else {
+                let failure = errno
+                close(descriptor)
+                throw POSIXError(POSIXErrorCode(rawValue: failure) ?? .EIO)
+            }
+        }
+
+        func shutdown() { close(descriptor) }
+
+        /// Everything received since the last `forget()`, lower-cased.
+        var text: String { lock.withLock { String(decoding: received, as: UTF8.self) }.lowercased() }
+        func forget() { lock.withLock { received.removeAll() } }
+
+        func transmit(_ request: String) {
+            let bytes = Array(request.utf8)
+            var offset = 0
+            while offset < bytes.count {
+                let n = bytes[offset...].withUnsafeBytes { write(descriptor, $0.baseAddress, $0.count) }
+                if n <= 0 { return }
+                offset += n
+            }
+        }
+
+        /// Reads until `needle` (compared lower-cased) has arrived: true; false when the peer ended
+        /// or `seconds` passed first.
+        func waitFor(_ needle: String, seconds: TimeInterval = 10) async -> Bool {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let deadline = Date().addingTimeInterval(seconds)
+                    while true {
+                        if self.text.contains(needle.lowercased()) {
+                            continuation.resume(returning: true)
+                            return
+                        }
+                        if self.readMore(until: deadline) != 1 {
+                            continuation.resume(returning: false)
+                            return
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Reads until the peer closes: true; false when `seconds` pass first.
+        func waitForEnd(seconds: TimeInterval = 10) async -> Bool {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let deadline = Date().addingTimeInterval(seconds)
+                    while true {
+                        let state = self.readMore(until: deadline)
+                        if state != 1 {
+                            continuation.resume(returning: state == 0)
+                            return
+                        }
+                    }
+                }
+            }
+        }
+
+        /// 1: bytes arrived; 0: the peer closed; -1: the deadline passed.
+        private func readMore(until deadline: Date) -> Int {
+            while true {
+                let remaining = deadline.timeIntervalSinceNow
+                if remaining <= 0 { return -1 }
+                var poller = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+                let ready = poll(&poller, 1, Int32(min(remaining, 1) * 1000))
+                if ready < 0 && errno == EINTR { continue }
+                if ready <= 0 { continue }
+                var buffer = [UInt8](repeating: 0, count: 1 << 16)
+                let n = read(descriptor, &buffer, buffer.count)
+                if n <= 0 { return 0 }
+                lock.withLock { received.append(contentsOf: buffer[0..<n]) }
+                return 1
+            }
+        }
+    }
+
+    private static func rawPost(
+        token: String, body: String, accept: String, connection: String? = nil
+    ) -> String {
+        var head = "POST /mcp HTTP/1.1\r\nHost: nucleic\r\nContent-Type: application/json\r\n"
+        head += "Accept: \(accept)\r\nAuthorization: Bearer \(token)\r\n"
+        if let connection { head += "Connection: \(connection)\r\n" }
+        head += "Content-Length: \(body.utf8.count)\r\n\r\n"
+        return head + body
+    }
+
+    /// An SSE-streamed `tools/call` is chunk-framed and, unless the client asked to close, leaves
+    /// its connection open for the next request; unregistering its token mid-stream still closes
+    /// the connection at once.
+    @Test func anSSEToolCallKeepsItsConnectionUnlessToldToCloseAndTokenReleaseEndsIt() async throws {
+        let socket = "/tmp/nuc-sse-\(UUID().uuidString.prefix(8)).sock"
+        let server = MCPApprovalServer(sseKeepaliveInterval: .milliseconds(50))
+        _ = try await server.start(unixSocketPath: socket)
+        defer { Task { await server.stop() } }
+
+        await server.register(token: "sse-quick") { _ in .deny(message: "n/a") }
+        await server.register(token: "sse-slow") { _ in
+            try? await Task.sleep(for: .seconds(60))
+            return .deny(message: "late")
+        }
+        let call =
+            #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"approve","arguments":{"tool_name":"Bash","input":{}}}}"#
+        let list = #"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#
+        let terminator = "\r\n0\r\n\r\n"
+
+        // No `Connection` header: chunked, keep-alive, ended by the terminating chunk, and the
+        // same connection answers a second request.
+        let reused = try RawStream(socketPath: socket)
+        defer { reused.shutdown() }
+        reused.transmit(
+            Self.rawPost(token: "sse-quick", body: call, accept: "text/event-stream"))
+        #expect(await reused.waitFor(terminator))
+        let stream = reused.text
+        #expect(stream.contains("content-type: text/event-stream"))
+        #expect(stream.contains("transfer-encoding: chunked"))
+        #expect(stream.contains("connection: keep-alive"))
+        #expect(stream.contains("data: "))
+        reused.forget()
+        reused.transmit(Self.rawPost(token: "sse-quick", body: list, accept: "application/json"))
+        #expect(await reused.waitFor("\"result\""))
+        #expect(reused.text.hasPrefix("http/1.1 200"))
+
+        // `Connection: close`: the head says so and the server closes after the stream.
+        let closing = try RawStream(socketPath: socket)
+        defer { closing.shutdown() }
+        closing.transmit(
+            Self.rawPost(
+                token: "sse-quick", body: call, accept: "text/event-stream", connection: "close"))
+        #expect(await closing.waitFor(terminator))
+        #expect(closing.text.contains("connection: close"))
+        #expect(await closing.waitForEnd())
+
+        // A stream still open when its token is unregistered is closed at once.
+        let cut = try RawStream(socketPath: socket)
+        defer { cut.shutdown() }
+        cut.transmit(Self.rawPost(token: "sse-slow", body: call, accept: "text/event-stream"))
+        #expect(await cut.waitFor("keepalive"))
+        await server.unregister(token: "sse-slow")
+        #expect(await cut.waitForEnd(), "the stream outlived its token")
+    }
+
 }
 
 /// Decoding tests for the hydrashell `shell-batch` body (`POST /shell-event`; docs/HYDRASHELL.md §6.1).

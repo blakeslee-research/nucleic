@@ -95,17 +95,27 @@ struct HydrangeaNodeTraceEndpointSecurityTests {
         ]
         batch += mapper.addMember(Self.session, roots: Self.worktree, atMs: t0)
         batch += mapper.apply(status: Self.status(.active), atMs: t0 + 1)
+        // Each step's call is announced first, as every real adapter does, at the VM the agent runs in.
+        batch.append(.agent(
+            sessionID: Self.session, signal: .toolCallStarted(toolCallID: "c0", toolName: "Bash"),
+            atMs: t0 + 9, environment: mapper.environmentRef))
         batch.append(.agent(sessionID: Self.session, signal: Self.started(0), atMs: t0 + 10))
         batch.append(Self.engineExec(Self.session, seq: 1, atMs: t0 + 11))
         batch += mapper.ingest(
             Self.drain([Self.exec(1, "/usr/bin/make"), Self.write(2, "/wt/a.o")]), atMs: t0 + 12)
         batch.append(.agent(sessionID: Self.session, signal: Self.completed(0), atMs: t0 + 20))
+        batch.append(.agent(
+            sessionID: Self.session, signal: .toolCallStarted(toolCallID: "c1", toolName: "Bash"),
+            atMs: t0 + 4_999, environment: mapper.environmentRef))
         batch.append(.agent(sessionID: Self.session, signal: Self.started(1), atMs: t0 + 5_000))
         // The next poll overlaps the last: the guest resends 1 and 2 ahead of 3 (at-least-once).
         batch += mapper.ingest(
             Self.drain([Self.exec(1, "/usr/bin/make"), Self.write(2, "/wt/a.o"), Self.exec(3, "/usr/bin/true")]),
             atMs: t0 + 5_001)
         batch.append(.agent(sessionID: Self.session, signal: Self.completed(1), atMs: t0 + 5_010))
+        batch.append(.agent(
+            sessionID: Self.session, signal: .toolCallStarted(toolCallID: "c2", toolName: "Bash"),
+            atMs: t0 + 9_999, environment: mapper.environmentRef))
         batch.append(.agent(sessionID: Self.session, signal: Self.started(2), atMs: t0 + 10_000))
         batch.append(.agent(sessionID: Self.session, signal: .turnCompleted, atMs: t0 + 10_001))
         await trace.process(batch)

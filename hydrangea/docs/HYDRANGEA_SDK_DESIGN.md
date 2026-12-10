@@ -188,6 +188,16 @@ Non-SwiftPM residents of the repository at end state: the cloud services (`nucle
 and runner control plane — TypeScript/Wrangler projects, §5.9) and the docs. They live beside
 `Sources/`, not inside the package manifest.
 
+`HydrangeaHostSafety` (added 2026-12-10, host-git round U0) exists as a library product of the
+package, but it is **not SDK surface**: everything in it is behind the SPI group `HostSafety`
+(`@_spi(HostSafety) public`), a consumer has to write `@_spi(HostSafety) import HydrangeaHostSafety`
+to see it, its non-SPI public surface is empty, and it carries **no compatibility promise** (an
+SPI declaration may change or go in any release, even though API-breakage tools report it). It
+exists so that the app and the package use one copy of the host-safety primitives; the approved
+declarations are listed in `hydrangea/Sources/HydrangeaHostSafety/SPI-APPROVED.txt` and the build
+check `tools/hydrangea-purity/check.py --surface` holds them. The module has no dependencies and
+`HydrangeaProtocol` does not depend on it.
+
 ## 3. HydrangeaNode API sketch
 
 > **Status: sketch for review.** Signatures below are grounded in the monorepo's real call sites

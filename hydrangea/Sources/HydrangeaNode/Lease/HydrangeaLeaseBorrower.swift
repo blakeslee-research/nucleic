@@ -8,6 +8,23 @@ enum HydrangeaLeaseClientError: Error, Sendable, Equatable {
     case leaseNotHeld
     /// The lease was lost while the request waited.
     case lost(WorkspaceLeaseLoss)
+    /// Stdin the grantor is missing was dropped by the bound on unacknowledged stdin kept for
+    /// sending again (`HydrangeaLeaseRemoteProcess.maxRetainedStdinBytes`), so the command can
+    /// never get its whole input. The command was stopped and the process failed (OPT-0.7, F3).
+    case stdinLost
+}
+
+extension HydrangeaLeaseClientError: LocalizedError {
+    var errorDescription: String? {
+        switch self {
+        case .leaseNotHeld: "The workspace lease is not held."
+        case .lost(let loss): "The workspace lease was lost (\(loss))."
+        case .stdinLost:
+            "The input stream to the remote command was lost (more input was written than the "
+                + "host had acknowledged, and part of it did not arrive), so the command was "
+                + "stopped."
+        }
+    }
 }
 
 /// The devices granting each session's live leases, readable without awaiting: the host stamps
@@ -190,7 +207,8 @@ actor HydrangeaLeaseBorrower: WorkspaceLeaseClient {
         let key = ExecKey(leaseID: request.leaseID, execID: request.execID)
         let process = HydrangeaLeaseRemoteProcess(
             leaseID: request.leaseID, execID: request.execID, grantorDeviceID: grantor,
-            send: { [weak self] input, blob in try await self?.send(input, blob: blob, to: grantor) })
+            send: { [weak self] input, blob in try await self?.send(input, blob: blob, to: grantor) },
+            now: { [clock] in clock.now() })
         commands[key] = Command(grantor: grantor, process: process)
         try await send(.exec(request), to: grantor)
         return process
@@ -294,13 +312,37 @@ actor HydrangeaLeaseBorrower: WorkspaceLeaseClient {
         }
         let resume = resumePoints[grantor]
         let opener = opener
+        // The open clears its own in-flight entry, on this actor, together with attaching the view
+        // (OPT-0.7.5): no caller can find a finished open with no channel, and an older open never
+        // clears a newer one's entry. Its first hop reads the entry, which is set below before this
+        // call suspends.
         let task = Task<Void, any Error> { [weak self] in
-            let view = try await opener(grantor, resume)
-            await self?.attach(view, from: grantor)
+            let own = await self?.openingTask(for: grantor)
+            do {
+                let view = try await opener(grantor, resume)
+                await self?.opened(view, from: grantor, task: own)
+            } catch {
+                await self?.opened(nil, from: grantor, task: own)
+                throw error
+            }
         }
         opening[grantor] = task
-        defer { opening[grantor] = nil }
         try await task.value
+    }
+
+    private func openingTask(for grantor: String) -> Task<Void, any Error>? { opening[grantor] }
+
+    /// An open ended: its entry goes (when it is still its own) in the same step as its view is
+    /// attached.
+    private func opened(_ view: LiveView?, from grantor: String, task: Task<Void, any Error>?) {
+        if let task, opening[grantor] == task { opening[grantor] = nil }
+        guard let view else { return }
+        attach(view, from: grantor)
+        // A new channel: stdin sent on the old one may be lost with it, so its first heartbeat
+        // sends again everything the grantor does not hold (OPT-0.7.1).
+        for command in commands.values where command.grantor == grantor {
+            command.process.channelReopened()
+        }
     }
 
     private func attach(_ view: LiveView, from grantor: String) {
@@ -702,6 +744,30 @@ final class HydrangeaLeaseRemoteProcess: WorkspaceExecCompletionNoting, @uncheck
     static let maxStdinChunkBytes = 256 * 1024
     /// The most unacknowledged stdin kept per command to send again.
     static let maxRetainedStdinBytes = 16 * 1024 * 1024
+    /// How long the grantor's cursor may stand still, with a dropped chunk ahead of it that was
+    /// handed over on the live channel, before that chunk counts as lost: the failure it causes is
+    /// final (a chunk that is kept is simply sent again). Six heartbeats at the default 5 s. It is
+    /// the time WITHOUT PROGRESS, not the age of the chunk: a link that carries at least one chunk
+    /// (256 KiB) per 30 s moves the cursor often enough and is never failed (P4-1). Nothing is
+    /// re-sent ahead of a dropped chunk on the live channel (fix round 7), so a slower link is the
+    /// one case that still reads as standing still.
+    static let droppedChunkGrace: TimeInterval = 30
+    /// The most bytes in one probe: a re-send of the start of the chunk at a cursor that stands
+    /// still on the live channel. It ends strictly inside that chunk, so a cursor that later stops
+    /// exactly at its end proves the probe, not an earlier copy, delivered those bytes (fix round 7).
+    static let probeBytes = 4096
+    /// The least time the chunk at a standing cursor must have been in flight before the first
+    /// probe: one heartbeat at the default 5 s.
+    static let firstProbeWait: TimeInterval = 5
+    /// The wait before probing the same cursor again: doubled at every repeat from this, up to
+    /// ``probeBackoffCap``.
+    static let probeBackoff: TimeInterval = 10
+    static let probeBackoffCap: TimeInterval = 80
+    /// The longest silence between two heartbeats that still counts as time without progress:
+    /// three heartbeats at the default 5 s. A longer one says nothing about the cursor (the grantor
+    /// was busy, blocked writing to a command that does not read its stdin, or the machine slept),
+    /// so the timing starts again from the heartbeat that ends it.
+    static let heartbeatGapBound: TimeInterval = 15
 
     let leaseID: UUID
     let execID: UUID
@@ -712,8 +778,8 @@ final class HydrangeaLeaseRemoteProcess: WorkspaceExecCompletionNoting, @uncheck
     private let stderrView: ProcessLineAdapter
     private let stdoutContinuation: AsyncThrowingStream<Data, Error>.Continuation
     private let stderrContinuation: AsyncThrowingStream<Data, Error>.Continuation
-    private let stdinOps: AsyncStream<(WorkspaceLeaseInput, Data?)>.Continuation
-    private let stdinTask: Task<Void, Never>
+    private let stdinOps: AsyncStream<StdinOp>.Continuation
+    private var stdinTask: Task<Void, Never>?
 
     private let lock = NSLock()
     private var receivedBytes: [LeaseExecStream: UInt64] = [:]
@@ -721,28 +787,125 @@ final class HydrangeaLeaseRemoteProcess: WorkspaceExecCompletionNoting, @uncheck
     private var failure: HydrangeaLeaseClientError?
     private var completed = false
     private var stdinOffset: UInt64 = 0
-    /// Stdin sent and not yet reported held by the grantor, oldest first, and where stdin was closed.
-    private var sentStdin: [(offset: UInt64, data: Data)] = []
+    /// Stdin sent and not yet reported held by the grantor, oldest first, each with its last send,
+    /// and where stdin was closed (with the EOF's last send).
+    private var sentStdin: [SentStdin] = []
     private var sentStdinBytes = 0
+    /// Chunks the retention bound dropped before the grantor reported holding them, oldest first:
+    /// the bytes are gone, the send state stays. One still in flight (handed over on this channel,
+    /// the grantor's cursor still moving) will arrive; one that would have to be sent again cannot
+    /// be (OPT-0.7, F3; P4-1).
+    private var droppedStdin: [DroppedStdin] = []
+    /// A chunk the grantor is missing was dropped: the command was stopped and the process failed.
+    /// Nothing is kept or sent after it, and `writeBytes` throws.
+    private var stdinIntegrityLost = false
     private var stdinEOFAt: UInt64?
+    private var eofSend = StdinSend()
+    /// The grantor reported stdin closed: nothing is ever sent again, whatever a later (stale,
+    /// reordered) heartbeat says.
+    private var stdinClosedOnGrantor = false
+    /// Bumped each time the borrower's channel to the grantor is (re)opened: what was sent on an
+    /// earlier channel may have been lost with it, whatever its age.
+    private var channelGeneration: UInt64 = 0
+    /// The clock both rules are timed on: monotonic, so a step of the wall clock during a large
+    /// transfer changes nothing (P4-2; fix round 7 moved the re-send rule onto it too).
+    private let monotonic: @Sendable () -> ContinuousClock.Instant
+    /// The highest cursor the grantor reported, when it last moved (or, with no progress to wait
+    /// for, when the oldest dropped chunk was dropped, or the timing was started again), and when
+    /// the last heartbeat arrived: what the no-progress rule is measured from.
+    private var reportedCursor: UInt64 = 0
+    private var progressAt: ContinuousClock.Instant?
+    private var lastHeartbeatAt: ContinuousClock.Instant?
+    /// The live channel's probe state (fix round 7): the cursor the previous heartbeat on this
+    /// channel reported, when the current cursor was first reported, the ends of the probes sent
+    /// on this channel and not yet passed, and the repeats at the cursor last probed.
+    private var lastBeatCursor: UInt64?
+    private var cursorSeenAt: ContinuousClock.Instant
+    private var probeEnds: [UInt64] = []
+    private var probedCursor: UInt64?
+    private var probeCount = 0
+    private var lastProbeAt: ContinuousClock.Instant?
     private var waiters: [CheckedContinuation<Int32, Never>] = []
 
-    init(leaseID: UUID, execID: UUID, grantorDeviceID: String = "grantor", send: @escaping Send) {
+    /// One queued input: stdin and its EOF say which record their send completes.
+    private struct StdinOp: Sendable {
+        let input: WorkspaceLeaseInput
+        let blob: Data?
+        let record: StdinRecord?
+    }
+
+    private enum StdinRecord: Sendable, Equatable {
+        /// The chunk that starts at this offset.
+        case chunk(UInt64)
+        case eof
+        /// A probe (part of a chunk): no send state, but stdin all the same.
+        case probe
+    }
+
+    /// When an input was last handed to the transport, and on which channel (OPT-0.7.1).
+    private struct StdinSend {
+        /// Copies queued and not yet handed over: one of them will go out, so none is added.
+        var queued = 0
+        /// Nil: never handed over, or the last attempt failed. On the monotonic clock.
+        var sentAt: ContinuousClock.Instant?
+        var channel: UInt64 = 0
+    }
+
+    private struct SentStdin {
+        let offset: UInt64
+        let data: Data
+        var send = StdinSend()
+    }
+
+    /// A chunk without its bytes (see ``droppedStdin``).
+    private struct DroppedStdin {
+        let offset: UInt64
+        let end: UInt64
+        var send: StdinSend
+    }
+
+    /// - Parameters:
+    ///   - now: the node's wall clock. Since fix round 7 no stdin rule is timed on it (a step of
+    ///     the wall clock must not move a verdict); kept for the call site.
+    ///   - monotonic: the clock the re-send and loss rules are timed on.
+    ///   - roundTrip: unused since fix round 7 (the live channel no longer re-sends by age); kept
+    ///     for the call site.
+    init(
+        leaseID: UUID, execID: UUID, grantorDeviceID: String = "grantor", send: @escaping Send,
+        now: @escaping @Sendable () -> Date = { Date() },
+        monotonic: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now },
+        roundTrip: @escaping @Sendable () -> TimeInterval? = { nil }
+    ) {
         self.leaseID = leaseID
         self.execID = execID
         self.grantorDeviceID = grantorDeviceID
+        self.monotonic = monotonic
+        // The first heartbeat is timed from here: a command's input is waited for from its start.
+        let start = monotonic()
+        self.lastHeartbeatAt = start
+        self.cursorSeenAt = start
         (stdoutBytes, stdoutContinuation) = AsyncThrowingStream<Data, Error>.makeStream()
         (stderrBytes, stderrContinuation) = AsyncThrowingStream<Data, Error>.makeStream()
         stdoutView = ProcessLineAdapter(stdoutBytes)
         stderrView = ProcessLineAdapter(stderrBytes)
-        let (ops, opsContinuation) = AsyncStream<(WorkspaceLeaseInput, Data?)>.makeStream()
+        let (ops, opsContinuation) = AsyncStream<StdinOp>.makeStream()
         stdinOps = opsContinuation
-        stdinTask = Task {
-            for await (input, blob) in ops { try? await send(input, blob) }
+        stdinTask = Task { [weak self] in
+            for await op in ops {
+                // After the stdin integrity was lost nothing of stdin goes out (a signal does).
+                if op.record != nil, self?.stdinIntegrityIsLost == true { continue }
+                let channel = self?.willSend(op.record)
+                do {
+                    try await send(op.input, op.blob)
+                    self?.didSend(op.record, on: channel, sent: true)
+                } catch {
+                    self?.didSend(op.record, on: channel, sent: false)
+                }
+            }
         }
     }
 
-    deinit { stdinTask.cancel() }
+    deinit { stdinTask?.cancel() }
 
     var processID: Int32 { -1 }
 
@@ -773,17 +936,23 @@ final class HydrangeaLeaseRemoteProcess: WorkspaceExecCompletionNoting, @uncheck
     /// The bytes as given, at the next stdin offsets, in inputs of at most `maxStdinChunkBytes`.
     /// The offsets are taken and the inputs queued together, so concurrent writers cannot
     /// interleave inside one write or queue out of offset order.
+    ///
+    /// Throws `HydrangeaLeaseClientError.stdinLost` once a chunk the grantor is missing was dropped
+    /// by the retention bound (see ``grantorHoldsStdin(through:closed:)``): the input can no longer
+    /// reach the command whole, and the command was stopped.
     func writeBytes(_ data: Data) throws {
         guard !data.isEmpty else { return }
-        lock.withLock {
+        try lock.withLock {
+            guard !stdinIntegrityLost else { throw HydrangeaLeaseClientError.stdinLost }
             var start = data.startIndex
             while start < data.endIndex {
                 let end = data.index(start, offsetBy: Self.maxStdinChunkBytes, limitedBy: data.endIndex)
                     ?? data.endIndex
                 let chunk = Data(data[start..<end])
-                stdinOps.yield((.stdin(LeaseExecStdin(
-                    leaseID: leaseID, execID: execID, offset: stdinOffset)), chunk))
                 keepForResend(chunk, at: stdinOffset)
+                stdinOps.yield(StdinOp(
+                    input: .stdin(LeaseExecStdin(leaseID: leaseID, execID: execID, offset: stdinOffset)),
+                    blob: chunk, record: .chunk(stdinOffset)))
                 stdinOffset += UInt64(chunk.count)
                 start = end
             }
@@ -792,12 +961,22 @@ final class HydrangeaLeaseRemoteProcess: WorkspaceExecCompletionNoting, @uncheck
 
     /// Stdin is kept until the grantor reports holding it (the heartbeat's `stdin`), so what a
     /// dropped connection lost can be sent again; bounded for a grantor that never reports.
-    /// Called with the lock held.
+    /// Called with the lock held; the chunk is queued once.
     private func keepForResend(_ chunk: Data, at offset: UInt64) {
-        sentStdin.append((offset, chunk))
+        sentStdin.append(SentStdin(offset: offset, data: chunk, send: StdinSend(queued: 1)))
         sentStdinBytes += chunk.count
+        // Past the bound the oldest chunk's bytes go. It is not lost for that: the grantor may
+        // receive it, or hold it already. Its send state is kept, and only if the grantor's cursor
+        // later shows it missing and it is no longer in flight is the failure reported (the
+        // heartbeat does it): never a silent gap that later chunks and the EOF wait behind.
         while sentStdinBytes > Self.maxRetainedStdinBytes, sentStdin.count > 1 {
-            sentStdinBytes -= sentStdin.removeFirst().data.count
+            let dropped = sentStdin.removeFirst()
+            sentStdinBytes -= dropped.data.count
+            // The first dropped chunk starts the wait for the cursor to pass it.
+            if droppedStdin.isEmpty { progressAt = monotonic() }
+            droppedStdin.append(DroppedStdin(
+                offset: dropped.offset, end: dropped.offset + UInt64(dropped.data.count),
+                send: dropped.send))
         }
     }
 
@@ -805,42 +984,318 @@ final class HydrangeaLeaseRemoteProcess: WorkspaceExecCompletionNoting, @uncheck
         lock.withLock {
             guard stdinEOFAt == nil else { return }
             stdinEOFAt = stdinOffset
-            stdinOps.yield((.stdin(LeaseExecStdin(
-                leaseID: leaseID, execID: execID, offset: stdinOffset, eof: true)), Data()))
+            eofSend = StdinSend(queued: 1)
+            stdinOps.yield(StdinOp(
+                input: .stdin(LeaseExecStdin(
+                    leaseID: leaseID, execID: execID, offset: stdinOffset, eof: true)),
+                blob: Data(), record: .eof))
         }
     }
 
     /// The grantor holds `offset` bytes of this command's stdin (and has closed it, or not): free
-    /// what it holds and send the rest, and the end of stdin, again (it deduplicates by offset). A
-    /// heartbeat that finds nothing missing sends nothing.
+    /// what it holds, and send again only what the grantor demonstrably needs (fix round 7, F1).
+    /// The transport delivers each channel's inputs in order, and handing it an input only queues
+    /// it, so a copy sent again on the channel the first one went out on arrives behind everything
+    /// queued before it: re-sending on a timer only lengthens that queue. So:
+    ///
+    /// - After a send failed or the channel was reopened: every retained chunk from the first one
+    ///   whose last send failed or went out on an earlier channel is sent again once, in offset
+    ///   order, then the end of stdin. The later chunks are included because their copies, queued
+    ///   ahead of the re-sent one, reach the grantor before the gap is filled and are dropped.
+    /// - On the live channel, when the cursor stands still (two heartbeats in sequence report the
+    ///   same cursor, and the chunk at it has been in flight for ``firstProbeWait``): a PROBE, the
+    ///   first bytes (at most ``probeBytes``) of the chunk at the cursor, ending strictly inside it.
+    ///   Repeated at the same cursor after ``probeBackoff``, doubling, up to ``probeBackoffCap``.
+    ///   A cursor still in flight costs one small duplicate; nothing else is queued.
+    /// - When a heartbeat reports the cursor exactly at a probe's end, the probe delivered those
+    ///   bytes, so every copy of that chunk queued before it was lost, and every later chunk queued
+    ///   before it was dropped as a gap: everything retained from the cursor is sent again once
+    ///   (go-back), then the end of stdin.
+    /// - At a cursor standing at the end of stdin, not closed, the end of stdin is probed the same
+    ///   way (it carries no bytes).
+    ///
+    /// Nothing the grantor has not reported holding is dropped (save by the retention bound), and a
+    /// copy that crosses another is dropped by the grantor's offset cursor, so the command gets each
+    /// byte once. A heartbeat that finds nothing missing sends nothing.
+    ///
+    /// When the grantor's `offset` shows missing a chunk the retention bound dropped, and that chunk
+    /// can no longer arrive, the input can never be completed: nothing is sent again, the retained
+    /// chunks are released, the command is stopped (SIGTERM) and the process fails with
+    /// `HydrangeaLeaseClientError.stdinLost`, so the writer is told (OPT-0.7, F3). It can no longer
+    /// arrive when its send failed or it went out on an earlier channel (at once); when a probe
+    /// proved the loss on this channel (at once); or when it went out on this channel and the
+    /// cursor has not moved for ``droppedChunkGrace`` (P4-1; see ``heartbeatGapBound`` for the
+    /// heartbeats that count). A dropped chunk the grantor's cursor has passed costs nothing, and
+    /// neither does a slow link that moves the cursor at least once per grace: the age of the chunk
+    /// is never the test.
     func grantorHoldsStdin(through offset: UInt64, closed: Bool) {
-        lock.withLock {
-            guard !completed else { return }
+        let lost = lock.withLock { () -> Bool in
+            guard !completed, !stdinClosedOnGrantor, !stdinIntegrityLost else { return false }
             while let first = sentStdin.first, first.offset + UInt64(first.data.count) <= offset {
                 sentStdinBytes -= first.data.count
                 sentStdin.removeFirst()
             }
+            while let first = droppedStdin.first, first.end <= offset { droppedStdin.removeFirst() }
             guard !closed else {
                 sentStdin = []
                 sentStdinBytes = 0
-                return
+                droppedStdin = []
+                probeEnds = []
+                stdinClosedOnGrantor = true
+                return false
             }
-            // (A start the retention bound already dropped cannot be sent again.)
-            for (chunkOffset, chunk) in sentStdin {
-                let skip = chunkOffset < offset ? Int(offset - chunkOffset) : 0
-                stdinOps.yield((.stdin(LeaseExecStdin(
-                    leaseID: leaseID, execID: execID, offset: chunkOffset + UInt64(skip))),
-                    Data(chunk.dropFirst(skip))))
+            // The no-progress timing, on the monotonic clock. The cursor moving is the one sign the
+            // dropped chunks are arriving (the grantor drops every input that starts past its
+            // cursor, so a chunk that is really lost freezes it for good). A heartbeat after a
+            // silence longer than ``heartbeatGapBound`` says nothing about the time before it.
+            let tick = monotonic()
+            let silence = lastHeartbeatAt.map { tick - $0 }
+            lastHeartbeatAt = tick
+            let inSequence = silence.map { $0 <= .seconds(Self.heartbeatGapBound) } ?? false
+            if offset > reportedCursor {
+                reportedCursor = offset
+                progressAt = tick
+                cursorSeenAt = tick
+            } else if !inSequence {
+                progressAt = tick
             }
-            if let eof = stdinEOFAt, offset <= eof {
-                stdinOps.yield((.stdin(LeaseExecStdin(
-                    leaseID: leaseID, execID: execID, offset: eof, eof: true)), Data()))
+            let previous = lastBeatCursor
+            lastBeatCursor = offset
+            // A cursor exactly at a probe's end: only that probe can have put it there (it ends
+            // inside a chunk, every other input at a chunk's end), so everything queued on this
+            // channel before it has arrived, and the bytes after the cursor were dropped.
+            let proven = offset == reportedCursor && probeEnds.contains(offset)
+            probeEnds.removeAll { $0 <= offset }
+            // A dropped chunk the cursor has not passed and that cannot arrive any more: its bytes
+            // are gone, and every later chunk would only leave the gap the grantor refuses. The
+            // failure is final, so it is declared only when the chunk cannot arrive: its send
+            // failed, or it went out on an earlier channel (lost with it), or a probe proved the
+            // queue ahead of it drained: at once; or it went out on this channel and the cursor has
+            // not moved for ``droppedChunkGrace`` while it is the next one the grantor needs. (A
+            // slow link is not a loss however old the chunk is.)
+            let unreachable = droppedStdin.contains { dropped in
+                dropped.send.queued == 0
+                    && (dropped.send.sentAt == nil || dropped.send.channel != channelGeneration)
+            }
+            let standingStill = droppedStdin.first.map { head in
+                head.send.queued == 0 && progressAt.map { tick - $0 >= .seconds(Self.droppedChunkGrace) } == true
+            } ?? false
+            if unreachable || standingStill || (proven && !droppedStdin.isEmpty) {
+                stdinIntegrityLost = true
+                sentStdin = []
+                sentStdinBytes = 0
+                droppedStdin = []
+                probeEnds = []
+                return true
+            }
+            // A failed send or an earlier channel: from the first such chunk, everything once.
+            if let first = sentStdin.firstIndex(where: { isStale($0.send) }) {
+                resendRetained(from: first, cursor: offset)
+                return false
+            }
+            // A probe proved a loss on this channel: everything from the cursor, once.
+            if proven {
+                resendRetained(from: sentStdin.startIndex, cursor: offset)
+                return false
+            }
+            if let eof = stdinEOFAt, offset <= eof, isStale(eofSend) {
+                resendEOF(at: eof)
+                return false
+            }
+            // The live channel: a probe at a cursor that stands still.
+            guard inSequence, previous == offset, offset == reportedCursor else { return false }
+            if let index = chunkIndex(containing: offset) {
+                let send = sentStdin[index].send
+                guard send.queued == 0, let sentAt = send.sentAt, send.channel == channelGeneration,
+                    probeDue(at: offset, since: max(sentAt, cursorSeenAt), tick: tick)
+                else { return false }
+                sendProbe(from: index, cursor: offset)
+            } else if let eof = stdinEOFAt, offset == eof, eofSend.queued == 0,
+                let sentAt = eofSend.sentAt, eofSend.channel == channelGeneration,
+                probeDue(at: offset, since: max(sentAt, cursorSeenAt), tick: tick)
+            {
+                resendEOF(at: eof)
+            }
+            return false
+        }
+        if lost {
+            sendSignal(SIGTERM)
+            fail(.stdinLost)
+        }
+    }
+
+    private var stdinIntegrityIsLost: Bool { lock.withLock { stdinIntegrityLost } }
+
+    /// The borrower's channel to the grantor was (re)opened: everything unheld may have been lost
+    /// with the old one, so the next heartbeat (the view's first frame) sends it all again. What
+    /// the old channel's heartbeats and probes said is no evidence about the new one.
+    func channelReopened() {
+        lock.withLock {
+            channelGeneration &+= 1
+            lastBeatCursor = nil
+            probeEnds = []
+            probedCursor = nil
+            probeCount = 0
+        }
+    }
+
+    /// Whether a probe at `cursor` is due: the first once the chunk has been in flight (and the
+    /// cursor at it) for ``firstProbeWait``, each repeat at the same cursor once the backoff since
+    /// the last one has passed. Records the probe. Called with the lock held.
+    private func probeDue(
+        at cursor: UInt64, since start: ContinuousClock.Instant, tick: ContinuousClock.Instant
+    ) -> Bool {
+        if probedCursor != cursor {
+            probedCursor = cursor
+            probeCount = 0
+        }
+        if probeCount == 0 {
+            guard tick - start >= .seconds(Self.firstProbeWait) else { return false }
+        } else {
+            let wait = min(
+                Self.probeBackoff * Double(1 << min(probeCount - 1, 16)), Self.probeBackoffCap)
+            guard let last = lastProbeAt, tick - last >= .seconds(wait) else { return false }
+        }
+        probeCount += 1
+        lastProbeAt = tick
+        return true
+    }
+
+    /// Send the start of the chunk at `cursor` (index `index`), ending strictly inside a chunk when
+    /// it can: inside this one, or inside the next when only one byte of this one is left. A probe
+    /// that must end at a chunk's end (single bytes) still re-sends, but proves nothing. Called with
+    /// the lock held.
+    private func sendProbe(from index: Int, cursor: UInt64) {
+        let chunk = sentStdin[index]
+        let skip = Int(cursor - chunk.offset)
+        let left = chunk.data.count - skip
+        var bytes = Data(chunk.data.dropFirst(skip).prefix(min(Self.probeBytes, max(left - 1, 1))))
+        var provable = left >= 2
+        if left == 1, index + 1 < sentStdin.endIndex {
+            let next = sentStdin[index + 1]
+            if next.offset == chunk.offset + UInt64(chunk.data.count), next.data.count >= 2 {
+                bytes.append(next.data.prefix(min(Self.probeBytes - 1, next.data.count - 1)))
+                provable = true
+            }
+        }
+        if provable { probeEnds.append(cursor + UInt64(bytes.count)) }
+        stdinOps.yield(StdinOp(
+            input: .stdin(LeaseExecStdin(leaseID: leaseID, execID: execID, offset: cursor)),
+            blob: bytes, record: .probe))
+    }
+
+    /// Every retained chunk from `index` on, once, in offset order (the first from `cursor` when it
+    /// holds it), then the end of stdin. Called with the lock held.
+    private func resendRetained(from index: Int, cursor: UInt64) {
+        probeEnds = []
+        for at in index..<sentStdin.endIndex {
+            let chunk = sentStdin[at]
+            let skip = chunk.offset < cursor ? Int(cursor - chunk.offset) : 0
+            sentStdin[at].send.queued += 1
+            stdinOps.yield(StdinOp(
+                input: .stdin(LeaseExecStdin(
+                    leaseID: leaseID, execID: execID, offset: chunk.offset + UInt64(skip))),
+                blob: Data(chunk.data.dropFirst(skip)), record: .chunk(chunk.offset)))
+        }
+        // Queued after the chunks, so it never overtakes them (a copy queued earlier would reach
+        // the gap first and be ignored); the grantor closes stdin only once every byte before it
+        // is in.
+        if let eof = stdinEOFAt { resendEOF(at: eof) }
+    }
+
+    /// Called with the lock held.
+    private func resendEOF(at eof: UInt64) {
+        eofSend.queued += 1
+        stdinOps.yield(StdinOp(
+            input: .stdin(LeaseExecStdin(leaseID: leaseID, execID: execID, offset: eof, eof: true)),
+            blob: Data(), record: .eof))
+    }
+
+    /// A send that may have been lost whatever the cursor shows: not queued, and its last attempt
+    /// failed or went out on an earlier channel. (Age is not a reason: on the live channel a copy
+    /// sent again only queues behind the one in flight.) Called with the lock held.
+    private func isStale(_ send: StdinSend) -> Bool {
+        guard send.queued == 0 else { return false }
+        return send.sentAt == nil || send.channel != channelGeneration
+    }
+
+    /// The retained chunk that holds byte `offset`. Called with the lock held.
+    private func chunkIndex(containing offset: UInt64) -> Int? {
+        var low = sentStdin.startIndex
+        var high = sentStdin.endIndex
+        while low < high {
+            let mid = (low + high) / 2
+            if sentStdin[mid].offset + UInt64(sentStdin[mid].data.count) <= offset {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        guard low < sentStdin.endIndex, sentStdin[low].offset <= offset else { return nil }
+        return low
+    }
+
+    /// The send task takes `record`'s input: the channel it goes out on is the current one, or a
+    /// later one (which makes it stale sooner, never later).
+    private func willSend(_ record: StdinRecord?) -> UInt64? {
+        guard record != nil else { return nil }
+        return lock.withLock { channelGeneration }
+    }
+
+    private func didSend(_ record: StdinRecord?, on channel: UInt64?, sent: Bool) {
+        guard let record, let channel else { return }
+        lock.withLock {
+            let at = sent ? monotonic() : nil
+            // A success times the input from now; a failure leaves its last good send as it was
+            // (none: it is stale, and the next heartbeat that finds it missing sends it).
+            func settle(_ send: inout StdinSend) {
+                send.queued = max(0, send.queued - 1)
+                if let at {
+                    send.sentAt = at
+                    send.channel = channel
+                }
+            }
+            switch record {
+            case .chunk(let offset):
+                if let index = sentIndex(of: offset) {
+                    settle(&sentStdin[index].send)
+                } else if let index = droppedIndex(of: offset) {
+                    settle(&droppedStdin[index].send)  // dropped by the bound: only its state stays
+                }  // else already held: freed
+            case .eof:
+                settle(&eofSend)
+            case .probe:
+                break  // timed by the probe state, not by a send
             }
         }
     }
 
+    /// The kept chunk that starts at `offset` (kept in offset order). Called with the lock held.
+    private func sentIndex(of offset: UInt64) -> Int? {
+        var low = sentStdin.startIndex
+        var high = sentStdin.endIndex
+        while low < high {
+            let mid = (low + high) / 2
+            if sentStdin[mid].offset < offset { low = mid + 1 } else { high = mid }
+        }
+        return low < sentStdin.endIndex && sentStdin[low].offset == offset ? low : nil
+    }
+
+    /// The dropped chunk that starts at `offset` (kept in offset order). Called with the lock held.
+    private func droppedIndex(of offset: UInt64) -> Int? {
+        var low = droppedStdin.startIndex
+        var high = droppedStdin.endIndex
+        while low < high {
+            let mid = (low + high) / 2
+            if droppedStdin[mid].offset < offset { low = mid + 1 } else { high = mid }
+        }
+        return low < droppedStdin.endIndex && droppedStdin[low].offset == offset ? low : nil
+    }
+
     func sendSignal(_ sig: Int32) {
-        stdinOps.yield((.signal(LeaseExecSignal(leaseID: leaseID, execID: execID, signal: sig)), nil))
+        stdinOps.yield(StdinOp(
+            input: .signal(LeaseExecSignal(leaseID: leaseID, execID: execID, signal: sig)),
+            blob: nil, record: nil))
     }
 
     func wait() async -> Int32 {
