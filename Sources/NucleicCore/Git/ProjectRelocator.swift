@@ -938,6 +938,85 @@ public struct ProjectRelocator: Sendable {
     }
     #endif
 
+    // MARK: - Renaming a project folder in place (a Nucleic Control project follows its name)
+
+    /// What `inPlaceRenameTarget` found at the name a folder is to take.
+    enum InPlaceRenameTarget: Equatable {
+        /// Nothing is at the name.
+        case free
+        /// The name is another spelling of the folder itself (a case-insensitive volume: `Repo` and `repo`).
+        case sameFolder
+        /// Something else is at the name.
+        case taken
+    }
+
+    /// What is at `name` in the folder `parent` (held link-free), compared with the folder `expected` names; nil when the
+    /// parent cannot be opened or `name` is not one name. Windows: by path.
+    static func inPlaceRenameTarget(
+        parent: String, name: String, expected: SessionFileOpen.Identity
+    ) -> InPlaceRenameTarget? {
+        #if os(Windows)
+        let path = (parent as NSString).appendingPathComponent(name)
+        guard (try? FileManager.default.attributesOfItem(atPath: path)) != nil else { return .free }
+        return folderIdentity(path) == expected ? .sameFolder : .taken
+        #else
+        guard HostPathBytes.isComponent(name), let kernel = HostPathBytes.kernelPath(name),
+              let held = try? WorktreeFolders.open(parent, creating: false)
+        else { return nil }
+        return withExtendedLifetime(held) { () -> InPlaceRenameTarget in
+            var info = stat()
+            guard fstatat(held.descriptor, kernel, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+                return errno == ENOENT ? .free : .taken
+            }
+            return held.childFolderIdentity(name) == expected ? .sameFolder : .taken
+        }
+        #endif
+    }
+
+    /// Renames the folder `from` in `parent` to `to` in the same parent, only while `from` is still the folder `expected`
+    /// names, and never over anything at `to`.
+    ///
+    /// The parent is opened and held by `WorktreeFolders.open(_, creating: false)` (no link below an agent-writable root:
+    /// the Nucleic Control base is one, so nothing is done there by path). `from` must be a real folder with `expected`'s
+    /// identity (`ESTALE` otherwise, nothing renamed). The rename is `HostGitDescriptorFiles.renameExclusive` from the held
+    /// parent to itself (Darwin `renameatx_np(…, RENAME_EXCL)`): an entry at `to` of any kind, a link an agent planted
+    /// included, fails with `EEXIST` and nothing moves. When `to` is another spelling of the same folder (a
+    /// case-insensitive volume), the folder goes through a hidden temporary name, each step exclusive; a failure of the
+    /// second step renames it back to `from`. A rename keeps the inode, so `expected` names the folder at `to` afterwards.
+    /// Every errno is thrown as `SessionFileOpen.Failure`. Windows: `FileManager.moveItem` by path after the identity check.
+    static func renameFolderInPlace(
+        parent: String, from: String, to: String, expected: SessionFileOpen.Identity
+    ) throws {
+        #if os(Windows)
+        let source = (parent as NSString).appendingPathComponent(from)
+        guard folderIdentity(source) == expected else { throw SessionFileOpen.Failure(code: ESTALE) }
+        try FileManager.default.moveItem(atPath: source, toPath: (parent as NSString).appendingPathComponent(to))
+        #else
+        guard HostPathBytes.isComponent(from), HostPathBytes.isComponent(to) else {
+            throw SessionFileOpen.Failure(code: EINVAL)
+        }
+        let held = try WorktreeFolders.open(parent, creating: false)
+        try withExtendedLifetime(held) {
+            guard held.childFolderIdentity(from) == expected else { throw SessionFileOpen.Failure(code: ESTALE) }
+            guard held.childFolderIdentity(to) == expected else {
+                try HostGitDescriptorFiles.renameExclusive(named: from, in: held.descriptor, to: to, in: held.descriptor)
+                return
+            }
+            // `to` is `from` in another case on a case-insensitive volume: through a temporary name.
+            let temporary = ".\(to).renaming-\(UUID().uuidString.prefix(8).lowercased())"
+            try HostGitDescriptorFiles.renameExclusive(named: from, in: held.descriptor, to: temporary, in: held.descriptor)
+            do {
+                try HostGitDescriptorFiles.renameExclusive(
+                    named: temporary, in: held.descriptor, to: to, in: held.descriptor)
+            } catch {
+                try? HostGitDescriptorFiles.renameExclusive(
+                    named: temporary, in: held.descriptor, to: from, in: held.descriptor)
+                throw error
+            }
+        }
+        #endif
+    }
+
     /// Round 6h (Z6g-17): `repairGit`, but a recorded path whose admin entry cannot be found, or whose repair throws, is
     /// skipped and logged instead of failing the whole repair; returns the skipped paths. A failure to resolve `newRoot`
     /// still throws.
