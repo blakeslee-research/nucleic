@@ -582,7 +582,7 @@ public actor HydrangeaNodeTrace {
                 // G1: name the address from the resolver answers that preceded this record on the
                 // stream. Only IP families can have been resolved.
                 var named: HydrangeaTraceResolverJoin.Join?
-                if let address = parsed.address, parsed.family == .tcp4 || parsed.family == .tcp6 {
+                if let address = parsed.address, [.tcp4, .tcp6, .udp4, .udp6].contains(parsed.family) {
                     named = resolverJoins[droppedKey]?.join(
                         address: address, sourceSeq: record.seq, atMs: atMs)
                 }

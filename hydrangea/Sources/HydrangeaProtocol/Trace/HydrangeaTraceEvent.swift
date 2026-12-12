@@ -583,6 +583,10 @@ public struct HydrangeaTraceFileWrite: Sendable, Hashable, Codable {
 public struct HydrangeaTraceNetworkConnect: Sendable, Hashable, Codable {
     public enum Family: String, Sendable, Hashable, CaseIterable {
         case tcp4, tcp6, unix, other
+        /// A connect on a datagram socket (the gate labels `SOCK_DGRAM` connects `udp4`/`udp6`).
+        /// A reader built before these cases existed holds them as `.unknown("udp4")` and
+        /// re-encodes them byte for byte (`HydrangeaTraceOpen`).
+        case udp4, udp6
     }
 
     public enum HostnameBasis: String, Sendable, Hashable, CaseIterable {

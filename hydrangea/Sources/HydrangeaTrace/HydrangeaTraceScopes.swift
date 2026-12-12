@@ -71,8 +71,8 @@ public enum HydrangeaTraceScopes {
 
     // MARK: Network
 
-    /// A kernel connect's formatted address (`tcp4 1.2.3.4:443`, `tcp6 [::1]:443`, `unix`,
-    /// `unix /path`, `af=N`) as its parts.
+    /// A kernel connect's formatted address (`tcp4 1.2.3.4:443`, `tcp6 [::1]:443`, `udp4 1.2.3.4:53`,
+    /// `udp6 [::1]:53`, `unix`, `unix /path`, `af=N`) as its parts.
     public static func parseConnect(
         _ text: String
     ) -> (family: Family, address: String?, port: Int?) {
@@ -81,18 +81,20 @@ public enum HydrangeaTraceScopes {
         guard let head = parts.first else { return (.other, nil, nil) }
         let rest = parts.count > 1 ? parts[1] : nil
         switch head {
-        case "tcp4":
-            guard let rest, let colon = rest.lastIndex(of: ":") else { return (.tcp4, rest, nil) }
-            return (.tcp4, String(rest[..<colon]), Int(rest[rest.index(after: colon)...]))
-        case "tcp6":
-            guard let rest else { return (.tcp6, nil, nil) }
+        case "tcp4", "udp4":
+            let family: Family = head == "udp4" ? .udp4 : .tcp4
+            guard let rest, let colon = rest.lastIndex(of: ":") else { return (family, rest, nil) }
+            return (family, String(rest[..<colon]), Int(rest[rest.index(after: colon)...]))
+        case "tcp6", "udp6":
+            let family: Family = head == "udp6" ? .udp6 : .tcp6
+            guard let rest else { return (family, nil, nil) }
             if rest.hasPrefix("["), let close = rest.firstIndex(of: "]") {
                 let address = String(rest[rest.index(after: rest.startIndex)..<close])
                 let after = rest[rest.index(after: close)...]
                 let port = after.hasPrefix(":") ? Int(after.dropFirst()) : nil
-                return (.tcp6, address, port)
+                return (family, address, port)
             }
-            return (.tcp6, rest, nil)
+            return (family, rest, nil)
         case "unix":
             return (.unix, rest, nil)
         default:

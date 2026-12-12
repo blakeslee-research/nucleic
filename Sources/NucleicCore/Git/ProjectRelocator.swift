@@ -1,4 +1,5 @@
 import Foundation
+@_spi(HostSafety) import HydrangeaHostSafety
 
 /// Relocates a project's repository tree to a new filesystem location while keeping
 /// git's linked worktrees and Nucleic's stored paths intact — the "safe move" used to

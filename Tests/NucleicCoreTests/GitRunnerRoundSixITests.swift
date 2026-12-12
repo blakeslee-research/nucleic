@@ -26,6 +26,7 @@ import Musl
 #endif
 
 @testable import NucleicCore
+@_spi(HostSafety) import HydrangeaHostSafety
 
 @Suite("Round 6i (6i-W1): the runner's limits and drain, runBytes, the removal walk", .serialized)
 struct GitRunnerRoundSixITests {

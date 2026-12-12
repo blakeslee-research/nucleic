@@ -1,5 +1,6 @@
 import Foundation
 import HydrangeaProtocol
+@_spi(HostSafety) import HydrangeaHostSafety
 
 /// One entry of a derived, app-side render index, seen through the only three operations
 /// ``TranscriptWriter`` performs on it. The index itself (offsets, payload shapes, checkpoints)

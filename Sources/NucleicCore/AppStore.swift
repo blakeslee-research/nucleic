@@ -1,4 +1,5 @@
 import Foundation
+@_spi(HostSafety) import HydrangeaHostSafety
 import HydrangeaContinuity
 import HydrangeaCore
 import HydrangeaMesh

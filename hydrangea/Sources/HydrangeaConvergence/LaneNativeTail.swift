@@ -1,5 +1,6 @@
 import Foundation
 import HydrangeaCore
+@_spi(HostSafety) import HydrangeaHostSafety
 
 /// Where a backend keeps the native resume file of one session (B5 §2.2): Claude's JSONL under
 /// the CLI's projects directory, Codex's rollout under `CODEX_HOME`. `relativePath` names the

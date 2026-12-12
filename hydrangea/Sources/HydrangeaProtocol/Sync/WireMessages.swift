@@ -442,6 +442,20 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// `bridgeOpen` only to a host that set it (an older host throws on the unknown tags). Forced
     /// from the node like `canHoldGuests`. Encoded only when true; omitted means false.
     public let canBridge: Bool
+    /// Whether this host's `CBORDecoder` takes a CBOR byte string wherever it expects `Data`: the
+    /// client-to-host half of `WireClientCapabilities.canReceiveByteStrings`. A client that sees it
+    /// in the Welcome seals the frames it sends on that one connection with
+    /// `CBOREncoder.Options.dataAsByteString` (one byte per byte for transfer chunks and bridge
+    /// data, instead of `Data`'s integer array); a client that does not keeps the integer array,
+    /// which every host decodes. An older host's decoder fails the whole frame on a byte string,
+    /// hence truthful-or-false: `ConnectionHandler` stamps it on the Welcome it sends, because
+    /// reading both forms is a fact about the binary, not a choice of the embedder. The public
+    /// initialiser has no parameter for it and starts every value at `false`; the setter is
+    /// `package`, so only code inside this package (the `ConnectionHandler` stamp, and tests) can
+    /// set it, and decoding a Welcome that carries the key restores it. It is per connection and trusts nothing:
+    /// it changes only how the client encodes. Encoded only when true, so every Welcome an older
+    /// host sends stays byte-identical. Omitted ⇒ `false`.
+    public package(set) var canReceiveByteStrings: Bool
 
     public init(
         canModifyToolInput: Bool, allowAlwaysScopes: [AlwaysScope],
@@ -541,6 +555,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canHoldVaultEntries = canHoldVaultEntries
         self.canHostVaultExecutors = canHostVaultExecutors
         self.canBridge = canBridge
+        self.canReceiveByteStrings = false
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -581,6 +596,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         case canHoldVaultEntries
         case canHostVaultExecutors
         case canBridge
+        case canReceiveByteStrings
     }
 
     public init(from decoder: Decoder) throws {
@@ -677,6 +693,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canHostVaultExecutors =
             try c.decodeIfPresent(Bool.self, forKey: .canHostVaultExecutors) ?? false
         self.canBridge = try c.decodeIfPresent(Bool.self, forKey: .canBridge) ?? false
+        self.canReceiveByteStrings =
+            try c.decodeIfPresent(Bool.self, forKey: .canReceiveByteStrings) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -762,6 +780,9 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         }
         if canBridge {
             try c.encode(true, forKey: .canBridge)
+        }
+        if canReceiveByteStrings {
+            try c.encode(true, forKey: .canReceiveByteStrings)
         }
     }
 }

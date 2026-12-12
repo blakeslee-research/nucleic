@@ -19,6 +19,7 @@ import Musl
 #endif
 
 @testable import NucleicCore
+@_spi(HostSafety) import HydrangeaHostSafety
 
 @Suite("Round 6i (part K, K-W0): host-write helpers and texts", .serialized, .hostGitTestTrust)
 struct HostWriteSafetyRoundSixIKTests {

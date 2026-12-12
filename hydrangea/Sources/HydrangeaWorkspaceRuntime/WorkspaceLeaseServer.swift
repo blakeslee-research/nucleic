@@ -302,9 +302,13 @@ private final class ObservedExecHandle: ProcessHandle, @unchecked Sendable {
 /// back by ``releaseReservation(leaseID:)`` (the lease was released first). A failed
 /// ``acquireReserved`` leaves it, because the lease is still granted and its first command retries.
 ///
-/// `package`: no provider in this package adopts it yet. The app's providers live in another
-/// package and cannot, until the owner decides to publish it.
-package protocol WorkspaceCapacityReserving: Sendable {
+/// SPI, not API (owner, 2026-12-11: "VM provider only, via SPI"): the app's macOS VM provider
+/// adopts it from another package with `@_spi(HostSafety) import HydrangeaWorkspaceRuntime` and
+/// `@_spi(HostSafety) extension Provider: WorkspaceCapacityReserving`. The group is `HostSafety`
+/// ("shared with the embedding host, no compatibility promise"); the protocol and each requirement
+/// have an approved key in `SPI-APPROVED.txt`. A provider with no limit (the container provider)
+/// does not adopt it and is never refused here.
+@_spi(HostSafety) public protocol WorkspaceCapacityReserving: Sendable {
     /// Reserve room for one workspace of `spec` for the lease `leaseID`; false when there is none.
     /// While the reservation stands, every acquire other than the lease's own counts the room as
     /// taken.

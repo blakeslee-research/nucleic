@@ -3062,7 +3062,8 @@ enum HydrangeaTraceHydration {
     private static func connectTarget(_ connect: HydrangeaTraceNetworkConnect) -> String {
         let family = connect.family.rawValue
         guard let address = connect.address else { return family }
-        let host = connect.family.known == .tcp6 ? "[\(address)]" : address
+        let host = connect.family.known == .tcp6 || connect.family.known == .udp6
+            ? "[\(address)]" : address
         return connect.port.map { "\(family) \(host):\($0)" } ?? "\(family) \(host)"
     }
 

@@ -1,5 +1,6 @@
 import Foundation
 import HydrangeaProtocol
+@_spi(HostSafety) import HydrangeaHostSafety
 
 public enum HydrangeaSnapshotRefMigration {
     /// The local-ABI cutover's `refDualWrite` switch (off by default; read once per launch). While

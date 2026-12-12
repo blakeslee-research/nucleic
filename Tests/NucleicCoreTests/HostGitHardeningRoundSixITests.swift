@@ -25,6 +25,7 @@ import Musl
 #endif
 
 @testable import NucleicCore
+@_spi(HostSafety) import HydrangeaHostSafety
 
 @Suite("Round 6i (6i-W1): the argv rule, the resolver, the journal, the git lookup", .serialized)
 struct HostGitHardeningRoundSixITests {

@@ -1,4 +1,5 @@
 import Foundation
+@_spi(HostSafety) import HydrangeaHostSafety
 
 // Durable crash recovery for Git operations Nucleic runs in checkouts it does not own outright
 // (`docs/INCIDENT_2026-10-23_CANARY_JETSAM.md` D8). Autoship used to set the user's uncommitted

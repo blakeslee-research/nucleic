@@ -885,6 +885,260 @@ static void opt03_suite(uint64_t cg1, uint64_t cg2)
 	printf("opt03: end\n");
 }
 
+/* ---- OPT-0.3.3: a datagram socket's connect is labelled udp ------------- */
+/* Children connect without a listener (no network device in the VM): the
+ * gate's socket_connect hook runs before the protocol's connect, so the
+ * event exists whatever connect() returns. */
+static void child_udp4_connect(void)
+{
+	int s = socket(AF_INET, SOCK_DGRAM, 0);
+	struct sockaddr_in a = {0};
+	a.sin_family = AF_INET;
+	a.sin_port = htons(53);
+	inet_pton(AF_INET, "10.0.0.9", &a.sin_addr);
+	if (s < 0) _exit(70);
+	connect(s, (struct sockaddr *)&a, sizeof(a));
+	close(s);
+	_exit(0);
+}
+static void child_udp6_connect(void)
+{
+	int s = socket(AF_INET6, SOCK_DGRAM, 0);
+	struct sockaddr_in6 a = {0};
+	a.sin6_family = AF_INET6;
+	a.sin6_port = htons(53);
+	inet_pton(AF_INET6, "fd00::9", &a.sin6_addr);
+	if (s < 0) _exit(70);
+	connect(s, (struct sockaddr *)&a, sizeof(a));
+	close(s);
+	_exit(0);
+}
+static void child_tcp6_connect(void)
+{
+	int s = socket(AF_INET6, SOCK_STREAM, 0);
+	struct sockaddr_in6 a = {0};
+	a.sin6_family = AF_INET6;
+	a.sin6_port = htons(443);
+	inet_pton(AF_INET6, "fd00::9", &a.sin6_addr);
+	if (s < 0) _exit(70);
+	connect(s, (struct sockaddr *)&a, sizeof(a));
+	close(s);
+	_exit(0);
+}
+/* sendto on an unconnected datagram socket never calls connect. */
+static void child_udp4_sendto_only(void)
+{
+	int s = socket(AF_INET, SOCK_DGRAM, 0);
+	struct sockaddr_in a = {0};
+	a.sin_family = AF_INET;
+	a.sin_port = htons(53);
+	inet_pton(AF_INET, "10.0.0.9", &a.sin_addr);
+	if (s < 0) _exit(70);
+	sendto(s, "x", 1, 0, (struct sockaddr *)&a, sizeof(a));
+	close(s);
+	_exit(0);
+}
+static void child_raw_connect(void)
+{
+	int s = socket(AF_INET, SOCK_RAW, IPPROTO_UDP);
+	struct sockaddr_in a = {0};
+	a.sin_family = AF_INET;
+	inet_pton(AF_INET, "10.0.0.9", &a.sin_addr);
+	if (s < 0) _exit(71);
+	connect(s, (struct sockaddr *)&a, sizeof(a));
+	close(s);
+	_exit(0);
+}
+
+/* The unprivileged ICMP "ping" socket is SOCK_DGRAM but not UDP: its connect
+ * keeps the label it had before the udp labels existed. The sysctl's default
+ * range (1 0) admits no group, so the child opens it up first; exit 72 means
+ * the kernel still refuses the socket (reported as info, not a failure). */
+static void open_ping_group_range(void)
+{
+	int fd = open("/proc/sys/net/ipv4/ping_group_range", O_WRONLY);
+	if (fd >= 0) {
+		if (write(fd, "0 2147483647", 12) < 0) { /* refused: the socket call says so */ }
+		close(fd);
+	}
+}
+static void child_ping4_connect(void)
+{
+	int s;
+	struct sockaddr_in a = {0};
+	open_ping_group_range();
+	s = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP);
+	if (s < 0) _exit(72);
+	a.sin_family = AF_INET;
+	inet_pton(AF_INET, "10.0.0.9", &a.sin_addr);
+	connect(s, (struct sockaddr *)&a, sizeof(a));
+	close(s);
+	_exit(0);
+}
+static void child_ping6_connect(void)
+{
+	int s;
+	struct sockaddr_in6 a = {0};
+	open_ping_group_range();
+	s = socket(AF_INET6, SOCK_DGRAM, IPPROTO_ICMPV6);
+	if (s < 0) _exit(72);
+	a.sin6_family = AF_INET6;
+	inet_pton(AF_INET6, "fd00::9", &a.sin6_addr);
+	connect(s, (struct sockaddr *)&a, sizeof(a));
+	close(s);
+	_exit(0);
+}
+static void child_udplite4_connect(void)
+{
+	int s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDPLITE);
+	struct sockaddr_in a = {0};
+	if (s < 0) _exit(72); /* UDP-Lite not built into this kernel */
+	a.sin_family = AF_INET;
+	a.sin_port = htons(53);
+	inet_pton(AF_INET, "10.0.0.9", &a.sin_addr);
+	connect(s, (struct sockaddr *)&a, sizeof(a));
+	close(s);
+	_exit(0);
+}
+/* A connect whose address is shorter than the family field reaches the hook
+ * with whatever the kernel's stack held: length 0 copies nothing at all, and
+ * length 1 copies half of the family. The address bytes below are an
+ * AF_INET family, so a hook that read it anyway would print af=2 (or
+ * garbage); the correct record names no family. */
+static void child_short_connects(void)
+{
+	struct sockaddr_in a = {0};
+	int s = socket(AF_INET, SOCK_DGRAM, 0);
+	if (s < 0) _exit(70);
+	a.sin_family = AF_INET;
+	a.sin_port = htons(53);
+	inet_pton(AF_INET, "10.0.0.9", &a.sin_addr);
+	connect(s, (struct sockaddr *)&a, 0);
+	connect(s, (struct sockaddr *)&a, 1);
+	/* a 4-byte AF_INET address is longer than the family field (the family
+	 * is real, af=2) but shorter than a sockaddr_in: unchanged text */
+	connect(s, (struct sockaddr *)&a, 4);
+	close(s);
+	_exit(0);
+}
+
+/* Events of `type` for `sid` whose path is exactly `path`. */
+static int count_exact(struct hg_event *e, int n, int type, uint64_t sid,
+		       const char *path, uint32_t aux)
+{
+	int c = 0;
+	for (int i = 0; i < n; i++)
+		if (e[i].type == type && e[i].subject_id == sid &&
+		    e[i].aux == aux && !strcmp(e[i].path, path))
+			c++;
+	return c;
+}
+
+static void udp_suite(uint64_t cg1, uint64_t cg2)
+{
+	struct hg_event ev[512];
+	int n, rc;
+
+	subj_clear();
+	subj_add(cg1, 1001);
+	subj_add(cg2, 1002);
+	set_mode("observe");
+	roots_set(SHARE "\n");
+	rules_set(NULL, 0);
+	drain(ev, 512);
+	printf("udp: begin\n");
+
+	rc = wait_rc(run_child("/cg/s2", child_udp4_connect));
+	n = drain(ev, 512);
+	ok(rc == 0, "udp4-connect-child-ran");
+	ok(count_exact(ev, n, EV_CONNECT, 1002, "udp4 10.0.0.9:53", 53) == 1,
+	   "udp4-connect-labelled-udp4");
+	ok(count(ev, n, EV_CONNECT, 1002, "tcp4", -1) == 0,
+	   "udp4-connect-not-labelled-tcp4");
+
+	rc = wait_rc(run_child("/cg/s2", child_udp6_connect));
+	n = drain(ev, 512);
+	ok(rc == 0, "udp6-connect-child-ran");
+	ok(count_exact(ev, n, EV_CONNECT, 1002, "udp6 [fd00::9]:53", 53) == 1,
+	   "udp6-connect-labelled-udp6");
+	ok(count(ev, n, EV_CONNECT, 1002, "tcp6", -1) == 0,
+	   "udp6-connect-not-labelled-tcp6");
+
+	/* a stream socket keeps its label, both families */
+	wait_rc(run_child("/cg/s2", child_connect));
+	n = drain(ev, 512);
+	ok(count_exact(ev, n, EV_CONNECT, 1002, "tcp4 10.0.0.9:443", 443) == 1,
+	   "tcp4-connect-still-labelled-tcp4");
+	rc = wait_rc(run_child("/cg/s2", child_tcp6_connect));
+	n = drain(ev, 512);
+	ok(rc == 0, "tcp6-connect-child-ran");
+	ok(count_exact(ev, n, EV_CONNECT, 1002, "tcp6 [fd00::9]:443", 443) == 1,
+	   "tcp6-connect-still-labelled-tcp6");
+
+	/* a raw socket is neither stream nor datagram: it keeps today's label
+	 * (a spelling only; the family it is joined and scoped under is the
+	 * same as before this change) */
+	rc = wait_rc(run_child("/cg/s2", child_raw_connect));
+	n = drain(ev, 512);
+	ok(rc == 0, "raw-connect-child-ran");
+	ok(count(ev, n, EV_CONNECT, 1002, "tcp4 10.0.0.9", -1) == 1,
+	   "raw-connect-keeps-tcp4-label");
+
+	/* The label follows the socket's PROTOCOL: an unprivileged ICMP "ping"
+	 * socket is SOCK_DGRAM too, and keeps the label it always had. */
+	rc = wait_rc(run_child("/cg/s2", child_ping4_connect));
+	n = drain(ev, 512);
+	if (rc == 72) {
+		printf("info: ping4 socket not creatable in this VM, case not run\n");
+	} else {
+		ok(rc == 0, "ping4-connect-child-ran");
+		ok(count_exact(ev, n, EV_CONNECT, 1002, "tcp4 10.0.0.9:0", 0) == 1,
+		   "ping4-connect-keeps-tcp4-label");
+		ok(count(ev, n, EV_CONNECT, 1002, "udp", -1) == 0,
+		   "ping4-connect-not-labelled-udp");
+	}
+	rc = wait_rc(run_child("/cg/s2", child_ping6_connect));
+	n = drain(ev, 512);
+	if (rc == 72) {
+		printf("info: ping6 socket not creatable in this VM, case not run\n");
+	} else {
+		ok(rc == 0, "ping6-connect-child-ran");
+		ok(count_exact(ev, n, EV_CONNECT, 1002, "tcp6 [fd00::9]:0", 0) == 1,
+		   "ping6-connect-keeps-tcp6-label");
+		ok(count(ev, n, EV_CONNECT, 1002, "udp", -1) == 0,
+		   "ping6-connect-not-labelled-udp");
+	}
+	/* UDP-Lite is a datagram protocol the udp label covers */
+	rc = wait_rc(run_child("/cg/s2", child_udplite4_connect));
+	n = drain(ev, 512);
+	if (rc == 72) {
+		printf("info: udplite socket not creatable in this kernel, case not run\n");
+	} else {
+		ok(rc == 0, "udplite4-connect-child-ran");
+		ok(count_exact(ev, n, EV_CONNECT, 1002, "udp4 10.0.0.9:53", 53) == 1,
+		   "udplite4-connect-labelled-udp4");
+	}
+
+	/* An address shorter than the family field names no family: the text
+	 * is the fixed "af=?", never a value read from uninitialised stack. */
+	rc = wait_rc(run_child("/cg/s2", child_short_connects));
+	n = drain(ev, 512);
+	ok(rc == 0, "short-connect-child-ran");
+	ok(count_exact(ev, n, EV_CONNECT, 1002, "af=?", 0) == 2,
+	   "short-connect-length-0-and-1-emit-af-question-mark");
+	ok(count_exact(ev, n, EV_CONNECT, 1002, "af=2", 0) == 1,
+	   "short-connect-length-4-inet-still-af-2");
+	ok(count(ev, n, EV_CONNECT, 1002, NULL, -1) == 3,
+	   "short-connect-emits-exactly-three-records");
+
+	/* Not asserted, printed: the gate hooks socket_connect only, so a
+	 * datagram sent with sendto() and no connect() is not seen at all. */
+	wait_rc(run_child("/cg/s2", child_udp4_sendto_only));
+	n = drain(ev, 512);
+	printf("info: udp-sendto-without-connect events=%d (the hook is socket_connect only)\n",
+	       count(ev, n, EV_CONNECT, 1002, NULL, -1));
+}
+
 static void finish(void)
 {
 	printf("\n=== hydrangeaos_gate: %d passed, %d failed ===\n", passes, fails);
@@ -1038,6 +1292,9 @@ int main(void)
 
 	/* ---- OPT-0.3: events reader, read-open fast path, ring size -------- */
 	opt03_suite(cg1, cg2);
+
+	/* ---- OPT-0.3.3: UDP connect labels --------------------------------- */
+	udp_suite(cg1, cg2);
 
 	finish();
 	return 0;
