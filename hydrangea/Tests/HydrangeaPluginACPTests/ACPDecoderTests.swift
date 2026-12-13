@@ -14,8 +14,9 @@ import HydrangeaRuntime
 /// chunks, tool calls, and (synthesized) file changes.
 @Suite struct ACPDecoderTests {
     /// Decode a stream of `session/update` notification lines (one JSON object per line).
-    private func decodeNotifications(_ s: String) -> [ACPDecoder.Decoded] {
-        let decoder = ACPDecoder()
+    private func decodeNotifications(
+        _ s: String, decoder: ACPDecoder = ACPDecoder(turnScope: "t")
+    ) -> [ACPDecoder.Decoded] {
         return s.split(separator: "\n").flatMap { line -> [ACPDecoder.Decoded] in
             guard let msg = try? JSONValue(parsing: Data(line.utf8)),
                 let method = msg["method"]?.stringValue
@@ -43,7 +44,54 @@ import HydrangeaRuntime
 
         guard case .assistantText(let msg) = out[1].kind else { Issue.record("not assistantText"); return }
         #expect(msg.text == "pong")
-        #expect(msg.messageID == "m1")
+        // The thought and the reply are separate runs, each minted a turn-scoped id.
+        #expect(think.messageID == "acp-t-1")
+        #expect(msg.messageID == "acp-t-2")
+    }
+
+    private func messageIDs(_ d: [ACPDecoder.Decoded]) -> [String] {
+        d.compactMap {
+            switch $0.kind {
+            case .assistantText(let c), .thinking(let c): return c.messageID
+            default: return nil
+            }
+        }
+    }
+
+    /// Antigravity sends `agent_message_chunk` without a `messageId`. Chunks of one run must share
+    /// an id, but text after a tool call is a new message — it must not fold back into the first.
+    @Test func missingMessageIDStartsANewMessageAfterEachToolCall() {
+        let out = decodeNotifications(
+            """
+            {"method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Let me "}}}}
+            {"method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"look."}}}}
+            {"method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"c1","kind":"read","status":"completed","rawInput":{"path":"a.txt"}}}}
+            {"method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done."}}}}
+            """)
+        #expect(messageIDs(out) == ["acp-t-1", "acp-t-1", "acp-t-2"])
+    }
+
+    /// An agent that reuses one `messageId` across a tool call still gets a fresh row afterwards,
+    /// and a changed `messageId` with no tool call between is a new row too.
+    @Test func reusedOrChangedMessageIDNeverFoldsIntoAnEarlierRow() {
+        let out = decodeNotifications(
+            """
+            {"method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","messageId":"x","content":{"type":"text","text":"a"}}}}
+            {"method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"c1","kind":"read","status":"completed"}}}
+            {"method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","messageId":"x","content":{"type":"text","text":"b"}}}}
+            {"method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","messageId":"y","content":{"type":"text","text":"c"}}}}
+            """)
+        #expect(messageIDs(out) == ["acp-t-1", "acp-t-2", "acp-t-3"])
+    }
+
+    /// Each turn runs a fresh agent process with a fresh decoder; the same agent ids in a later
+    /// turn must not land in the earlier turn's rows.
+    @Test func idsNeverRecurAcrossTurns() {
+        let line = #"{"method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{"type":"text","text":"hi"}}}}"#
+        let first = messageIDs(decodeNotifications(line, decoder: ACPDecoder()))
+        let second = messageIDs(decodeNotifications(line, decoder: ACPDecoder()))
+        #expect(first.count == 1 && second.count == 1)
+        #expect(first != second)
     }
 
     @Test func fileChangeFixtureSynthesizesUpdateOnSuccess() throws {

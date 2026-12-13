@@ -23,9 +23,14 @@ public actor JSONRPCConnection {
     public struct Notification: Sendable, Equatable {
         public let method: String
         public let params: JSONValue
-        public init(method: String, params: JSONValue) {
+        /// 1-based arrival order on this connection (0 for a notification built outside it). Lets a
+        /// consumer tell what the peer sent before a given request from what it sent after —
+        /// compare against `notificationsReceived()` captured just before that request.
+        public let sequence: Int
+        public init(method: String, params: JSONValue, sequence: Int = 0) {
             self.method = method
             self.params = params
+            self.sequence = sequence
         }
     }
 
@@ -69,6 +74,8 @@ public actor JSONRPCConnection {
     private var requestHandler: (@Sendable (InboundRequest) async -> Void)?
     private var readTask: Task<Void, Never>?
     private var closed = false
+    /// Notifications yielded so far (the most recent one's `sequence`).
+    private var notificationCount = 0
 
     public init(handle: any ProcessHandle, includeVersionHeader: Bool = false) {
         self.handle = handle
@@ -163,7 +170,9 @@ public actor JSONRPCConnection {
                     Task { await requestHandler(request) }
                 }
             } else {
-                notificationContinuation?.yield(Notification(method: method, params: params))
+                notificationCount += 1
+                notificationContinuation?.yield(
+                    Notification(method: method, params: params, sequence: notificationCount))
             }
             return
         }
@@ -182,6 +191,10 @@ public actor JSONRPCConnection {
             continuation.resume(returning: object["result"] ?? .null)
         }
     }
+
+    /// How many notifications the peer has sent so far. Captured right before a request, every
+    /// notification whose `sequence` is at or below it arrived before that request was written.
+    public func notificationsReceived() -> Int { notificationCount }
 
     /// Finish the notification stream *without* failing in-flight requests or stopping the read
     /// loop. The ACP turn terminal is the `session/prompt` *response*, not a notification, so the

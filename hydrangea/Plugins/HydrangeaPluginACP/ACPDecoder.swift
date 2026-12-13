@@ -61,7 +61,21 @@ public final class ACPDecoder {
     /// a denied/failed edit changed nothing, mirroring the other decoders).
     private var pendingFileChanges: [String: [FileChange]] = [:]
 
-    public init() {}
+    /// Prefix for every message id this decoder hands out. A decoder lives for one turn, and the
+    /// transcript folds chunks that share a `messageID` into one row *wherever that row already
+    /// is* — so an id must never recur across turns.
+    private let turnScope: String
+    /// Ordinal of the current text run. A run is consecutive chunks of one variant (message or
+    /// thought) under one agent `messageId`; anything else — the other variant, a different id,
+    /// or a tool call in between — starts the next run.
+    private var textRun = 0
+    /// The open run's (variant, agent messageId), or nil once something other than text arrived.
+    private var openRun: (thinking: Bool, nativeID: String?)?
+
+    /// `turnScope` defaults to a fresh UUID; tests pin it for stable ids.
+    public init(turnScope: String = UUID().uuidString) {
+        self.turnScope = turnScope
+    }
 
     /// The (merged) raw fields of an earlier-announced tool call, for the backend's approval
     /// handler to recover `kind`/`rawInput`/`locations` from a minimal permission request.
@@ -80,8 +94,10 @@ public final class ACPDecoder {
         case "agent_thought_chunk":
             return [textChunk(update, thinking: true)]
         case "tool_call":
+            openRun = nil
             return decodeToolCall(update)
         case "tool_call_update":
+            openRun = nil
             return decodeToolCallUpdate(update)
         case "plan", "available_commands", "current_mode_update", "config_option_update",
             "user_message_chunk":
@@ -95,9 +111,20 @@ public final class ACPDecoder {
 
     // MARK: - text
 
+    /// The agent's own `messageId` is optional in ACP and Antigravity omits it; a constant
+    /// fallback (or an id the agent reuses across a tool call or a new process) made every later
+    /// reply fold into the first one, far up the transcript. The id is instead minted per text
+    /// run, so text only ever lands in the newest row — Claude Code's append-only shape.
     private func textChunk(_ update: JSONValue, thinking: Bool) -> Decoded {
+        let nativeID = update["messageId"]?.stringValue
+        if let open = openRun, open.thinking == thinking, open.nativeID == nativeID {
+            // Same run continues.
+        } else {
+            textRun += 1
+            openRun = (thinking, nativeID)
+        }
         let chunk = TextChunk(
-            messageID: update["messageId"]?.stringValue ?? "msg-unknown",
+            messageID: "acp-\(turnScope)-\(textRun)",
             text: Self.contentText(update["content"]),
             isPartial: true)  // ACP streams message/thought content as chunks
         let variant = thinking ? "agent_thought_chunk" : "agent_message_chunk"
