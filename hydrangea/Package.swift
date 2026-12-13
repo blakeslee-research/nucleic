@@ -82,6 +82,7 @@ let hydrangeaTransferTarget: Target = .target(
     dependencies: [
         "HydrangeaProtocol",
         "HydrangeaCore",
+        "HydrangeaHostSafety",
         .product(
             name: "Crypto", package: "swift-crypto",
             condition: .when(platforms: [.linux, .windows])),
@@ -145,7 +146,7 @@ let hydrangeaContinuityTarget: Target = .target(
 // it needs HydrangeaCore (git, the chunker, sealing), which must not reach under the mesh.
 let hydrangeaConvergenceTarget: Target = .target(
     name: "HydrangeaConvergence",
-    dependencies: ["HydrangeaProtocol", "HydrangeaCore"])
+    dependencies: ["HydrangeaProtocol", "HydrangeaCore", "HydrangeaHostSafety"])
 
 let hydrangeaNodeTarget: Target = .target(
     name: "HydrangeaNode",
@@ -154,6 +155,7 @@ let hydrangeaNodeTarget: Target = .target(
         "HydrangeaTailnet",
         "HydrangeaMesh",
         "HydrangeaCore",
+        "HydrangeaHostSafety",
         "HydrangeaContinuity",
         "HydrangeaTransfer",
         "HydrangeaMirror",
@@ -174,8 +176,9 @@ let hydrangeaTraceTarget: Target = .target(
 
 // The remote transcript projection and its flat render-diff ABI: pure Foundation +
 // HydrangeaProtocol model folding, with no UI framework and no conditional compilation.
-// Positioned here ahead of Phase 13; the monorepo's NucleicRemoteProjection target stays
-// live and unchanged, and the convergence gate maps both copies.
+// Positioned here ahead of Phase 13. The root package's duplicate NucleicRemoteProjection
+// target was removed (OPT-0.10): the root builds this target; the iOS app compiles the
+// five pure-model sources directly, and the convergence gate maps those two copies.
 let remoteProjectionTarget: Target = .target(
     name: "HydrangeaRemoteProjection",
     dependencies: ["HydrangeaProtocol"])
@@ -328,9 +331,17 @@ let pluginKitTarget: Target = .target(
     name: "HydrangeaPluginKit",
     dependencies: [
         "HydrangeaRuntime", "HydrangeaProtocol",
-        .product(name: "NIOCore", package: "swift-nio"),
-        .product(name: "NIOPosix", package: "swift-nio"),
-        .product(name: "NIOHTTP1", package: "swift-nio"),
+        // The control-socket listener. Same platform set as HydrangeaProtocol's declaration (a
+        // product condition is package-wide, see the note there); iOS never builds this kit.
+        .product(
+            name: "NIOCore", package: "swift-nio",
+            condition: .when(platforms: [.macOS, .linux, .windows])),
+        .product(
+            name: "NIOPosix", package: "swift-nio",
+            condition: .when(platforms: [.macOS, .linux, .windows])),
+        .product(
+            name: "NIOHTTP1", package: "swift-nio",
+            condition: .when(platforms: [.macOS, .linux, .windows])),
     ],
     path: "Plugins/HydrangeaPluginKit")
 
@@ -454,8 +465,12 @@ let pluginClaudeTestsTarget: Target = .testTarget(
             name: "Crypto", package: "swift-crypto",
             condition: .when(platforms: [.linux, .windows])),
         // The token proxy's live-transport tests run against a NIO loopback upstream (A2 P8).
-        .product(name: "NIOCore", package: "swift-nio"),
-        .product(name: "NIOPosix", package: "swift-nio"),
+        .product(
+            name: "NIOCore", package: "swift-nio",
+            condition: .when(platforms: [.macOS, .linux, .windows])),
+        .product(
+            name: "NIOPosix", package: "swift-nio",
+            condition: .when(platforms: [.macOS, .linux, .windows])),
     ],
     path: "Tests/HydrangeaPluginClaudeTests",
     // The recorded stream-json captures and the F4 step-boundary evidence the tests replay, read
@@ -472,7 +487,7 @@ let runtimeTestsTarget: Target = .testTarget(
 
 let hydrangeaTestsTarget: Target = .testTarget(
     name: "HydrangeaCoreTests",
-    dependencies: ["HydrangeaCore"])
+    dependencies: ["HydrangeaCore", "HydrangeaHostSafety"])
 
 let hydrangeaContinuityTestsTarget: Target = .testTarget(
     name: "HydrangeaContinuityTests",
@@ -543,7 +558,9 @@ let toolServerTarget: Target = .target(
     name: "HydrangeaToolServer",
     dependencies: [
         "HydrangeaRuntime", "HydrangeaWorkspaces", "HydrangeaProtocol", "HydrangeaPluginKit",
-        .product(name: "NIOCore", package: "swift-nio"),
+        .product(
+            name: "NIOCore", package: "swift-nio",
+            condition: .when(platforms: [.macOS, .linux, .windows])),
     ])
 
 let toolServerTestsTarget: Target = .testTarget(

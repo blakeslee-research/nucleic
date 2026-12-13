@@ -18,8 +18,8 @@ from typing import Iterable
 # This is intentionally an allowlist, not a runtime-discovered mapping.
 
 # Phase 12 (iOS phone profile): the iOS app compiles these five pure-model sources directly from
-# its transcript view directory, and the root package's NucleicRemoteProjection target builds them
-# for host tests.
+# its transcript view directory. (The root package's NucleicRemoteProjection target, which built
+# them for host tests, was removed in OPT-0.10; the package's own tests cover them now.)
 PROJECTION_FILES = (
     "IncrementalTranscriptProjection.swift",
     "ToolPresentation.swift",
@@ -28,13 +28,9 @@ PROJECTION_FILES = (
     "TranscriptProjectionABI.swift",
 )
 
-PROJECTION_TEST_FILES = (
-    "IncrementalProjectionEquivalenceTests.swift",
-    "ToolPresentationTests.swift",
-    "TranscriptDisplayRowsTests.swift",
-)
-
-# Both trees import HydrangeaProtocol now; only the projection module itself is renamed.
+# Both trees import HydrangeaProtocol now. The rename below matters only if a twinned file names
+# the projection module; since OPT-0.10 removed the root NucleicRemoteProjection target it is a
+# no-op on the five source files above.
 PROJECTION_RENAMES = (("HydrangeaRemoteProjection", "NucleicRemoteProjection"),)
 
 
@@ -61,9 +57,9 @@ TREE_MAPPINGS = (
         PROJECTION_FILES,
         # The only mapping whose monorepo root is an app-UI directory rather than a target
         # root: the folder is the iOS app's transcript view directory, and only these five
-        # pure-model sources form the SPM target. This ignore list must stay identical to the
-        # `exclude:` list on the root Package.swift `projectionTarget` — a new sibling card
-        # fails both this gate and SwiftPM's unhandled-files check until it is classified.
+        # pure-model sources are twinned with the package target. A new sibling card in that
+        # folder fails this gate until it is classified here (the root Package.swift
+        # `exclude:` list that this ignore list used to mirror went with its target, OPT-0.10).
         monorepo_ignored=(
             "AskUserQuestionResultCard.swift",
             "ExitPlanModeCard.swift",
@@ -78,13 +74,9 @@ TREE_MAPPINGS = (
         ),
         module_renames=PROJECTION_RENAMES,
     ),
-    TreeMapping(
-        "projection tests",
-        "hydrangea/Tests/HydrangeaRemoteProjectionTests",
-        "Tests/NucleicRemoteProjectionTests",
-        PROJECTION_TEST_FILES,
-        module_renames=PROJECTION_RENAMES,
-    ),
+    # The root package's test copy of the projection suite was retired by OPT-0.10: the root
+    # NucleicRemoteProjection target is gone, and the suite runs once, as the SDK's
+    # HydrangeaRemoteProjectionTests.
     # Phase 13 (Windows / HydrangeaProtocolC): the SDK corpus is canonical; the root copy is a
     # byte-identical twin because NucleicProtocolCTests and the Windows C# suites find it by its
     # repo-root path.
@@ -112,7 +104,6 @@ DELIBERATE_EXCLUSIONS = (
 
 EXPECTED_GROUP_COUNTS = {
     "projection sources": 5,
-    "projection tests": 3,
     "abi fixtures": 0,
 }
 

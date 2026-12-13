@@ -21,6 +21,7 @@ import Musl
 #endif
 
 @testable import NucleicCore
+@_spi(HostSafety) import HydrangeaHostSafety
 
 @MainActor
 @Suite("Recovery list: recorded text, rejected records and Discard", .serialized, .isolatedContainerSettings)

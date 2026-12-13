@@ -267,7 +267,23 @@ public actor SyncClient {
         if case .ping = msg { notePingSent() }
         let frame: Data
         do {
-            frame = try session.seal(msg, wireDialect: wireDialect)
+            if hostReadsByteStrings {
+                // The host's Welcome said its decoder takes a byte string wherever it expects
+                // `Data`. The compact form is about half the size, so a frame the integer array
+                // would have pushed past the cap can now fit; the one size check is the cap
+                // itself (the host closes the connection on a longer frame), made before sealing
+                // so a refused frame does not advance the send nonce.
+                frame = try session.seal(
+                    msg, wireDialect: wireDialect, encoderOptions: .dataAsByteString,
+                    maxFrameSize: WireFraming.maxFrameSize)
+            } else {
+                // The same cap as above: a message whose integer-array encoding is over it is
+                // refused before sealing (the nonce does not advance and the connection stays up)
+                // instead of being sealed, reported `.sent`, and closing the connection when the
+                // host reads the oversize length prefix.
+                frame = try session.seal(
+                    msg, wireDialect: wireDialect, maxFrameSize: WireFraming.maxFrameSize)
+            }
         } catch {
             let kind = WireRefusalLog.caseName(msg)
             let subject = msg.refusalSubject
@@ -280,6 +296,14 @@ public actor SyncClient {
         channel.send(frame)
         return .sent
     }
+
+    /// Whether the host's Welcome on THIS connection announced `WireCapabilities.canReceiveByteStrings`.
+    /// False until a Welcome says so, so the first message a client sends (`hello`, sealed before
+    /// any Welcome exists) is always in the integer-array form every host decodes. A client is
+    /// dialled once and never reused, so the flag cannot outlive the connection it was read on: a
+    /// reconnect builds a new client, which starts false and learns the next host's answer. A Welcome
+    /// that arrives again on the same session replaces it. It changes only how this client encodes.
+    private var hostReadsByteStrings = false
 
     /// Set once the connection is over (`run()` ending, or `disconnect()`), after which `send`
     /// answers `.noSession` instead of handing a frame to a dead channel. A client is dialled
@@ -529,6 +553,7 @@ public actor SyncClient {
                     message: "host is a \(theirs.rawValue) build; this remote is \(mine.rawValue)")
             }
             liveViews.hostServes = welcome.capabilities.canServeLiveViews
+            hostReadsByteStrings = welcome.capabilities.canReceiveByteStrings
             emit?.yield(.ready(welcome))
         case .error(let wire):
             // Surface the host's rejection (e.g. a channel mismatch) instead of masking it.
@@ -567,6 +592,7 @@ public actor SyncClient {
             switch msg {
             case .welcome(let w):
                 liveViews.hostServes = w.capabilities.canServeLiveViews
+                hostReadsByteStrings = w.capabilities.canReceiveByteStrings
                 emit?.yield(.ready(w))
             case .sessionList(let l): emit?.yield(.sessionList(l))
             case .snapshot(let s): emit?.yield(.snapshot(s))

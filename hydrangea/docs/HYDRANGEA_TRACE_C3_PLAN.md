@@ -180,7 +180,7 @@ arithmetic.
 | `shellActivity` | `activity` (`cd`, `export`, `redirect`, `substitution`, `pipe`, `fallback`, `policy`); the matching fields of `HydrashellEvent.Details`; `shellID`; `payload?` (`bytes`, `hash`, `truncated`, `preview?`) | Hydrashell |
 | `processExec` | `path`, `comm`, `pid` | Kernel `EXEC` |
 | `fileWrite` | `path`; `op` (`openForWrite`, `truncate`, `create`, `unlink`, `rmdir`, `symlink`, `link`, `rename`, `redirect`); `scope` (§3.6); `count` (≥ 1 after coalescing); `aggregated` (true when `path` is a directory prefix standing for many files) | Kernel `WRITE`; hydrashell `redirect` targets as weak evidence |
-| `networkConnect` | `family` (`tcp4`, `tcp6`, `unix`, `other`), `address?`, `port?`, `hostname?`, `hostnameBasis` (`exactAnswer`, `ambiguous`, `stale`, `none`), `candidates?`, `scope` (§3.6) | Kernel `CONNECT`, joined with resolver answers (§5) |
+| `networkConnect` | `family` (`tcp4`, `tcp6`, `udp4`, `udp6`, `unix`, `other`), `address?`, `port?`, `hostname?`, `hostnameBasis` (`exactAnswer`, `ambiguous`, `stale`, `none`), `candidates?`, `scope` (§3.6) | Kernel `CONNECT`, joined with resolver answers (§5) |
 | `credentialRead` | `path?`, `label?`, `via` (`kernel`, `broker`) | Kernel report-R rules (§3.6, task A3); the host credential broker |
 | `environment` | `environment`, `coverage`, `gate` (status text), `roots` (`[{ path, scope }]`), `hostServices` (`[address:port]`), `agentPid?` | Ingestion, when an environment attaches or changes |
 | `gap` | `source`; `reason` (`kernelRing`, `deliverySink`, `shellDropped`, `ingestOverflow`, `producerCrash`, `ownerChange`, `newerFormat`, `truncated`); `count?`, `fromMs?`, `toMs?` | Ingestion and the producer |
@@ -1678,7 +1678,7 @@ observable at any moment.
     cgroup → exec/subject), so the pid view is built from the events: an `exec` of a pid, or a pid
     seen under a different cgroup, ends its previous process (pid reuse) and clears its contacts.
   - **Enrichment.** `HydrangeaGateEvent.resolution` (`HydrangeaGateNameResolution`: hostname, basis,
-    candidates), nil unless the connect's `tcp4`/`tcp6` address was answered earlier on the stream.
+    candidates), nil unless the connect's `tcp4`, `tcp6`, `udp4` or `udp6` address was answered earlier on the stream.
     The coordinator names a connect as it delivers it; nothing else about the event changes, so the
     gate golden is unchanged. The node's join over `resolver` observations stays the chain's
     authority for `hostname`/`hostnameBasis`; the event field is the gate-side view (viewer/log), and

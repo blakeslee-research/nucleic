@@ -21,7 +21,8 @@ import Glibc
 import Musl
 #endif
 
-@testable import NucleicCore
+@_spi(HostSafety) @testable import NucleicCore
+@_spi(HostSafety) import HydrangeaHostSafety
 
 // MARK: - Suite 1: needs part A only
 

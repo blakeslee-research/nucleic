@@ -579,6 +579,15 @@ static int hg_socket_connect(struct socket *sock, struct sockaddr *address,
 	u64 sid, cid;
 	char buf[64];
 	u32 port = 0;
+	/* A UDP (or UDP-Lite) socket's connect only fixes the peer: label it
+	 * udp, not tcp. The label follows the socket's PROTOCOL, not just its
+	 * type: SOCK_DGRAM is also the unprivileged ICMP "ping" socket. Every
+	 * other socket (stream, raw, seqpacket, ping) keeps the tcp label it
+	 * has always had; the label is a spelling, never a verdict. */
+	const char *proto =
+		(sock && sock->type == SOCK_DGRAM && sock->sk &&
+		 (sock->sk->sk_protocol == IPPROTO_UDP ||
+		  sock->sk->sk_protocol == IPPROTO_UDPLITE)) ? "udp" : "tcp";
 
 	if (atomic_read(&hg_mode) == HG_MODE_OFF)
 		return 0;
@@ -586,17 +595,26 @@ static int hg_socket_connect(struct socket *sock, struct sockaddr *address,
 		return 0;
 
 	buf[0] = '\0';
-	if (address->sa_family == AF_INET && addrlen >= sizeof(struct sockaddr_in)) {
+	if (!address || addrlen < (int)offsetofend(struct sockaddr, sa_family)) {
+		/* connect(fd, p, 0) reaches the hook with an uninitialised
+		 * sockaddr_storage, and a 1-byte address has no family field
+		 * at all: do not read one out of kernel stack. Fixed text,
+		 * nothing taken from the buffer. */
+		scnprintf(buf, sizeof(buf), "af=?");
+	} else if (address->sa_family == AF_INET &&
+		   addrlen >= sizeof(struct sockaddr_in)) {
 		struct sockaddr_in *in = (struct sockaddr_in *)address;
 
 		port = ntohs(in->sin_port);
-		scnprintf(buf, sizeof(buf), "tcp4 %pI4:%u", &in->sin_addr, port);
+		scnprintf(buf, sizeof(buf), "%s4 %pI4:%u", proto, &in->sin_addr,
+			  port);
 	} else if (address->sa_family == AF_INET6 &&
 		   addrlen >= sizeof(struct sockaddr_in6)) {
 		struct sockaddr_in6 *in6 = (struct sockaddr_in6 *)address;
 
 		port = ntohs(in6->sin6_port);
-		scnprintf(buf, sizeof(buf), "tcp6 [%pI6c]:%u", &in6->sin6_addr, port);
+		scnprintf(buf, sizeof(buf), "%s6 [%pI6c]:%u", proto,
+			  &in6->sin6_addr, port);
 	} else if (address->sa_family == AF_UNIX) {
 		scnprintf(buf, sizeof(buf), "unix");
 	} else {

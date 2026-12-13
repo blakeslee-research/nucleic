@@ -1,4 +1,5 @@
 import Foundation
+@_spi(HostSafety) import HydrangeaHostSafety
 import HydrangeaCore
 
 /// Fail-closed preconditions for Git operations that mutate a checkout Nucleic does not own

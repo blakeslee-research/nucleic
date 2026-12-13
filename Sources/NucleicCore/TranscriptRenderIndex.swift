@@ -1,4 +1,5 @@
 import Foundation
+@_spi(HostSafety) import HydrangeaHostSafety
 import HydrangeaCore
 
 // os.Logger on Darwin; HydrangeaCore's stderr stand-in elsewhere.
@@ -1472,7 +1473,7 @@ public enum TranscriptRenderIndex {
     // hostile container could have planted a link at), renamed over the final name below.
     let temporary = URL(fileURLWithPath: SessionFileOpen.temporaryPath(besides: destination.path))
     let handle = FileHandle(
-      fileDescriptor: try SessionFileOpen.createExclusive(temporary.path), closeOnDealloc: true)
+      fileDescriptor: try SessionFileOpen.createExclusive(temporary.path, mode: 0o666), closeOnDealloc: true)
     var installed = false
     defer {
       try? handle.close()
@@ -2384,7 +2385,7 @@ final class TranscriptSettledHistoryAppender {
     line.append(0x0A)
     // Installed by an exclusive temp file renamed over the name (a link there is replaced, never
     // written through) and pinned to the identity of the descriptor that wrote the header.
-    let identity = try SessionFileOpen.writeNewFile(url.path, contents: line)
+    let identity = try SessionFileOpen.writeNewFile(url.path, contents: line, mode: 0o666)
     self.file = AppendOnlyFile(url: url, pinned: identity)
   }
 
@@ -2421,7 +2422,7 @@ final class TranscriptSettledHistoryAppender {
         var line = try encoder.encode(header)
         line.append(0x0A)
         // Exclusive temp file renamed over the name; pinned to the descriptor that wrote it.
-        file.pin(try SessionFileOpen.writeNewFile(historyURL.path, contents: line))
+        file.pin(try SessionFileOpen.writeNewFile(historyURL.path, contents: line, mode: 0o666))
       }
 
       // A reconstructed local controller already owns canonical history. Prime the unfinished
@@ -2661,7 +2662,7 @@ final class TranscriptRenderIndexAppender {
     line.append(0x0A)
     // Installed by an exclusive temp file renamed over the name (a link there is replaced, never
     // written through) and pinned to the identity of the descriptor that wrote the header.
-    let identity = try SessionFileOpen.writeNewFile(indexURL.path, contents: line)
+    let identity = try SessionFileOpen.writeNewFile(indexURL.path, contents: line, mode: 0o666)
     self.indexOffset = line.count
     self.indexFile = AppendOnlyFile(url: indexURL, pinned: identity)
     if TranscriptRenderIndex.settledHistoryEnabled {

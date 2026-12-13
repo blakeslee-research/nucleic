@@ -24,6 +24,7 @@ import Musl
 #endif
 
 @testable import HydrangeaCore
+@_spi(HostSafety) import HydrangeaHostSafety
 
 @Suite("Transcript opens — no symbolic link, no blocking", .timeLimit(.minutes(2)))
 struct TranscriptOpenNoFollowTests {

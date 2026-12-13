@@ -391,8 +391,15 @@ public actor ACPBackend: AgentBackend {
 
             // 4. Drain session/update notifications concurrently with the prompt turn. The decoder
             //    stays actor-isolated (only `self` + `rpc`, both Sendable, cross into the Task).
+            //    Everything the agent sent before `session/prompt` is history, not this turn: ACP's
+            //    `session/load` replays the whole conversation as `session/update`s before it
+            //    answers (Antigravity does; every turn here is a fresh process that re-loads), and
+            //    the transcript already holds those messages. Folding the replay in re-appended
+            //    old text onto earlier rows — the agent appeared to rewrite past messages. Only
+            //    the prompt's own updates reach the transcript, the same as Claude Code's stream.
+            let promptBoundary = await rpc.notificationsReceived()
             let drainTask = Task { [rpc] in
-                for await note in rpc.notifications {
+                for await note in rpc.notifications where note.sequence > promptBoundary {
                     self.handleNotification(note)
                 }
             }

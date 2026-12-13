@@ -1,5 +1,6 @@
 import Foundation
 import HydrangeaProtocol
+@_spi(HostSafety) import HydrangeaHostSafety
 
 // os.Logger on Darwin; the stderr shim in PortableLogging.swift elsewhere.
 #if canImport(os)

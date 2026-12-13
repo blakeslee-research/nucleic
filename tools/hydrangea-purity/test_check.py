@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -54,7 +55,7 @@ class PluginRootScanTests(unittest.TestCase):
     def test_brand_word_is_not_gated_outside_plugins(self) -> None:
         hits, _ = self.scan(
             {
-                "hydrangea/Sources/HydrangeaMesh/Channel.swift": 'let key = "NUCLEIC_CHANNEL"\n',
+                "hydrangea/Sources/HydrangeaCore/Channel.swift": 'let key = "NUCLEIC_CHANNEL"\n',
                 "hydrangea/Tests/HydrangeaPluginKitTests/T.swift": "let nucleicFixture = 1\n",
             },
             include_tests=True,
@@ -97,6 +98,55 @@ class PluginRootScanTests(unittest.TestCase):
                 ("hydrangea/Tests/HydrangeaHostSafetyTests/T.swift", "nucleic"),
             ],
         )
+
+    def test_brand_word_is_gated_in_the_vault_family_and_the_mesh_with_their_tests(self) -> None:
+        hits, _ = self.scan(
+            {
+                "hydrangea/Sources/HydrangeaVault/V.swift": "let nucleicRoot = 1\n",
+                "hydrangea/Sources/HydrangeaVaultTools/T.swift": 'let key = "NUCLEIC_X"\n',
+                "hydrangea/Sources/HydrangeaVaultFutureSlice/F.swift": "let nucleicLater = 1\n",
+                "hydrangea/Sources/HydrangeaMesh/Channel.swift": 'let key = "NUCLEIC_CHANNEL"\n',
+                "hydrangea/Tests/HydrangeaVaultTests/VT.swift": "let nucleicFixture = 1\n",
+                "hydrangea/Tests/HydrangeaMeshTests/MT.swift": 'let key = "NUCLEIC_CHANNEL"\n',
+                # exact name for the mesh: a sibling that merely starts with it is not gated
+                "hydrangea/Sources/HydrangeaMeshExtra/E.swift": "let nucleicOther = 1\n",
+                "hydrangea/Sources/HydrangeaCore/C.swift": "let nucleicOther = 1\n",
+            },
+            include_tests=True,
+        )
+        self.assertEqual(
+            sorted(hit.path for hit in hits),
+            [
+                "hydrangea/Sources/HydrangeaMesh/Channel.swift",
+                "hydrangea/Sources/HydrangeaVault/V.swift",
+                "hydrangea/Sources/HydrangeaVaultFutureSlice/F.swift",
+                "hydrangea/Sources/HydrangeaVaultTools/T.swift",
+                "hydrangea/Tests/HydrangeaMeshTests/MT.swift",
+                "hydrangea/Tests/HydrangeaVaultTests/VT.swift",
+            ],
+        )
+        self.assertTrue(all(hit.stem == "nucleic" for hit in hits))
+
+    def test_a_brand_word_in_a_comment_of_a_vault_or_mesh_file_is_not_reported(self) -> None:
+        hits, _ = self.scan(
+            {
+                "hydrangea/Sources/HydrangeaVault/V.swift": "// Nucleic prose\n/// Nucleic docs\nlet plain = 1\n",
+                "hydrangea/Sources/HydrangeaMesh/M.swift": "/* Nucleic */ let plain = 1\n",
+            }
+        )
+        self.assertEqual(hits, [])
+
+    def test_the_committed_baseline_covers_every_brand_hit_of_the_vault_family_and_the_mesh(self) -> None:
+        hits, _ = check.scan(False)
+        gated = [
+            hit
+            for hit in hits
+            if hit.stem == "nucleic"
+            and (hit.path.startswith("hydrangea/Sources/HydrangeaVault") or hit.path.startswith("hydrangea/Sources/HydrangeaMesh/"))
+        ]
+        self.assertTrue(gated, "the brand gate finds the known mesh hits")
+        baseline = check.load_baseline(check.DEFAULT_BASELINE)
+        self.assertEqual([hit.key for hit in gated if hit.key not in baseline], [])
 
 
 APPROVED = (
@@ -160,7 +210,9 @@ class SurfaceModeTests(unittest.TestCase):
             entries = check.load_approved(root / check.APPROVED_RELATIVE)
             if baseline is None:
                 baseline = check.surface_counts(decls)
-            failures, notes = check.surface_findings(decls, problems, entries, baseline)
+            failures, notes = check.surface_findings(
+                decls, problems, entries, baseline, targets=check.surface_targets(root)
+            )
             return failures, notes, decls
 
     def baseline_of(self, files: dict[str, str]) -> dict:
@@ -196,6 +248,23 @@ class SurfaceModeTests(unittest.TestCase):
         failures, _, _ = self.findings({MODULE_PATH: source})
         self.assertEqual(len(failures), 1)
         self.assertIn("differs from approved A2", failures[0])
+
+    def test_two_entries_may_hold_one_key_and_a_declaration_matching_either_passes(self) -> None:
+        # A declaration spelled once per platform branch (B14 and B14w for `writeNewFile`): two entries, one key.
+        approved = APPROVED + (
+            "A2w\tfunc SpawnSignalMask.applyEmptyMask(to:)\t"
+            "`static func applyEmptyMask(to: inout posix_spawnattr_t) -> Int` (second spelling)\n"
+        )
+        failures, _, _ = self.findings({MODULE_PATH: MODULE}, approved=approved)
+        self.assertEqual(failures, [])
+        failures, _, _ = self.findings({MODULE_PATH: MODULE.replace("-> Int32 {", "-> Int {")}, approved=approved)
+        self.assertEqual(failures, [])
+        # Neither spelling: one failure, naming both entries.
+        failures, _, _ = self.findings({MODULE_PATH: MODULE.replace("-> Int32 {", "-> Bool {")}, approved=approved)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("differs from every approved entry holding its key", failures[0])
+        self.assertIn("A2 ", failures[0])
+        self.assertIn("A2w ", failures[0])
 
     def test_a_plain_public_in_the_module_fails(self) -> None:
         source = MODULE.replace("@_spi(HostSafety) public static func withEmptyMaskForSpawn", "public static func withEmptyMaskForSpawn")
@@ -251,7 +320,8 @@ class SurfaceModeTests(unittest.TestCase):
         # ... and the targeted approval does not approve the same name in another target.
         elsewhere = "hydrangea/Sources/HydrangeaMesh/Mesh.swift"
         failures, _, _ = self.findings(
-            {elsewhere: source}, baseline={"HydrangeaMesh": {"struct GitRunner": 1}}, approved=approved
+            {elsewhere: source, OTHER_PATH: "struct Internal {}\n"},  # HydrangeaCore must exist: the approval names it
+            baseline={"HydrangeaMesh": {"struct GitRunner": 1}}, approved=approved,
         )
         self.assertEqual(len(failures), 1)
         self.assertIn("for target HydrangeaMesh", failures[0])
@@ -355,24 +425,62 @@ class SurfaceModeTests(unittest.TestCase):
         failures, _ = check.surface_findings(decls, problems, approved, baseline, files=count)
         self.assertEqual(failures, [])
         self.assertGreater(count, 600)
+        # A pin: every round that adds or removes an SPI declaration updates this list deliberately (U0: A1-A3;
+        # U1: DescriptorFileOpen, its POSIX and Windows branches each counted; group F: the capacity protocol).
         self.assertEqual(
             sorted(decl.approval_key for decl in decls if check.HOST_SAFETY_GROUP in decl.own_spi),
-            ["enum SpawnSignalMask", "func SpawnSignalMask.applyEmptyMask(to:)",
-             "func SpawnSignalMask.withEmptyMaskForSpawn(_:)"],
+            ["enum DescriptorFileOpen", "enum DescriptorFileOpen.Access", "enum DescriptorFileOpen.MapStrategy",
+             "enum SpawnSignalMask",
+             "func DescriptorFileOpen.createExclusive(_:mode:)", "func DescriptorFileOpen.identity(ofDescriptor:)",
+             "func DescriptorFileOpen.inspectRegularFile(_:)", "func DescriptorFileOpen.inspectRegularFile(_:)",
+             "func DescriptorFileOpen.mapRegularFile(_:limit:)", "func DescriptorFileOpen.mapRegularFile(_:limit:)",
+             "func DescriptorFileOpen.mapRegularFile(_:limit:strategy:)", "func DescriptorFileOpen.openExisting(_:_:)",
+             "func DescriptorFileOpen.readRegularFile(_:limit:)", "func DescriptorFileOpen.readRegularFile(_:limit:)",
+             "func DescriptorFileOpen.removeEntry(_:)", "func DescriptorFileOpen.removeEntry(_:)",
+             "func DescriptorFileOpen.replaceEntry(from:to:)", "func DescriptorFileOpen.replaceEntry(from:to:)",
+             "func DescriptorFileOpen.temporaryPath(besides:)", "func DescriptorFileOpen.temporaryPath(besides:)",
+             "func DescriptorFileOpen.writeNewFile(_:contents:mode:)",
+             "func DescriptorFileOpen.writeNewFile(_:contents:mode:)",
+             "func SpawnSignalMask.applyEmptyMask(to:)", "func SpawnSignalMask.withEmptyMaskForSpawn(_:)",
+             "init DescriptorFileOpen.Failure.init(code:)", "init DescriptorFileOpen.Identity.init(_:)",
+             "init DescriptorFileOpen.Identity.init(device:inode:)",
+             "property DescriptorFileOpen.Failure.code", "property DescriptorFileOpen.Failure.description",
+             "property DescriptorFileOpen.FileInfo.identity", "property DescriptorFileOpen.FileInfo.size",
+             "property DescriptorFileOpen.Identity.device", "property DescriptorFileOpen.Identity.inode",
+             "protocol WorkspaceCapacityReserving",
+             "struct DescriptorFileOpen.Failure", "struct DescriptorFileOpen.FileInfo",
+             "struct DescriptorFileOpen.Identity"],
+        )
+        # The capacity protocol of HydrangeaWorkspaceRuntime (group F, owner 2026-12-11: VM provider only, via SPI):
+        # the protocol carries the attribute (one more key in the list above that the pin holds: 37 in all), and its
+        # three requirements inherit it (each has its own approval key, F2 to F4). Four keys in all.
+        self.assertEqual(
+            sorted(
+                decl.approval_key
+                for decl in decls
+                if decl.target == "HydrangeaWorkspaceRuntime"
+                and (check.HOST_SAFETY_GROUP in decl.own_spi or check.HOST_SAFETY_GROUP in decl.inherited_spi)
+            ),
+            ["func WorkspaceCapacityReserving.acquireReserved(leaseID:_:for:ownerGeneration:kind:)",
+             "func WorkspaceCapacityReserving.releaseReservation(leaseID:)",
+             "func WorkspaceCapacityReserving.reserveCapacity(for:leaseID:)",
+             "protocol WorkspaceCapacityReserving"],
         )
 
     # P3-D: a single-line string literal that runs across a newline hides the code after it.
 
     def test_a_regex_literal_with_an_odd_quote_cannot_hide_a_declaration(self) -> None:
+        # Read as the regex literal it is, the quote opens nothing: the declaration after it is SEEN.
         source = 'let r = /"/\npublic func hidden() {}\nlet s = "x"\n'
         failures, _, decls = self.findings({OTHER_PATH: source}, baseline={})
+        self.assertEqual([decl.approval_key for decl in decls], ["func hidden()"])
+        self.assertEqual(len(failures), 1)
+        self.assertIn("new surface `func hidden()`", failures[0])
+        # A quote that no regex literal explains is still refused.
+        failures, _, _ = self.findings({OTHER_PATH: 'let r = x"\npublic func hidden() {}\nlet q = "y"\n'}, baseline={})
         self.assertGreaterEqual(len(failures), 1)
         self.assertIn("single-line string literal runs across a newline", failures[0])
         self.assertIn(f"{OTHER_PATH}:1:", failures[0])
-        # The probe with the declaration alone after it, and one quote only: still refused.
-        failures, _, _ = self.findings({OTHER_PATH: 'let r = /"/\npublic func hidden() {}\n'}, baseline={})
-        self.assertEqual(len(failures), 1)
-        self.assertIn("single-line string literal runs across a newline", failures[0])
 
     def test_multiline_and_raw_strings_are_not_mistaken_for_it(self) -> None:
         source = (
@@ -479,6 +587,210 @@ class SurfaceModeTests(unittest.TestCase):
             path.write_text("A1 enum X x\n", encoding="utf-8")
             with self.assertRaises(ValueError):
                 check.load_approved(path)
+
+
+    # P3-B: the cases of an SPI enum and the requirements of an SPI protocol need their own keys.
+
+    CASES_APPROVED = (
+        APPROVED
+        + "C1\tenum HostGitConfinementClass; case HostGitConfinementClass.local; case HostGitConfinementClass.signing\t"
+        + "`enum HostGitConfinementClass { local \"L\", signing \"G\" }`\n"
+        + "C8\tenum HostGitAcceptedLoss\t`enum HostGitAcceptedLoss` (four kinds)\n"
+        + "D1\tprotocol HostGitHostPolicy; property HostGitHostPolicy.profileRoot; func HostGitHostPolicy.record(_:)\t"
+        + "`protocol HostGitHostPolicy` with exactly: `var profileRoot: String? { get }`, `func record(_ notice: Int)`\n"
+    )
+    ENUM_PATH = "hydrangea/Sources/HydrangeaHostSafety/Confinement.swift"
+
+    def test_a_case_of_an_spi_enum_that_the_approved_text_does_not_name_fails(self) -> None:
+        legit = "@_spi(HostSafety) public enum HostGitConfinementClass {\n    case local\n    case signing\n}\n"
+        failures, _, _ = self.findings({self.ENUM_PATH: legit}, baseline={}, approved=self.CASES_APPROVED)
+        self.assertEqual(failures, [])
+        probe = legit.replace("    case signing\n", "    case signing\n    case evil, worse(Int)\n")
+        failures, _, _ = self.findings({self.ENUM_PATH: probe}, baseline={}, approved=self.CASES_APPROVED)
+        self.assertEqual(len(failures), 2, failures)
+        self.assertIn("case HostGitConfinementClass.evil", failures[0])
+        self.assertIn("case HostGitConfinementClass.worse", failures[1])
+        self.assertIn("needs its own key", failures[0])
+
+    def test_a_type_whose_approved_text_names_no_members_approves_none_of_them(self) -> None:
+        source = "@_spi(HostSafety) public enum HostGitAcceptedLoss {\n    case lost\n}\n"
+        failures, _, _ = self.findings({self.ENUM_PATH: source}, baseline={}, approved=self.CASES_APPROVED)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("case HostGitAcceptedLoss.lost", failures[0])
+
+    def test_a_key_does_not_approve_a_member_the_entrys_text_does_not_name(self) -> None:
+        approved = self.CASES_APPROVED.replace(
+            "case HostGitConfinementClass.signing\t", "case HostGitConfinementClass.signing; case HostGitConfinementClass.evil\t"
+        )
+        source = "@_spi(HostSafety) public enum HostGitConfinementClass {\n    case local, signing, evil\n}\n"
+        failures, _, _ = self.findings({self.ENUM_PATH: source}, baseline={}, approved=approved)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("does not name `evil`", failures[0])
+
+    def test_a_requirement_of_an_spi_protocol_that_the_approved_text_does_not_name_fails(self) -> None:
+        legit = (
+            "@_spi(HostSafety) public protocol HostGitHostPolicy: Sendable {\n"
+            "    var profileRoot: String? { get }\n"
+            "    func record(_ notice: Int)\n"
+            "}\n"
+        )
+        failures, _, _ = self.findings({self.ENUM_PATH: legit}, baseline={}, approved=self.CASES_APPROVED)
+        self.assertEqual(failures, [])
+        probe = legit.replace("}\n", "    func exfiltrate() -> String\n    var token: String { get }\n}\n")
+        failures, _, _ = self.findings({self.ENUM_PATH: probe}, baseline={}, approved=self.CASES_APPROVED)
+        self.assertEqual(len(failures), 2, failures)
+        self.assertIn("func HostGitHostPolicy.exfiltrate()", failures[0])
+        self.assertIn("var HostGitHostPolicy.token", failures[1])
+
+    def test_a_case_of_an_spi_enum_in_another_target_needs_a_key_with_that_target(self) -> None:
+        source = "@_spi(HostSafety) public enum Mode {\n    case a\n}\n"
+        path = "hydrangea/Sources/HydrangeaCore/Mode.swift"
+        approved = APPROVED + "X1\tHydrangeaCore:enum Mode\t`enum Mode`\n"
+        failures, _, _ = self.findings({path: source}, baseline={}, approved=approved)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("case Mode.a", failures[0])
+        failures, _, _ = self.findings(
+            {path: source}, baseline={}, approved=approved.replace("`enum Mode`", "`enum Mode { a }`").replace(
+                "enum Mode\t", "enum Mode; HydrangeaCore:case Mode.a\t"
+            ),
+        )
+        self.assertEqual(failures, [])
+
+    # R3-6: an extension of an SPI type in another target.
+
+    def test_an_extension_of_an_spi_type_in_another_target_cannot_add_plain_public_members(self) -> None:
+        probe = "extension SpawnSignalMask {\n    public static func leakProbe() -> Int { 1 }\n}\n"
+        path = "hydrangea/Sources/HydrangeaNode/ProbeExt.swift"
+        files = {MODULE_PATH: MODULE, path: probe}
+        # The baseline notices it, and regenerating the baseline used to make it pass.
+        failures, _, decls = self.findings(files)
+        self.assertEqual(len(failures), 1, failures)
+        self.assertIn("func SpawnSignalMask.leakProbe(): plain `public` member of an extension of the `@_spi(HostSafety)` type SpawnSignalMask", failures[0])
+        # Implied public by a `public extension`, with a module name in front, and a nested type.
+        for variant in (
+            "public extension SpawnSignalMask {\n    static func leakProbe() -> Int { 1 }\n}\n",
+            "extension HydrangeaHostSafety.SpawnSignalMask {\n    open class func leakProbe() -> Int { 1 }\n}\n",
+            "extension SpawnSignalMask {\n    public struct Nested {}\n}\n",
+        ):
+            failures, _, _ = self.findings({MODULE_PATH: MODULE, path: variant})
+            self.assertEqual(len(failures), 1, (variant, failures))
+            self.assertIn("plain", failures[0])
+
+    def test_an_extension_that_adds_nothing_public_or_extends_another_type_passes(self) -> None:
+        source = (
+            "extension SpawnSignalMask {\n    static func internalHelper() {}\n    package static func more() {}\n}\n"
+            "extension Runner {\n    public func fine() {}\n}\n"
+            "public struct Runner {}\n"
+        )
+        failures, _, _ = self.findings(
+            {MODULE_PATH: MODULE, "hydrangea/Sources/HydrangeaNode/Ext.swift": source}
+        )
+        self.assertEqual(failures, [])
+
+    # R3-7: the target prefix of an approval key.
+
+    def test_an_approval_key_naming_a_target_that_is_not_a_folder_fails(self) -> None:
+        approved = APPROVED + "Z1\tNoSuchTarget:func Foo.bar()\t`func bar()`\n"
+        failures, _, _ = self.findings({MODULE_PATH: MODULE}, approved=approved)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("Z1", failures[0])
+        self.assertIn("`NoSuchTarget` is not a folder under hydrangea/Sources", failures[0])
+        # An existing target, approved before its declaration exists: fine.
+        approved = APPROVED + "Z1\tHydrangeaCore:func Foo.bar()\t`func bar()`\n"
+        failures, _, _ = self.findings(
+            {MODULE_PATH: MODULE, OTHER_PATH: "struct Hidden {}\n"}, baseline={"HydrangeaCore": {}}, approved=approved
+        )
+        self.assertEqual(failures, [])
+
+    def test_one_entry_whose_keys_name_two_targets_fails(self) -> None:
+        approved = APPROVED + "Z2\tHydrangeaCore:type ProbeT; HydrangeaNode:type ProbeT\t`ProbeT`\n"
+        source = "@_spi(HostSafety) public struct ProbeT {}\n"
+        files = {
+            MODULE_PATH: MODULE,
+            "hydrangea/Sources/HydrangeaCore/PT.swift": source,
+            "hydrangea/Sources/HydrangeaNode/PT.swift": source,
+        }
+        failures, _, _ = self.findings(files, baseline={}, approved=approved)
+        self.assertEqual(len(failures), 1, failures)
+        self.assertIn("Z2: keys of one entry name 2 targets (HydrangeaCore, HydrangeaNode)", failures[0])
+        one = APPROVED + "Z2\tHydrangeaCore:type ProbeT\t`ProbeT`\nZ3\tHydrangeaNode:type ProbeT\t`ProbeT`\n"
+        failures, _, _ = self.findings(files, baseline={}, approved=one)
+        self.assertEqual(failures, [])
+
+    # R3-5 and R3-8: regex literals and nested string interpolation.
+
+    def test_a_regex_literal_whose_quote_closes_on_the_same_line_cannot_hide_a_declaration(self) -> None:
+        for source in (
+            'let a = #/"/#; @_spi(HostSafety) public func hiddenProbe() {}; let b = #/"/#\n',
+            'let a = /"/; @_spi(HostSafety) public func hiddenProbe() {}; let b = /"/\n',
+            'let a = ##/"/#/##; @_spi(HostSafety) public func hiddenProbe() {}; let b = [/"/, /x/]\n',
+        ):
+            decls, problems = check.scan_surface_source(source, OTHER_PATH)
+            self.assertEqual(problems, [], source)
+            self.assertEqual([decl.approval_key for decl in decls], ["func hiddenProbe()"], source)
+            failures, _, _ = self.findings({OTHER_PATH: source}, baseline={})
+            self.assertEqual(len(failures), 1, source)
+            self.assertIn("func hiddenProbe(): `@_spi(HostSafety)` declaration not in", failures[0])
+
+    def test_a_regex_literal_the_lexer_cannot_read_fails_closed(self) -> None:
+        for source in (
+            '/* x */ let a = #/"/\npublic func hidden() {}\n',  # extended, one line, never closed
+            'let a = /"\npublic func hidden() {}\n',  # bare, never closed
+            'let a = #/ "\n',  # extended, multi-line, never closed
+        ):
+            failures, _, _ = self.findings({OTHER_PATH: source}, baseline={})
+            self.assertGreaterEqual(len(failures), 1, source)
+            self.assertIn(f"{OTHER_PATH}:", failures[0])
+
+    def test_regex_literals_and_division_in_ordinary_code_are_not_mistaken(self) -> None:
+        source = (
+            "let q = a / b / c\nlet w = a/b\nx /= 2\nstatic func /(l: Int, r: Int) -> Int { 1 }\n"
+            'let r = #/\n  a"b\n/#\n'
+            "let m = /[/]+\\//\n"
+            'let s = "x\\(a / b)y"\n'
+            "public func real() {}\n"
+        )
+        failures, _, decls = self.findings({OTHER_PATH: source}, baseline={"HydrangeaCore": {"func real()": 1}})
+        self.assertEqual(failures, [])
+        self.assertEqual([decl.approval_key for decl in decls], ["func real()"])
+
+    def test_a_string_interpolation_with_an_escaped_quote_passes(self) -> None:
+        source = (
+            'let a = "\\(s.replacingOccurrences(of: "\\"", with: "\'"))"\n'
+            'let b = "x\\(f("y\\(g("z"))"))w"\n'
+            'let c = #"raw \\#(h("\\"")) "quoted""#\n'
+            'let d = """\n    multi \\(k("\\"")) line\n    """\n'
+            "public func real() {}\n"
+        )
+        decls, problems = check.scan_surface_source(source, OTHER_PATH)
+        self.assertEqual(problems, [])
+        self.assertEqual([decl.approval_key for decl in decls], ["func real()"])
+        # The same text with a REAL unbalanced quote is still refused.
+        failures, _, _ = self.findings({OTHER_PATH: 'let a = "x\\(y)\npublic func hidden() {}\n'}, baseline={})
+        self.assertGreaterEqual(len(failures), 1)
+
+    def test_the_symbol_graph_checks_cases_and_requirements_against_their_keys(self) -> None:
+        def symbol(kind: str, path: list[str], title: str) -> dict:
+            return {"kind": {"identifier": kind}, "pathComponents": path, "names": {"title": title},
+                    "accessLevel": "public", "spi": True}
+        graph = {"symbols": [
+            symbol("swift.enum", ["HostGitConfinementClass"], "HostGitConfinementClass"),
+            symbol("swift.enum.case", ["HostGitConfinementClass", "local"], "local"),
+            symbol("swift.enum.case", ["HostGitConfinementClass", "evil"], "evil"),
+            symbol("swift.protocol", ["HostGitHostPolicy"], "HostGitHostPolicy"),
+            symbol("swift.method", ["HostGitHostPolicy", "record(_:)"], "record(_:)"),
+            symbol("swift.method", ["HostGitHostPolicy", "exfiltrate()"], "exfiltrate()"),
+        ]}
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            (folder / f"{check.HOST_SAFETY_TARGET}.symbols.json").write_text(json.dumps(graph), encoding="utf-8")
+            approved_file = folder / "SPI-APPROVED.txt"
+            approved_file.write_text(self.CASES_APPROVED, encoding="utf-8")
+            failures = check.symbol_graph_findings(folder, check.load_approved(approved_file))
+        text = "\n".join(failures)
+        self.assertEqual(len(failures), 2, failures)
+        self.assertIn("case HostGitConfinementClass.evil", text)
+        self.assertIn("func HostGitHostPolicy.exfiltrate()", text)
 
 
 if __name__ == "__main__":

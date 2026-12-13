@@ -25,6 +25,7 @@ import Musl
 #endif
 
 @testable import NucleicCore
+@_spi(HostSafety) import HydrangeaHostSafety
 
 @Suite("Round 6g: the hardened runner", .serialized)
 struct GitRunnerRoundSixGTests {

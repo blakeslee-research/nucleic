@@ -330,14 +330,14 @@ public final class LeaseGuestTraceTap: @unchecked Sendable {
         var address: String?
         var port: Int? = eventPort.map(Int.init)
         switch head {
-        case "tcp4":
-            family = .tcp4
+        case "tcp4", "udp4":
+            family = head == "udp4" ? .udp4 : .tcp4
             if let rest, let colon = rest.lastIndex(of: ":") {
                 address = String(rest[..<colon])
                 port = port ?? Int(rest[rest.index(after: colon)...])
             } else { address = rest }
-        case "tcp6":
-            family = .tcp6
+        case "tcp6", "udp6":
+            family = head == "udp6" ? .udp6 : .tcp6
             if let rest, rest.hasPrefix("["), let close = rest.firstIndex(of: "]") {
                 address = String(rest[rest.index(after: rest.startIndex)..<close])
             } else { address = rest }

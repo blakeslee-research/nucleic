@@ -1,4 +1,5 @@
 import Foundation
+@_spi(HostSafety) import HydrangeaHostSafety
 #if canImport(Darwin)
 import Darwin
 #elseif canImport(Glibc)

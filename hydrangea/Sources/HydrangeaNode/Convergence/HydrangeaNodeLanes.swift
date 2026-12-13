@@ -3,6 +3,7 @@ import HydrangeaConvergence
 import HydrangeaCore
 import HydrangeaMesh
 import HydrangeaProtocol
+@_spi(HostSafety) import HydrangeaHostSafety
 
 /// The standby's transcript mirror, as the lane follower writes it (B5 §3.5): the same
 /// `TranscriptMirrorStore` the 90 s coordinator fills, through its `append` and `truncate`.

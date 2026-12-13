@@ -2,7 +2,8 @@ import Foundation
 import Testing
 import HydrangeaCore
 
-@testable import NucleicCore
+@_spi(HostSafety) @testable import NucleicCore
+@_spi(HostSafety) import HydrangeaHostSafety
 
 /// The side files beside a session's transcript (`transcript.render-index.jsonl`,
 /// `transcript.render-settled.jsonl`) live in a directory a shared container can write: any entry
@@ -307,7 +308,7 @@ import HydrangeaCore
     let path = name.path
     let result = try #require(
       Self.finishes(releasing: kind == .fifo ? name : nil) {
-        Self.code { try SessionFileOpen.createExclusive(path) }
+        Self.code { try SessionFileOpen.createExclusive(path, mode: 0o666) }
       })
     #expect(result == EEXIST)
     try scratch.expectSentinelUntouched()
@@ -329,7 +330,7 @@ import HydrangeaCore
     // nil: the write failed (it did not hang).
     let attempt = try #require(
       Self.finishes(releasing: kind == .fifo ? name : nil) { () -> SessionFileOpen.Identity? in
-        try? SessionFileOpen.writeNewFile(path, contents: contents)
+        try? SessionFileOpen.writeNewFile(path, contents: contents, mode: 0o666)
       })
     try scratch.expectSentinelUntouched()
     if kind == .directory {

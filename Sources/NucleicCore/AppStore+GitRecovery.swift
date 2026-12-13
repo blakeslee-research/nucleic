@@ -1,4 +1,5 @@
 import Foundation
+@_spi(HostSafety) import HydrangeaHostSafety
 import HydrangeaCore
 
 // os.Logger on Darwin; HydrangeaCore's portable `Logger` elsewhere (as `Git/WorktreeManager.swift` does).

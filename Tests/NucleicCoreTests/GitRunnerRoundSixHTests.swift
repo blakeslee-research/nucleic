@@ -28,6 +28,7 @@ import Musl
 #endif
 
 @testable import NucleicCore
+@_spi(HostSafety) import HydrangeaHostSafety
 
 @Suite("Round 6h: the hardened runner and the descriptor removal", .serialized)
 struct GitRunnerRoundSixHTests {

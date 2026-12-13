@@ -1,7 +1,7 @@
 import Dispatch
 import Foundation
 import HydrangeaProtocol
-import NucleicRemoteProjection
+import HydrangeaRemoteProjection
 
 // Flat renderer ABI (docs/WINDOWS_PORT.md §6). The only values crossing C are opaque retained
 // object pointers, integer status codes, and UTF-8 JSON. Swift owns transport/Noise/projection;

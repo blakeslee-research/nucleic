@@ -1,8 +1,6 @@
 import Foundation
 import HydrangeaCore
-#if os(Linux)
 @_spi(HostSafety) import HydrangeaHostSafety
-#endif
 #if DEBUG
 import Synchronization
 #endif

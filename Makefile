@@ -63,6 +63,19 @@ swift-cache-guard:
 check-convergence:
 	@python3 tools/hydrangea-convergence/check.py
 
+## check-portability: the local portability check (OPT-0.11, owner decision X-5; no CI workflow): the
+## static musl nucleicd build, the iOS compile, the purity, surface and convergence checks and the
+## Package.resolved parity report, each with a time limit and a scratch folder; run it before a landing.
+## `make check-portability ARGS="--list"` shows the steps; ARGS="--only purity,surface" runs a subset.
+.PHONY: check-portability check-resolved-parity
+check-portability:
+	@bash scripts/check-portability.sh $(ARGS)
+
+## check-resolved-parity: report the pins that differ between Package.resolved and hydrangea/Package.resolved
+## (report-only; `make check-resolved-parity ARGS=--strict` exits 1 when any differ)
+check-resolved-parity:
+	@python3 scripts/check-resolved-parity.py $(ARGS)
+
 ## test-compile: build every test target without running one. A test target that does not
 ## compile on the pinned toolchain is a merge blocker in its own right — the 0.8.1 (996) ordering
 ## bug shipped because NucleicHydrangeaTests had silently stopped compiling.

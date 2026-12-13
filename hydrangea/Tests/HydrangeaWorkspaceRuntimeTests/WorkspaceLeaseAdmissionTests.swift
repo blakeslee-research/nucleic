@@ -2,14 +2,15 @@ import Foundation
 import HydrangeaProtocol
 import HydrangeaRuntime
 import HydrangeaTestSupport
-import HydrangeaWorkspaceRuntime
+@_spi(HostSafety) import HydrangeaWorkspaceRuntime
 import HydrangeaWorkspaces
 import Testing
 
 // OPT-0.7.3: a worktree lease whose checkout is not there yet is granted as a logical hold (C5 P8)
 // only after its provider reserved room for it; a full provider refuses the lease at once
 // (`.capacity`), so the borrower fails over; and every reservation is given back exactly once on
-// every path. `WorkspaceCapacityReserving` is `package`: these tests are its only adopter.
+// every path. `WorkspaceCapacityReserving` is `@_spi(HostSafety)` (owner, 2026-12-11: VM provider only, via SPI): the
+// app's macOS VM provider adopts it from another package; these tests adopt it with a stand-in provider.
 // Round 4 (fix4): the reserved lease's own acquire presents its reservation (F1), and a FAILED
 // deferred acquire keeps it, since the lease is still granted and its first command retries (F2).
 

@@ -1,4 +1,5 @@
 import Foundation
+@_spi(HostSafety) import HydrangeaHostSafety
 
 #if canImport(CryptoKit)
 import CryptoKit

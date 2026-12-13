@@ -1,4 +1,5 @@
 import Foundation
+@_spi(HostSafety) import HydrangeaHostSafety
 import HydrangeaContinuity
 import HydrangeaCore
 import HydrangeaMesh
@@ -8700,6 +8701,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // old name again even though the dashboard below is already current.
             projectDescriptorCache[id] = nil
             await loadProjects()
+            // A Nucleic Control project's folder follows its name (`~/.nucleic/control/<slug>`). The new
+            // name is already saved; the folder rename is its own step and says why when it can't run.
+            if await renameControlFolderToMatchName(id) { projectDescriptorCache[id] = nil }
             // Project metadata is projected in two places on other instances: the dashboard owns
             // project headers, while each session summary repeats its project name for fallback
             // grouping and surfaces such as Live Activity. Push both snapshots immediately so a
@@ -8709,6 +8713,282 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         } catch {
             lastError = "Rename failed: \(error)"
         }
+    }
+
+    /// The statuses during which a chat is working a turn; a project folder is not renamed under one.
+    private static let folderRenameBusyStatuses: Set<SessionStatus> = [.provisioning, .queued, .running, .awaitingApproval]
+
+    /// The folder name a Nucleic Control project named `name` takes in `parent` (the control base), or nil when its
+    /// folder `current` already matches. Candidates are `Slug.sanitize(name)`, then `-2`, `-3`, … (as `createProject`
+    /// and `ProjectCloner.uniqueDestination` name a new folder). The first candidate that is `current`, or another
+    /// spelling of the folder itself (a case-insensitive volume), or free and not another project's recorded root, wins.
+    /// Nil also when the control base can't be opened.
+    private func controlFolderName(
+        for name: String, current: String, parent: String, folder: SessionFileOpen.Identity, projectID: ProjectID
+    ) -> String? {
+        let wanted = Slug.sanitize(name, fallback: "project")
+        let otherRoots = Set(projects.filter { $0.id != projectID }.map {
+            HostPathBytes.PathKey(GitWorktreeManager.canonical($0.rootPath))
+        })
+        var n = 1
+        while n < 10_000 {
+            let candidate = n == 1 ? wanted : "\(wanted)-\(n)"
+            n += 1
+            if candidate == current { return nil }
+            let path = (parent as NSString).appendingPathComponent(candidate)
+            if otherRoots.contains(HostPathBytes.PathKey(GitWorktreeManager.canonical(path))) { continue }
+            switch ProjectRelocator.inPlaceRenameTarget(parent: parent, name: candidate, expected: folder) {
+            case .free?, .sameFolder?: return candidate
+            case .taken?: continue
+            case nil: return nil
+            }
+        }
+        return nil
+    }
+
+    /// Rename a Nucleic Control project's folder in `~/.nucleic/control/` to match its name, keeping git's linked
+    /// worktrees and every stored path intact. Returns true when the folder was renamed.
+    ///
+    /// Applies only to a Control project whose folder sits directly in the control base (compared link-free, as
+    /// `moveProject` recognises a convert). Nothing happens when the folder already matches, the project is moving, or
+    /// the control base can't be opened. A project with a chat mid-turn keeps its folder for now and says so; renaming the
+    /// project again (the same name will do) once its chats are idle renames the folder. A project folder that holds
+    /// another registered project is left as it is.
+    ///
+    /// The rename is `moveProject` without the copy. The folder and its new name are in the same parent, so it is ONE
+    /// exclusive rename between the held control base and itself (`ProjectRelocator.renameFolderInPlace`), never by
+    /// path: the control base is a folder agents can write. The project's chats are stopped, the recorded worktrees
+    /// checked (`recordedLinkedWorktrees`), the old and new folders remembered as agent-writable roots, the folder
+    /// renamed, git's worktree links repaired and verified, and the project and its chats' stored paths rewritten.
+    /// Any failure before the save renames the folder back and relinks the worktrees to it.
+    @discardableResult
+    func renameControlFolderToMatchName(_ id: ProjectID) async -> Bool {
+        guard moves[id] == nil, let project = projectsByID[id], project.isNucleicControlled else { return false }
+        let oldRoot = GitWorktreeManager.canonical(project.rootPath)
+        guard let parent = HostPathBytes.parent(oldRoot) else { return false }
+        let trust = HostGitTrust.current
+        guard let walkedParent = HostGitLocationResolver.linkFreePath(parent, trust: trust),
+              let walkedBase = HostGitLocationResolver.linkFreePath(ProjectCloner.controlBase, trust: trust),
+              HostPathBytes.containmentKey(walkedParent) == HostPathBytes.containmentKey(walkedBase)
+        else { return false }
+        let oldName = HostPathBytes.lastComponent(oldRoot)
+        guard let oldIdentity = ProjectRelocator.folderIdentity(oldRoot),
+              let newName = controlFolderName(
+                  for: project.name, current: oldName, parent: parent, folder: oldIdentity, projectID: id)
+        else { return false }
+
+        if summaries.contains(where: { $0.projectID == id && Self.folderRenameBusyStatuses.contains($0.status) }) {
+            lastError = Self.controlFolderRenameDeferredText(projectName: project.name, folder: oldName)
+            return false
+        }
+        if projects.contains(where: {
+            $0.id != id && ProjectControlCache.evaluate(
+                path: $0.rootPath, controlBase: oldRoot, resolve: ProjectControlCache.defaultResolver)
+        }) {
+            lastError = Self.controlFolderRenameFailedText(
+                projectName: project.name, folder: oldName,
+                reason: "another project Nucleic knows is inside it")
+            return false
+        }
+
+        let log = MoveLog(label: "rename folder \(project.name)")
+        log.line("folder rename requested: \(oldName) → \(newName) in \(parent)")
+        moveLogs[id] = log
+        moves[id] = MoveProgress(fraction: 0, phase: "Renaming folder…", updatedAt: now())
+        let renamed = await runControlFolderRename(
+            id, project: project, parent: parent, oldName: oldName, newName: newName, oldIdentity: oldIdentity, log: log)
+        moves[id] = nil
+        log.finish(renamed ? "renamed to \(newName)" : (lastError ?? "failed"))
+        moveLogs[id] = nil
+        return renamed
+    }
+
+    /// The body of `renameControlFolderToMatchName`, once its guards passed and the project is locked as moving.
+    private func runControlFolderRename(
+        _ id: ProjectID, project: Project, parent: String, oldName: String, newName: String,
+        oldIdentity: SessionFileOpen.Identity, log: MoveLog
+    ) async -> Bool {
+        let relocator = ProjectRelocator(log: log)
+        let oldRoot = (parent as NSString).appendingPathComponent(oldName)
+        let newRoot = (parent as NSString).appendingPathComponent(newName)
+        func fail(_ reason: String) {
+            lastError = Self.controlFolderRenameFailedText(projectName: project.name, folder: oldName, reason: reason)
+        }
+
+        // 1. Stop the project's chats: their agents work in this folder, and their sandboxes mount it.
+        reportMove(id, 0.10, "Pausing chats…")
+        let sessions = (try? await database.loadSessions(projectID: id)) ?? []
+        log.line("phase: Pausing \(sessions.count) chat(s)")
+        let notStopped = await stopSessions(sessions)
+        guard notStopped.isEmpty else {
+            log.line("folder rename stopped: \(notStopped.count) sandbox container(s) did not stop")
+            await loadSessions()
+            fail("one of its chats' sandboxes didn't stop; try again in a moment")
+            return false
+        }
+        let oldWorktrees: [String]
+        switch Self.recordedLinkedWorktrees(of: sessions, mainCheckout: oldRoot) {
+        case .success(let found):
+            oldWorktrees = found
+        case .failure(let error):
+            log.line("folder rename stopped: a chat's worktree folder is not a plain folder (\(String(reflecting: error)))")
+            await loadSessions()
+            fail("one of its chats' worktree folders isn't a plain folder Nucleic can open")
+            return false
+        }
+        let newWorktrees = oldWorktrees.map { ProjectRelocator.rewrite(path: $0, oldRoot: oldRoot, newRoot: newRoot) }
+
+        // 2. Remember both places as agent-writable roots before either changes (as `runMove` does before its save):
+        //    the old name must never be exempt with what agents wrote there.
+        var moved = project
+        moved.rootPath = newRoot
+        if let base = moved.worktreeBase {
+            moved.worktreeBase = ProjectRelocator.rewrite(path: base, oldRoot: oldRoot, newRoot: newRoot)
+        }
+        guard rememberHostGitAgentWritableRoots(
+            Self.hostGitRootsToRemember(of: project) + Self.hostGitRootsToRemember(of: moved))
+        else {
+            log.line("folder rename stopped: the agent-writable roots could not be saved")
+            await loadSessions()
+            fail("Nucleic couldn't first save, in its own data folder, that the folder's new name is one agents can write")
+            return false
+        }
+
+        // 3. The one exclusive rename in the held control base.
+        reportMove(id, 0.40, "Renaming folder…")
+        do {
+            try ProjectRelocator.renameFolderInPlace(parent: parent, from: oldName, to: newName, expected: oldIdentity)
+        } catch {
+            log.line("rename failed: \(String(reflecting: error))")
+            await loadSessions()
+            let code = (error as? SessionFileOpen.Failure)?.code
+            fail(code == EEXIST
+                ? "something named \u{201C}\(newName)\u{201D} appeared there meanwhile"
+                : Self.moveFailureReason(error))
+            return false
+        }
+        log.line("renamed \(oldName) → \(newName)")
+
+        /// Undo step 3 and relink the worktrees to the old place. False when the folder couldn't be renamed back.
+        func renameBack() async -> Bool {
+            do {
+                try ProjectRelocator.renameFolderInPlace(
+                    parent: parent, from: newName, to: oldName, expected: oldIdentity)
+            } catch {
+                log.line("could not rename the folder back: \(String(reflecting: error))")
+                return false
+            }
+            if !oldWorktrees.isEmpty {
+                do {
+                    _ = try await HostGitTrust.$pending.withValue(GitWorktreeManager.canonical(oldRoot)) {
+                        try await relocator.repairGitSkipping(newRoot: oldRoot, worktreePaths: oldWorktrees)
+                    }
+                } catch {
+                    log.line("could not relink the worktrees to the old name: \(String(reflecting: error))")
+                }
+            }
+            return true
+        }
+        func rollBack(_ reason: String) async {
+            let back = await renameBack()
+            await loadSessions()
+            if back {
+                fail(reason)
+            } else {
+                lastError = Self.controlFolderRenameStrandedText(
+                    projectName: project.name, oldName: oldName, newRoot: newRoot, reason: reason)
+            }
+        }
+
+        // 4. Repair and verify git's links for the new place (recorded only once the projects reload: pending scope).
+        reportMove(id, 0.60, "Repairing git worktrees…")
+        var skipped: [String] = []
+        do {
+            try await HostGitTrust.$pending.withValue(GitWorktreeManager.canonical(newRoot)) {
+                skipped = try await relocator.repairGitSkipping(newRoot: newRoot, worktreePaths: newWorktrees)
+                let skippedKeys = Set(skipped.map { HostPathBytes.PathKey($0) })
+                try await relocator.verify(
+                    newRoot: newRoot,
+                    worktreePaths: newWorktrees.filter { !skippedKeys.contains(HostPathBytes.PathKey($0)) })
+            }
+        } catch {
+            log.line("repair/verify failed: \(String(reflecting: error))")
+            await rollBack(Self.moveFailureReason(error))
+            return false
+        }
+
+        // 5. Save the project's new place, then its chats' paths.
+        reportMove(id, 0.80, "Updating Nucleic…")
+        let stored: Project
+        do {
+            stored = try await database.saveProjectKeepingSandbox(moved)
+        } catch {
+            log.line("save failed: \(error)")
+            await rollBack(Self.moveFailureReason(error))
+            return false
+        }
+        projectsByID[id] = stored
+        if let index = projects.firstIndex(where: { $0.id == id }) { projects[index] = stored }
+        for var session in sessions {
+            if let path = session.worktreePath {
+                session.worktreePath = ProjectRelocator.rewrite(path: path, oldRoot: oldRoot, newRoot: newRoot)
+            }
+            if let native = session.nativeTranscriptPath {
+                session.nativeTranscriptPath = ProjectRelocator.rewrite(path: native, oldRoot: oldRoot, newRoot: newRoot)
+            }
+            try? await database.saveSession(session)
+        }
+        migrateNativeTranscripts(sessions: sessions, oldRoot: oldRoot, newRoot: newRoot)
+
+        // 6. Reload and rebuild the chats at the new place. A whole-row save that raced the rename (one in flight, or a
+        //    peer's) may have put the old place back: set it again where the row still names the old place.
+        reportMove(id, 0.92, "Finishing up…")
+        await loadProjects()
+        if let rows = try? await database.loadProjects(),
+           !HostPathBytes.same(rows.first(where: { $0.id == id })?.rootPath, newRoot)
+        {
+            _ = try? await database.setProjectLocation(
+                id: id, expectedRoots: [project.rootPath, oldRoot], rootPath: newRoot,
+                worktreeBase: moved.worktreeBase, previousWorktreeBase: project.worktreeBase)
+            await loadProjects()
+            log.line("the record named the old place again; set to the new place")
+        }
+        await loadSessions()
+        if !skipped.isEmpty {
+            log.line("worktrees not relinked: \(skipped.count)")
+            lastError = Self.moveWorktreesNotRelinkedText(newRoot: newRoot, count: skipped.count)
+        }
+        return true
+    }
+
+    private nonisolated static func controlFolderRenameSubject(_ projectName: String) -> String {
+        let name = projectName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? "the project" : "\u{201C}\(GitRecoveryText.escaped(name, limit: 60))\u{201D}"
+    }
+
+    /// The project was renamed, but its folder keeps its name while one of its chats is working.
+    nonisolated static func controlFolderRenameDeferredText(projectName: String, folder: String) -> String {
+        "Renamed \(controlFolderRenameSubject(projectName)), but its folder in Nucleic Control keeps the name "
+            + "\u{201C}\(GitRecoveryText.escaped(folder, limit: 80))\u{201D} for now: one of its chats is working, and "
+            + "renaming the folder stops them. Rename the project again once its chats are idle (the same name is fine) "
+            + "and the folder follows."
+    }
+
+    /// The project was renamed, but its folder couldn't be; nothing else changed.
+    nonisolated static func controlFolderRenameFailedText(projectName: String, folder: String, reason: String) -> String {
+        "Renamed \(controlFolderRenameSubject(projectName)), but its folder in Nucleic Control couldn't be renamed to "
+            + "match (\(reason)). It keeps the name \u{201C}\(GitRecoveryText.escaped(folder, limit: 80))\u{201D}, and "
+            + "its chats are unchanged."
+    }
+
+    /// The folder was renamed, a later step failed, and renaming it back failed too.
+    nonisolated static func controlFolderRenameStrandedText(
+        projectName: String, oldName: String, newRoot: String, reason: String
+    ) -> String {
+        "Nucleic couldn't finish renaming the folder of \(controlFolderRenameSubject(projectName)) (\(reason)), and "
+            + "couldn't rename it back. The folder is now at \(GitRecoveryText.escaped(newRoot, limit: 300)), but "
+            + "Nucleic still looks for it under its old name. Rename it back to "
+            + "\u{201C}\(GitRecoveryText.escaped(oldName, limit: 80))\u{201D} in the Finder, then restart Nucleic."
     }
 
     /// Archive (or unarchive) a project. Archiving hides it from the active list and stops its
@@ -9333,32 +9613,16 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // main checkout (a chat without a worktree records the project folder), and holds a `.git` FILE (a linked
         // worktree's pointer; a scratch folder or a separate repository is not one, as git's list did not name them
         // either). One whose entry cannot be found, or whose repair throws, is skipped and said after the move (M46c).
-        var recordedWorktrees: [String] = []
-        var seenRecorded: Set<HostPathBytes.PathKey> = []
-        let mainCheckout = HostPathBytes.PathKey(GitWorktreeManager.canonical(oldRoot))
-        for path in sessions.compactMap(\.worktreePath) where !path.isEmpty {
-            guard seenRecorded.insert(HostPathBytes.PathKey(path)).inserted else { continue }
-            guard HostPathBytes.PathKey(GitWorktreeManager.canonical(path)) != mainCheckout else { continue }
-            #if !os(Windows)
-            let held: HostGitHeldDirectory
-            do {
-                held = try WorktreeFolders.open(path, creating: false)
-            } catch let failure as SessionFileOpen.Failure where failure.isMissing {
-                continue  // no folder there: nothing to repair
-            } catch {
-                log.line("move stopped before the copy: a chat's worktree folder is not a plain folder "
-                    + "(\(String(reflecting: error)))")
-                await loadSessions()
-                lastError = Self.moveWorktreeNotPlainText(projectName: project.name)
-                return
-            }
-            var gitEntry = stat()
-            let found = withExtendedLifetime(held) {
-                fstatat(held.descriptor, ".git", &gitEntry, AT_SYMLINK_NOFOLLOW) == 0
-            }
-            guard found, (gitEntry.st_mode & S_IFMT) == S_IFREG else { continue }  // not a linked worktree
-            #endif
-            recordedWorktrees.append(path)
+        let recordedWorktrees: [String]
+        switch Self.recordedLinkedWorktrees(of: sessions, mainCheckout: oldRoot) {
+        case .success(let found):
+            recordedWorktrees = found
+        case .failure(let error):
+            log.line("move stopped before the copy: a chat's worktree folder is not a plain folder "
+                + "(\(String(reflecting: error)))")
+            await loadSessions()
+            lastError = Self.moveWorktreeNotPlainText(projectName: project.name)
+            return
         }
         let listedWorktrees = (try? await relocator.linkedWorktrees(in: oldRoot)) ?? []
         // Round 6g (RD6f-6): the original's identity, taken before the copy; step 7 removes the original only while its
@@ -9799,6 +10063,40 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let words = error is CancellationError
             ? String(reason.prefix(1)).uppercased() + String(reason.dropFirst()) : reason
         return "Move failed; the original was left untouched. \(words)"
+    }
+
+    /// The recorded worktrees of `sessions` that a move or a folder rename must relink (`runMove`'s rule, round 6h): each
+    /// distinct recorded folder that is not the project's main checkout `mainCheckout`, opens as a plain folder
+    /// (`WorktreeFolders.open`: no link below an agent-writable root) and holds a `.git` FILE (a linked worktree's
+    /// pointer). A missing folder is skipped; one that does not open as a plain folder is the failure (the caller stops
+    /// before touching anything). Windows: every distinct recorded path but the main checkout.
+    nonisolated static func recordedLinkedWorktrees(
+        of sessions: [Session], mainCheckout: String
+    ) -> Result<[String], any Error> {
+        var recorded: [String] = []
+        var seen: Set<HostPathBytes.PathKey> = []
+        let main = HostPathBytes.PathKey(GitWorktreeManager.canonical(mainCheckout))
+        for path in sessions.compactMap(\.worktreePath) where !path.isEmpty {
+            guard seen.insert(HostPathBytes.PathKey(path)).inserted else { continue }
+            guard HostPathBytes.PathKey(GitWorktreeManager.canonical(path)) != main else { continue }
+            #if !os(Windows)
+            let held: HostGitHeldDirectory
+            do {
+                held = try WorktreeFolders.open(path, creating: false)
+            } catch let failure as SessionFileOpen.Failure where failure.isMissing {
+                continue  // no folder there: nothing to repair
+            } catch {
+                return .failure(error)
+            }
+            var gitEntry = stat()
+            let found = withExtendedLifetime(held) {
+                fstatat(held.descriptor, ".git", &gitEntry, AT_SYMLINK_NOFOLLOW) == 0
+            }
+            guard found, (gitEntry.st_mode & S_IFMT) == S_IFREG else { continue }  // not a linked worktree
+            #endif
+            recorded.append(path)
+        }
+        return .success(recorded)
     }
 
     /// Stop the given sessions' live controllers (shutdown, drop observer + controller)

@@ -28,6 +28,7 @@ import Musl
 #endif
 
 @testable import NucleicCore
+@_spi(HostSafety) import HydrangeaHostSafety
 
 // MARK: - Suite 1: parts B and R6 only
 

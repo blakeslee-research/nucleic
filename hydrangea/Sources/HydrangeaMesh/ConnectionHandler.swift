@@ -1002,6 +1002,14 @@ actor ConnectionHandler {
             self.liveViews = makeLiveViewMux()
         }
         let bridgeHostInfo = await bridge.hostInfo
+        // Stamped here, on the copy that goes into the Welcome and after the bridge (and the node
+        // overlay that re-lists its fields) has produced `capabilities`, so no bridge can forget or
+        // drop it: this handler decodes every `ClientMsg` with `CBORDecoder`, which reads a byte
+        // string wherever it expects `Data` whether or not the client sent one (a fact about this
+        // binary, like `canOpenSealedV2`). A client that sees it seals what it sends to this host on
+        // this connection with `.dataAsByteString`; one that predates it never looks.
+        var welcomeCapabilities = capabilities
+        welcomeCapabilities.canReceiveByteStrings = true
         let welcome = Welcome(
             protocolVersion: protocolVersion,
             grantedScope: grantedScope,
@@ -1010,7 +1018,7 @@ actor ConnectionHandler {
                 hostName: bridgeHostInfo.hostName,
                 signingPublicKey: identity.signingPublicKey,
                 appFacets: bridgeHostInfo.appFacets),
-            capabilities: capabilities,
+            capabilities: welcomeCapabilities,
             modelCatalog: await bridge.modelCatalog,
             // Only when we actually route: an empty catalog is what tells a remote to keep its
             // manual pickers, so projecting one we don't honor would show it a dead rail. A guest

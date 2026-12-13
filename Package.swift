@@ -95,50 +95,13 @@ func hydrangea(_ product: String) -> Target.Dependency {
     .product(name: product, package: "hydrangea")
 }
 
-// The iPhone app's transcript projection (pure Foundation + HydrangeaProtocol model
-// folding), compiled here as a host-testable library. The iOS app target compiles these
-// same sources directly via its file-system-synchronized group; this target exists so the
-// incremental projector's prefix-equivalence suite (a required safety net —
-// docs/TRANSCRIPT_INCREMENTAL_PROJECTION.md) runs under plain `swift test`, where the
-// Xcode project has no test target. `sources` is an explicit allowlist: the folder's
-// other files are SwiftUI views this library must not build. Declared out-of-line because
-// three platform-gated lists include it: Darwin host testing, the Windows renderer DLL, and
-// Linux's DLL/projection CI contract (docs/WINDOWS_PORT.md §6).
-let projectionTarget: Target = .target(
-    name: "NucleicRemoteProjection",
-    dependencies: [hydrangea("HydrangeaProtocol")],
-    path: "ios/NucleicRemote/NucleicRemote/Views/Transcript",
-    // The folder's other files are SwiftUI views compiled only by the Xcode iOS app
-    // target; excluding them keeps this host-testable library building just the two
-    // pure-projection sources and silences SwiftPM's "unhandled files" warning. Add
-    // any new sibling view here (or it re-triggers the warning).
-    exclude: [
-        "AskUserQuestionResultCard.swift",
-        "ExitPlanModeCard.swift",
-        "GitCommitCard.swift",
-        "HostCommandSummary.swift",
-        "HostExecCard.swift",
-        "MarkdownText.swift",
-        "PullRequestHandoffCard.swift",
-        "PullRequestReviewCard.swift",
-        "SandboxToolDisplay.swift",
-        "ToolGroupRow.swift",
-    ],
-    sources: [
-        "TranscriptProjection.swift",
-        "IncrementalTranscriptProjection.swift",
-        "TranscriptProjectionABI.swift",
-        // Display-time grouping over already-projected rows (gathering lock-note runs). Pure
-        // model code like the projection itself, and tested here for the same reason.
-        "TranscriptDisplayRows.swift",
-        // How a tool call names itself, summarises its input, and unwraps the sandbox tools'
-        // exec envelope. Pure, and the part of the row views actually worth testing.
-        "ToolPresentation.swift",
-    ])
+// The iPhone app's transcript projection is the SDK's `HydrangeaRemoteProjection` product
+// (hydrangea/Package.swift); its host tests are `HydrangeaRemoteProjectionTests` there. The
+// iOS app still compiles its own copy from ios/NucleicRemote/NucleicRemote/Views/Transcript,
+// held equal to the SDK's by tools/hydrangea-convergence.
 
 // The macOS cockpit + its build plugin and the de-risking spikes do not compile (or make sense)
-// on Linux. This list also owns the Darwin declaration of the iOS projection library; Linux
-// declares that pure target separately for the DLL contract tests below.
+// on Linux.
 let darwinOnlyTargets: [Target] = [
     .executableTarget(
         name: "NucleicApp",
@@ -214,6 +177,7 @@ let darwinOnlyTargets: [Target] = [
         dependencies: [
             "NucleicCore", "NucleicProjection", "NucleicLiveViews",
             hydrangea("HydrangeaProtocol"),
+            hydrangea("HydrangeaHostSafety"),
             hydrangea("HydrangeaRuntime"),
             hydrangea("HydrangeaWorkspaceRuntime"),
             // The VM engine's portable value types (D4+M3 move), for `@testable` internals.
@@ -297,10 +261,6 @@ let darwinOnlyTargets: [Target] = [
     // move retired the NucleicMDM shim.
     .executableTarget(
         name: "mdm-spike", dependencies: ["NucleicCore", hydrangea("HydrangeaWorkspacesMDM")]),
-    projectionTarget,
-    .testTarget(
-        name: "NucleicRemoteProjectionTests",
-        dependencies: ["NucleicRemoteProjection", hydrangea("HydrangeaProtocol")]),
 ]
 
 // The Windows shipping surface (docs/WINDOWS_PORT.md §10): the headless hostd host and the
@@ -308,7 +268,7 @@ let darwinOnlyTargets: [Target] = [
 // contract, but its dynamic product and hostd remain Windows-only.
 let protocolCTarget: Target = .target(
     name: "NucleicProtocolC",
-    dependencies: [hydrangea("HydrangeaProtocol"), "NucleicRemoteProjection"],
+    dependencies: [hydrangea("HydrangeaProtocol"), hydrangea("HydrangeaRemoteProjection")],
     // The C header consumed by the C# P/Invoke layer, not compiled by SwiftPM.
     exclude: ["include"],
     swiftSettings: [.define(channelDefine)])
@@ -319,27 +279,22 @@ let windowsOnlyTargets: [Target] = [
         dependencies: ["NucleicCore"],
         swiftSettings: [.define(channelDefine)]),
     protocolCTarget,
-    projectionTarget,
 ]
 
 // Compile the renderer ABI on Linux as a CI contract even though the dynamic product ships only
 // on Windows. This catches Swift/C boundary and projection regressions on every ordinary Linux
 // test run instead of waiting for the scarcer Windows runner.
 let linuxProtocolCTargets: [Target] = onLinux ? [
-    projectionTarget,
     protocolCTarget,
     .testTarget(
         name: "NucleicProtocolCTests",
         dependencies: [
             "NucleicProtocolC",
             hydrangea("HydrangeaProtocol"),
-            "NucleicRemoteProjection",
+            hydrangea("HydrangeaRemoteProjection"),
             .product(name: "NIOCore", package: "swift-nio"),
             .product(name: "NIOPosix", package: "swift-nio"),
         ]),
-    .testTarget(
-        name: "NucleicRemoteProjectionTests",
-        dependencies: ["NucleicRemoteProjection", hydrangea("HydrangeaProtocol")]),
 ] : []
 
 // The platform-gated list concatenations below are hoisted OUT of the `Package(...)` call:

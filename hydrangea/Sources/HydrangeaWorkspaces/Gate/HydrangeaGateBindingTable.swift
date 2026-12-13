@@ -201,17 +201,18 @@ public struct HydrangeaGateBindingTable: Sendable {
 
     static func normalizedAddress(_ address: String) -> String { address.lowercased() }
 
-    /// The IP address of a `tcp4 1.2.3.4:443` / `tcp6 [::1]:443` connect target; nil for any other
-    /// family (only IPs can have been resolved).
+    /// The IP address of a `tcp4 1.2.3.4:443` / `tcp6 [::1]:443` / `udp4 1.2.3.4:443` /
+    /// `udp6 [::1]:443` connect target; nil for any other family (only IPs can have been
+    /// resolved).
     static func connectAddress(_ target: String) -> String? {
         let parts = target.trimmingCharacters(in: .whitespaces).split(separator: " ", maxSplits: 1)
         guard parts.count == 2 else { return nil }
         let rest = String(parts[1])
         switch parts[0] {
-        case "tcp4":
+        case "tcp4", "udp4":
             guard let colon = rest.lastIndex(of: ":") else { return rest }
             return String(rest[..<colon])
-        case "tcp6":
+        case "tcp6", "udp6":
             guard rest.hasPrefix("["), let close = rest.firstIndex(of: "]") else { return rest }
             return String(rest[rest.index(after: rest.startIndex)..<close])
         default:

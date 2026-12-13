@@ -1,6 +1,7 @@
 import Foundation
 import HydrangeaProtocol
 import HydrangeaCore
+@_spi(HostSafety) import HydrangeaHostSafety
 
 /// A transcript file's header (line 0), as an arrival rewrites it for its new worktree. Package
 /// access so session resuscitation places a mirrored transcript exactly as a transfer does.
