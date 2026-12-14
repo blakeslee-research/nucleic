@@ -143,8 +143,10 @@ import Testing
         #expect(files == 2 * (client.count + host.count))
         // 264 at the v2 freeze; 270 with B5's three lane kinds (2026-10-14, reviewed exception);
         // 272 with B9 W4's `laneRoleSwitch` (2026-11-08, owner decision: a new vector); 288 with
-        // the eight bridged-direct kinds (2026-12-06, owner-approved plan, reviewed exception).
-        #expect(files == 288)
+        // the eight bridged-direct kinds (2026-12-06, owner-approved plan, reviewed exception);
+        // 292 with `previewIntelligence` / `intelligencePreview` (2026-12-14, remote rail preview,
+        // capability-gated by `canPreviewIntelligence`; pending owner review).
+        #expect(files == 292)
     }
 
     private static func discriminator(of json: Data) throws -> String? {
@@ -367,6 +369,8 @@ import Testing
         .composerTyping(WireComposerTyping(sessionID: sid, text: "draft", active: true)),
         .updateSettings(SyncedSettings(resolveApprovalsViaCloud: true)),
         .setSessionIntelligence(sid, 4),
+        .previewIntelligence(WireIntelligencePreviewRequest(
+            requestID: "preview-1", prompt: "fix the crash on launch", sessionID: sid)),
         .directOffer(directOffer),
         .directSelect(DirectSelect(ip: "127.0.0.1", port: 51900)),
         .agentLoginBegin(WireAgentLoginBegin(
@@ -489,6 +493,9 @@ import Testing
             batchIndex: 0, casts: [], complete: true, tipSeq: 2, reset: true)),
         .settings(SyncedSettings(resolveApprovalsViaCloud: true)),
         .intelligenceCatalog(intelligenceCatalog),
+        .intelligencePreview(WireIntelligencePreview(
+            requestID: "preview-1", purpose: "debugging",
+            routes: intelligenceCatalog.routes, error: nil)),
         .directAnswer(directOffer),
         .directGo,
         .directDecline("symmetric NAT"),

@@ -397,6 +397,63 @@ extension AppStore {
         return classified ?? HeuristicPurposeClassifier.classify(prompt)
     }
 
+    // MARK: - Per-context preview
+
+    /// Resolve every rail stop for one remote context (`ClientMsg.previewIntelligence`).
+    ///
+    /// The projected catalog is a flat (purpose × level) table that the phone indexes with the
+    /// shared heuristic. That can't express what this host actually does: a new chat is classified
+    /// by `remotePurpose` (the cloud lane when it's on), and an existing chat routes inside its own
+    /// backend lane. So the phone asks, and this answers with exactly the routing the matching
+    /// verb will apply:
+    ///
+    /// - **New chat:** the draft is classified by `remotePurpose`, the classifier a remote send
+    ///   uses, and every stop is routed unlocked, with the Settings provider pin. The phone sends
+    ///   the pair it shows, so this is also the pair the chat starts on.
+    /// - **Existing chat:** the recorded purpose (or `general`) inside the chat's backend lane,
+    ///   exactly what `setSessionIntelligence` resolves when the rail lands on a stop.
+    public func previewIntelligence(
+        _ request: WireIntelligencePreviewRequest
+    ) async -> WireIntelligencePreview {
+        func refused(_ why: String) -> WireIntelligencePreview {
+            WireIntelligencePreview(
+                requestID: request.requestID, purpose: nil, routes: [], error: why)
+        }
+        guard intelligenceRoutingEnabled else {
+            return refused("Intelligence routing is switched off on this Mac.")
+        }
+
+        let purpose: PromptPurpose
+        let backendLock: BackendID?
+        if let id = request.sessionID {
+            guard let controller = await remoteController(for: id) else {
+                return refused("no such session")
+            }
+            let session = await controller.snapshot.session
+            purpose = session.routedPurpose.flatMap(PromptPurpose.init(rawValue:)) ?? .general
+            backendLock = session.backend
+        } else {
+            let prompt = String((request.prompt ?? "").prefix(WireIntelligencePreviewRequest.promptLimit))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !prompt.isEmpty else { return refused("There is no prompt to route yet.") }
+            purpose = await remotePurpose(of: prompt).purpose
+            backendLock = nil
+        }
+
+        let routes = IntelligenceLevel.allCases.map { level in
+            let resolution = routeRemote(purpose: purpose, level: level, backendLock: backendLock)
+            return WireIntelligenceCatalog.Route(
+                purpose: purpose.rawValue,
+                level: level.rawValue,
+                model: resolution.model,
+                effort: resolution.effort,
+                reason: resolution.reason,
+                isAvailable: resolution.isAvailable)
+        }
+        return WireIntelligencePreview(
+            requestID: request.requestID, purpose: purpose.rawValue, routes: routes)
+    }
+
     /// Move an existing chat's rail (`ClientMsg.setSessionIntelligence`). Re-routes inside the
     /// chat's own backend lane — a session's provider is fixed at creation, so the rail may change
     /// the model *within* that lane and the effort, never the provider — then applies the pair and

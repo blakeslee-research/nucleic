@@ -237,6 +237,11 @@ public protocol SyncHostBridge: Sendable {
     /// re-routes within the chat's fixed backend lane and applies the resulting model + effort +
     /// routing note — the remote names the stop, never the pair.
     func setSessionIntelligence(_ id: SessionID, level: Int) async throws
+    /// Resolve every rail stop for one draft or chat (`ClientMsg.previewIntelligence`) with this
+    /// host's own classifier and router. Always answers: a context the host can't route comes
+    /// back with `error` set. Defaulted to that refusal, so a bridge that doesn't route keeps
+    /// compiling; it just shouldn't advertise `canPreviewIntelligence`.
+    func previewIntelligence(_ request: WireIntelligencePreviewRequest) async -> WireIntelligencePreview
     func setSessionAuto(_ id: SessionID, _ auto: Bool) async throws
     func setSessionAutoShip(_ id: SessionID, _ autoShip: Bool) async throws
     func setSessionShipBranch(_ id: SessionID, _ branch: String?) async throws
@@ -604,6 +609,13 @@ extension SyncHostBridge {
     /// falls back to picking a model and effort by hand.
     public var intelligenceCatalog: WireIntelligenceCatalog { get async { .empty } }
     public func setSessionIntelligence(_ id: SessionID, level: Int) async throws {}
+    public func previewIntelligence(
+        _ request: WireIntelligencePreviewRequest
+    ) async -> WireIntelligencePreview {
+        WireIntelligencePreview(
+            requestID: request.requestID, purpose: nil, routes: [],
+            error: "This host doesn't route Intelligence.")
+    }
     public func resolveProcessStall(_ id: SessionID, stallID: String, kill: Bool) async throws {}
     public func markSessionDoneRemote(_ id: SessionID) async throws {}
     public func resolveOwnedApproval(

@@ -108,6 +108,9 @@ public actor SyncClient {
         /// replace the local mirror so the rail's preview follows the host's live provider/quota
         /// posture. The connect-time value arrives inside `ready(Welcome)`'s `Welcome.intelligence`.
         case intelligenceCatalog(WireIntelligenceCatalog)
+        /// The host's resolved rail ladder for one draft or chat (`HostMsg.intelligencePreview`),
+        /// answering this client's `ClientMsg.previewIntelligence` by `requestID`.
+        case intelligencePreview(WireIntelligencePreview)
         /// The consent challenge for a remote agent sign-in this client began
         /// (`ClientMsg.agentLoginBegin`, docs/REMOTE_AGENT_LOGIN.md): open the authorize URL in
         /// a browser and capture the redirect as described.
@@ -639,6 +642,7 @@ public actor SyncClient {
             case .castCatchUp(let catchUp): emit?.yield(.castCatchUp(catchUp))
             case .settings(let s): emit?.yield(.settings(s))
             case .intelligenceCatalog(let catalog): emit?.yield(.intelligenceCatalog(catalog))
+            case .intelligencePreview(let preview): emit?.yield(.intelligencePreview(preview))
             case .agentLoginChallenge(let challenge): emit?.yield(.agentLoginChallenge(challenge))
             case .agentLoginResult(let result): emit?.yield(.agentLoginResult(result))
             case .agentAuthStatus(let statuses): emit?.yield(.agentAuthStatus(statuses))

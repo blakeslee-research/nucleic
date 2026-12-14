@@ -734,6 +734,11 @@ final class RemoteStore: ObservableObject {
     /// (the user dismissed the sheet and started another) can't settle the wrong request.
     private var createProjectRequestID: String?
 
+    /// Waiters for in-flight `previewIntelligence` requests, by requestID. Each composer's
+    /// `IntelligencePreviewModel` registers one per request and drops it when a newer one
+    /// supersedes it, so a late answer for an old draft has nowhere to land.
+    var intelligencePreviewWaiters: [String: (WireIntelligencePreview) -> Void] = [:]
+
     /// A Mac trying to join via a code this phone shared, awaiting the user's allow/deny — the Mac
     /// forwarded its pairing confirm here (`HostMsg.macPairRequested`) so it can be approved from
     /// the phone. The "add a device" sheet renders an allow/deny dialog for it.
@@ -2012,6 +2017,9 @@ final class RemoteStore: ObservableObject {
             guard let self, self.pendingMacPairRequest?.deviceID == deviceID else { return }
             self.pendingMacPairRequest = nil
             self.pendingMacPairHostID = nil
+        }
+        cb.intelligencePreview = { [weak self] preview in
+            self?.intelligencePreviewWaiters.removeValue(forKey: preview.requestID)?(preview)
         }
         cb.projectCreated = { [weak self] outcome in
             guard let self else { return }
@@ -3370,6 +3378,60 @@ final class RemoteStore: ObservableObject {
         guard capabilities.canRouteIntelligence else { return }
         send(.setSessionIntelligence(id, level))
     }
+    /// The Mac that would answer a rail preview for this context: the chat's owner, else the
+    /// project's owner (the Mac the chat would start on), else the context host. Nil when that Mac
+    /// is offline or predates `previewIntelligence`, and always in demo mode. The composer then
+    /// previews from the projected catalog, as before.
+    private func intelligencePreviewConnection(
+        session: SessionID?, project: ProjectID?
+    ) -> HostConnection? {
+        guard !demoMode else { return nil }
+        let conn: HostConnection?
+        if let session {
+            conn = connection(owningSession: session)
+        } else if let project {
+            conn = connection(owningProject: project) ?? contextConnection
+        } else {
+            conn = contextConnection
+        }
+        guard let conn, conn.connectivity.isLive, conn.capabilities.canPreviewIntelligence
+        else { return nil }
+        return conn
+    }
+
+    /// Whether a rail preview for this context can come from the host's own router.
+    func hostPreviewsIntelligence(session: SessionID? = nil, project: ProjectID? = nil) -> Bool {
+        intelligencePreviewConnection(session: session, project: project) != nil
+    }
+
+    /// Ask the owning Mac to resolve every rail stop for a new-chat draft (`prompt`) or an open
+    /// chat (`session`). `reply` runs once, on the main actor, with the host's answer. Returns the
+    /// request id, or nil when no capable host is reachable (nothing is sent and `reply` never
+    /// runs). Sent straight to that connection, never through the replay queue.
+    @discardableResult
+    func requestIntelligencePreview(
+        prompt: String?, session: SessionID?, project: ProjectID?,
+        reply: @escaping (WireIntelligencePreview) -> Void
+    ) -> String? {
+        guard let conn = intelligencePreviewConnection(session: session, project: project) else {
+            return nil
+        }
+        let requestID = UUID().uuidString
+        intelligencePreviewWaiters[requestID] = reply
+        conn.send(.previewIntelligence(WireIntelligencePreviewRequest(
+            requestID: requestID,
+            prompt: session == nil
+                ? prompt.map { String($0.prefix(WireIntelligencePreviewRequest.promptLimit)) }
+                : nil,
+            sessionID: session)))
+        return requestID
+    }
+
+    /// Drop the waiter for a request whose answer is no longer wanted.
+    func cancelIntelligencePreview(_ requestID: String) {
+        intelligencePreviewWaiters[requestID] = nil
+    }
+
     func setSessionAuto(_ id: SessionID, _ auto: Bool) { send(.setSessionAuto(id, auto)) }
     func setSessionAutoShip(_ id: SessionID, _ autoShip: Bool) { send(.setSessionAutoShip(id, autoShip)) }
     func setSessionShipBranch(_ id: SessionID, _ branch: String?) { send(.setSessionShipBranch(id, branch)) }
@@ -3662,6 +3724,10 @@ final class RemoteStore: ObservableObject {
              // `composerDraftChanged`/`flushComposerDraft` — ephemeral by design, it must
              // never be queued for optimistic replay, so it skips this router entirely.
              .composerTyping,
+             // Rail previews go straight to the chosen connection from
+             // `requestIntelligencePreview`: a preview is only worth its answer now, so it must
+             // never be queued for optimistic replay.
+             .previewIntelligence,
              // Account-level settings go straight to every eligible host from
              // `updateSyncedSettings`, not through this owner-routing switch.
              .updateSettings,
@@ -3905,6 +3971,8 @@ final class RemoteStore: ObservableObject {
              // Live composer streaming — demo has no other devices to stream to, and
              // `composerDraftChanged` already no-ops in demo mode before routing.
              .composerTyping,
+             // Rail previews — demo has no host to route; composers preview from the demo catalog.
+             .previewIntelligence,
              // Account-level settings sync — demo has no host to persist/enforce them; the local
              // `syncedSettings` mirror is already updated optimistically by `updateSyncedSettings`.
              .updateSettings,

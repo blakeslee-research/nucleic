@@ -30630,7 +30630,11 @@ extension AppStore: SyncHostBridge {
             // receiver's readiness was at connect time — typically `false`, because sync and
             // durability come up after the listener — and kept the host out of the materializer
             // tier for the life of the connection. Live readiness rides the presence card.
-            canMaterializeProjects: Self.buildCanMaterializeProjects)
+            canMaterializeProjects: Self.buildCanMaterializeProjects,
+            // Per-context rail previews (`previewIntelligence`): the host runs its own classifier
+            // and router for a phone's draft or open chat, so the remote rail names what will run.
+            // Same Settings gate as the rail itself.
+            canPreviewIntelligence: intelligenceRoutingEnabled)
     }
 
     /// Whether this build, on this platform, has a Hydrangea materialization receiver at all —

@@ -311,6 +311,11 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
     func setSessionIntelligence(_ id: SessionID, level: Int) async throws {
         try await hostBridge.setSessionIntelligence(id, level: level)
     }
+    func previewIntelligence(
+        _ request: WireIntelligencePreviewRequest
+    ) async -> WireIntelligencePreview {
+        await hostBridge.previewIntelligence(request)
+    }
     func setSessionAuto(_ id: SessionID, _ auto: Bool) async throws {
         try await hostBridge.setSessionAuto(id, auto)
     }
@@ -1028,7 +1033,9 @@ extension WireCapabilities {
             // Forced from the node, like `canHoldGuests` (bridged-direct plan §3.2): forwarding and
             // accepting bridged legs is mesh and node code no embedder's bridge can promise. True
             // when the node's bridging is on; false keeps the key off the Welcome entirely.
-            canBridge: canBridge)
+            canBridge: canBridge,
+            // Carried through: whether the host resolves a rail preview is the embedder's router.
+            canPreviewIntelligence: canPreviewIntelligence)
     }
 }
 
@@ -1212,6 +1219,16 @@ final class HydrangeaHostDelegateBridge: SyncHostBridge, @unchecked Sendable {
     }
     func setSessionIntelligence(_ id: SessionID, level: Int) async throws {
         try await control().setSessionIntelligence(id, level: level)
+    }
+    func previewIntelligence(
+        _ request: WireIntelligencePreviewRequest
+    ) async -> WireIntelligencePreview {
+        guard let controlDelegate else {
+            return WireIntelligencePreview(
+                requestID: request.requestID, purpose: nil, routes: [],
+                error: "This host doesn't route Intelligence.")
+        }
+        return await controlDelegate.previewIntelligence(request)
     }
     func setSessionAuto(_ id: SessionID, _ auto: Bool) async throws {
         try await control().setSessionAuto(id, auto)

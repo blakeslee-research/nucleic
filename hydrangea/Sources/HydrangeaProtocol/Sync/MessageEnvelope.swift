@@ -60,6 +60,11 @@ public enum ClientMsg: Sendable, Equatable {
     /// routing note, so the phone never has to know the matrix — it just names the stop. Gated on
     /// `WireCapabilities.canRouteIntelligence`; an older host throws on the unknown tag.
     case setSessionIntelligence(SessionID, Int)
+    /// Ask the host to resolve every rail stop for one context — a new-chat draft or an existing
+    /// chat — with its own classifier and router (`WireIntelligencePreviewRequest`), answered by
+    /// `HostMsg.intelligencePreview`. Read-only. Send only when the host advertised
+    /// `WireCapabilities.canPreviewIntelligence`; an older host throws on the unknown tag.
+    case previewIntelligence(WireIntelligencePreviewRequest)
     case setSessionAuto(SessionID, Bool)
     case setSessionAutoShip(SessionID, Bool)
     case setSessionShipBranch(SessionID, String?)
@@ -471,6 +476,10 @@ public enum HostMsg: Sendable, Equatable {
     /// client that acts on it ALSO needs a `SyncClient.Event.intelligenceCatalog` case +
     /// `messageLoop` branch.
     case intelligenceCatalog(WireIntelligenceCatalog)
+    /// The answer to this connection's `ClientMsg.previewIntelligence`, correlated by
+    /// `requestID`. Safe as a new tag (`.unknown` fallback), but a client that acts on it ALSO
+    /// needs the `SyncClient.Event.intelligencePreview` case + `messageLoop` branch.
+    case intelligencePreview(WireIntelligencePreview)
 
     /// The host's half of a direct-path upgrade (Hydrangea direct, SYNC_PROTOCOL §3.3),
     /// answering `ClientMsg.directOffer` — its own candidates, NAT class, probe token, and
@@ -584,6 +593,8 @@ private enum EnvelopeKey: String, CodingKey {
     // The Intelligence rail on a remote surface: the stop a client selects
     // (`setSessionIntelligence`) and the host's projected ladder + routes (`intelligenceCatalog`).
     case level, intelligenceCatalog
+    // A host-resolved rail ladder for one context (`previewIntelligence` / `intelligencePreview`).
+    case intelligencePreview
     // Mesh-wide credential deletion (key deletion from any device).
     case tombstones
     // Remote project creation (CLOUD_RUNTIME §4.3).
@@ -689,6 +700,9 @@ extension ClientMsg: Codable {
             self = .setSessionIntelligence(
                 try c.decode(SessionID.self, forKey: .sessionID),
                 try c.decode(Int.self, forKey: .level))
+        case "previewIntelligence":
+            self = .previewIntelligence(
+                try c.decode(WireIntelligencePreviewRequest.self, forKey: .request))
         case "setSessionAuto":
             self = .setSessionAuto(
                 try c.decode(SessionID.self, forKey: .sessionID),
@@ -924,6 +938,9 @@ extension ClientMsg: Codable {
             try c.encode("setSessionIntelligence", forKey: .t)
             try c.encode(id, forKey: .sessionID)
             try c.encode(level, forKey: .level)
+        case .previewIntelligence(let request):
+            try c.encode("previewIntelligence", forKey: .t)
+            try c.encode(request, forKey: .request)
         case .setSessionAuto(let id, let flag):
             try c.encode("setSessionAuto", forKey: .t)
             try c.encode(id, forKey: .sessionID)
@@ -1191,6 +1208,9 @@ extension HostMsg: Codable {
         case "intelligenceCatalog":
             self = .intelligenceCatalog(
                 try c.decode(WireIntelligenceCatalog.self, forKey: .intelligenceCatalog))
+        case "intelligencePreview":
+            self = .intelligencePreview(
+                try c.decode(WireIntelligencePreview.self, forKey: .intelligencePreview))
         case "directAnswer":
             self = .directAnswer(try c.decode(DirectPunchOffer.self, forKey: .direct))
         case "directGo": self = .directGo
@@ -1343,6 +1363,9 @@ extension HostMsg: Codable {
         case .intelligenceCatalog(let catalog):
             try c.encode("intelligenceCatalog", forKey: .t)
             try c.encode(catalog, forKey: .intelligenceCatalog)
+        case .intelligencePreview(let preview):
+            try c.encode("intelligencePreview", forKey: .t)
+            try c.encode(preview, forKey: .intelligencePreview)
         case .directAnswer(let offer):
             try c.encode("directAnswer", forKey: .t)
             try c.encode(offer, forKey: .direct)

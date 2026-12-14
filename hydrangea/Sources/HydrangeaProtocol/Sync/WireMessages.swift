@@ -442,6 +442,13 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// `bridgeOpen` only to a host that set it (an older host throws on the unknown tags). Forced
     /// from the node like `canHoldGuests`. Encoded only when true; omitted means false.
     public let canBridge: Bool
+    /// Whether this host answers `ClientMsg.previewIntelligence` with `HostMsg.intelligencePreview`:
+    /// it resolves every rail stop for one draft or chat with its own classifier and router, so a
+    /// remote rail names what will actually run. A client sends the verb only when this is set
+    /// (an older host throws on the unknown tag) and otherwise previews from the projected
+    /// `WireIntelligenceCatalog`. Implies `canRouteIntelligence`. Encoded only when true; omitted
+    /// means false.
+    public let canPreviewIntelligence: Bool
     /// Whether this host's `CBORDecoder` takes a CBOR byte string wherever it expects `Data`: the
     /// client-to-host half of `WireClientCapabilities.canReceiveByteStrings`. A client that sees it
     /// in the Welcome seals the frames it sends on that one connection with
@@ -501,7 +508,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         canEnforceGuests: Bool = false,
         canHoldVaultEntries: Bool = false,
         canHostVaultExecutors: Bool = false,
-        canBridge: Bool = false
+        canBridge: Bool = false,
+        canPreviewIntelligence: Bool = false
     ) {
         self.canModifyToolInput = canModifyToolInput
         self.allowAlwaysScopes = allowAlwaysScopes
@@ -555,6 +563,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canHoldVaultEntries = canHoldVaultEntries
         self.canHostVaultExecutors = canHostVaultExecutors
         self.canBridge = canBridge
+        self.canPreviewIntelligence = canPreviewIntelligence
         self.canReceiveByteStrings = false
     }
 
@@ -596,6 +605,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         case canHoldVaultEntries
         case canHostVaultExecutors
         case canBridge
+        case canPreviewIntelligence
         case canReceiveByteStrings
     }
 
@@ -693,6 +703,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canHostVaultExecutors =
             try c.decodeIfPresent(Bool.self, forKey: .canHostVaultExecutors) ?? false
         self.canBridge = try c.decodeIfPresent(Bool.self, forKey: .canBridge) ?? false
+        self.canPreviewIntelligence =
+            try c.decodeIfPresent(Bool.self, forKey: .canPreviewIntelligence) ?? false
         self.canReceiveByteStrings =
             try c.decodeIfPresent(Bool.self, forKey: .canReceiveByteStrings) ?? false
     }
@@ -780,6 +792,9 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         }
         if canBridge {
             try c.encode(true, forKey: .canBridge)
+        }
+        if canPreviewIntelligence {
+            try c.encode(true, forKey: .canPreviewIntelligence)
         }
         if canReceiveByteStrings {
             try c.encode(true, forKey: .canReceiveByteStrings)

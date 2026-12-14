@@ -1491,6 +1491,23 @@ actor ConnectionHandler {
             await guardedCall(sessionID: id) {
                 try await self.bridge.setSessionIntelligence(id, level: level)
             }
+        case .previewIntelligence(let request):
+            // Read-only, but only the composer of a control-scope device can use the answer, and
+            // it discloses the host's provider and quota posture. Refused as a correlated answer
+            // so the asking rail stops waiting instead of keeping its skeleton up.
+            guard grantedScope >= .control else {
+                send(.intelligencePreview(WireIntelligencePreview(
+                    requestID: request.requestID, purpose: nil, routes: [],
+                    error: "control scope required")))
+                return
+            }
+            // Off the message loop: with the cloud classification lane on, classifying a draft can
+            // take seconds, and the next keystroke's request (or an approval) must not wait on it.
+            Task { [weak self] in
+                guard let self else { return }
+                let preview = await self.bridge.previewIntelligence(request)
+                await self.send(.intelligencePreview(preview))
+            }
         case .setSessionAuto(let id, let flag):
             guard requireControl(id) else { return }
             await guardedCall(sessionID: id) { try await self.bridge.setSessionAuto(id, flag) }
@@ -3697,6 +3714,10 @@ extension ConnectionHandler {
         case .composerTyping(let typing):
             return refuse(
                 Self.guestMemberOnly, [unauthorized(Self.guestMemberOnly, typing.sessionID)])
+        case .previewIntelligence(let request):
+            return refuse(Self.guestMemberOnly, [.intelligencePreview(WireIntelligencePreview(
+                requestID: request.requestID, purpose: nil, routes: [],
+                error: Self.guestMemberOnly))])
         case .captureTodo, .dispatchTodo, .setTodoStatus, .deleteTodo:
             return refuse(Self.guestMemberOnly, [unauthorized(Self.guestMemberOnly)])
         case .createProject(let request):

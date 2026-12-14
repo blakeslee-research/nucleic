@@ -66,6 +66,9 @@ struct SessionDetailView: View {
     // live preview under the finger.
     @State private var pendingIntelligence: Int?
     @State private var intelligencePreview: Int?
+    /// What each stop resolves to for this chat, asked of the Mac that runs it: the recorded
+    /// purpose inside the chat's own backend lane, the routing `setSessionIntelligence` applies.
+    @StateObject private var routePreview = IntelligencePreviewModel()
 
     init(sessionID: SessionID) {
         self.sessionID = sessionID
@@ -840,6 +843,9 @@ struct SessionDetailView: View {
     private func intelligenceRow(_ summary: WireSessionSummary) -> some View {
         if store.routesIntelligence, store.canControl {
             let level = intelligencePreview ?? sessionIntelligence
+            let override = composerOverride
+            let pair = override.map { (model: $0.model, effort: $0.effort) }
+                ?? sessionPreviewPair(summary, level: level)
             VStack(alignment: .leading, spacing: 2) {
                 IntelligenceRail(
                     level: Binding(
@@ -863,7 +869,8 @@ struct SessionDetailView: View {
                     // this rail, and the host refuses a level for it anyway
                     // (`setSessionIntelligence`) — so the rail parks on the node rather than
                     // offering moves that would bounce.
-                    enabled: store.connectivity.isLive && !summary.archived && !sessionOrchestra,
+                    enabled: store.connectivity.isLive && !summary.archived && !sessionOrchestra
+                        && override == nil,
                     // Always offered — no Nucleic Control gate. See the new-chat composer.
                     orchestraAvailable: store.intelligenceCatalog.orchestraAvailable,
                     composerText: draft,
@@ -875,16 +882,36 @@ struct SessionDetailView: View {
                             : (sessionOrchestra
                                 ? "This chat runs Orchestra — its supervisor model is set on the "
                                     + "Mac and stays fixed for the life of the chat."
-                                : nil),
+                                : override.map {
+                                    "Locked by /override: "
+                                        + "\(store.modelCatalog.displayName($0.model)) · "
+                                        + store.modelCatalog.effortDisplayName($0.effort)
+                                            .localizedCapitalized
+                                }),
                     onPreviewChanged: { intelligencePreview = $0 })
                 IntelligenceRouteLine(
                     level: level,
                     orchestra: sessionOrchestra,
                     catalog: store.intelligenceCatalog,
-                    model: sessionPreviewPair(summary, level: level)?.model,
-                    effort: sessionPreviewPair(summary, level: level)?.effort,
-                    modelCatalog: store.modelCatalog)
+                    model: pair?.model,
+                    effort: pair?.effort,
+                    unavailableReason: override == nil
+                        && sessionPreviewRoute(summary, level: level)?.isAvailable == false
+                        ? "at its usage limit" : nil,
+                    modelCatalog: store.modelCatalog,
+                    isPending: override == nil && sessionPreviewPending,
+                    isOverride: override != nil)
             }
+            // Ask the Mac that runs this chat what each stop resolves to in its lane. Asked again
+            // whenever something the answer depends on moves: the chat's lane or pair, its
+            // recorded purpose, or the host's routing posture (a new catalog push).
+            .task(id: sessionPreviewContext(summary)) {
+                routePreview.update(
+                    store: store, prompt: nil,
+                    session: sessionOrchestra || summary.archived ? nil : sessionID,
+                    project: nil, refresh: sessionPreviewContext(summary))
+            }
+            .onDisappear { routePreview.reset() }
             // The host's answer is authoritative: drop the optimistic stop as soon as one lands,
             // so the rail reads back what actually happened.
             //
@@ -923,19 +950,69 @@ struct SessionDetailView: View {
     /// here was the mismatch: this device classified the follow-up *draft* while the host routes
     /// on what the chat is *for*, so the two named different models for the same stop.
     ///
-    /// Only mid-drag does it predict, and then through the session's recorded purpose
-    /// (`sessionIntelligenceRoute`) — so the number that appears under the thumb is the one the
-    /// host will actually resolve on release.
+    /// Only mid-drag (or while a move is in flight) does it predict, and then with the host's own
+    /// answer for this chat (`previewIntelligence`): the router run in the chat's backend lane with
+    /// its recorded purpose, which is exactly what the host applies on release. The projected
+    /// catalog has no lane, so it is only the fallback for an older host.
     private func sessionPreviewPair(
         _ summary: WireSessionSummary, level: Int
     ) -> (model: String, effort: String)? {
-        if intelligencePreview != nil || pendingIntelligence != nil {
-            if let route = store.sessionIntelligenceRoute(summary, level: level) {
+        if isPredictingSessionRoute {
+            if let route = sessionPreviewRoute(summary, level: level) {
                 return (route.model, route.effort)
             }
+            // The host is still answering; the line shows its skeleton rather than a guess.
+            if sessionPreviewPending { return nil }
         }
         guard let model = summary.model, let effort = summary.effort else { return nil }
         return (model, effort)
+    }
+
+    private var isPredictingSessionRoute: Bool {
+        intelligencePreview != nil || pendingIntelligence != nil
+    }
+
+    /// What a stop resolves to for this chat: the host's answer, else the catalog estimate.
+    private func sessionPreviewRoute(
+        _ summary: WireSessionSummary, level: Int
+    ) -> WireIntelligenceCatalog.Route? {
+        if store.hostPreviewsIntelligence(session: sessionID), !routePreview.failed {
+            return routePreview.route(level: level)
+        }
+        return store.sessionIntelligenceRoute(summary, level: level)
+    }
+
+    /// The skeleton shows only while a prediction is on screen and the host hasn't answered; at
+    /// rest the line states the chat's actual pair, which needs no round trip.
+    private var sessionPreviewPending: Bool {
+        isPredictingSessionRoute
+            && store.hostPreviewsIntelligence(session: sessionID)
+            && routePreview.isPending
+    }
+
+    /// Everything the host's answer for this chat depends on, as one `task` identity.
+    private func sessionPreviewContext(_ summary: WireSessionSummary) -> String {
+        let posture = store.intelligenceCatalog.routes
+            .map { "\($0.purpose):\($0.level):\($0.model):\($0.effort):\($0.isAvailable)" }
+            .joined(separator: ",")
+        return [
+            summary.backend.rawValue, summary.model ?? "", summary.effort ?? "",
+            summary.routedPurpose ?? "", String(summary.archived), String(posture.hashValue),
+        ].joined(separator: "|")
+    }
+
+    /// A valid `/override:<model>-<effort>` in the draft. Only this chat's own backend counts,
+    /// because an existing chat can't change provider, and an Orchestra chat recognizes none:
+    /// its supervisor model is fixed for the chat's life. Anything else stays prompt text.
+    private var composerOverride: ComposerOverrideDirective? {
+        guard let summary, !sessionOrchestra else { return nil }
+        return ComposerOverrideDirective.parse(
+            in: draft, catalog: store.modelCatalog, backend: summary.backend)
+    }
+
+    /// The text Send would deliver: the draft minus any `/override:` token.
+    private var sendableText: String {
+        composerOverride?.promptText(in: draft) ?? draft
     }
 
     /// "View changes" with the live +/− counts when the host projects them, so the menu hints
@@ -1217,7 +1294,16 @@ struct SessionDetailView: View {
                                     .accessibilityLabel("Stop")
                                 }
                                 Button {
-                                    store.sendInput(draft, attachments: attachments.wireAttachments,
+                                    // A `/override:` pins this chat's model and effort first (the
+                                    // Mac's directive does the same), then the message goes out
+                                    // without the token. Same connection, so they land in order.
+                                    var message = draft
+                                    if let override = composerOverride {
+                                        message = override.promptText(in: draft)
+                                        store.setSessionModel(sessionID, override.model)
+                                        store.setSessionEffort(sessionID, override.effort)
+                                    }
+                                    store.sendInput(message, attachments: attachments.wireAttachments,
                                                     to: sessionID)
                                     draft = ""
                                     attachments = []
@@ -1229,7 +1315,8 @@ struct SessionDetailView: View {
                                 }
                                 // An attachment-only follow-up (files, no typed text) is sendable —
                                 // but never while another device is mid-draft here (locked).
-                                .disabled((draft.trimmingCharacters(in: .whitespaces).isEmpty && attachments.isEmpty)
+                                .disabled((sendableText.trimmingCharacters(in: .whitespaces).isEmpty
+                                            && attachments.isEmpty)
                                     || !store.connectivity.isLive || remoteTyping != nil)
                                 // Hardware-keyboard send (Magic Keyboard on iPad), mirroring the
                                 // Mac — plain Return stays newline in the multiline field.

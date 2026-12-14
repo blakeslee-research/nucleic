@@ -157,6 +157,9 @@ final class HostConnection {
         /// The outcome of a `createProject` this phone sent (CLOUD_RUNTIME §4.3), correlated by
         /// requestID — settle the Add Project sheet (the project row rides the dashboard push).
         var projectCreated: (WireProjectCreated) -> Void = { _ in }
+        /// The host's resolved rail ladder for a draft or chat this phone asked about
+        /// (`previewIntelligence`), correlated by requestID.
+        var intelligencePreview: (WireIntelligencePreview) -> Void = { _ in }
         /// The cursors this connection's `castSubscribe` carries (mesh casting) — the merged
         /// ledger's tips across EVERY origin, so any connected Mac tops up any origin's gap.
         var castCursors: () -> [CastCursor] = { [] }
@@ -1061,6 +1064,8 @@ final class HostConnection {
             // the rail's preview follows, so it never names a model this Mac can't reach.
             intelligenceCatalog = catalog
             callbacks.didUpdate()
+        case .intelligencePreview(let preview):
+            callbacks.intelligencePreview(preview)
         case .agentLoginChallenge(let challenge):
             // Remote agent sign-in: the host built the consent URL for an attempt this phone
             // began — up to RemoteStore's flow (browser + redirect capture).
