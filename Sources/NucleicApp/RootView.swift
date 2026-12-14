@@ -128,7 +128,10 @@ struct RootView: View {
     ///
     /// That throw comes out of a display-link callback with none of our frames on the stack, so it
     /// cannot be wrapped at a call site the way ``GuardedWindowOrdering`` wraps its own; canary
-    /// build 975 aborted on it (`nucleic-canary-2026-08-04-223755.ips`).
+    /// build 975 aborted on it (`nucleic-canary-2026-08-04-223755.ips`). On macOS 27.2 the same
+    /// raise arrives per frame through the swipe's `NSAnimation` handler instead (canary 1056).
+    /// This delay is no defense there either: a run of full-swipe archives lands each mutation
+    /// in the middle of the *next* row's swipe.
     /// ``SidebarSwipeAnimationGuard`` is what makes it survivable, by putting a frame of ours
     /// underneath it — and it has to exist regardless, because a background list update recycles
     /// rows on its own schedule, not ours.
