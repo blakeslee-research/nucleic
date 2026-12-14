@@ -1432,6 +1432,10 @@ private struct BoundedActionScroll<Content: View>: View {
     // Unmeasured until the content has laid out once; a plausible guess stands in for that frame.
     @State private var contentHeight: CGFloat?
 
+    /// Whether the content fits in the room it has. The overwhelmingly common case; the scroll view
+    /// is then only a measuring harness and must not behave like a scroller at all.
+    private var fits: Bool { (contentHeight ?? 0) <= maxHeight }
+
     var body: some View {
         ScrollView(.vertical) {
             content.onGeometryChange(for: CGFloat.self) { $0.size.height.rounded(.up) } action: {
@@ -1442,8 +1446,17 @@ private struct BoundedActionScroll<Content: View>: View {
         .scrollIndicators(.hidden)
         // Unclipped while the content fits (its glass edge and shadow reach past the frame), clipped
         // once it has to scroll.
-        .scrollClipDisabled((contentHeight ?? 0) <= maxHeight)
-        .defaultScrollAnchor(.bottom)
+        .scrollClipDisabled(fits)
+        // While the content fits this is not a scroller: pinned at offset 0 it cannot be shifted by
+        // a size change. Typing a line that wraps grows the content a frame before this view's
+        // measured frame (`contentHeight`, set after layout) catches up, and a bottom-anchored scroll
+        // view answers that mismatch by moving its offset — displacing the composer (the field's
+        // text drew nowhere while its caret and line count kept advancing). Disabling the scroll
+        // also keeps the text field's own vertical scrolling from competing with this one.
+        .scrollDisabled(fits)
+        // Anchor to the bottom (keep the field above the keyboard) only when it truly has to
+        // scroll: a cramped Duo landscape with the keyboard up. `nil` leaves the offset alone.
+        .defaultScrollAnchor(fits ? nil : .bottom)
         .frame(height: min(contentHeight ?? 140, maxHeight))
     }
 }
