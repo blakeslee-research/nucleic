@@ -125,6 +125,8 @@ extension ApprovalCoordinator {
     /// arrives as an ordinary `Bash` request, so only its *content* gives it away.
     public static func forbidsRememberedAllow(toolName: String, input: JSONValue) -> Bool {
         if toolName == MCPApprovalServer.qualifiedCopyArtifactToolName { return true }
+        // Running code the agent wrote on the host is decided one call at a time, by a person.
+        if HostExecPolicy.isAgentCodeRequest(toolName: toolName, input: input) { return true }
         if toolName == GitHubPublishGate.qualifiedToolName { return true }
         if toolName == GitPublishGate.qualifiedToolName { return true }
         if (toolName == MCPApprovalServer.obsidianCommandToolName

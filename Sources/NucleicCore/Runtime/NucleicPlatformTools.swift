@@ -127,23 +127,41 @@ struct NucleicPlatformToolRun: Sendable {
     }
 }
 
+/// What the `host_exec` gate needs from the run it was registered for.
+struct HostExecRunScope: Sendable {
+    /// The run's worktree on the host (files inside it are judged by git).
+    var worktree: WorktreePath
+    /// Nobody watches this run, so an agent-code card is denied after a timeout.
+    var unattended: Bool
+    /// Where a refused command may run instead.
+    var sandboxes: HostExecPolicy.AgentSandboxes
+}
+
 /// The limits the handlers read from the backend's `Configuration`.
 struct NucleicPlatformToolConfiguration: Sendable {
     var hostCommandTimeoutNanos: UInt64
     var containerCommandTimeoutNanos: UInt64
     var processStallConfig: ProcessStallConfig
     var now: @Sendable () -> Date
+    /// Decides which files a `host_exec` command would execute are the agent's own code.
+    var agentCodeProvenance: any HostExecProvenanceChecking
+    /// How long an unattended chat's agent-code card waits before it is denied.
+    var unattendedAgentCodeTimeout: Duration
 
     init(
         hostCommandTimeoutNanos: UInt64 = 30 * 60 * 1_000_000_000,
         containerCommandTimeoutNanos: UInt64 = 30 * 60 * 1_000_000_000,
         processStallConfig: ProcessStallConfig = .default,
-        now: @escaping @Sendable () -> Date = { Date() }
+        now: @escaping @Sendable () -> Date = { Date() },
+        agentCodeProvenance: any HostExecProvenanceChecking = HostExecProvenance.live(),
+        unattendedAgentCodeTimeout: Duration = HostExecPolicy.unattendedAgentCodeTimeout
     ) {
         self.hostCommandTimeoutNanos = hostCommandTimeoutNanos
         self.containerCommandTimeoutNanos = containerCommandTimeoutNanos
         self.processStallConfig = processStallConfig
         self.now = now
+        self.agentCodeProvenance = agentCodeProvenance
+        self.unattendedAgentCodeTimeout = unattendedAgentCodeTimeout
     }
 
     init(_ configuration: ClaudeCodeBackend.Configuration) {
@@ -223,6 +241,9 @@ actor NucleicPlatformTools {
     /// commands this session run without re-prompting (HOST_EXEC). Auto-approve never sets this —
     /// only an explicit user choice does. Persists across turns (actor lives for the session).
     private var hostExecSessionGranted = false
+    /// When this session's tools came up. A file outside the worktree that changed after this is
+    /// treated as the agent's own code by the `host_exec` agent-code check (``HostExecProvenance``).
+    private let hostExecWatchStart: Date
     /// As ``hostExecSessionGranted``, for `mac_vm_exec` — set when the user picks "Allow for this
     /// session" on a macOS-VM prompt, so further in-VM commands run without re-prompting.
     private var macVMExecSessionGranted = false
@@ -500,6 +521,7 @@ actor NucleicPlatformTools {
         shellReport: @escaping @Sendable ([MCPApprovalServer.ShellReportCall]) async -> Void
     ) {
         self.configuration = configuration
+        self.hostExecWatchStart = configuration.now()
         self.processHost = processHost
         self.containerManager = containerManager
         self.macVMManager = macVMManager
@@ -601,13 +623,20 @@ actor NucleicPlatformTools {
                 hostExecAllowed: run.allowHostExec)
         }
         // Host-exec bridge (HOST_EXEC): when this run opts in, expose the `host_exec`
-        // tool. Its handler is the sole gate — every call surfaces an approval (never
-        // auto-approved) and, once granted, runs on the host outside the container.
+        // tool. Its handler is the sole gate — the policy refusals, then an approval (or Auto),
+        // then the command runs on the host outside the container.
         if run.allowHostExec {
             let workdir = run.container?.workdir ?? run.worktree
+            let scope = HostExecRunScope(
+                worktree: run.worktree, unattended: run.unattended,
+                sandboxes: HostExecPolicy.AgentSandboxes(
+                    runsInContainer: run.container != nil,
+                    scratchContainers: run.allowAgentContainers && containerManager != nil,
+                    linuxVM: run.allowLinuxVMExec && macVMManager != nil,
+                    macVM: run.allowMacVMExec && macVMManager != nil))
             await server.registerHostExec(token: token) { [weak self] call in
                 guard let self else { return .denied(message: "Session terminated") }
-                return await self.handleHostExecCall(call, workdir: workdir)
+                return await self.handleHostExecCall(call, workdir: workdir, scope: scope)
             }
         }
         // macOS-VM bridge: when this run opts in AND a VM manager is wired, expose `mac_vm_exec`.
@@ -1429,21 +1458,47 @@ actor NucleicPlatformTools {
         }
     }
 
+    /// The code `command` would run that is the agent's own (empty when it runs only established
+    /// programs). The classifier reads the text; the provenance check reads the files.
+    private func agentCodeJudgements(
+        for command: String, workdir: String, scope: HostExecRunScope
+    ) async -> [HostExecAgentCodeJudgement] {
+        let findings = HostExecAgentCode.findings(in: command)
+        guard !findings.isEmpty else { return [] }
+        let context = HostExecProvenanceContext(
+            workdir: workdir, worktreeRoot: scope.worktree, watchStart: hostExecWatchStart)
+        return await configuration.agentCodeProvenance.agentCode(in: findings, context: context)
+    }
+
     /// Gate + run a `host_exec` call. This path never consults the always-rule cache. In an Auto
     /// chat it runs unprompted. Otherwise it surfaces an explicit approval every time, unless the
     /// user previously chose "Allow for this session" (which only an explicit choice can set).
-    private func handleHostExecCall(_ call: MCPApprovalServer.HostExecCall, workdir: String) async
-        -> MCPApprovalServer.HostExecReply
-    {
+    /// Internal (not private) so the gate tests can drive it without a server.
+    func handleHostExecCall(
+        _ call: MCPApprovalServer.HostExecCall, workdir: String, scope: HostExecRunScope
+    ) async -> MCPApprovalServer.HostExecReply {
         // Programmatic resistance (HostExecPolicy): host_exec escapes the sandbox onto the shared
         // macOS host, so it is a last resort for the macOS-only toolchain — not a general shell.
         // Sort the command before doing anything else.
-        let decision = HostExecPolicy.classify(call.command)
+        var decision = HostExecPolicy.classify(call.command)
 
         // Reading a `.env` secrets file is forbidden outright — denied here, before anything else,
         // and no session grant can ever wave it through.
         if case .secretFileBlocked = decision {
             return .denied(message: HostExecPolicy.secretFileBlockedDenial())
+        }
+
+        // Code the agent wrote does not run on the user's real Mac, in any language or form. This
+        // comes before every name-based rule, because a trusted program name (`swift`, `xcrun`,
+        // `find`) is exactly what such code hides behind: `swift probe.swift` is not a build.
+        let agentCode = await agentCodeJudgements(for: call.command, workdir: workdir, scope: scope)
+        if !agentCode.isEmpty {
+            let hostState = call.hostState?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard HostExecPolicy.isAcceptableReason(hostState) else {
+                return .denied(message: HostExecPolicy.agentCodeDenial(
+                    agentCode, sandboxes: scope.sandboxes, hostStateWasVague: !hostState.isEmpty))
+            }
+            decision = .agentCode
         }
 
         // A command that plainly runs in the container is refused right here, with a pointer back
@@ -1462,10 +1517,10 @@ actor NucleicPlatformTools {
         // command (make, bash -c "…", a bare script path) can't be shown to need the host, and a
         // read-only inspection command — where a `-exec`/`-o`/`!cmd` escape could hide inside an
         // otherwise-benign tool — is shown in full each time too; both ALWAYS re-prompt, so a prior
-        // session grant can never wave either through unseen.
+        // session grant can never wave either through unseen. Agent code always gets its own card.
         let forceFreshPrompt: Bool
         switch decision {
-        case .ambiguous, .readOnly:
+        case .ambiguous, .readOnly, .agentCode:
             forceFreshPrompt = true
         case .hostOnly, .containerRunnable, .secretFileBlocked:
             forceFreshPrompt = false
@@ -1473,32 +1528,68 @@ actor NucleicPlatformTools {
 
         // Auto allows everything, host_exec included. It outranks `forceFreshPrompt`, which exists
         // to stop a *session grant* from covering commands the user never saw, not to override a
-        // standing decision. The hard denials above are unaffected: they returned before this point.
+        // standing decision. The hard denials above are unaffected: they returned before this point,
+        // and agent code is never auto-approved.
         let autoApproved = HostExecPolicy.autoApproves(decision, chatIsAuto: autoApprove)
 
         if !autoApproved, forceFreshPrompt || !hostExecSessionGranted {
+            var input: [String: JSONValue] = [
+                "command": .string(call.command),
+                "reason": .string(call.reason),
+                // The host cwd this command runs in, so the approval card can resolve `$PWD`.
+                "cwd": .string(workdir),
+            ]
+            if decision == .agentCode {
+                // Shown on the card; their presence also makes the card one that can never become
+                // a remembered allow (`ApprovalCoordinator.forbidsRememberedAllow`).
+                input[HostExecPolicy.agentCodeInputKey] = .array(agentCode.map { .string($0.display) })
+                input[HostExecPolicy.hostStateInputKey] = .string(call.hostState ?? "")
+            }
             let request = ApprovalRequest(
                 id: .generate(),
                 sessionID: sessionID ?? SessionID(rawValue: "unknown"),
                 toolCallID: nil,
                 toolName: MCPApprovalServer.qualifiedHostExecToolName,
-                input: .object([
-                    "command": .string(call.command),
-                    "reason": .string(call.reason),
-                    // The host cwd this command runs in, so the approval card can resolve `$PWD`.
-                    "cwd": .string(workdir),
-                ]),
-                title: "Run on host: \(Self.oneLine(call.command))",
+                input: .object(input),
+                title: decision == .agentCode
+                    ? "Run code the agent wrote on host: \(Self.oneLine(call.command))"
+                    : "Run on host: \(Self.oneLine(call.command))",
                 risk: .hostExec,
                 createdAt: configuration.now())
 
+            // Nobody watches an unattended chat, so its agent-code card is denied after a while
+            // instead of holding the run forever.
+            var timeout: Task<Void, Never>?
+            if decision == .agentCode, scope.unattended {
+                let approvals = approvals
+                let wait = configuration.unattendedAgentCodeTimeout
+                timeout = Task {
+                    try? await Task.sleep(for: wait)
+                    // The card may not be registered yet when the wait is very short; keep trying
+                    // until it is answered one way or the other.
+                    while !Task.isCancelled {
+                        let outcome = await approvals.resolve(
+                            request.id, .deny(reason: nil), by: HostExecPolicy.agentCodeTimeoutResponder)
+                        if outcome != .unknownID { return }
+                        try? await Task.sleep(for: .milliseconds(20))
+                    }
+                }
+            }
             emit(.approvalRequested(request), nativeType: "mcp/tools/call")
             let resolved = await approvals.waitForDecision(request)
+            timeout?.cancel()
             emit(.approvalResolved(resolved), nativeType: nil)
 
             switch resolved.decision {
             case .deny(let reason):
-                return .denied(message: reason ?? "The user denied host execution.")
+                if decision == .agentCode {
+                    let timedOut = resolved.decidedBy == HostExecPolicy.agentCodeTimeoutResponder
+                    return .denied(message: HostExecPolicy.agentCodeNotApproved(
+                        sandboxes: scope.sandboxes,
+                        timedOutAfter: timedOut ? configuration.unattendedAgentCodeTimeout : nil,
+                        userReason: timedOut ? nil : reason))
+                }
+                return .denied(message: HostExecPolicy.userDeniedMessage(reason))
             case .cancelRun:
                 interruptRequested = true
                 await cancelRun()

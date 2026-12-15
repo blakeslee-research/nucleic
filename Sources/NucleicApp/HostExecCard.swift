@@ -40,6 +40,12 @@ struct HostExecCard: View {
     /// Nil means the check is still in flight (badge reads "Checking…"). Produced by a separate
     /// local model from the raw text, so a deceptive agent can't fake a trustworthy badge.
     var reasonAudit: HostExecReasonAudit? = nil
+    /// Set when the command runs code the agent wrote: each entry names the code and why the gate
+    /// judged it the agent's (from the files themselves). Such a card is never auto-approved and
+    /// never offers "Allow for Session".
+    var agentCode: [String]? = nil
+    /// The agent's unverified claim of the state, existing only on this Mac, that its code must read.
+    var hostState: String? = nil
     /// The card's accent — `attention` in a pending approval.
     var tint: Color? = nil
     /// The session's project and worktree roots, so the working-directory line abbreviates to a
@@ -67,6 +73,9 @@ struct HostExecCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             header
+            if let agentCode {
+                agentCodeBlock(agentCode)
+            }
             // What this looks like, laid out so the user can actually check it: the inferred
             // purpose and the program/actions/flags, then the exact command beneath as the
             // ground truth the breakdown is derived from.
@@ -170,6 +179,45 @@ struct HostExecCard: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(commandExpanded ? "Show less of the command" : "Show the full command")
+    }
+
+    /// The loud part of an agent-code card: this command runs code the agent wrote, on this Mac,
+    /// outside any sandbox. Lists what was found and why, then the agent's claim of why only the
+    /// real Mac will do, shown as a claim.
+    private func agentCodeBlock(_ items: [String]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Runs code the agent wrote", systemImage: "exclamationmark.triangle.fill")
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(palette.danger)
+            Text("Approving lets the agent run its own program on this Mac, outside every sandbox. "
+                 + "It normally runs such code in its own container or VM.")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                Text("• " + item)
+                    .font(.caption)
+                    .foregroundStyle(AppTheme.primaryText)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let hostState, !hostState.isEmpty {
+                Text("What the agent says it must read on this Mac")
+                    .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                    .padding(.top, 2)
+                Text(hostState)
+                    .font(.callout)
+                    .foregroundStyle(AppTheme.primaryText)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
+                    .background(palette.danger.opacity(0.06), in: .rect(cornerRadius: 6))
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(palette.danger.opacity(0.07), in: .rect(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(palette.danger.opacity(0.25), lineWidth: 1))
     }
 
     /// The agent's stated reason for needing the host, with an on-device trust badge that

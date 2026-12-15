@@ -1612,7 +1612,10 @@ public actor SessionController {
                     recorded in the transcript the user reads afterwards — and prefer one combined \
                     command, e.g. `swift build && swift test` (or the project's Makefile targets, \
                     e.g. `make` / `make test`, which invoke swift). Some commands are still refused \
-                    outright by policy; when one is, adapt rather than re-running the same thing.
+                    outright by policy. A refusal covers what you were trying to do, not the exact \
+                    command: never reach the same goal another way (another language, a compiled \
+                    binary, a wrapper script, a different path or tool). Do the work in your own \
+                    sandbox, or stop and tell the user what you needed and why.
                     """
                 : """
                     The one thing to remember: calling host_exec IS how you request permission. The \
@@ -1623,8 +1626,10 @@ public actor SessionController {
                     thing that actually asks. Give a clear `reason` on the call (the user sees it \
                     when approving) and prefer one combined command, e.g. `swift build && swift \
                     test` (or the project's Makefile targets, e.g. `make` / `make test`, which \
-                    invoke swift). If the user denies a call, adapt rather than re-requesting the \
-                    same command.
+                    invoke swift). A denial or a policy refusal covers what you were trying to do, \
+                    not the exact command: never reach the same goal another way (another \
+                    language, a compiled binary, a wrapper script, a different path or tool). Do \
+                    the work in your own sandbox, or stop and tell the user what you needed and why.
                     """
             let safeToCall =
                 hostExecAutoApproved
@@ -1643,6 +1648,13 @@ public actor SessionController {
                 toolchain with no Apple SDKs, so those fail on missing imports (or a missing \
                 `xcodebuild`) rather than building. Run them via host_exec instead — and keep \
                 using the container for Swift that really is portable.
+
+                host_exec runs the project's build, test and signing tools, never code you wrote \
+                yourself. A probe, a script, inline code or a one-off binary you compiled, in any \
+                language, does not run on the user's real Mac: run it in your own container or \
+                VM. Only code that must read state existing solely on this real Mac goes through \
+                host_exec, with `host_state` naming that state, and a person approves each such \
+                call.
 
                 \(authorization)
 
