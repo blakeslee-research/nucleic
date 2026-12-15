@@ -2951,6 +2951,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         }
     }
     @ObservationIgnored var sidebarPresentationStorage: SidebarPresentationSnapshot = .empty
+    /// The last list-identity generation issued to the sidebar (`MoveFreeListIdentity`). Only
+    /// ever counts up: a generation is never reissued, which is what keeps a re-keyed row from
+    /// matching an identity SwiftUI has already drawn.
+    @ObservationIgnored var sidebarListGeneration: UInt64 = 0
     /// Per-session answers the detail view took from `projection` (Control projects, a worker's
     /// parent chat), derived and assigned beside `sidebarPresentation` under the same rule.
     public internal(set) var projectionLookups: SidebarProjectionLookups {

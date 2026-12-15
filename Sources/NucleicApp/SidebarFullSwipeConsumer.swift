@@ -2,8 +2,8 @@ import AppKit
 import ObjectiveC
 import os
 
-// File scope for the same reason as `swipeAnimationGuardLog`: the swizzled replacement runs from
-// AppKit's swipe machinery, outside any actor-isolated instance.
+// File scope: the swizzled replacement runs from AppKit's swipe machinery, outside any
+// actor-isolated instance.
 private let fullSwipeConsumerLog = Logger(subsystem: "com.nucleic", category: "sidebar-swipe")
 
 /// Gives a trailing swipe exactly one full-swipe action, so AppKit expands it the way Mail does —
@@ -53,9 +53,9 @@ enum SidebarFullSwipeConsumer {
     private(set) static var isInstalled = false
 
     /// The encoding `_editActionsForRow:actionEdge:` must have for the replacement below to be
-    /// ABI-compatible: `id (id self, SEL _cmd, NSInteger row, NSInteger edge)`. As in
-    /// ``SidebarSwipeAnimationGuard``, AppKit interleaves byte offsets that say nothing about the
-    /// shape, so they are stripped before comparing.
+    /// ABI-compatible: `id (id self, SEL _cmd, NSInteger row, NSInteger edge)`. AppKit interleaves
+    /// byte offsets that say nothing about the shape (`@32@0:8q16q24`), so they are stripped
+    /// before comparing.
     nonisolated static func hasExpectedShape(_ encoding: String) -> Bool {
         encoding.filter { !$0.isNumber } == "@@:qq"
     }

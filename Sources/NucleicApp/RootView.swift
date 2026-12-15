@@ -112,38 +112,6 @@ struct RootView: View {
                         controlled: project.isNucleicControlled)
     }
 
-    /// How long AppKit takes to slide a swiped row closed once its action has fired. Generous
-    /// against the ~0.25s the settle animation actually runs, since overshooting only delays the
-    /// row's departure by a frame or two while undershooting reintroduces the crash below.
-    private let swipeSettleDelay: TimeInterval = 0.35
-
-    /// Runs a swipe action's model change *after* AppKit has finished closing the swipe.
-    ///
-    /// Every swipe action in ``sessionRow`` removes or moves the very row it was invoked on:
-    /// Delete drops it, Archive filters it out of `summaries(for:)` and into a group that is
-    /// collapsed by default, Favorite re-sorts it up into the pinned block. Firing that straight
-    /// from the button lands the table update *inside* the swipe's closing animation, and when
-    /// `-[NSTableRowData(AnimationDelegate) animationDidEnd:]` then runs against a row view that
-    /// has already been removed or recycled, `_updateActionButtonPositionsForRowView:edge:` throws.
-    ///
-    /// That throw comes out of a display-link callback with none of our frames on the stack, so it
-    /// cannot be wrapped at a call site the way ``GuardedWindowOrdering`` wraps its own; canary
-    /// build 975 aborted on it (`nucleic-canary-2026-08-04-223755.ips`). On macOS 27.2 the same
-    /// raise arrives per frame through the swipe's `NSAnimation` handler instead (canary 1056).
-    /// This delay is no defense there either: a run of full-swipe archives lands each mutation
-    /// in the middle of the *next* row's swipe.
-    /// ``SidebarSwipeAnimationGuard`` is what makes it survivable, by putting a frame of ours
-    /// underneath it — and it has to exist regardless, because a background list update recycles
-    /// rows on its own schedule, not ours.
-    ///
-    /// This stays because not throwing beats catching, and because it reads better besides: the
-    /// swipe closes, *then* the row leaves, rather than the row vanishing mid-slide.
-    private func afterSwipeDismissal(_ mutate: @escaping @MainActor () -> Void) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + swipeSettleDelay) {
-            MainActor.assumeIsolated(mutate)
-        }
-    }
-
     var body: some View {
         @Bindable var store = store
         let _ = UIUpdateCounters.hit(.rootBody)
@@ -612,10 +580,11 @@ struct RootView: View {
         .id("recents.header")
         if showingRecents {
             // "Recent" pins the most-recently-active chats across every project, each tagged
-            // with its project name (see `recentsRow`). Key them by a Recent-specific identity:
-            // the same session appears again under its project in this List, and raw SessionIDs
-            // would make SwiftUI recycle the wrong row.
-            ForEach(recents, id: \.recentsRowID) { row in
+            // with its project name (see `recentsRow`). Keyed by `listID`, which is Recent-specific
+            // (the same session appears again under its project in this List, and a shared key
+            // would make SwiftUI recycle the wrong row) and never describes a re-rank as a move —
+            // AppKit cannot move a row whose swipe is animating (`MoveFreeListIdentity`).
+            ForEach(recents, id: \.listID) { row in
                 recentsRow(row)
                     .transition(.opacity)
             }
@@ -759,6 +728,12 @@ struct RootView: View {
         // keyed origin-qualified (`rowID` / `sidebarRowID`): a moved session's local
         // tombstone and its live twin mirrored back from its new owner share a raw ID,
         // and duplicate `ForEach` IDs make SwiftUI bleed one row's content into the other.
+        // Every ForEach here is keyed by `listID` rather than `rowID`: the same key plus a
+        // generation that changes whenever a section or chat would otherwise have *moved*, so a
+        // re-sort, a favorite or an archive reaches AppKit as remove + insert. A move of a row
+        // whose swipe is still animating raises inside AppKit and ends the app; see
+        // `MoveFreeListIdentity`. The filters below (search, collapse) keep order, so they
+        // cannot introduce a move either.
         // A live omnisearch query filters the whole tree: each project shows only its
         // matching chats, and a project with no match at all drops out entirely.
         let query = SearchQuery(searchText)
@@ -782,7 +757,7 @@ struct RootView: View {
                     .listRowSeparator(.hidden)
             }
         }
-        ForEach(snapshot.sections, id: \.rowID) { section in
+        ForEach(snapshot.sections, id: \.listID) { section in
             let project = section.project
             // While the project's repo is relocating, lock the whole block: its
             // sessions gray out and stop responding to taps/swipes.
@@ -817,7 +792,7 @@ struct RootView: View {
                     ? AppStore.sidebarCollapsedRows(
                         sessions, limit: collapsedSessionLimit, now: sidebarCollapseNow)
                     : sessions
-                ForEach(visibleSessions, id: \.rowID) { row in
+                ForEach(visibleSessions, id: \.listID) { row in
                     sessionRow(row)
                         .environment(\.appPalette, pal)
                         .opacity(isMoving ? 0.45 : 1)
@@ -851,7 +826,7 @@ struct RootView: View {
                         .listRowSeparator(.hidden)
                     // A search forces the archived group open so matching archived chats show.
                     if searching || expandedArchive.contains(project.id) {
-                        ForEach(archived, id: \.rowID) { row in
+                        ForEach(archived, id: \.listID) { row in
                             sessionRow(row)
                                 .environment(\.appPalette, pal)
                                 .opacity(isMoving ? 0.45 : 0.7)
@@ -1529,17 +1504,13 @@ struct RootView: View {
             .modifier(SidebarSessionSwipeActions(
                 summary: summary,
                 favoriteAction: {
-                    afterSwipeDismissal {
-                        Task { await store.setSessionFavorite(summary, !summary.favorite) }
-                    }
+                    Task { await store.setSessionFavorite(summary, !summary.favorite) }
                 },
                 archiveAction: {
-                    afterSwipeDismissal {
-                        Task { await store.setSessionArchived(summary, !summary.archived) }
-                    }
+                    Task { await store.setSessionArchived(summary, !summary.archived) }
                 },
                 deleteAction: {
-                    afterSwipeDismissal { Task { await store.deleteSession(summary) } }
+                    Task { await store.deleteSession(summary) }
                 }))
     }
 
@@ -1804,10 +1775,11 @@ private struct SidebarSessionContextMenu: View {
 /// makes archiving a run of chats a repeated flick rather than a swipe-then-click each time.
 /// Delete sits inboard of it, reachable only as a deliberate short swipe and a press.
 ///
-/// Every one of these actions removes or moves the very row it was invoked on, and that is what
-/// AppKit throws on mid-animation — see ``RootView/afterSwipeDismissal`` for the delay that keeps
-/// our own mutations clear of the closing swipe, and ``SidebarSwipeAnimationGuard`` for the
-/// unrelated background updates that no delay of ours can order around.
+/// Every one of these actions removes or moves the very row it was invoked on, while AppKit is
+/// still animating that row's swipe closed, and Recents re-ranks rows under a swipe in the
+/// background. Removal is safe mid-swipe; a *move* is not — AppKit raises from a display-link
+/// callback and the app terminates. The sidebar's rows are therefore keyed so no update is ever a
+/// move (`listID`, see `MoveFreeListIdentity`), which is why these actions can apply at once.
 private struct SidebarSessionSwipeActions: ViewModifier {
     let summary: SessionSummary
     let favoriteAction: () -> Void
@@ -1823,10 +1795,7 @@ private struct SidebarSessionSwipeActions: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .onAppear {
-                SidebarSwipeAnimationGuard.install()
-                SidebarFullSwipeConsumer.install()
-            }
+            .onAppear { SidebarFullSwipeConsumer.install() }
             .swipeActions(edge: .leading, allowsFullSwipe: !isTombstone) {
                 if !isTombstone {
                     Button(action: favoriteAction) {

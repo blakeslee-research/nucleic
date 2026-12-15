@@ -39,9 +39,15 @@ import Observation
 public struct SidebarSessionPresentation: Sendable, Equatable, Identifiable {
     // MARK: Compared — identity and selection
 
-    /// Origin-qualified list identity (`SessionSummary.sidebarRowID`): a moved session's local
+    /// Origin-qualified row identity (`SessionSummary.sidebarRowID`): a moved session's local
     /// tombstone and its live twin from the new owner share a raw `SessionID`.
     public internal(set) var rowID: String
+    /// What the sidebar's `List` keys this row by: `rowID` (or `recentsRowID` in the Recents block)
+    /// plus a generation that changes whenever the row would otherwise have *moved*, so SwiftUI
+    /// never reports a move to AppKit (see ``MoveFreeListIdentity``). Assigned when the snapshot
+    /// is published (``SidebarPresentationSnapshot/assigningListIdentities(after:nextGeneration:)``);
+    /// generation 0 until then.
+    public internal(set) var listID: SidebarListID
     public internal(set) var sessionID: SessionID
     /// `nil` for a chat on this Mac — the origin marker every id-addressed store verb keys on.
     public internal(set) var hostID: String?
@@ -104,7 +110,7 @@ public struct SidebarSessionPresentation: Sendable, Equatable, Identifiable {
 
     /// Every stored property `==` compares. Keep in step with `==` and the tests.
     public static let comparedFields: [String] = [
-        "rowID", "sessionID", "hostID", "projectID", "project", "title", "keywords", "status",
+        "rowID", "listID", "sessionID", "hostID", "projectID", "project", "title", "keywords", "status",
         "disposition", "statusLabel", "favorite", "archived", "auto", "isOrchestraActive",
         "diffStat", "movedTo", "arrivedFromDeviceID", "arrivedByResuscitation", "foldedHostLabel",
         "unseenCompletion", "completionAcknowledgedAt", "needsAttention", "blockingApprovalCount",
@@ -122,6 +128,7 @@ public struct SidebarSessionPresentation: Sendable, Equatable, Identifiable {
         arrivedByResuscitation: Bool
     ) {
         rowID = summary.sidebarRowID
+        listID = SidebarListID(key: summary.sidebarRowID, generation: 0)
         sessionID = summary.id
         hostID = summary.hostID
         projectID = summary.projectID
@@ -159,7 +166,8 @@ public struct SidebarSessionPresentation: Sendable, Equatable, Identifiable {
     }
 
     public static func == (lhs: SidebarSessionPresentation, rhs: SidebarSessionPresentation) -> Bool {
-        guard lhs.rowID == rhs.rowID, lhs.sessionID == rhs.sessionID, lhs.hostID == rhs.hostID,
+        guard lhs.rowID == rhs.rowID, lhs.listID == rhs.listID, lhs.sessionID == rhs.sessionID,
+            lhs.hostID == rhs.hostID,
             lhs.projectID == rhs.projectID, lhs.project == rhs.project
         else { return false }
         guard lhs.title == rhs.title, lhs.keywords == rhs.keywords, lhs.status == rhs.status,
@@ -212,13 +220,16 @@ public struct SidebarSessionPresentation: Sendable, Equatable, Identifiable {
 /// the archived pool newest-activity first. The view assembles around this; it does not sort.
 public struct SidebarProjectSection: Sendable, Equatable, Identifiable {
     public let project: ProjectSummary
-    public let active: [SidebarSessionPresentation]
+    /// What the sidebar's `List` keys this block by — `rowID` plus a generation that changes when
+    /// the block would otherwise have moved (see ``SidebarSessionPresentation/listID``).
+    public internal(set) var listID: SidebarListID
+    public internal(set) var active: [SidebarSessionPresentation]
     /// The archived chats, newest activity first — **only when the sidebar draws them**: this
     /// project's "Archived" group is expanded, or a search is live (`SidebarArchiveDemand`).
     /// Otherwise empty, because a row nobody draws is a `SidebarSessionPresentation` built and a
     /// value compared for nothing, and a long-lived store archives thousands. The collapsed
     /// header's number is `archivedCount`.
-    public let archived: [SidebarSessionPresentation]
+    public internal(set) var archived: [SidebarSessionPresentation]
     /// How many archived chats the project holds, whether or not `archived` carries their rows.
     /// Equals `archived.count` whenever the rows are built.
     public let archivedCount: Int
@@ -238,6 +249,7 @@ public struct SidebarProjectSection: Sendable, Equatable, Identifiable {
         isAnySessionRunning: Bool = false
     ) {
         self.project = project
+        listID = SidebarListID(key: project.rowID, generation: 0)
         self.active = active
         self.archived = archived
         self.archivedCount = archivedCount ?? archived.count
@@ -363,7 +375,13 @@ public struct SidebarPresentationSnapshot: Sendable, Equatable {
                     archived: pool.archived.map(row), archivedCount: pool.archivedCount,
                     isAnySessionRunning: isAnySessionRunning(project))
             },
-            recents: recents.map(row),
+            recents: recents.map { summary in
+                // Keyed in its own namespace: the same chat also has a row under its project in
+                // this List (see `recentsRowID`).
+                var recent = row(summary)
+                recent.listID = SidebarListID(key: recent.recentsRowID, generation: 0)
+                return recent
+            },
             recentsCaption: Self.recentsCaption(listed: recents, recentCount: recentCount),
             updateRequired: projection.updateRequiredEntries.filter(Self.isProvenByLiveConnection),
             windowContext: windowContext)
@@ -396,6 +414,73 @@ public struct SidebarPresentationSnapshot: Sendable, Equatable {
         if working > 0 { parts.append("\(working) working") }
         if needsYou > 0 { parts.append("\(needsYou) need\(needsYou == 1 ? "s" : "") you") }
         return parts.joined(separator: " · ")
+    }
+}
+
+/// The identity the Sessions tab's `List` keys a section or row by (see ``MoveFreeListIdentity``).
+public typealias SidebarListID = MoveFreeListID<String>
+
+extension SidebarPresentationSnapshot {
+    /// This snapshot with every section and row keyed so that, against `previous` — the snapshot
+    /// published before it — nothing has *moved*: a section or row that changed place relative to
+    /// its siblings, or that is new to its list, gets a fresh ``SidebarListID``, and SwiftUI
+    /// removes and re-inserts it instead of moving it (see ``MoveFreeListIdentity`` for the AppKit
+    /// crash that rules moves out).
+    ///
+    /// Each ordered list is assigned on its own: the sections, each section's active and archived
+    /// chats, and Recents. A section that is re-keyed starts its rows afresh as well, because its
+    /// rows would otherwise move with it. `nextGeneration` is the publisher's counter; one counter
+    /// for every list is what makes a chat that crosses from one list to another (archiving into
+    /// an expanded Archived group) arrive under an identity it has never had.
+    ///
+    /// A snapshot whose lists are in the same order as `previous` keeps every identity, so the
+    /// publication gate (`!=` against the published snapshot) is unaffected by this pass.
+    public func assigningListIdentities(
+        after previous: SidebarPresentationSnapshot, nextGeneration: inout UInt64
+    ) -> SidebarPresentationSnapshot {
+        let sectionIDs = MoveFreeListIdentity.assign(
+            sections.map(\.rowID), previous: previous.sections.map(\.listID),
+            nextGeneration: &nextGeneration)
+        var previousSections: [SidebarListID: SidebarProjectSection] = [:]
+        for section in previous.sections where previousSections[section.listID] == nil {
+            previousSections[section.listID] = section
+        }
+        var assignedSections: [SidebarProjectSection] = []
+        assignedSections.reserveCapacity(sections.count)
+        for (section, id) in zip(sections, sectionIDs) {
+            var section = section
+            let before = previousSections[id]
+            section.listID = id
+            section.active = Self.keyed(
+                section.active, previous: before?.active ?? [], key: \.rowID,
+                nextGeneration: &nextGeneration)
+            section.archived = Self.keyed(
+                section.archived, previous: before?.archived ?? [], key: \.rowID,
+                nextGeneration: &nextGeneration)
+            assignedSections.append(section)
+        }
+        let assignedRecents = Self.keyed(
+            recents, previous: previous.recents, key: \.recentsRowID,
+            nextGeneration: &nextGeneration)
+        return SidebarPresentationSnapshot(
+            sections: assignedSections,
+            recents: assignedRecents,
+            recentsCaption: recentsCaption,
+            updateRequired: updateRequired,
+            windowContext: windowContext)
+    }
+
+    /// `rows` with their ``SidebarSessionPresentation/listID`` assigned against `previous`, the
+    /// same list in the published snapshot, keyed by `key`.
+    private static func keyed(
+        _ rows: [SidebarSessionPresentation], previous: [SidebarSessionPresentation],
+        key: (SidebarSessionPresentation) -> String, nextGeneration: inout UInt64
+    ) -> [SidebarSessionPresentation] {
+        let ids = MoveFreeListIdentity.assign(
+            rows.map(key), previous: previous.map(\.listID), nextGeneration: &nextGeneration)
+        var assigned = rows
+        for index in assigned.indices { assigned[index].listID = ids[index] }
+        return assigned
     }
 }
 
@@ -884,9 +969,12 @@ extension AppStore {
         sidebarPresentationLastRefreshAt = ContinuousClock.now
         armSidebarPresentationTracking()
         if derived.lookups != projectionLookupsStorage { projectionLookups = derived.lookups }
-        guard derived.snapshot != sidebarPresentationStorage else { return false }
+        // Keyed against what is on screen, so the List never sees a row move (`MoveFreeListIdentity`).
+        let snapshot = derived.snapshot.assigningListIdentities(
+            after: sidebarPresentationStorage, nextGeneration: &sidebarListGeneration)
+        guard snapshot != sidebarPresentationStorage else { return false }
         sidebarPresentationAssignments += 1
-        sidebarPresentation = derived.snapshot
+        sidebarPresentation = snapshot
         return true
     }
 
@@ -929,7 +1017,8 @@ extension AppStore {
     func deriveInitialSidebarPresentation() {
         sidebarPresentationDerived = true
         let derived = withObservationTracking({ self.deriveSidebarPresentation() }, onChange: {})
-        sidebarPresentationStorage = derived.snapshot
+        sidebarPresentationStorage = derived.snapshot.assigningListIdentities(
+            after: .empty, nextGeneration: &sidebarListGeneration)
         projectionLookupsStorage = derived.lookups
         sidebarPresentationLastRefreshAt = ContinuousClock.now
         armSidebarPresentationTracking()
