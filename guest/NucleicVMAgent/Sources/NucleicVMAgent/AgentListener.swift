@@ -164,6 +164,7 @@ final class ConnectionHandler {
         case "scroll": return opScroll(request)
         case "cursor_position": return opCursorPosition()
         case "launch_app": return opLaunchApp(request)
+        case AgentWire.EndpointSecurity.op: return opESEvents(request)
         default:
             return AgentReply.err("unknown op '\(op)' (agent protocol v\(AgentWire.version))")
         }

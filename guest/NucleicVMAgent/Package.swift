@@ -27,9 +27,19 @@ let package = Package(
         // blocking thread per connection), which strict concurrency can't see past the CF/AX types.
         .executableTarget(
             name: "HydrangeaVMAgent",
-            dependencies: ["CVsock", "VMAgentCore"],
+            dependencies: ["CVsock", "VMAgentCore", "VMAgentESService"],
             path: "Sources/NucleicVMAgent",
             swiftSettings: [.swiftLanguageMode(.v5)]),
+        // The XPC interface between the agent and its Endpoint Security daemon, linked by both so the
+        // selectors cannot drift.
+        .target(name: "VMAgentESService", swiftSettings: [.swiftLanguageMode(.v5)]),
+        // The Endpoint Security client (platform plan C4): a root launch daemon in its own signed bundle,
+        // nested in the agent app at Contents/Helpers/HydrangeaVMAgentES.app (scripts/build-vm-agent.sh).
+        .executableTarget(
+            name: "HydrangeaVMAgentES",
+            dependencies: ["VMAgentCore", "VMAgentESService"],
+            swiftSettings: [.swiftLanguageMode(.v5)],
+            linkerSettings: [.linkedLibrary("EndpointSecurity")]),
         .testTarget(name: "VMAgentCoreTests", dependencies: ["VMAgentCore"]),
     ]
 )

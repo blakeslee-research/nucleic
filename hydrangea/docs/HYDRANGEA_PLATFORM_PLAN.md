@@ -1524,6 +1524,14 @@ pre-approval payload (team `L7UDTQ6F5W`, the extension's bundle ID) wait for the
 often development-only first, so the development-approved stage serves the guest acceptance while
 Developer ID distribution is re-applied for. Coverage detail: [HYDRANGEA_TRACE_C3_PLAN.md §6](HYDRANGEA_TRACE_C3_PLAN.md#6-coverage-levels-for-c4).
 
+*2026-12-16 (the ES entitlement granted, Development and Developer ID).* The macOS guest slice is built:
+the ES client `HydrangeaVMAgentES` ships as a **root launch daemon nested in the agent**, not a system
+extension, so neither lane needs a SystemExtensions approval payload (Lane B grants it Full Disk Access);
+agent wire v4 serves `es-events`; `VZWorkspaceEngine` is the real source (two public methods, approved by
+the owner); recipe 22. Real-guest acceptance waits for a build with the ES provisioning profile
+(`NUCLEIC_VMAGENT_ES_PROFILE`). Detail: [MACOS_VM_NATIVE_AGENT.md §15](../../docs/MACOS_VM_NATIVE_AGENT.md)
+and the C3 plan's 2026-12-16 note.
+
 **C5 Cross-host workspace leases** ([HYDRANGEA_RUNNER §4.1](HYDRANGEA_RUNNER.md)). Phase 2: the
 `envOpen`/`envExec`/`envRelease` commands with a capability flag, fenced idle-reaped
 `EnvironmentLease`s, the broker hook, and Linux `guestPath`; worktree visibility from B5's lanes.

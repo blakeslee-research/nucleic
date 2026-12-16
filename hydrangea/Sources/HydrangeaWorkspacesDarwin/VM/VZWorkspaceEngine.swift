@@ -1920,7 +1920,7 @@ public actor VZWorkspaceEngine {
             }) {
                 let client = MacVMAgentClient(connection: box)
                 if let pong = try? await client.request(op: "ping", timeout: 5),
-                    pong["version"]?.intValue == MacVMAgentWire.version
+                    MacVMAgentWire.accepts(pong["version"]?.intValue)
                 {
                     if live[name] != nil { live[name]?.agent = .available(client) }
                     return

@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!-- LaunchDaemon for HydrangeaVMAgentES, the guest's Endpoint Security client (platform plan C4).
+     Installed by scripts/provision-macos-guest.sh Phase 7e at /Library/LaunchDaemons/ only when the
+     agent build carries the signed helper. Root (Endpoint Security requires it); it vends the XPC Mach
+     service the agent drains, and the service accepts only the agent's signature. -->
+<dict>
+    <key>Label</key>
+    <string>xyz.blakeslee.hydrangea.vmagent.es</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Applications/HydrangeaVMAgent.app/Contents/Helpers/HydrangeaVMAgentES.app/Contents/MacOS/HydrangeaVMAgentES</string>
+    </array>
+    <key>MachServices</key>
+    <dict>
+        <key>xyz.blakeslee.hydrangea.vmagent.es.xpc</key>
+        <true/>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>AssociatedBundleIdentifiers</key>
+    <string>xyz.blakeslee.hydrangea.vmagent</string>
+    <key>StandardOutPath</key>
+    <string>/var/log/hydrangea-vmagent-es.log</string>
+    <key>StandardErrorPath</key>
+    <string>/var/log/hydrangea-vmagent-es.log</string>
+</dict>
+</plist>

@@ -287,6 +287,14 @@ if NUCLEIC_VMAGENT_SIGN_IDENTITY="$SIGN_ID" "$ROOT/scripts/build-vm-agent.sh" "$
   cp -R "$VMAGENT_OUT/HydrangeaVMAgent.app" "$MACVM_RES/"
   cp "$VMAGENT_OUT/xyz.blakeslee.hydrangea.vmagent.plist" "$MACVM_RES/" 2>/dev/null || true
   echo "  • embedded HydrangeaVMAgent.app + provisioner (macOS VM computer use)"
+  # The Endpoint Security helper rides inside the agent (Contents/Helpers) only when
+  # NUCLEIC_VMAGENT_ES_PROFILE named its provisioning profile; its LaunchDaemon plist rides beside it.
+  if [ -d "$MACVM_RES/HydrangeaVMAgent.app/Contents/Helpers/HydrangeaVMAgentES.app" ]; then
+    cp "$VMAGENT_OUT/xyz.blakeslee.hydrangea.vmagent.es.plist" "$MACVM_RES/"
+    echo "  • embedded the guest Endpoint Security helper (C4 trace facets)"
+  else
+    echo "  • no guest Endpoint Security helper (set NUCLEIC_VMAGENT_ES_PROFILE); macOS guests stay shell-only"
+  fi
 else
   echo "  ✗ HydrangeaVMAgent.app is required for recipe-v8 MDM bootstrap but could not be built." >&2
   echo "    Install the Swift toolchain or inspect scripts/build-vm-agent.sh, then repackage." >&2
@@ -636,6 +644,18 @@ codesign --verify --strict "$GIT_SANDBOX_HELPER"
 # --deep --strict verify passes and, for a real identity, its designated requirement is STABLE across
 # builds (the guest's pre-granted TCC rows key on it; an ad-hoc DR changes every build — see
 # scripts/build-vm-agent.sh). sign_one is a no-op when the agent wasn't built into the bundle.
+# Its Endpoint Security helper (when embedded) is nested inside it, so it goes first, re-signed with
+# the release flags (secure timestamp for notarization) while KEEPING the restricted entitlements
+# build-vm-agent.sh gave it: a plain sign_one would drop them and Endpoint Security would refuse it.
+VMAGENT_ES_HELPER="$CONTENTS/Resources/macvm/HydrangeaVMAgent.app/Contents/Helpers/HydrangeaVMAgentES.app"
+if [ -d "$VMAGENT_ES_HELPER" ]; then
+  codesign --force ${RT_FLAG[@]+"${RT_FLAG[@]}"} "${TS_FLAG[@]}" --preserve-metadata=entitlements \
+    --sign "$SIGN_ID" "$VMAGENT_ES_HELPER"
+  codesign -d --entitlements - "$VMAGENT_ES_HELPER" 2>/dev/null | grep -q endpoint-security.client || {
+    echo "error: $VMAGENT_ES_HELPER lost its endpoint-security.client entitlement while re-signing" >&2
+    exit 1
+  }
+fi
 sign_one "$CONTENTS/Resources/macvm/HydrangeaVMAgent.app"
 
 # The embedded hydrashell binaries (HYDRASHELL.md §7.5/§7.7/§8) are bare Mach-Os — notarization rejects

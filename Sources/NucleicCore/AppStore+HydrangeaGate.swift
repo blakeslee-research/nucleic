@@ -348,9 +348,11 @@ extension AppStore {
             await self?.hydrangeaGateSessionInfo(session)?.worktree
         }
         // The tap the serving delegate made and installed; making another would replace it.
-        let vmSink = vmManager.map { _ in
+        let vmSink = vmManager.map { manager in
             NucleicVMEndpointSecurity.makePump(
-                downstream: sink, roots: worktrees.closure, leaseTap: HydrangeaLeaseGuestTaps.shared.tap)
+                downstream: sink, roots: worktrees.closure, leaseTap: HydrangeaLeaseGuestTaps.shared.tap,
+                source: NucleicVMEndpointSecurity.TraceGatedSource(
+                    base: manager.endpointSecuritySource, isTraceOn: { sink.status == .active }))
         }
         #endif
         Task {

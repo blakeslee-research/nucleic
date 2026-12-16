@@ -142,16 +142,25 @@ extension VZWorkspaceEngine {
     /// `csreqHex` is the agent's compiled designated-requirement blob as hex (from
     /// ``designatedRequirementData(forAgentAt:)``), or `nil` for an ad-hoc build with no requirement —
     /// then the rows are written with `csreq` NULL and `requireCsreq` must be false.
+    ///
+    /// `endpointSecurityCsreqHex` is set only when the staged agent carries the Endpoint Security
+    /// helper (C4): the script then also grants that helper Full Disk Access, which Endpoint Security
+    /// requires of a client, pinned to the helper's own requirement, and fails the pass if the row is
+    /// missing. Without it the body is byte-identical to a build that has no helper.
     static func policyGrantsRemoteBody(
         scriptBase64: String, csreqHex: String?, requireCsreq: Bool, user: String, verifyOnly: Bool,
-        guest: VMGuestBranding
+        guest: VMGuestBranding, endpointSecurityCsreqHex: String? = nil
     ) -> String {
         let hex = csreqHex ?? ""
-        let env =
+        var env =
             "\(guest.marker("VMAGENT_CSREQ_HEX"))=\(shQuote(hex)) "
             + "\(guest.marker("REQUIRE_CSREQ"))=\(requireCsreq ? "1" : "0") "
             + "\(guest.marker("POLICY_GRANTS_VERIFY_ONLY"))=\(verifyOnly ? "1" : "0") "
             + "\(guest.marker("AGENT_USER"))=\(shQuote(user))"
+        if let endpointSecurityCsreqHex {
+            env += " \(guest.marker("VMAGENT_ES"))=1 "
+                + "\(guest.marker("VMAGENT_ES_CSREQ_HEX"))=\(shQuote(endpointSecurityCsreqHex))"
+        }
         return "printf %s \(shQuote(scriptBase64)) | /usr/bin/base64 --decode "
             + "| /usr/bin/sudo \(env) /bin/bash"
     }
@@ -183,6 +192,18 @@ extension VZWorkspaceEngine {
             }
             return "sip=\(sipDisabled.map(String.init) ?? "?") ok=\(ok) [\(rows.joined(separator: " "))]"
         }
+    }
+
+    /// The Endpoint Security helper nested in a staged agent (`Contents/Helpers/<name>ES.app`, named
+    /// after the agent's own bundle), or nil when this build carries none. Pure apart from one
+    /// directory probe.
+    static func endpointSecurityHelper(inAgentAt app: URL) -> URL? {
+        let helper = app.appendingPathComponent("Contents/Helpers", isDirectory: true)
+            .appendingPathComponent(app.deletingPathExtension().lastPathComponent + "ES.app", isDirectory: true)
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: helper.path, isDirectory: &isDirectory), isDirectory.boolValue
+        else { return nil }
+        return helper
     }
 
     /// Parse the machine-readable markers `macvm-policy-grants.sh` writes to stdout.
@@ -724,10 +745,20 @@ extension VZWorkspaceEngine {
                 agent with a stable identity for durable grants)
                 """)
         }
+        // The Endpoint Security helper (C4), when this agent build carries one: Endpoint Security
+        // refuses a client without Full Disk Access, so the helper gets its own row, pinned the same way.
+        var endpointSecurityCsreqHex: String?
+        if let app = resolveVMAgentApp(),
+           let helper = Self.endpointSecurityHelper(inAgentAt: app),
+           let blob = Self.designatedRequirementData(forAgentAt: helper)
+        {
+            endpointSecurityCsreqHex = blob.map { String(format: "%02x", $0) }.joined()
+        }
         let body = Self.policyGrantsRemoteBody(
             scriptBase64: scriptBase64, csreqHex: csreqHex,
             requireCsreq: csreqHex != nil, user: configuration.guestCredentials().user,
-            verifyOnly: verifyOnly, guest: configuration.guestBranding)
+            verifyOnly: verifyOnly, guest: configuration.guestBranding,
+            endpointSecurityCsreqHex: endpointSecurityCsreqHex)
 
         baseMaintenance = MacVMMaintenanceInfo(
             name: Self.basePolicyGrantsSurfaceName, os: .macOS,

@@ -24,6 +24,11 @@
 #   NUCLEIC_AGENT_USER            the auto-login account (default: agent) — for the per-user launchctl UID.
 #   NUCLEIC_POLICY_GRANTS_VERIFY_ONLY  1 → skip all writes; only read back + report (the post-SIP-re-enable
 #                                 survival check).
+#   NUCLEIC_VMAGENT_ES            1 → the agent carries the Endpoint Security helper (platform plan C4):
+#                                 also grant it Full Disk Access (Endpoint Security refuses a client
+#                                 without it), by bundle id and by executable path, and fail without it.
+#   NUCLEIC_VMAGENT_ES_CSREQ_HEX  hex of the helper's own compiled designated requirement (required
+#                                 with NUCLEIC_VMAGENT_ES=1; the helper is always signed with a real identity).
 #
 # Machine-readable markers on stdout (the host parses these, never the exit code):
 #   SIP=<0|1>                     0 = SIP enabled, 1 = disabled (as csrutil reports it this boot)
@@ -39,6 +44,11 @@ AGENT_USER="${NUCLEIC_AGENT_USER:-agent}"
 CSREQ_HEX="${NUCLEIC_VMAGENT_CSREQ_HEX:-}"
 REQUIRE_CSREQ="${NUCLEIC_REQUIRE_CSREQ:-0}"
 VERIFY_ONLY="${NUCLEIC_POLICY_GRANTS_VERIFY_ONLY:-0}"
+ES_ENABLED="${NUCLEIC_VMAGENT_ES:-0}"
+ES_CSREQ_HEX="${NUCLEIC_VMAGENT_ES_CSREQ_HEX:-}"
+ES_BUNDLE_ID="xyz.blakeslee.hydrangea.vmagent.es"
+ES_EXECUTABLE="/Applications/HydrangeaVMAgent.app/Contents/Helpers/HydrangeaVMAgentES.app/Contents/MacOS/HydrangeaVMAgentES"
+ES_SERVICE="kTCCServiceSystemPolicyAllFiles"
 
 # The full set Lane B grants the agent. FDA + Network Volumes remove the "Data Access Blocked" banner
 # and the virtioFS custom-mount prompt (the "mac_vm_exec never returns" hang); Screen Recording is the
@@ -78,6 +88,20 @@ if [ "$VERIFY_ONLY" != "1" ]; then
        VALUES('$svc','$BUNDLE_ID',0,2,3,1,$CSREQ_SQL,NULL,0,'UNUSED',NULL,0,strftime('%s','now'));" \
       2>/dev/null || echo "  (write of $svc reported an error — the read-back below is authoritative)" >&2
   done
+  # The Endpoint Security helper's Full Disk Access (C4). A launch daemon can be identified by its
+  # bundle id or, depending on how TCC attributes it, by its executable path (client_type = 1), so
+  # both rows are written with the helper's own requirement.
+  if [ "$ES_ENABLED" = "1" ] && [[ "$ES_CSREQ_HEX" =~ ^([0-9a-fA-F][0-9a-fA-F])+$ ]]; then
+    for row in "$ES_BUNDLE_ID|0" "$ES_EXECUTABLE|1"; do
+      client="${row%|*}"
+      ctype="${row##*|}"
+      sqlite3 "$TCC_DB" \
+        "INSERT OR REPLACE INTO access
+         (service,client,client_type,auth_value,auth_reason,auth_version,csreq,policy_id,indirect_object_identifier_type,indirect_object_identifier,indirect_object_code_identity,flags,last_modified)
+         VALUES('$ES_SERVICE','$client',$ctype,2,3,1,X'${ES_CSREQ_HEX}',NULL,0,'UNUSED',NULL,0,strftime('%s','now'));" \
+        2>/dev/null || echo "  (write of the ES helper's $ES_SERVICE ($ctype) reported an error)" >&2
+    done
+  fi
   killall tccd 2>/dev/null || true
 
   # ── Notification sources (disable the SOURCE, not the alert — docs/MACOS_VM_POLICY_ALTERNATIVE.md).
@@ -117,6 +141,29 @@ for svc in "${SERVICES[@]}"; do
     FAIL_REASON="${FAIL_REASON} $svc(csreq-null)"
   fi
 done
+
+# The Endpoint Security helper's row (C4), by bundle id: required, pinned, when the helper is present.
+if [ "$ES_ENABLED" = "1" ]; then
+  auth="$(sqlite3 "$TCC_DB" \
+    "SELECT auth_value FROM access WHERE service='$ES_SERVICE' AND client='$ES_BUNDLE_ID' AND client_type=0;" \
+    2>/dev/null)"
+  hascsreq="$(sqlite3 "$TCC_DB" \
+    "SELECT (csreq IS NOT NULL) FROM access WHERE service='$ES_SERVICE' AND client='$ES_BUNDLE_ID' AND client_type=0;" \
+    2>/dev/null)"
+  auth="${auth:-none}"
+  hascsreq="${hascsreq:-0}"
+  echo "GRANT es.$ES_SERVICE auth=$auth csreq=$hascsreq"
+  if [ -z "$ES_CSREQ_HEX" ]; then
+    ALL_OK=0
+    FAIL_REASON="${FAIL_REASON} es.$ES_SERVICE(no-csreq-supplied)"
+  elif [ "$auth" != "2" ]; then
+    ALL_OK=0
+    FAIL_REASON="${FAIL_REASON} es.$ES_SERVICE(auth=$auth)"
+  elif [ "$hascsreq" != "1" ]; then
+    ALL_OK=0
+    FAIL_REASON="${FAIL_REASON} es.$ES_SERVICE(csreq-null)"
+  fi
+fi
 
 # Notification read-back (never gates — reported for the transcript only).
 if [ "$VERIFY_ONLY" != "1" ]; then

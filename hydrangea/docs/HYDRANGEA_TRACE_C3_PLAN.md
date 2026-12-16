@@ -989,6 +989,22 @@ guest agent's v4 op and the real vsock source wait for D4+M3 and the grant.
   `TraceVMEndpointSecurityWiringTests` (6, Darwin). Purity 180/8; protocol-abi and `trace/v1`
   corpora byte-identical. Darwin: two consecutive full `make test` runs pass.
 
+*2026-12-16 (the entitlement granted; the guest side and the real source built).* Apple granted
+`com.apple.developer.endpoint-security.client` for Development and Developer ID. Built (uncommitted at
+writing): the guest's ES client, the agent's v4 `es-events` op and `es` status, the engine as the real
+source, and the base-build plumbing. Design and limits are in docs/MACOS_VM_NATIVE_AGENT.md §15.
+- **A daemon, not a system extension.** `HydrangeaVMAgentES` (bundle ID unchanged,
+  `xyz.blakeslee.hydrangea.vmagent.es`) is a root launch daemon nested in the agent, because the default
+  Lane B base build cannot approve a system extension, while a daemon needs only Full Disk Access, which
+  Lane B now writes. The wire, the gate texts and the expected ID are unchanged.
+- **Scope of evidence.** Only the agent's own process tree (and processes ES names as responsible to
+  it) is recorded, so guest daemons never read as the step's writes.
+- **Host.** `VZWorkspaceEngine: VMGuestEndpointSecuritySource` (owner-approved surface: `status(vm:)`,
+  `drain(vm:afterSeq:maxBytes:)`); the host accepts agent v3 and v4; the app's pump gets
+  `NucleicVMEndpointSecurity.TraceGatedSource` (drains wait while the trace is off). Recipe 22.
+- **Still open.** Real-guest acceptance (needs a build with `NUCLEIC_VMAGENT_ES_PROFILE`); Lane A's PPPC
+  row for the helper; `kernelReports` for ES-active guests (Brief F); `network` stays absent.
+
 **macOS VM ES client bundle ID.** The Endpoint Security client in macOS VM guests is the guest agent's
 system extension, `xyz.blakeslee.hydrangea.vmagent.es` (suggested segment; decided 2026-10-21, see the
 platform plan's decisions). It is not a host-app client, and the rename lands with C1's D4+M3 move.

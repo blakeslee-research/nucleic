@@ -204,8 +204,10 @@ execs + the control channel never interfere).
 Host side is `MacVMExecChannel` (a `ProcessHandle` that re-splits the base64 chunks into newline
 lines); guest side is `ConnectionHandler.runExec` (spawns the process, pumps its pipes as frames, polls
 the connection for input frames). Constants are mirrored in `MacVMAgentWire.Exec` (host) and
-`VMAgentCore.AgentWire.Exec` (guest) — keep them in lockstep. The current protocol version is **3**:
-v2 introduced streaming exec, and v3 introduced detached long-running exec with PID handoff.
+`VMAgentCore.AgentWire.Exec` (guest) — keep them in lockstep. The current protocol version is **4**:
+v2 introduced streaming exec, v3 introduced detached long-running exec with PID handoff, and v4 added
+the Endpoint Security `es` status on `ping` and the `es-events` op (§15). v4 is additive: the host
+drives agents v3 to v4 (`MacVMAgentWire.accepts`), and the Linux agents stay at v3.
 
 ---
 
@@ -219,9 +221,9 @@ its LaunchAgent at `/Library/LaunchAgents/xyz.blakeslee.hydrangea.vmagent.plist`
 engine reads every one of these names from the host's `VMGuestBranding.agent`, so the rename is the
 app's `VMGuestBranding.nucleic` value plus the shipped assets. Provisioning recipe 21 shipped it: every
 base is rebuilt once (its PPPC and TCC grants re-keyed to the new identifier), and a clone cut from an
-older recipe is re-cut on its next boot. Its Endpoint Security system extension, when it lands (platform
-plan C4), is `xyz.blakeslee.hydrangea.vmagent.es`; the MDM system-extension policy that pre-approves
-it (team `L7UDTQ6F5W`) is deferred to C4 with it.
+older recipe is re-cut on its next boot. Its Endpoint Security client (platform plan C4) is
+`xyz.blakeslee.hydrangea.vmagent.es`; it shipped as a root launch daemon nested in the agent rather
+than a system extension, so no MDM system-extension approval is needed (§15).
 
 A small Swift program, packaged as a **signed `.app` bundle** (the correct TCC shape — §8), run as a
 per-user **LaunchAgent** under the `agent` account so it lives in the Aqua GUI session (AX, SCK and
@@ -451,7 +453,70 @@ present.
 
 ---
 
-## 15. Cross-references
+## 15. Endpoint Security (wire v4; platform plan C4)
+
+Apple granted the `com.apple.developer.endpoint-security.client` entitlement (Development and
+Developer ID, 2026-12). With it the guest gives the C3 trace kernel-level evidence: `processExec` and
+`fileWrites` on top of hydrashell's shell commands (C3 plan §6; `network` stays absent on macOS guests).
+
+**Shape: a root launch daemon, not a system extension.** The ES client is `HydrangeaVMAgentES`
+(`guest/NucleicVMAgent/Sources/HydrangeaVMAgentES`), bundle ID `xyz.blakeslee.hydrangea.vmagent.es`
+(the ID the entitlement request named and the host expects), packaged as its own signed bundle nested
+at `HydrangeaVMAgent.app/Contents/Helpers/HydrangeaVMAgentES.app` so it can carry the provisioning
+profile. It runs from `/Library/LaunchDaemons/xyz.blakeslee.hydrangea.vmagent.es.plist`. A system
+extension would need a user or MDM approval, and the default base-build policy lane (Lane B, the
+transient SIP-off `TCC.db` writes) cannot give one; a root daemon needs only Full Disk Access, which
+Lane B writes (`scripts/macvm-policy-grants.sh`, `NUCLEIC_VMAGENT_ES=1`), by bundle ID and by
+executable path, pinned to the helper's own designated requirement.
+
+**What it records.** Notify-only (it never authorizes or denies): `exec`, `fork`, `exit`, `open` with
+write access, `truncate`, `create` (a symlink is `symlink`), `unlink` (a directory is `rmdir`), `link`
+and `rename`. Only the agent's own work is kept (`ESProcessTracker`): children of the agent's binary,
+their descendants, and processes Endpoint Security names as responsible to one of them. System
+daemons and the login session's own background agents are not the agent's doing and are dropped, so a
+step is not charged with writes it did not make. Writes to `/dev/` and to hydrashell's spool are
+plumbing and are dropped too.
+
+**The ring and losses.** Lines go into a bounded in-memory ring (`ESEventRing`, 65,536 lines or
+16 MiB) under a boot ID minted per daemon process. Drains are at-least-once and delete nothing. A line
+evicted before the host took it, a gap in Endpoint Security's `global_seq_num`, or a child the tracker
+had no room for counts as `dropped`; the host turns a jump into a `kernelRing` gap.
+
+**The channel.** The daemon vends the XPC Mach service `xyz.blakeslee.hydrangea.vmagent.es.xpc`
+(`VMAgentESService.ESServiceProtocol`); both ends pin the peer's signature to their own Team ID
+(`ESServicePolicy`). The agent answers:
+
+- `ping` → adds the `es` object: the daemon's own state when it answers within a second (cached for
+  five), else why there is none (`notInstalled` for a build without the helper or a daemon that is
+  not running).
+- `es-events` `{afterSeq, maxBytes}` → the daemon's drain (`es`, `bootID`, base64 `events`,
+  `truncated`), capped at 4 MiB. The line format is pinned by `hydrangea/fixtures/vm-guest-es/v1`;
+  `EndpointSecurityTests` checks the guest's lines against it byte for byte.
+
+The daemon maps `es_new_client` refusals to `notEntitled` (entitlement or profile) and `notPermitted`
+(no Full Disk Access, retried every 30 s so a late grant still lands); anything else is `failed`.
+
+**Host side.** `VZWorkspaceEngine` is the `VMGuestEndpointSecuritySource` (owner-approved surface,
+2026-12-16: `status(vm:)` and `drain(vm:afterSeq:maxBytes:)`). The host drives agents v3 to v4
+(`MacVMAgentWire.accepts`), so older clones and the Linux agents keep working. The app hands the pump
+`NucleicVMEndpointSecurity.TraceGatedSource`, whose drains wait while the trace is off.
+
+**Building it.** `scripts/build-vm-agent.sh` embeds the helper only when
+`NUCLEIC_VMAGENT_ES_PROFILE` names a profile for `<team>.xyz.blakeslee.hydrangea.vmagent.es` that grants
+the entitlement, and a real identity signs (a restricted entitlement without its profile makes AMFI
+kill the process). A Developer ID profile is for release; a Development profile works only on a VM
+whose provisioning UDID is registered. `scripts/package-app.sh` re-signs the helper with the release
+flags while keeping its entitlements. Without the profile the agent ships as before and every macOS
+guest reports `es:notInstalled` (shell only). Provisioning recipe 22 carries this.
+
+**Not done yet.** The MDM lane (Lane A) has no PPPC row for the helper; real-guest acceptance (an
+active daemon in a clone, events reaching the trace); `kernelReports` for ES-active guests (C3 plan
+§6, Brief F hazard); muting system-wide `open` traffic with `es_invert_muting` if the handler's load
+shows up in a real guest.
+
+---
+
+## 16. Cross-references
 
 - [MACOS_VM](MACOS_VM.md) — the macOS-VM subsystem this augments (§12 computer-use, §4.4 guest versions,
   §12.5 TCC reality).
