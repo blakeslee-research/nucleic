@@ -5,8 +5,23 @@ own runners and the embedding host share, written once. Decision H3-D274 in
 [`HYDRANGEA_HOST_GIT_HARDENING_PLAN.md`](../../docs/HYDRANGEA_HOST_GIT_HARDENING_PLAN.md) created it;
 the rounds that fill it are listed there (U0 to U8, SB1 to SB5).
 
-Today it holds one piece: `SpawnSignalMask` (Linux only), which gives a spawned child an empty signal
-mask. It was `package` in `HydrangeaProtocol`, with a second copy in the embedding host.
+Today it holds three pieces: `SpawnSignalMask` (Linux only), which gives a spawned child an empty signal
+mask (round U0); `DescriptorFileOpen`, the descriptor-safe file opens the package and the embedding host
+share (round U1); and the host-git confinement core in `Confinement/` (round SB1).
+
+**The confinement core** (`Confinement/`, round SB1) decides whether a host git call runs under the
+operating system's file confinement, and with which writable roots and read allowances. The rule texts
+live only in the embedding host's helper program; this module hands the helper 43 path values as
+parameters (data, never spliced into a rule). Its inputs are plain values except two that only this module
+can make: the writable roots (`HostGitConfinementRoots`, from the root source the host installs once with
+`HostGitConfinementState.start`) and the writable scratch area (`HostGitConfinementArea`, from the pool:
+four areas per repository, a one-off area when all are busy, emptied by descriptor between calls, and a
+fresh folder per call for argument files and for a signing call's temporary files). A plan comes only from
+`HostGitConfinement.decide`. `HostGitConfinementState` also runs the start-up self-test (the helper must
+really refuse an outside write before anything relies on it) and keeps compiled profiles in memory only.
+Nothing runs before `start`, and the host calls `start` only when its switch is on. The pure core
+(`decide`, `wrap`, `classify`, the pool) builds and is tested on Linux; the helper and the self-test are
+Darwin only.
 
 ## Not SDK surface
 

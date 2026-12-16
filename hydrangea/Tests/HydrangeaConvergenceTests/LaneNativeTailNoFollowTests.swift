@@ -74,12 +74,12 @@ struct LaneNativeTailNoFollowTests {
         #expect((attributes[.size] as? NSNumber)?.intValue == secret.count)
     }
 
-    @Test func aFIFOAtTheNativeNameReturnsPromptly() throws {
+    @Test func aFIFOAtTheNativeNameReturnsPromptly() async throws {
         let scratch = try Scratch()
         defer { scratch.remove() }
         #expect(mkfifo(scratch.native.path, 0o600) == 0)
         let location = scratch.location
-        let done = DispatchSemaphore(value: 0)
+        let done = TailLatch()
         final class Box: @unchecked Sendable {
             private let lock = NSLock()
             private var ops: [LaneOp]?
@@ -87,20 +87,85 @@ struct LaneNativeTailNoFollowTests {
             func get() -> [LaneOp]? { lock.lock(); defer { lock.unlock() }; return ops }
         }
         let result = Box()
-        DispatchQueue.global().async {
+        // A dedicated thread (never the global queue, whose threads can arrive late under load), and a
+        // wait that suspends: the test holds no thread of the cooperative pool while the poll runs.
+        Thread.detachNewThread {
             var tail = LaneNativeTail()
             result.set(tail.poll(location))
             done.signal()
         }
-        let timedOut = done.wait(timeout: .now() + 10) == .timedOut
+        let timedOut = !(await done.wait(seconds: 10))
         if timedOut {
             // Release a blocked open so no thread stays parked, then fail.
             let released = open(scratch.native.path, O_RDWR | O_NONBLOCK)
-            _ = done.wait(timeout: .now() + 5)
+            _ = await done.wait(seconds: 5)
             if released >= 0 { _ = close(released) }
         }
         #expect(!timedOut)
         #expect(result.get()?.isEmpty == true)
+    }
+}
+
+/// A one-shot signal from any thread; `wait(seconds:)` suspends (holds no thread) until the signal or the bound, whose
+/// timer is an async sleep cancelled when the signal wins. Each waiter is resumed exactly once. (The same as
+/// `AsyncTestLatch` in HydrangeaCoreTests, which this test target cannot see.)
+private final class TailLatch: @unchecked Sendable {
+    private struct Waiter {
+        let continuation: CheckedContinuation<Bool, Never>
+        var timer: Task<Void, Never>?
+    }
+
+    private let lock = NSLock()
+    private var signalled = false
+    private var waiters: [UInt64: Waiter] = [:]
+    private var nextID: UInt64 = 0
+
+    func signal() {
+        lock.lock()
+        guard !signalled else {
+            lock.unlock()
+            return
+        }
+        signalled = true
+        let woken = Array(waiters.values)
+        waiters.removeAll()
+        lock.unlock()
+        for waiter in woken {
+            waiter.timer?.cancel()
+            waiter.continuation.resume(returning: true)
+        }
+    }
+
+    func wait(seconds: Double) async -> Bool {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            lock.lock()
+            if signalled {
+                lock.unlock()
+                continuation.resume(returning: true)
+                return
+            }
+            nextID += 1
+            let id = nextID
+            waiters[id] = Waiter(continuation: continuation, timer: nil)
+            lock.unlock()
+            let nanoseconds = UInt64(max(0, seconds) * 1_000_000_000)
+            let timer = Task { [self] in
+                try? await Task.sleep(nanoseconds: nanoseconds)
+                expire(id)
+            }
+            lock.lock()
+            let stillWaiting = waiters[id] != nil
+            if stillWaiting { waiters[id]?.timer = timer }
+            lock.unlock()
+            if !stillWaiting { timer.cancel() }
+        }
+    }
+
+    private func expire(_ id: UInt64) {
+        lock.lock()
+        let waiter = waiters.removeValue(forKey: id)
+        lock.unlock()
+        waiter?.continuation.resume(returning: false)
     }
 }
 #endif

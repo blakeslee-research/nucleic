@@ -131,7 +131,20 @@ let hydrangeaCoreTarget: Target = .target(
         .product(
             name: "Crypto", package: "swift-crypto",
             condition: .when(platforms: [.linux, .windows])),
+        // The operating system's SQLite on Linux (glibc and the static musl build); Darwin imports
+        // the SDK's own `SQLite3`. A target dependency's condition is not package-wide.
+        .target(name: "CHydrangeaSQLite", condition: .when(platforms: [.linux])),
     ])
+
+// The system SQLite (OPT-1.2): one copy per process. The embedding app links the system libsqlite3
+// through GRDB already; a private amalgamation here would collide with it. On the static musl
+// build the sysroot's libsqlite3.a comes from scripts/build-nucleicd-linux.sh. A Linux build needs
+// libsqlite3-dev. No `pkgConfig:` on purpose: it would put the HOST's library directory on the static
+// musl cross link and pull in the host's libsqlite3 (found 2026-12-14; the module map's `link "sqlite3"`
+// is enough). Windows would link `winsqlite3` (not built today).
+let sqliteSystemLibraryTarget: Target = .systemLibrary(
+    name: "CHydrangeaSQLite",
+    providers: [.apt(["libsqlite3-dev"]), .brew(["sqlite"])])
 
 let hydrangeaMirrorTarget: Target = .target(
     name: "HydrangeaMirror",
@@ -665,6 +678,56 @@ let hydrangeadTarget: Target = .executableTarget(
     name: "hydrangead",
     dependencies: ["HydrangeadCore", "HydrangeadControl"])
 
+// The wire benchmark (OPT-1.1's measurement; hydrangea/Benchmarks/HydrangeaWireBench/): CBOR
+// encode/decode over the ABI fixture corpus, allocations and copies on the seal path, Noise
+// throughput, ping latency under a bulk transfer on a rate-limited in-memory link pair, and
+// fan-out. A tool, not product code: nothing links it and it declares no SDK surface. It reads the
+// package's `package` API, and HydrangeaTestSupport for the in-memory host bridge the loopback
+// tests use. Run it in a RELEASE build (`swift build -c release --product hydrangea-wire-bench`);
+// debug numbers are meaningless, and the tool says so.
+//
+// Two targets share the folder, each with its own files: the scenario code is a library (what the
+// smoke test links), and the executable is `main.swift` alone, which holds the allocation probe.
+// On Linux the probe defines `malloc` and `free`, names the compiler reserves for the runtime; they
+// must live in the executable only, because the package's single test binary links every test
+// target's dependencies.
+let wireBenchSupport: [Target.Dependency] = [
+    "HydrangeaProtocol", "HydrangeaMesh", "HydrangeaCore", "HydrangeaTestSupport",
+    .product(
+        name: "NIOCore", package: "swift-nio",
+        condition: .when(platforms: [.macOS, .linux, .windows])),
+    // The AEAD floor scenario times the bare ChaChaPoly call (CryptoKit on Darwin).
+    .product(
+        name: "Crypto", package: "swift-crypto",
+        condition: .when(platforms: [.linux, .windows])),
+]
+
+let wireBenchScenariosTarget: Target = .target(
+    name: "HydrangeaWireBenchScenarios",
+    dependencies: wireBenchSupport,
+    path: "Benchmarks/HydrangeaWireBench",
+    exclude: ["main.swift"],
+    swiftSettings: [.swiftLanguageMode(.v5)])
+
+let wireBenchTarget: Target = .executableTarget(
+    name: "HydrangeaWireBench",
+    dependencies: ["HydrangeaWireBenchScenarios"],
+    path: "Benchmarks/HydrangeaWireBench",
+    exclude: [
+        "AllocProbe.swift", "Corpus.swift", "Harness.swift", "Output.swift", "PacedLink.swift",
+        "ScenariosCodec.swift", "ScenariosFanOut.swift", "ScenariosLatency.swift",
+        "ScenariosNoise.swift",
+    ],
+    swiftSettings: [.swiftLanguageMode(.v5)])
+
+// The benchmark's own smoke test: `@testable import`s the scenario library and runs the whole
+// program in-process with `--quick --json`, checking the shape of what it reports. A separate
+// target (not HydrangeaProtocolTests) so that filtered runs of the protocol tests do not build the
+// mesh. Not declared in the protocol-only (Windows) leg.
+let wireBenchTestsTarget: Target = .testTarget(
+    name: "HydrangeaWireBenchTests",
+    dependencies: ["HydrangeaWireBenchScenarios"])
+
 let allProducts: [Product] = [
     .library(name: "HydrangeaProtocol", targets: ["HydrangeaProtocol"]),
     .library(name: "HydrangeaTailnet", targets: ["HydrangeaTailnet"]),
@@ -698,6 +761,8 @@ let allProducts: [Product] = [
     // Internal: not SDK surface (see `hostSafetyTarget`); for the embedding app's SPI import only.
     .library(name: "HydrangeaHostSafety", targets: ["HydrangeaHostSafety"]),
     .executable(name: "hydrangead", targets: ["hydrangead"]),
+    // The wire benchmark (see `wireBenchTarget`); a tool, never linked by a production target.
+    .executable(name: "hydrangea-wire-bench", targets: ["HydrangeaWireBench"]),
     // Test-only fixtures (see `testSupportTarget`); never linked by a production target.
     .library(name: "HydrangeaTestSupport", targets: ["HydrangeaTestSupport"]),
 ]
@@ -710,6 +775,7 @@ let allTargets: [Target] = [
     hydrangeaTransferTarget,
     hydrangeaMeshTarget,
     hydrangeaCoreTarget,
+    sqliteSystemLibraryTarget,
     hydrangeaMirrorTarget,
     hydrangeaContinuityTarget,
     hydrangeaConvergenceTarget,
@@ -758,6 +824,9 @@ let allTargets: [Target] = [
     hydrangeadCoreTarget,
     hydrangeadCoreTestsTarget,
     hydrangeadTarget,
+    wireBenchScenariosTarget,
+    wireBenchTarget,
+    wireBenchTestsTarget,
     hydrangeadControlTarget,
     hydrangeadControlTestsTarget,
     publicSuffixDataTarget,

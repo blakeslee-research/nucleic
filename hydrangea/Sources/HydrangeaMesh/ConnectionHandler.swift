@@ -1406,6 +1406,32 @@ actor ConnectionHandler {
                 requestID: req.requestID, projectUUID: req.projectUUID,
                 domainRef: req.domainRef, sessionID: req.sessionID,
                 outcome: released ? .released : .refused)))
+        case .hydrangeaLockTryAcquire(let req):
+            // The batched, non-waiting lock request (OPT-1.5). Mutating, so control scope like the
+            // other lock verbs. It never parks, but the authority's answer waits for the ledger
+            // record of what it granted, so it runs off the message loop in its own task. Exactly
+            // one decision per request, and a refusal always names nothing taken.
+            guard requireControl() else { return }
+            func refusal(_ why: HydrangeaLockTryDecision.Refusal) -> HostMsg {
+                .hydrangeaLockTryDecision(HydrangeaLockTryDecision(
+                    requestID: req.requestID, projectUUID: req.projectUUID,
+                    domainRef: req.domainRef, sessionID: req.sessionID,
+                    granted: [], denied: [], refusal: why))
+            }
+            // Same format gate as `hydrangeaLockAcquire`: half-understood semantics grant nothing.
+            guard req.formatVersion <= HydrangeaFormat.version else {
+                send(refusal(.notPermitted))
+                return
+            }
+            guard req.paths.count <= HydrangeaLockTryLimits.maxPaths else {
+                send(refusal(.tooManyPaths))
+                return
+            }
+            let requesterID = deviceID
+            Task { [weak self, bridge] in
+                let decision = await bridge.hydrangeaLockTryAcquire(req, from: requesterID)
+                await self?.send(.hydrangeaLockTryDecision(decision))
+            }
         case .startChat(let request):
             guard requireControl() else { return }
             if let requestID = request.requestID {
@@ -3752,6 +3778,11 @@ extension ConnectionHandler {
             return refuse(Self.guestMemberOnly, [.hydrangeaLockDecision(HydrangeaLockDecisionMsg(
                 requestID: req.requestID, projectUUID: req.projectUUID,
                 domainRef: req.domainRef, sessionID: req.sessionID, outcome: .refused))])
+        case .hydrangeaLockTryAcquire(let req):
+            return refuse(Self.guestMemberOnly, [.hydrangeaLockTryDecision(HydrangeaLockTryDecision(
+                requestID: req.requestID, projectUUID: req.projectUUID,
+                domainRef: req.domainRef, sessionID: req.sessionID,
+                granted: [], denied: [], refusal: .notPermitted))])
         // Lanes (§3.5 item 6), every subject: `.session`, `.projectRoot` and `.lease` alike.
         case .laneFollow(let request):
             return refuse(

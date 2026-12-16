@@ -180,22 +180,20 @@ struct TranscriptOpenNoFollowTests {
         case hung
     }
 
-    /// Runs `work` on its own thread and waits at most `seconds` for it (a semaphore wait: the helper
-    /// stays synchronous because two of its four callers are synchronous tests). A call that is still
-    /// blocked at the bound is released by opening the FIFO's other end (so no thread is left
-    /// parked) and reported as `.hung`. `later` names a FIFO only known once `work` has run a
-    /// while (one planted at the stage's name by a fault hook).
+    /// Runs `work` on its own thread and waits at most `seconds` for it. The wait suspends (an
+    /// `AsyncTestLatch`), so the calling test holds no thread of the cooperative pool while the open
+    /// runs. A call that is still blocked at the bound is released by opening the FIFO's other end
+    /// (so no thread is left parked) and reported as `.hung`. `later` names a FIFO only known once
+    /// `work` has run a while (one planted at the stage's name by a fault hook).
     private static func bounded(
         seconds: Double = 10, releasing fifo: URL? = nil,
         alsoReleasing later: (@Sendable () -> URL?)? = nil,
         _ work: @escaping @Sendable () throws -> Void
-    ) -> Outcome {
+    ) async -> Outcome {
         let slot = Slot()
-        let done = DispatchSemaphore(value: 0)
-        // A dedicated thread, never the global dispatch queue: the callers wait on a thread of the
-        // cooperative pool, and with about 40 such tests at once the pool is full of waiters, so
-        // libdispatch added threads only in steps of seconds and the queued open started after the
-        // bound ran out (reported as `.hung`). The bound measures the open alone.
+        let done = AsyncTestLatch()
+        // A dedicated thread, never the global dispatch queue: with about 40 such tests at once a
+        // queued open could start after the bound ran out. The bound measures the open alone.
         Thread.detachNewThread {
             do {
                 try work()
@@ -205,11 +203,11 @@ struct TranscriptOpenNoFollowTests {
             }
             done.signal()
         }
-        if done.wait(timeout: .now() + seconds) == .timedOut {
+        if !(await done.wait(seconds: seconds)) {
             let fifos = [fifo, later?()].compactMap { $0 }
             if !fifos.isEmpty {
                 let released = fifos.map { open($0.path, O_RDWR | O_NONBLOCK) }
-                _ = done.wait(timeout: .now() + 5)
+                _ = await done.wait(seconds: 5)
                 for descriptor in released where descriptor >= 0 { _ = close(descriptor) }
             }
             return .hung
@@ -269,7 +267,7 @@ struct TranscriptOpenNoFollowTests {
         let planted = try await Planted.plant(hostile, in: scratch)
         let name = scratch.name
 
-        let outcome = Self.bounded(releasing: hostile == .fifo ? name : nil) {
+        let outcome = await Self.bounded(releasing: hostile == .fifo ? name : nil) {
             try operation.run(name)
         }
 
@@ -460,7 +458,7 @@ struct TranscriptOpenNoFollowTests {
 
     private static let oldBytes = Data("old regular transcript, before the restore\n".utf8)
 
-    @Test func aLinkSwappedInAtTheStageNameIsNeitherReadNorWrittenThrough() throws {
+    @Test func aLinkSwappedInAtTheStageNameIsNeitherReadNorWrittenThrough() async throws {
         let scratch = try Scratch()
         defer { scratch.remove() }
         try Self.oldBytes.write(to: scratch.name)
@@ -472,7 +470,7 @@ struct TranscriptOpenNoFollowTests {
         let sentinel = scratch.sentinel
         let name = scratch.name
 
-        let outcome = Self.bounded {
+        let outcome = await Self.bounded {
             try DurableFileReplace.$faultHook.withValue({ point in
                 guard point == .afterFsync else { return }
                 guard let stage = Self.stageEntry(in: directory) else { throw Gate() }
@@ -506,7 +504,7 @@ struct TranscriptOpenNoFollowTests {
 
     // MARK: The backup is the file that was inspected
 
-    @Test func aDestinationSwappedForALinkBeforeTheBackupYieldsNoHardLinkToItsTarget() throws {
+    @Test func aDestinationSwappedForALinkBeforeTheBackupYieldsNoHardLinkToItsTarget() async throws {
         let scratch = try Scratch()
         defer { scratch.remove() }
         try Self.oldBytes.write(to: scratch.name)
@@ -518,7 +516,7 @@ struct TranscriptOpenNoFollowTests {
         let sentinel = scratch.sentinel
         let name = scratch.name
 
-        let outcome = Self.bounded {
+        let outcome = await Self.bounded {
             try DurableFileReplace.$beforeBackupHook.withValue({ destination in
                 // After the destination was inspected, before the backup is made.
                 _ = unlink(destination.path)
@@ -565,7 +563,7 @@ struct TranscriptOpenNoFollowTests {
         defer { scratch.remove() }
         let planted = try await Planted.plant(hostile, in: scratch)
         let name = scratch.name
-        let outcome = Self.bounded(releasing: hostile == .fifo ? name : nil) {
+        let outcome = await Self.bounded(releasing: hostile == .fifo ? name : nil) {
             _ = try TranscriptFileOpen.readContents(of: name, limit: 1 << 20)
         }
         #expect(outcome == .refused)

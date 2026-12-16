@@ -24,6 +24,7 @@ extension VZWorkspaceEngine: VMWorkspaceEngine {
     /// The trace's engine-side sink (C3 E1).
     public func setObservationSink(_ sink: (any WorkspaceObservationSink)?) async {
         observer.setSink(sink)
+        linuxObserver.setSink(sink)
     }
 
     public func reconcileDisk(keep: WorkspaceKeepSet) async {
@@ -174,7 +175,7 @@ extension VZWorkspaceEngine {
         exec.report(.started)
         // The trace (C3 E1). A guest has no kernel gate yet, so the engine's report of the exec is
         // the only one; the handle's id is not a guest pid, so none is given.
-        observer.execStarted(
+        traceObserver(for: live[name]?.os).execStarted(
             container: name, generation: nil, execID: UUID().uuidString, exec: exec, pid: nil,
             kernelReports: false)
         return handle

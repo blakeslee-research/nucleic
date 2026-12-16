@@ -43,12 +43,32 @@ fi
 sysroot=$(dirname "$(find ~/.swiftpm/swift-sdks -name SDKSettings.json -path '*x86_64*' | head -1)")
 [ -n "$sysroot" ] || { echo "error: couldn't locate the x86_64 musl sysroot" >&2; exit 1; }
 
-if [ ! -f "$sysroot/usr/lib/libsqlite3.a" ]; then
-  echo "==> building SQLite (musl, x86_64) into the SDK sysroot for GRDB"
+# The ONE SQLite of the binary: GRDB's database and HydrangeaCore's metadata wrapper (the
+# `CHydrangeaSQLite` system library, OPT-1.2) both link this archive. PINNED: a release, its
+# download path, and both digests of the zip (sqlite.org publishes the SHA3-256 of every release on
+# https://sqlite.org/download.html; the SHA-256 is the same file measured with coreutils). To
+# update, change all four values together and check the new SHA3-256 against that page.
+SQLITE_VERSION="3.55.0"
+SQLITE_ZIP_PATH="2026/sqlite-amalgamation-3550000.zip"
+SQLITE_ZIP_SHA3_256="d1ae05ff834bde94ce8d795034d3727ea12fae09711b96703539ba580b824214"
+SQLITE_ZIP_SHA256="c3408626159420e3096ff78825648787eb92e3e1250ecbae1ea096cfeb1fd782"
+# A stamp beside the archive says which pin built it, so a changed pin rebuilds an old sysroot.
+if [ ! -f "$sysroot/usr/lib/libsqlite3.a" ] \
+    || [ "$(cat "$sysroot/usr/lib/libsqlite3.a.pin" 2>/dev/null)" != "$SQLITE_VERSION $SQLITE_ZIP_SHA256" ]; then
+  echo "==> building SQLite $SQLITE_VERSION (musl, x86_64) into the SDK sysroot"
   tmp=$(mktemp -d)
-  rel=$(curl -s https://sqlite.org/download.html \
-    | grep -oE "[0-9]{4}/sqlite-amalgamation-[0-9]+\.zip" | head -1)
-  curl -sL "https://sqlite.org/$rel" -o "$tmp/sq.zip"
+  curl -fsSL "https://sqlite.org/$SQLITE_ZIP_PATH" -o "$tmp/sq.zip" \
+    || { echo "error: couldn't download SQLite $SQLITE_VERSION" >&2; exit 1; }
+  got256=$(sha256sum "$tmp/sq.zip" | cut -d' ' -f1)
+  [ "$got256" = "$SQLITE_ZIP_SHA256" ] \
+    || { echo "error: SQLite zip SHA-256 mismatch (got $got256)" >&2; exit 1; }
+  # SHA3-256 where a tool offers it (openssl 1.1.1+ or python3); the SHA-256 above already holds.
+  got3=$(openssl dgst -sha3-256 "$tmp/sq.zip" 2>/dev/null | sed 's/.*= //' \
+    || true)
+  [ -n "$got3" ] || got3=$(python3 -c 'import hashlib,sys; print(hashlib.sha3_256(open(sys.argv[1],"rb").read()).hexdigest())' "$tmp/sq.zip" 2>/dev/null || true)
+  if [ -n "$got3" ] && [ "$got3" != "$SQLITE_ZIP_SHA3_256" ]; then
+    echo "error: SQLite zip SHA3-256 mismatch (got $got3)" >&2; exit 1
+  fi
   (cd "$tmp" && unzip -q sq.zip)
   src=$(echo "$tmp"/sqlite-amalgamation-*)
   # Feature flags match what Debian's libsqlite3 ships (GRDB expects column metadata etc.).
@@ -59,6 +79,7 @@ if [ ! -f "$sysroot/usr/lib/libsqlite3.a" ]; then
   ar rcs "$tmp/libsqlite3.a" "$tmp/sqlite3.o"
   cp "$src/sqlite3.h" "$src/sqlite3ext.h" "$sysroot/usr/include/"
   cp "$tmp/libsqlite3.a" "$sysroot/usr/lib/"
+  echo "$SQLITE_VERSION $SQLITE_ZIP_SHA256" > "$sysroot/usr/lib/libsqlite3.a.pin"
   rm -rf "$tmp"
 fi
 

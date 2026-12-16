@@ -270,8 +270,11 @@ import Testing
         return []
     }
 
+    /// The environments that cannot vouch for the step, by the file-writes facet: the gate no longer
+    /// declares the network facet (it sees `connect` only), so `networkReach` names the container in
+    /// every gate-active step (pinned below), and would hide which environment the test is about.
     private func missing(_ summary: HydrangeaTraceStepSummary) -> [String] {
-        reasons(summary.networkReach).compactMap {
+        reasons(summary.outsideWorktreeWrite).compactMap {
             if case .facetMissing(let id) = $0 { return id }
             return nil
         }
@@ -285,7 +288,13 @@ import Testing
     /// step has none.)
     @Test func aBuiltInToolInTheMainContainerIsAnsweredByTheDeclaredContainer() async throws {
         let result = try await summarize(toolName: "Bash")
-        #expect(result.summary.networkReach == .notObserved)
+        // The gate declares no network facet (it sees `connect` only): the container answers for
+        // everything else, and the network reach is unknown, naming the container.
+        #expect(result.summary.networkReach == .unknown([
+            .facetMissing(environment: ContainerManager.containerName(for: session))
+        ]))
+        #expect(result.summary.outsideWorktreeWrite == .notObserved)
+        #expect(result.summary.credentialRead == .notObserved)
         #expect(result.summary.coverage == result.container)
     }
 

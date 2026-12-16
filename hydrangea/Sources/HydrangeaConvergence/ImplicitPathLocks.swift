@@ -257,6 +257,12 @@ public actor ImplicitPathLocks {
     private var lastRetry: Date = .distantPast
     private var releasing: [String: Releasing] = [:]
     private var unavailable = 0
+    /// The release now on its way to the authority, per path. A path with a release in flight is
+    /// NOT asked for again until that release has been answered: an ask that overtook it would be
+    /// granted (the authority still shows the holder holding the path), and the release arriving
+    /// after it would free the path under a client that believes it holds it (review N6). The actor
+    /// is reentrant across the port's awaits, so this is a state, not a lock.
+    private var releasesInFlight: [String: Task<Void, Never>] = [:]
     private(set) var released = 0
     private(set) var gateTimeouts = 0
 
@@ -419,6 +425,26 @@ public actor ImplicitPathLocks {
             }
         }
         guard !wanted.isEmpty else { return result }
+        // N6: a path whose release is still on its way is asked for only after it has been answered.
+        // Meanwhile another call may have taken one of these paths: it is held then, not wanted.
+        // A LOOP, not one wait (review F5): the actor is reentrant across the wait, so another call
+        // may have started a NEW release of one of these paths (a path taken and given back) while
+        // this one waited for the first; the ask goes out only once none is in flight.
+        while wanted.contains(where: { releasesInFlight[$0] != nil }) {
+            await waitForReleases(of: wanted)
+            var stillWanted: [String] = []
+            for path in wanted {
+                if held[path] != nil {
+                    held[path] = at
+                    releasing[path] = nil
+                    result.allowed.insert(path)
+                } else {
+                    stillWanted.append(path)
+                }
+            }
+            wanted = stillWanted
+            guard !wanted.isEmpty else { return result }
+        }
         let answers = await port.tryAcquire(paths: wanted)
         var newlyParked = Set<String>()
         var granted = Set<String>()
@@ -504,12 +530,14 @@ public actor ImplicitPathLocks {
                 releasing[path] = nil
             }
             released += ready.count
-            await port.release(paths: ready)
+            await releaseTracked(ready)
         }
         guard !parked.isEmpty, at.timeIntervalSince(lastRetry) >= configuration.retryInterval
         else { return [] }
         lastRetry = at
-        let asked = parked.keys.sorted()
+        // A parked path whose release is still on its way waits for the next pass (N6).
+        let asked = parked.keys.sorted().filter { releasesInFlight[$0] == nil }
+        guard !asked.isEmpty else { return [] }
         let answers = await port.tryAcquire(paths: asked)
         var granted = Set<String>()
         for path in asked {
@@ -542,6 +570,32 @@ public actor ImplicitPathLocks {
         parked.removeAll()
         guard !paths.isEmpty else { return }
         released += paths.count
-        await port.release(paths: paths)
+        await releaseTracked(paths)
+    }
+
+    /// Gives `paths` back through the port, and records them as having a release in flight until it
+    /// has been answered. The release runs in its own task: a cancelled caller still gives everything
+    /// back, and the same task is what an overlapping `authorize` waits for.
+    private func releaseTracked(_ paths: [String]) async {
+        let port = self.port
+        let task = Task { await port.release(paths: paths) }
+        for path in paths { releasesInFlight[path] = task }
+        await task.value
+        for path in paths where releasesInFlight[path] == task { releasesInFlight[path] = nil }
+    }
+
+    /// Returns once no release of any of `paths` is in flight (those started later are not waited
+    /// for: they belong to a state this call has not seen).
+    private func waitForReleases(of paths: [String]) async {
+        var seen: [Task<Void, Never>] = []
+        for path in paths {
+            if let task = releasesInFlight[path], !seen.contains(task) { seen.append(task) }
+        }
+        for task in seen {
+            await task.value
+            // An answered release is no longer in flight, whether or not its own caller has run
+            // again yet: `authorize` loops until none is, and must not see a finished one.
+            for path in paths where releasesInFlight[path] == task { releasesInFlight[path] = nil }
+        }
     }
 }

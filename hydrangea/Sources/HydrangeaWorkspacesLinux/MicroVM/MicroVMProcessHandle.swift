@@ -76,6 +76,17 @@ final class MicroVMProcessHandle: ProcessHandle, @unchecked Sendable {
     }
 }
 
+/// Lease stdin flow control (stage 1): the grantor's writer awaits each element until the
+/// framework's relay has written it into the guest, and fails once the process ended.
+extension MicroVMProcessHandle: ProcessStdinPacing {
+    var pacesStdin: Bool { true }
+
+    func writeStdinPaced(_ data: Data) async throws {
+        let exit = exitTask
+        try await stdin.writePaced(data, exit: { _ = await exit.value })
+    }
+}
+
 /// A stdout/stderr sink: the guest's raw chunks in, the same chunks out with no framing, for the
 /// byte port. Closing ends the stream.
 final class MicroVMOutputWriter: Containerization.Writer, @unchecked Sendable {
@@ -105,13 +116,14 @@ final class MicroVMOutputWriter: Containerization.Writer, @unchecked Sendable {
 }
 
 /// The stdin source: each `send` is one newline-terminated line, each `write` is raw bytes; `finish`
-/// is EOF.
+/// is EOF. `writePaced` returns once the framework's relay has written the bytes into the guest
+/// (lease stdin flow control, stage 1; see `PacedStdinStream`).
 final class MicroVMStdin: Containerization.ReaderStream, @unchecked Sendable {
+    private let paced = PacedStdinStream()
     private let backing: AsyncStream<Data>
-    private let continuation: AsyncStream<Data>.Continuation
 
     init() {
-        (backing, continuation) = AsyncStream<Data>.makeStream()
+        backing = paced.stream()
     }
 
     func stream() -> AsyncStream<Data> { backing }
@@ -119,14 +131,24 @@ final class MicroVMStdin: Containerization.ReaderStream, @unchecked Sendable {
     func send(_ data: Data) {
         var framed = data
         framed.append(0x0A)
-        continuation.yield(framed)
+        paced.yield(framed)
     }
 
     /// Raw bytes, as given.
     func write(_ data: Data) {
-        if !data.isEmpty { continuation.yield(data) }
+        if !data.isEmpty { paced.yield(data) }
     }
 
-    func finish() { continuation.finish() }
+    /// Raw bytes, returning once the relay wrote them into the guest; throws once stdin is
+    /// finished or the process ended (`exit` returned).
+    func writePaced(_ data: Data, exit: @escaping @Sendable () async -> Void) async throws {
+        paced.endWhen(exit)
+        try await paced.writePaced(data)
+    }
+
+    /// Elements queued and not yet taken by the relay (tests).
+    var queuedCount: Int { paced.queuedCount }
+
+    func finish() { paced.finish() }
 }
 #endif

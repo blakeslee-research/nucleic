@@ -463,6 +463,16 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// it changes only how the client encodes. Encoded only when true, so every Welcome an older
     /// host sends stays byte-identical. Omitted ⇒ `false`.
     public package(set) var canReceiveByteStrings: Bool
+    /// Whether this host answers `ClientMsg.hydrangeaLockTryAcquire` with
+    /// `HostMsg.hydrangeaLockTryDecision`: one non-waiting, per-path request under one shared
+    /// holder, decided in one engine turn with one ledger record. A client sends the verb only to
+    /// a host that set it (an older host throws on the unknown tag) and otherwise keeps today's
+    /// per-path `hydrangeaLockAcquire` flow. Stamped by the node while its lock authority exists,
+    /// so a host with no authority never claims it. The public initialiser has no parameter for it
+    /// and starts every value at `false`; the setter is `package`, and decoding a Welcome that
+    /// carries the key restores it. Encoded only when true, so every Welcome an older host sends
+    /// stays byte-identical. Omitted ⇒ `false`.
+    public package(set) var canTryAcquireLocks: Bool
 
     public init(
         canModifyToolInput: Bool, allowAlwaysScopes: [AlwaysScope],
@@ -565,6 +575,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canBridge = canBridge
         self.canPreviewIntelligence = canPreviewIntelligence
         self.canReceiveByteStrings = false
+        self.canTryAcquireLocks = false
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -607,6 +618,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         case canBridge
         case canPreviewIntelligence
         case canReceiveByteStrings
+        case canTryAcquireLocks
     }
 
     public init(from decoder: Decoder) throws {
@@ -707,6 +719,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
             try c.decodeIfPresent(Bool.self, forKey: .canPreviewIntelligence) ?? false
         self.canReceiveByteStrings =
             try c.decodeIfPresent(Bool.self, forKey: .canReceiveByteStrings) ?? false
+        self.canTryAcquireLocks =
+            try c.decodeIfPresent(Bool.self, forKey: .canTryAcquireLocks) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -798,6 +812,9 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         }
         if canReceiveByteStrings {
             try c.encode(true, forKey: .canReceiveByteStrings)
+        }
+        if canTryAcquireLocks {
+            try c.encode(true, forKey: .canTryAcquireLocks)
         }
     }
 }

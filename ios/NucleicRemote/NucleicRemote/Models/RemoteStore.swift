@@ -3652,7 +3652,7 @@ final class RemoteStore: ObservableObject {
             // mirror — no Hydrangea store, no key custody — so these verbs are never issued from
             // iOS. Inert by contract.
             return []
-        case .hydrangeaLockAcquire, .hydrangeaLockRelease:
+        case .hydrangeaLockAcquire, .hydrangeaLockTryAcquire, .hydrangeaLockRelease:
             // Hydrangea lock verbs (HYDRANGEA_SHARDING §17.5): phones never acquire (D13) — the
             // lock viewer stays a read-only sync-protocol surface. Inert by contract.
             return []
@@ -3879,7 +3879,7 @@ final class RemoteStore: ObservableObject {
             demoRun(id, userText: input.plainText ?? "")
         case .fetchHydrangeaHeads, .fetchHydrangeaManifests, .fetchHydrangeaShards, .hydrangeaShardAck:
             break  // Hydrangea replication: never issued from iOS (D13); inert in demo too.
-        case .hydrangeaLockAcquire, .hydrangeaLockRelease:
+        case .hydrangeaLockAcquire, .hydrangeaLockTryAcquire, .hydrangeaLockRelease:
             break  // Hydrangea locks (§17.5): phones never acquire (D13); inert in demo too.
         // Both start verbs seed the same demo chat. In practice only the legacy one lands here —
         // demo has no connections, so `startChat(in:)` can't take the direct path — and there's no

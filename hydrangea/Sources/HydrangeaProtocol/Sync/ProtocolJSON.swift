@@ -152,6 +152,8 @@ extension ProtocolJSON {
             wireDialect == .v2 ? "hydrangeaLockAcquire" : "carbonLockAcquire"
         case .hydrangeaLockRelease:
             wireDialect == .v2 ? "hydrangeaLockRelease" : "carbonLockRelease"
+        // New after the rename: one spelling in both dialects.
+        case .hydrangeaLockTryAcquire: "hydrangeaLockTryAcquire"
         case .registerLiveActivity: "registerLiveActivity"
         case .endLiveActivity: "endLiveActivity"
         case .registerPushToStartToken: "registerPushToStartToken"
@@ -232,6 +234,8 @@ extension ProtocolJSON {
             wireDialect == .v2 ? "hydrangeaShardUnavailable" : "carbonShardUnavailable"
         case .hydrangeaLockDecision:
             wireDialect == .v2 ? "hydrangeaLockDecision" : "carbonLockDecision"
+        // New after the rename: one spelling in both dialects.
+        case .hydrangeaLockTryDecision: "hydrangeaLockTryDecision"
         case .hydrangeaLockLedgerAdvanced:
             wireDialect == .v2 ? "hydrangeaLockLedgerAdvanced" : "carbonLockLedgerAdvanced"
         case .toolSummaries: "toolSummaries"

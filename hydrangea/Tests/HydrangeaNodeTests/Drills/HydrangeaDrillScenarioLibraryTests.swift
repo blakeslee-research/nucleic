@@ -46,8 +46,16 @@ import HydrangeaProtocol
         #expect(report.endedBy == .completed)
         // I3: every event is marked with the drill.
         #expect(report.events.allSatisfy { $0.drillID == report.drillID })
-        // Virtual time: up to an hour and a quarter of scenario time in well under real seconds.
-        #expect(elapsed < .seconds(10), "\(name) took \(elapsed)")
+        // Virtual time: the run is not paced by the wall clock. A runner whose timers waited in real
+        // time would take at least the scenario's own duration, so the bound is a fraction of that,
+        // not a fixed number of seconds a loaded machine can exceed by doing honest work (battery-drain
+        // is 7,300 scenario seconds and took up to 13.9 s of real time at load 20 to 200).
+        // (A run also stops at its expiry, placed on the scenario clock by the time scale.)
+        let scenarioSeconds = min(
+            scenario.durationSeconds, (scenario.expirySeconds ?? .infinity) * scenario.timeScale)
+        #expect(
+            elapsed < .seconds(scenarioSeconds) / 2,
+            "\(name) took \(elapsed) for \(scenarioSeconds) s of scenario time")
     }
 
     // MARK: Host conditions (B1)

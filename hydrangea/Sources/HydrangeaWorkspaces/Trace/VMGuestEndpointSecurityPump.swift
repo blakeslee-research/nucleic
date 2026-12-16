@@ -60,6 +60,8 @@ public final class VMGuestEndpointSecurityPump: WorkspaceObservationSink, @unche
     private let leaseTap: LeaseGuestTraceTap?
     private let lock = NSLock()
     private var vms: [String: VMState] = [:]
+    /// The sessions a Linux guest has declared for, by the guest's own name.
+    private var linuxMembers: [String: Set<SessionID>] = [:]
     private var nextEpoch: UInt64 = 0
     private var closed = false
 
@@ -115,10 +117,21 @@ public final class VMGuestEndpointSecurityPump: WorkspaceObservationSink, @unche
                 for session in records.flatMap(\.sessions) where seen.insert(session).inserted {
                     learn(vm: vm, session: session, atMs: atMs)
                 }
+            } else if let vm = Self.linuxVMName(container),
+                generation.hasPrefix(Self.engineGenerationPrefix)
+            {
+                var seen: Set<SessionID> = []
+                for session in records.flatMap(\.sessions) where seen.insert(session).inserted {
+                    learnLinux(vm: vm, session: session, atMs: atMs)
+                }
             }
         case .environment(_, let environment, _):
             if environment.gate == Self.stoppedGate, let vm = Self.vmName(environment.environment.id) {
                 end(vm: vm)
+            } else if environment.gate == Self.stoppedGate,
+                let vm = Self.linuxVMName(environment.environment.id)
+            {
+                lock.withLock { _ = linuxMembers.removeValue(forKey: vm) }
             }
         default:
             break
@@ -130,6 +143,7 @@ public final class VMGuestEndpointSecurityPump: WorkspaceObservationSink, @unche
     public func close() {
         let tasks: [Task<Void, Never>] = lock.withLock {
             closed = true
+            linuxMembers.removeAll()
             defer { vms.removeAll() }
             return vms.values.compactMap(\.task)
         }
@@ -144,6 +158,35 @@ public final class VMGuestEndpointSecurityPump: WorkspaceObservationSink, @unche
         let prefix = VMGuestEndpointSecurityMapper.environmentPrefix
         guard environmentID.hasPrefix(prefix), environmentID.count > prefix.count else { return nil }
         return String(environmentID.dropFirst(prefix.count))
+    }
+
+    /// The prefix the engine's observations (and the shell feed and the tool target) name a Linux
+    /// guest with.
+    static let linuxEnvironmentPrefix = "linux-vm:"
+
+    static func linuxVMName(_ environmentID: String) -> String? {
+        let prefix = linuxEnvironmentPrefix
+        guard environmentID.hasPrefix(prefix), environmentID.count > prefix.count else { return nil }
+        return String(environmentID.dropFirst(prefix.count))
+    }
+
+    /// A Linux guest has no Endpoint Security feed: its first session's exec declares it, under the
+    /// id its own shell events and the tool target use, with the shell as the only facet (its
+    /// hydrashell spool is drained after each `linux_vm_exec`). Once per (VM, session) until the VM
+    /// stops. The mapper stays the macOS guest's.
+    private func learnLinux(vm: String, session: SessionID, atMs: UInt64) {
+        let known = lock.withLock { closed || linuxMembers[vm]?.contains(session) == true }
+        guard !known else { return }
+        let memberRoots = roots(session, vm)
+        lock.withLock {
+            guard !closed, linuxMembers[vm, default: []].insert(session).inserted else { return }
+            let environment = HydrangeaTraceEnvironment(
+                environment: HydrangeaTraceEnvironmentRef(
+                    .linuxVM, id: Self.linuxEnvironmentPrefix + vm),
+                coverage: hasShell ? .shellOnly : HydrangeaTraceCoverage.none,
+                gate: VMGuestEndpointSecurityCapability.gate(.absent), roots: memberRoots)
+            emit([.environment(sessionID: session, environment: environment, atMs: atMs)], vm: vm)
+        }
     }
 
     private func learn(vm: String, session: SessionID, atMs: UInt64) {
@@ -271,8 +314,11 @@ public final class VMGuestEndpointSecurityPump: WorkspaceObservationSink, @unche
     /// The name the tap hosts `vm` under: the VM's own name, or its trace id.
     private func hostedName(vm: String, tap: LeaseGuestTraceTap) -> String? {
         if tap.isHosting(container: vm) { return vm }
-        let id = VMGuestEndpointSecurityMapper.environmentPrefix + vm
-        return tap.isHosting(container: id) ? id : nil
+        for id in [VMGuestEndpointSecurityMapper.environmentPrefix + vm, Self.linuxEnvironmentPrefix + vm]
+        where tap.isHosting(container: id) {
+            return id
+        }
+        return nil
     }
 
     /// The kernel records as the gate events a lease tap reads.

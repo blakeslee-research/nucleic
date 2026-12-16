@@ -182,20 +182,21 @@ import HydrangeaCore
 
   /// Runs `body` on its own thread and returns its result, or nil when it did not finish within
   /// `seconds`. A blocked FIFO open is released by opening `fifo` from the other end (read-write
-  /// counts as both) and holding it until the thread ends or a second bound passes.
+  /// counts as both) and holding it until the thread ends or a second bound passes. The waits
+  /// suspend (`AsyncTestLatch`): the test holds no thread of the cooperative pool meanwhile.
   static func finishes<T: Sendable>(
     within seconds: Double = 5, releasing fifo: URL? = nil, _ body: @escaping @Sendable () -> T
-  ) -> T? {
+  ) async -> T? {
     let box = Unsafe<T?>(nil)
-    let done = DispatchSemaphore(value: 0)
+    let done = AsyncTestLatch()
     Thread.detachNewThread {
       box.value = body()
       done.signal()
     }
-    if done.wait(timeout: .now() + seconds) == .success { return box.value }
+    if await done.wait(seconds: seconds) { return box.value }
     var held: Int32 = -1
     if let fifo { held = open(fifo.path, O_RDWR | O_NONBLOCK) }
-    _ = done.wait(timeout: .now() + 5)
+    _ = await done.wait(seconds: 5)
     if held >= 0 { _ = close(held) }
     return nil
   }
@@ -280,14 +281,14 @@ import HydrangeaCore
   @Test(arguments: [SessionFileOpen.Access.read, .append, .write], TranscriptSideFileNoFollowTests.unitKinds)
   func openExistingRefusesEveryEntryButARegularFile(
     access: SessionFileOpen.Access, kind: EntryKind
-  ) throws {
+  ) async throws {
     let scratch = try Scratch()
     defer { scratch.remove() }
     let name = scratch.session.appendingPathComponent("entry")
     try Self.plant(kind, at: name, scratch: scratch)
     let path = name.path
     let result = try #require(
-      Self.finishes(releasing: kind == .fifo ? name : nil) {
+      await Self.finishes(releasing: kind == .fifo ? name : nil) {
         Self.code { try SessionFileOpen.openExisting(path, access) }
       })
     if kind == .regular {
@@ -300,14 +301,14 @@ import HydrangeaCore
   }
 
   @Test(arguments: TranscriptSideFileNoFollowTests.unitKinds)
-  func createExclusiveNeverCreatesThroughAnExistingEntry(kind: EntryKind) throws {
+  func createExclusiveNeverCreatesThroughAnExistingEntry(kind: EntryKind) async throws {
     let scratch = try Scratch()
     defer { scratch.remove() }
     let name = scratch.session.appendingPathComponent("entry")
     try Self.plant(kind, at: name, scratch: scratch)
     let path = name.path
     let result = try #require(
-      Self.finishes(releasing: kind == .fifo ? name : nil) {
+      await Self.finishes(releasing: kind == .fifo ? name : nil) {
         Self.code { try SessionFileOpen.createExclusive(path, mode: 0o666) }
       })
     #expect(result == EEXIST)
@@ -320,7 +321,7 @@ import HydrangeaCore
   // MARK: - SessionFileOpen: create, replace, remove
 
   @Test(arguments: [EntryKind.link, .dangling, .fifo, .directory, .regular, .oversized])
-  func writeNewFileReplacesTheEntryAndNeverWritesThroughIt(kind: EntryKind) throws {
+  func writeNewFileReplacesTheEntryAndNeverWritesThroughIt(kind: EntryKind) async throws {
     let scratch = try Scratch()
     defer { scratch.remove() }
     let name = scratch.session.appendingPathComponent("entry")
@@ -329,7 +330,7 @@ import HydrangeaCore
     let contents = Data("header line\n".utf8)
     // nil: the write failed (it did not hang).
     let attempt = try #require(
-      Self.finishes(releasing: kind == .fifo ? name : nil) { () -> SessionFileOpen.Identity? in
+      await Self.finishes(releasing: kind == .fifo ? name : nil) { () -> SessionFileOpen.Identity? in
         try? SessionFileOpen.writeNewFile(path, contents: contents, mode: 0o666)
       })
     try scratch.expectSentinelUntouched()
@@ -353,7 +354,7 @@ import HydrangeaCore
   @Test(arguments: [EntryKind.link, .dangling, .fifo])
   func appendersReplaceAnEntryPlantedBeforeTheyStartAndNeverWriteThroughIt(
     kind: EntryKind
-  ) throws {
+  ) async throws {
     let scratch = try Scratch()
     defer { scratch.remove() }
     let transcript = scratch.session.appendingPathComponent("transcript.jsonl")
@@ -366,7 +367,7 @@ import HydrangeaCore
     // The exploit form: an appender on a session whose side-file names are links, then records
     // appended through the normal API.
     let finished = try #require(
-      Self.finishes(releasing: kind == .fifo ? indexName : nil) { () -> Bool in
+      await Self.finishes(releasing: kind == .fifo ? indexName : nil) { () -> Bool in
         guard
           let appender = try? TranscriptRenderIndexAppender(
             newTranscriptAt: transcript, header: header, canonicalHeaderBytes: 120)
@@ -411,7 +412,7 @@ import HydrangeaCore
     let url = session.url
 
     let threw = try #require(
-      Self.finishes(releasing: kind == .fifo ? name : nil) {
+      await Self.finishes(releasing: kind == .fifo ? name : nil) {
         Self.threw {
           switch side {
           case .index: try TranscriptRenderIndex.invalidate(for: url)

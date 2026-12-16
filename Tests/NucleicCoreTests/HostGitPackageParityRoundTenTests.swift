@@ -87,9 +87,9 @@ struct HostGitPackageParityRoundTenTests {
     @Test(.timeLimit(.minutes(5))) func p4OversizedStateFilesRefuseTheCallThatReadsThemOnBoth() async throws {
         let pair = try R10Pair()
         defer { pair.cleanup() }
-        try pair.eachFixture {
-            try $0.makeRepository()
-            try $0.addSibling()
+        for fixture in pair.both {
+            try await fixture.makeRepository()
+            try await fixture.addSibling()
         }
 
         func row(
@@ -340,35 +340,35 @@ private final class R10Fixture: @unchecked Sendable {
     }
 
     /// `<agent>/repo` with one commit on `main`, a branch `other`, and three tracked files, made with plain git.
-    func makeRepository() throws {
+    func makeRepository() async throws {
         try FileManager.default.createDirectory(atPath: repo, withIntermediateDirectories: true)
-        try plain(["init", "-q", "-b", "main"], in: repo)
+        try await plain(["init", "-q", "-b", "main"], in: repo)
         try r10Write("r10 readme\n", to: repo + "/README.md")
         try r10Write("r10 one\n", to: repo + "/f1.txt")
         try r10Write("r10 two\n", to: repo + "/f2.txt")
-        try plain(["add", "README.md", "f1.txt", "f2.txt"], in: repo)
-        try plain(["commit", "-q", "-m", "r10 base"], in: repo)
-        try plain(["branch", "other"], in: repo)
+        try await plain(["add", "README.md", "f1.txt", "f2.txt"], in: repo)
+        try await plain(["commit", "-q", "-m", "r10 base"], in: repo)
+        try await plain(["branch", "other"], in: repo)
     }
 
     /// A linked worktree `<agent>/sib` on a new branch `sib`: `<C>/worktrees/sib` is its admin folder.
-    func addSibling() throws {
-        try plain(["worktree", "add", "-q", "-b", "sib", agent + "/sib"], in: repo)
+    func addSibling() async throws {
+        try await plain(["worktree", "add", "-q", "-b", "sib", agent + "/sib"], in: repo)
     }
 
     /// A bare `origin` beside the agent folder, as the repository's remote, and a real bundle of `main` in `outside`.
-    func addOrigin() throws {
+    func addOrigin() async throws {
         let origin = scratch + "/origin.git"
         try FileManager.default.createDirectory(atPath: origin, withIntermediateDirectories: true)
-        try plain(["init", "-q", "--bare"], in: origin)
-        try plain(["remote", "add", "origin", origin], in: repo)
-        try plain(["bundle", "create", bundle, "main"], in: repo)
+        try await plain(["init", "-q", "--bare"], in: origin)
+        try await plain(["remote", "add", "origin", origin], in: repo)
+        try await plain(["bundle", "create", bundle, "main"], in: repo)
     }
 
     /// Plain git (never a runner) with no system or global config and `HOME` in the scratch folder; its standard output.
     /// Bounded: 60 s, then terminated and thrown.
     @discardableResult
-    func plain(_ args: [String], in cwd: String? = nil) throws -> String {
+    func plain(_ args: [String], in cwd: String? = nil) async throws -> String {
         let outputPath = scratch + "/plain-output-" + UUID().uuidString
         defer { try? FileManager.default.removeItem(atPath: outputPath) }
         guard FileManager.default.createFile(atPath: outputPath, contents: nil) else {
@@ -389,12 +389,8 @@ private final class R10Fixture: @unchecked Sendable {
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = handle
         process.standardError = FileHandle.nullDevice
-        let exited = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in exited.signal() }
-        try process.run()
-        if exited.wait(timeout: .now() + 60) == .timedOut {
-            process.terminate()
-            _ = exited.wait(timeout: .now() + 5)
+        // Suspends (no cooperative-pool thread held); past the bound the child is ended by its pid.
+        guard try await AsyncTestLatch.runProcess(process, within: 60) else {
             throw R10Failure(message: "git \(args.first ?? "") timed out")
         }
         guard process.terminationReason == .exit, process.terminationStatus == 0 else {

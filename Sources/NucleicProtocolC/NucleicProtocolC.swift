@@ -705,6 +705,7 @@ private final class NPClientHandle: @unchecked Sendable {
         case .hydrangeaShardData(let value): .hydrangeaShardData(value)
         case .hydrangeaShardUnavailable(let value): .hydrangeaShardUnavailable(value)
         case .hydrangeaLockDecision(let value): .hydrangeaLockDecision(value)
+        case .hydrangeaLockTryDecision(let value): .hydrangeaLockTryDecision(value)
         case .hydrangeaLockLedgerAdvanced(let value): .hydrangeaLockLedgerAdvanced(value)
         case .toolSummaries(let value): .toolSummaries(value)
         case .transcriptReverted(let value): .transcriptReverted(value)

@@ -65,6 +65,12 @@ public final class NucleicWorkspaceExec: HydrangeaWorkspaceExecPort, @unchecked 
         endpoint?.leasedExec.installVM(route: { try await leased.routeVM($0) })
     }
 
+    /// A port over a ready-made adapter (a test's fake provider), with nothing leased.
+    init(adapter: WorkspaceExecAdapter) {
+        self.adapter = adapter
+        self.leased = NucleicLeasedWorkspaces()
+    }
+
     /// The borrower side of cross-host workspace leases (C5 P10); the app configures it once the
     /// Hydrangea node runs, and until then it routes nothing.
     public let leased: NucleicLeasedWorkspaces
@@ -83,7 +89,10 @@ public final class NucleicWorkspaceExec: HydrangeaWorkspaceExecPort, @unchecked 
         async throws -> any ProcessHandle
     {
         do {
-            return try await adapter.launch(spec, in: workspace, as: user)
+            let startedAt = AgentExecTap.isInstalled ? Date() : nil
+            let handle = try await adapter.launch(spec, in: workspace, as: user)
+            noteAgentLaunch(spec, in: workspace, handle: handle, startedAt: startedAt)
+            return handle
         } catch let error as WorkspaceExecError {
             throw BackendError.spawnFailed(error.description)
         }
@@ -110,10 +119,12 @@ public final class NucleicWorkspaceExec: HydrangeaWorkspaceExecPort, @unchecked 
     }
 
     public func detachRun(_ workspace: PreparedWorkspace, attachment: WorkspaceRunAttachment) async {
+        AgentExecTap.ledger.ended(lease: workspace.leaseID)
         await adapter.detachRun(workspace, attachment: attachment)
     }
 
     public func release(_ workspace: PreparedWorkspace, attachment: WorkspaceRunAttachment?) async {
+        AgentExecTap.ledger.ended(lease: workspace.leaseID)
         await adapter.release(workspace, attachment: attachment)
     }
 
@@ -128,7 +139,10 @@ public final class NucleicWorkspaceExec: HydrangeaWorkspaceExecPort, @unchecked 
         observing observation: WorkspaceSpawnObservation
     ) async throws -> any ProcessHandle {
         do {
-            return try await adapter.launch(spec, in: workspace, as: user, observing: observation)
+            let startedAt = AgentExecTap.isInstalled ? Date() : nil
+            let handle = try await adapter.launch(spec, in: workspace, as: user, observing: observation)
+            noteAgentLaunch(spec, in: workspace, handle: handle, startedAt: startedAt)
+            return handle
         } catch let error as WorkspaceExecError {
             throw BackendError.spawnFailed(error.description)
         }

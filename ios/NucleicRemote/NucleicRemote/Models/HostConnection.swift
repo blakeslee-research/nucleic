@@ -984,7 +984,7 @@ final class HostConnection {
             // phone never sends the fetch verbs (it doesn't advertise `canMirrorHydrangea`), so
             // these arrive only if a future host misroutes; ignoring them is the contract.
             break
-        case .hydrangeaLockDecision, .hydrangeaLockLedgerAdvanced:
+        case .hydrangeaLockDecision, .hydrangeaLockTryDecision, .hydrangeaLockLedgerAdvanced:
             // Hydrangea lock verbs (HYDRANGEA_SHARDING §17.5): phones never acquire and hold no
             // ledger fold — the lock viewer rides the sync-protocol snapshots. Inert (D13).
             break

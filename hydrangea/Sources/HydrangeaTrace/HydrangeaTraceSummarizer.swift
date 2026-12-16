@@ -150,9 +150,14 @@ public struct HydrangeaTraceSummarizer: Sendable {
         //    declared one);
         //  - "own": the agent's own environment. Nothing extra only when a declared, live
         //    container carries the agent marker (the agent's pid on its `environment` event: the
-        //    container that runs THIS session's agent; a scratch box never has one). Otherwise the
-        //    agent may be running on the host, so the host is counted at its declared coverage
-        //    (`unknown`: nothing observes it);
+        //    container that runs THIS session's agent; a scratch box never has one) FOR THIS RUN:
+        //    the marked declaration must belong to the step's turn and come after the newest
+        //    `turnStarted` of that turn before the step's window opens. The host starts a turn at the
+        //    start of every backend run (and again when a run is continued after a takeover, with
+        //    the same turn index), before the agent's process exists, so a marker from an earlier
+        //    run, or from an earlier process of a continued turn, never vouches for a later run
+        //    that may have moved to the host. Otherwise the agent may be running on the host, so
+        //    the host is counted at its declared coverage (`unknown`: nothing observes it);
         //  - "unresolved": the call left the agent's own environment, to somewhere nothing can
         //    name. One environment that can never be covered is counted, so the step reads
         //    `unknown` whatever else was declared;
@@ -175,17 +180,41 @@ public struct HydrangeaTraceSummarizer: Sendable {
         // old traces).
         var declared: [String: HydrangeaTraceCoverage] = [:]
         var containers: [String] = []
-        // The containers whose declaration carried the agent's pid: they run this session's agent.
+        // The containers whose declaration carried the agent's pid IN THIS RUN: they run this
+        // session's agent. A marked declaration vouches for the step only when it belongs to the
+        // step's RUN: it is of the step's turn, it comes after the newest `turnStarted` of that turn
+        // before the step's window opens (events are walked in cursor order, so a later one empties
+        // the set), and it comes BEFORE the next `turnStarted` of that turn. A `turnStarted` at or
+        // after the window's opening (a run continued after a takeover, with the same turn index,
+        // perhaps in a container) starts the NEXT run: it neither takes the marker from the step that
+        // was running when it came, nor lets anything that run declares vouch for that step (the step
+        // may have run on the host). A marked declaration made inside the window but before any such
+        // `turnStarted` is of the step's own run (the agent restarted, or its start reached the trace
+        // after the step began), and counts. A marked declaration of another turn never counts.
         var agentContainers = Set<String>()
+        var nextRunStarted = false
+        let runBoundary = windowStart ?? windowEnd
         for event in events {
             if let windowEnd, event.cursor >= windowEnd { break }
+            if event.attribution.turn == turn, case .agentStep(let agent) = event.body,
+                agent.phase == .turnStarted
+            {
+                if runBoundary.map({ event.cursor < $0 }) ?? true {
+                    agentContainers.removeAll()
+                } else {
+                    nextRunStarted = true
+                }
+                continue
+            }
             guard case .environment(let environment) = event.body else { continue }
             let id = environment.environment.id
             declared[id] = environment.coverage
             if environment.environment.kind.known == .container {
                 containers.removeAll { $0 == id }
                 containers.append(id)
-                if environment.agentPid != nil { agentContainers.insert(id) }
+                if environment.agentPid != nil, event.attribution.turn == turn, !nextRunStarted {
+                    agentContainers.insert(id)
+                }
             }
         }
         var coverageByEnvironment: [String: HydrangeaTraceCoverage] = [:]

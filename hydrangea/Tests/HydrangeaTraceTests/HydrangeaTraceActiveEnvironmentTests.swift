@@ -86,11 +86,17 @@ import Testing
                 return
             }
             t.coverage = coverage
+            lastMarked = (environment, coverage)
             t.observe(
                 .environment(HydrangeaTraceEnvironment(
                     environment: environment, coverage: coverage, gate: "active", agentPid: 4242)),
                 at: tick(), source: .ingest)
         }
+
+        /// The container the agent's exec feed last marked, and the coverage it declared then: each
+        /// run's exec feed marks it again, right after that run's `turnStarted` (the sentinel pid
+        /// first; the real pid only follows a matching exec record, which these tests do not model).
+        var lastMarked: (environment: Ref, coverage: Coverage)?
 
         /// A kernel or shell event of `environment`, recorded at `coverage` (what that environment
         /// declared when the event was recorded).
@@ -103,7 +109,21 @@ import Testing
             t.observe(body, at: tick(), source: source)
         }
 
-        mutating func turn(_ index: Int) { signal(.turnStarted(turnIndex: index)) }
+        /// A run starts: `turnStarted`, then (when an earlier run marked a container and `remark` is
+        /// true) that run's exec feed marks the container again, as the app does per launch, with
+        /// the sentinel pid. `remark: false` models a turn whose agent did not start in the container
+        /// (a run that moved to the host).
+        mutating func turn(_ index: Int, remark: Bool = true) {
+            signal(.turnStarted(turnIndex: index))
+            guard remark, let marked = lastMarked else { return }
+            t.environment = marked.environment
+            t.coverage = marked.coverage
+            t.observe(
+                .environment(HydrangeaTraceEnvironment(
+                    environment: marked.environment, coverage: marked.coverage, gate: "active",
+                    agentPid: UInt32.max)),
+                at: tick(), source: .ingest)
+        }
 
         /// The call's start marker, the way the adapters build it.
         static func marker(_ index: Int, _ name: String) -> StepStarted {

@@ -162,6 +162,7 @@ swift_build_product() {
 echo "▸ Building $PRODUCT  (channel=$CHANNEL, config=$CONFIG)"
 swift_build_product "$PRODUCT"
 swift_build_product nucleic-power-helper
+swift_build_product nucleic-git-sandbox
 BIN_DIR="$(NUCLEIC_CHANNEL="$CHANNEL" swift build $SCRATCH_ARGS $DEBUG_INFO_ARGS -c "$CONFIG" --product "$PRODUCT" --show-bin-path)"
 
 # Build number: ./VERSION (release-maintained, monotonic) → env override → git commit count.
@@ -187,6 +188,14 @@ POWER_HELPER="$CONTENTS/MacOS/nucleic-power-helper"
 POWER_DAEMONS="$CONTENTS/Library/LaunchDaemons"
 mkdir -p "$POWER_DAEMONS"
 cp "$BIN_DIR/nucleic-power-helper" "$POWER_HELPER"
+# Host-git confinement helper (starts git under Seatbelt). `sign_one` below is silent for a missing file, so a bundle
+# without a usable helper must fail HERE: a regular, non-empty, executable file that is not a link.
+GIT_SANDBOX_HELPER="$CONTENTS/MacOS/nucleic-git-sandbox"
+cp "$BIN_DIR/nucleic-git-sandbox" "$GIT_SANDBOX_HELPER"
+if [ -L "$GIT_SANDBOX_HELPER" ] || [ ! -f "$GIT_SANDBOX_HELPER" ] || [ ! -s "$GIT_SANDBOX_HELPER" ] || [ ! -x "$GIT_SANDBOX_HELPER" ]; then
+  echo "error: $GIT_SANDBOX_HELPER is not an executable regular file; refusing to assemble a bundle without the git sandbox helper" >&2
+  exit 1
+fi
 cat > "$POWER_DAEMONS/$POWER_SERVICE.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -618,6 +627,10 @@ shopt -u nullglob
 # The root helper is nested code and must be signed before the enclosing app. Its embedded
 # __info_plist carries SMAuthorizedClients, which launchd enforces before accepting privileged XPC.
 sign_one "$POWER_HELPER"
+# The git sandbox helper: a bare Mach-O, signed like the power helper (hardened runtime for a real identity, no entitlement).
+# sign_one is a no-op for a missing file, so the check above is what guarantees it; verify the signature itself too.
+sign_one "$GIT_SANDBOX_HELPER"
+codesign --verify --strict "$GIT_SANDBOX_HELPER"
 
 # The embedded in-guest agent is nested code — sign it inside-out (like Sparkle) so the app's final
 # --deep --strict verify passes and, for a real identity, its designated requirement is STABLE across

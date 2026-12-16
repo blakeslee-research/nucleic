@@ -53,6 +53,8 @@ public actor SyncClient {
         // Hydrangea lock verbs (HYDRANGEA_SHARDING §17.5): the authority's arbitration answer for a
         // remote acquire, and its unsolicited push on every lock-ledger append.
         case hydrangeaLockDecision(HydrangeaLockDecisionMsg)
+        /// The batched, non-waiting answer to `hydrangeaLockTryAcquire` (exactly one per request).
+        case hydrangeaLockTryDecision(HydrangeaLockTryDecision)
         case hydrangeaLockLedgerAdvanced(HydrangeaHead)
         /// The owner pushed the current collapsed Bash summaries for a subscribed session (mesh
         /// session sync) — a viewer drops each line onto its matching card.
@@ -624,6 +626,7 @@ public actor SyncClient {
             case .hydrangeaShardData(let data): emit?.yield(.hydrangeaShardData(data))
             case .hydrangeaShardUnavailable(let un): emit?.yield(.hydrangeaShardUnavailable(un))
             case .hydrangeaLockDecision(let d): emit?.yield(.hydrangeaLockDecision(d))
+            case .hydrangeaLockTryDecision(let d): emit?.yield(.hydrangeaLockTryDecision(d))
             case .hydrangeaLockLedgerAdvanced(let head): emit?.yield(.hydrangeaLockLedgerAdvanced(head))
             case .toolSummaries(let b): emit?.yield(.toolSummaries(b))
             case .transcriptReverted(let r): emit?.yield(.transcriptReverted(r))

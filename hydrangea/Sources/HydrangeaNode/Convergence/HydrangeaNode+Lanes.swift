@@ -653,7 +653,8 @@ extension HydrangeaNode {
             .first(where: { $0.uuid == namespace })
         else { return nil }
         let domain = LockDomain(project.defaultBranch)
-        let port = HydrangeaNodeImplicitLockPort(
+        let portClock = serverDependencies.clock
+        var port = HydrangeaNodeImplicitLockPort(
             deviceID: device, projectUUID: namespace, domain: domain,
             engine: serverDependencies.lockEngine,
             remoteAuthority: { [weak self] in
@@ -671,6 +672,53 @@ extension HydrangeaNode {
                     projectUUID: namespace, domainRef: domain.ref, sessionID: holder,
                     paths: nil, requiredHeads: [], from: authority)
             })
+        // OPT-1.5 wire part: the batched, non-waiting request against an authority whose CURRENT
+        // connection announced `canTryAcquireLocks` (the capability is read on every ask: no live
+        // connection reads nil and nothing is sent), and the path-list release that goes with its
+        // shared holder. Today's per-path verbs stay for every other authority. No epoch is sent yet.
+        port.wireTry = { [weak self] holder, paths, authority in
+            guard let client = await self?.committedClient else { return nil }
+            return await client.runtime.hydrangeaLockTryAcquire(
+                projectUUID: namespace, domainRef: domain.ref, sessionID: holder, paths: paths,
+                authorityEpoch: nil, from: authority)
+        }
+        port.wireCapability = { [weak self] authority in
+            guard let client = await self?.committedClient else { return nil }
+            return await client.runtime.peerTriesLocks(authority)
+        }
+        port.wireReleasePaths = { [weak self] holder, paths, authority in
+            guard let client = await self?.committedClient else { return false }
+            return await client.runtime.hydrangeaLockRelease(
+                projectUUID: namespace, domainRef: domain.ref, sessionID: holder, paths: paths,
+                requiredHeads: [], from: authority)
+        }
+        // OPT-1.5 A4: a parked path the replicated lock fold shows held by another holder is not
+        // asked of a remote authority again until the port's backstop (30 s) has passed.
+        port.now = { portClock.now() }
+        port.heldElsewhere = { [weak self] paths in
+            guard let self else { return [] }
+            let fold = await self.durabilityRuntimeBox.withRuntime { runtime in
+                await runtime.lockFold(projectUUID: namespace)
+            } ?? nil
+            guard let held = fold?.domains[domain.ref]?.held else { return [] }
+            return HydrangeaImplicitFoldCheck.heldElsewhere(held: held, paths: paths, device: device)
+        }
+        // OPT-1.5 R2-F3b and the reconciliation: what the replicated fold shows held by THIS
+        // device's own implicit holder. Nil when the fold cannot be read (nothing is concluded).
+        port.heldByMe = { [weak self] in
+            guard let self else { return nil }
+            let fold = await self.durabilityRuntimeBox.withRuntime { runtime in
+                await runtime.lockFold(projectUUID: namespace)
+            } ?? nil
+            guard let fold else { return nil }
+            return HydrangeaImplicitFoldCheck.heldBy(
+                held: fold.domains[domain.ref]?.held ?? [:], device: device, project: namespace)
+        }
+        // R2-F3a: the port's own duty (release what is owed, reconcile with the fold) runs on a
+        // timer of its own, whether or not the user edits. The locks hold the loop, so it ends with
+        // them.
+        let settleClock = serverDependencies.clock
+        let settleLoop = HydrangeaImplicitSettleLoop(port: port, sleep: { try await settleClock.sleep($0) })
         let clock = serverDependencies.clock
         let parkedRoot = configuration.durabilityStoreRoot
             .appendingPathComponent("convergence", isDirectory: true)
@@ -681,6 +729,7 @@ extension HydrangeaNode {
         return ImplicitPathLocks(
             port: port, now: { clock.now() },
             park: { paths in
+                _ = settleLoop  // owned by the locks: it ends when they do
                 // The path stays out of the lane until its lock is granted (D14: the parked set
                 // is in `parked.json`, so it stays out across a restart too).
                 log.append(

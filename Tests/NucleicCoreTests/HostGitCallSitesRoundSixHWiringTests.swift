@@ -50,7 +50,7 @@ private enum WB {
     @discardableResult
     static func git(
         _ arguments: [String], in directory: String, allowFailure: Bool = false
-    ) throws -> (status: Int32, out: String) {
+    ) async throws -> (status: Int32, out: String) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         process.arguments = ["git"] + identity + arguments
@@ -71,12 +71,8 @@ private enum WB {
         process.standardOutput = handle
         process.standardError = FileHandle.nullDevice
         process.standardInput = FileHandle.nullDevice
-        let exited = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in exited.signal() }
-        try process.run()
-        if exited.wait(timeout: .now() + 30) == .timedOut {
-            process.terminate()
-            _ = exited.wait(timeout: .now() + 5)
+        // Suspends (no cooperative-pool thread held); past the bound the child is ended by its pid.
+        guard try await AsyncTestLatch.runProcess(process, within: 30) else {
             throw WBFailure("git \(arguments.first ?? "") timed out")
         }
         let out = String(decoding: try Data(contentsOf: output), as: UTF8.self)
@@ -112,23 +108,23 @@ private enum WB {
         try? String(contentsOfFile: path, encoding: .utf8)
     }
 
-    static func tip(_ ref: String, in directory: String) throws -> String {
-        try git(["rev-parse", "--verify", ref + "^{commit}"], in: directory).out
+    static func tip(_ ref: String, in directory: String) async throws -> String {
+        try await git(["rev-parse", "--verify", ref + "^{commit}"], in: directory).out
     }
 
     /// The git directory of the checkout at `workTree` (a linked worktree's admin directory), absolute.
-    static func gitDir(of workTree: String) throws -> String {
-        try git(["rev-parse", "--absolute-git-dir"], in: workTree).out
+    static func gitDir(of workTree: String) async throws -> String {
+        try await git(["rev-parse", "--absolute-git-dir"], in: workTree).out
     }
 
     /// Writes `name` with `contents` in the checkout at `directory`, commits it on whatever branch is checked out there,
     /// and returns the new commit.
     @discardableResult
-    static func commit(_ name: String, _ contents: String, message: String, in directory: String) throws -> String {
+    static func commit(_ name: String, _ contents: String, message: String, in directory: String) async throws -> String {
         try Data(contents.utf8).write(to: URL(fileURLWithPath: directory + "/" + name))
-        try git(["add", "--", name], in: directory)
-        try git(["commit", "-q", "-m", message], in: directory)
-        return try tip("HEAD", in: directory)
+        try await git(["add", "--", name], in: directory)
+        try await git(["commit", "-q", "-m", message], in: directory)
+        return try await tip("HEAD", in: directory)
     }
 
     /// The journal's records of `kind` for the repository at `root`.
@@ -145,8 +141,8 @@ private enum WB {
     static func conflictingChat(_ repo: GitTestRepo, slug: String) async throws -> (project: Project, worktree: Worktree) {
         let project = repo.project()
         let worktree = try await GitWorktreeManager().create(for: .generate(), in: project, base: "main", slug: slug)
-        try commit("f.txt", "chat\n", message: "chat side", in: worktree.path)
-        try commit("f.txt", "main\n", message: "main side", in: repo.root)
+        try await commit("f.txt", "chat\n", message: "chat side", in: worktree.path)
+        try await commit("f.txt", "main\n", message: "main side", in: repo.root)
         return (project, worktree)
     }
 
@@ -259,7 +255,7 @@ struct HostGitThrownPorcelainRoundSixHWiringTests {
         defer { standIn.cleanup() }
         let (project, wt) = try await WB.conflictingChat(repo, slug: "wb-rebase-cut")
         let chatRef = "refs/heads/" + wt.branch
-        let before = try WB.tip(chatRef, in: repo.root)
+        let before = try await WB.tip(chatRef, in: repo.root)
         try standIn.setAction("""
             case " $* " in *" rebase "*" --end-of-options "*) '\(standIn.realGit)' "$@"; \(WBStandIn.flood); exit 1 ;; esac
             """)
@@ -277,12 +273,12 @@ struct HostGitThrownPorcelainRoundSixHWiringTests {
         let error = try #require(thrown, "the ship did not throw")
         #expect((error as? HostGitRefusal) == .outputTooLarge, "\(error)")
         try #require(!standIn.calls(with: ["rebase", "--end-of-options"]).isEmpty, "the rebase never ran")
-        let gitDir = try WB.gitDir(of: wt.path)
+        let gitDir = try await WB.gitDir(of: wt.path)
         #expect(!WB.exists(gitDir + "/rebase-merge") && !WB.exists(gitDir + "/rebase-apply"), "a rebase is in progress")
         #expect(!standIn.calls(with: ["rebase", "--abort"]).isEmpty, "no abort ran")
-        #expect(try WB.tip(chatRef, in: repo.root) == before)
-        #expect(try WB.git(["symbolic-ref", "HEAD"], in: wt.path).out == chatRef)
-        #expect(try WB.git(["status", "--porcelain"], in: wt.path).out.isEmpty)
+        #expect(try await WB.tip(chatRef, in: repo.root) == before)
+        #expect(try await WB.git(["symbolic-ref", "HEAD"], in: wt.path).out == chatRef)
+        #expect(try await WB.git(["status", "--porcelain"], in: wt.path).out.isEmpty)
         #expect(try await WB.records(kind: GitOperationRecord.integrateKind, in: repo.root).isEmpty)
     }
 
@@ -310,11 +306,11 @@ struct GitJournalSquashMessageRoundSixHWiringTests {
         let standIn = try WBStandIn()
         defer { standIn.cleanup() }
         let root = repo.root
-        try WB.git(["checkout", "-q", "-b", "wb-side"], in: root)
-        let side = try WB.commit("s.txt", "s\n", message: "side", in: root)
-        try WB.git(["checkout", "-q", "main"], in: root)
-        let head = try WB.tip("HEAD", in: root)
-        try WB.git(["merge", "-q", "--squash", "wb-side"], in: root)
+        try await WB.git(["checkout", "-q", "-b", "wb-side"], in: root)
+        let side = try await WB.commit("s.txt", "s\n", message: "side", in: root)
+        try await WB.git(["checkout", "-q", "main"], in: root)
+        let head = try await WB.tip("HEAD", in: root)
+        try await WB.git(["merge", "-q", "--squash", "wb-side"], in: root)
         let identity = try #require(await GitOperationSafety.identity(of: root, git: GitRunner()))
         let gitDir = identity.gitDir
         try #require(WB.read(gitDir + "/SQUASH_MSG")?.contains(side) == true, "git wrote no SQUASH_MSG naming the source")
@@ -343,7 +339,7 @@ struct GitJournalSquashMessageRoundSixHWiringTests {
         }
         try #require(!standIn.calls(with: ["reset", "--merge", "HEAD"]).isEmpty, "recovery never reset the squash")
         #expect(WB.exists(gitDir + "/SQUASH_MSG/kept"), "the removal went into a folder named SQUASH_MSG")
-        #expect(try WB.git(["diff", "--cached", "--quiet"], in: root, allowFailure: true).status == 0)
+        #expect(try await WB.git(["diff", "--cached", "--quiet"], in: root, allowFailure: true).status == 0)
         if case .completed = settlement {} else { Issue.record("expected the record to complete, got \(settlement)") }
     }
 }

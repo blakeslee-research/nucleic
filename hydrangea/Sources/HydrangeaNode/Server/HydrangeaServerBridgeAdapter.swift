@@ -86,8 +86,11 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
             // Tenancy plan §7.1 (decision s): this build enforces the guest rules at every serving
             // site, so it says so; the node's flag is a test seam standing in for build 1042.
             let enforcesGuests = await node?.advertisesCanEnforceGuests ?? true
+            // OPT-1.5: stamped last, from the node's fact alone (a lock authority exists): a host
+            // with no authority never claims the batched lock request, and no embedder's bridge can.
+            let triesLocks = await node?.advertisesCanTryAcquireLocks ?? false
             guard let enabled = await node?.directPathEnabled(generationID: generationID) else {
-                return base.replacingTransferEnabled(
+                var stamped = base.replacingTransferEnabled(
                     transferPayloadsAvailable,
                     hydrangeaStorage: .replaced(storageAdvertisement),
                     liveViewsServed: liveViewsServed, lanesServed: lanesServed,
@@ -97,8 +100,10 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
                     canEnforceGuests: enforcesGuests,
                     canHoldVaultEntries: await node?.advertisesCanHoldVaultEntries ?? false,
                     canHostVaultExecutors: await node?.advertisesCanHostVaultExecutors ?? false)
+                stamped.canTryAcquireLocks = triesLocks
+                return stamped
             }
-            return base.replacingNodeCapabilities(
+            var stamped = base.replacingNodeCapabilities(
                 directPathEnabled: enabled,
                 transferEnabled: transferPayloadsAvailable,
                 hydrangeaStorage: .replaced(storageAdvertisement),
@@ -112,6 +117,8 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
                 // Bridged direct (plan §3.2): the host coordinator and the client uplink are node
                 // code; a bridged leg rides the direct-path mux, so it needs that path on too.
                 canBridge: enabled && BridgePathSetting.enabled())
+            stamped.canTryAcquireLocks = triesLocks
+            return stamped
         }
     }
     var hostKind: PeerKind { get async { await hostBridge.hostKind } }
@@ -398,6 +405,26 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
     ) async -> Bool {
         if await refusesGuestSender(deviceID, verb: "hydrangeaLockRelease") { return false }
         return await node?.lockRelease(request, from: deviceID) ?? false
+    }
+    /// The batched, non-waiting request (OPT-1.5). The `??` default is the fail-closed answer for a
+    /// deallocated node: nothing granted, nothing taken.
+    func hydrangeaLockTryAcquire(
+        _ request: HydrangeaLockTryRequest, from deviceID: String
+    ) async -> HydrangeaLockTryDecision {
+        // T3: a guest neither acquires nor releases a lock.
+        if await refusesGuestSender(deviceID, verb: "hydrangeaLockTryAcquire") {
+            return HydrangeaLockTryDecision(
+                requestID: request.requestID, projectUUID: request.projectUUID,
+                domainRef: request.domainRef, sessionID: request.sessionID,
+                granted: [], denied: [], refusal: .notPermitted)
+        }
+        guard let node else {
+            return HydrangeaLockTryDecision(
+                requestID: request.requestID, projectUUID: request.projectUUID,
+                domainRef: request.domainRef, sessionID: request.sessionID,
+                granted: [], denied: [], refusal: .notAuthority)
+        }
+        return await node.lockTryAcquire(request, from: deviceID)
     }
 
     func broadcasts() async -> AsyncStream<HostBroadcast> {

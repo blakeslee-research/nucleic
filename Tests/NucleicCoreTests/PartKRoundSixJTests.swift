@@ -42,7 +42,7 @@ struct PartKRoundSixJTests {
     /// Revert (j-transfer-fifo): TransferGit.swift `attributesUseLFS(rootPath:)` body replaced by `if let contents = try?
     /// String(contentsOfFile: attrs, encoding: .utf8) { return contents.contains("filter=lfs") }; return false`: the read
     /// opens the FIFO (released by the blocked writer) and `wasReleased` is true.
-    @Test(.timeLimit(.minutes(1))) func theTransferProbeSkipsAFifoGitattributes() throws {
+    @Test(.timeLimit(.minutes(1))) func theTransferProbeSkipsAFifoGitattributes() async throws {
         let scratch = try PK5Scratch()
         defer { scratch.cleanup() }
         let fifoRoot = try scratch.folder("fifo")
@@ -63,10 +63,11 @@ struct PartKRoundSixJTests {
         #expect(!TransferGitProbe.attributesUseLFS(rootPath: emptyRoot))
         #expect(!TransferGitProbe.attributesUseLFS(rootPath: bigRoot))
 
-        let writer = PK5BlockedWriter(fifo: fifoRoot + "/.gitattributes")
-        defer { writer.release() }
+        let writer = await PK5BlockedWriter.start(fifo: fifoRoot + "/.gitattributes")
         #expect(!TransferGitProbe.attributesUseLFS(rootPath: fifoRoot))
-        #expect(!writer.wasReleased(), "the probe opened the pipe")
+        #expect(!(await writer.wasReleased()), "the probe opened the pipe")
+        // Nothing between the start and here throws, so this runs on every path (a `defer` cannot await).
+        await writer.release()
     }
 }
 
@@ -77,20 +78,27 @@ private func pk5Hex() -> String {
     String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8)).lowercased()
 }
 
-/// A writer blocked in `open(fifo, O_WRONLY)` on a background thread: anything that opens the FIFO for reading (even with
+/// A writer blocked in `open(fifo, O_WRONLY)` on its own thread: anything that opens the FIFO for reading (even with
 /// `O_NONBLOCK`) releases it. `wasReleased` asks whether it was (waits up to a second); `release` opens the FIFO for
-/// reading itself, so the thread always ends.
+/// reading itself, so the thread always ends. Every wait suspends (`AsyncTestLatch`, `Task.sleep`): the test holds no
+/// thread of the cooperative pool while the writer sits in `open`.
 private final class PK5BlockedWriter: @unchecked Sendable {
     private let fifo: String
-    private let opened = DispatchSemaphore(value: 0)
-    private let ended = DispatchSemaphore(value: 0)
+    private let opened = AsyncTestLatch()
+    private let ended = AsyncTestLatch()
 
-    init(fifo: String) {
+    private init(fifo: String) {
         self.fifo = fifo
-        let started = DispatchSemaphore(value: 0)
-        let opened = self.opened
-        let ended = self.ended
-        DispatchQueue.global().async {
+    }
+
+    /// Starts the writer on a dedicated thread (never the global queue, whose threads can arrive late under load) and
+    /// returns once that thread has started and had a moment to get inside `open`.
+    static func start(fifo: String) async -> PK5BlockedWriter {
+        let writer = PK5BlockedWriter(fifo: fifo)
+        let started = AsyncTestLatch()
+        let opened = writer.opened
+        let ended = writer.ended
+        Thread.detachNewThread {
             started.signal()
             let descriptor = open(fifo, O_WRONLY)
             if descriptor >= 0 {
@@ -99,21 +107,22 @@ private final class PK5BlockedWriter: @unchecked Sendable {
             }
             ended.signal()
         }
-        started.wait()
+        _ = await started.wait(seconds: 30)
         // Lets the thread get inside `open`; a thread that has not got there yet can only make a reverted build pass,
         // never a good one fail.
-        Thread.sleep(forTimeInterval: 0.3)
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        return writer
     }
 
     /// True when the writer's `open` returned within `seconds` because something opened the FIFO for reading.
-    func wasReleased(within seconds: Double = 1) -> Bool {
-        opened.wait(timeout: .now() + seconds) == .success
+    func wasReleased(within seconds: Double = 1) async -> Bool {
+        await opened.wait(seconds: seconds)
     }
 
     /// Opens the FIFO for reading until the writer's thread has ended (bounded), then closes it.
-    func release() {
+    func release() async {
         let reader = open(fifo, O_RDONLY | O_NONBLOCK)
-        _ = ended.wait(timeout: .now() + 10)
+        _ = await ended.wait(seconds: 10)
         if reader >= 0 { _ = close(reader) }
     }
 }

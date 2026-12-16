@@ -303,6 +303,14 @@ public protocol SyncHostBridge: Sendable {
     /// Release a remote session's locks (`paths == nil` = all). True only after the authority
     /// accepted, applied, and durably observed the corresponding ledger mutation.
     func hydrangeaLockRelease(_ request: HydrangeaLockRequest, from deviceID: String) async -> Bool
+    /// Arbitrate a remote holder's batched, non-waiting request (`hydrangeaLockTryAcquire`): every
+    /// path decided on its own in one engine turn under ONE holder, one ledger record for the
+    /// granted set, never parks. The caller runs it off the message loop. Defaulted to a
+    /// `notPermitted` refusal, so a bridge with no lock authority compiles unchanged and never
+    /// grants (it does not advertise `canTryAcquireLocks` either).
+    func hydrangeaLockTryAcquire(
+        _ request: HydrangeaLockTryRequest, from deviceID: String
+    ) async -> HydrangeaLockTryDecision
 
     /// Live host-side changes to fan out to subscribed clients. One shared stream; `SyncHost`
     /// multiplexes per-connection filtering/verbosity on top.
@@ -577,6 +585,17 @@ public protocol SyncHostBridge: Sendable {
 
 extension SyncHostBridge {
     public func laneRoleSwitch(_ roleSwitch: LaneRoleSwitch, from peer: SyncLanePeer) async {}
+}
+
+extension SyncHostBridge {
+    public func hydrangeaLockTryAcquire(
+        _ request: HydrangeaLockTryRequest, from deviceID: String
+    ) async -> HydrangeaLockTryDecision {
+        HydrangeaLockTryDecision(
+            requestID: request.requestID, projectUUID: request.projectUUID,
+            domainRef: request.domainRef, sessionID: request.sessionID,
+            granted: [], denied: [], refusal: .notPermitted)
+    }
 }
 
 extension SyncHostBridge {

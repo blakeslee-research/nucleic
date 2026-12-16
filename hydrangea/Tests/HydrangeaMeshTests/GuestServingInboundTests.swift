@@ -442,6 +442,19 @@ struct GuestInboundRow: Sendable, CustomTestStringConvertible {
             "hydrangeaShardAck", answer: nil),
         row(.hydrangeaLockAcquire(lock("lock-1")), "hydrangeaLockAcquire", answer: lockRefused("lock-1")),
         row(.hydrangeaLockRelease(lock("lock-2")), "hydrangeaLockRelease", answer: lockRefused("lock-2")),
+        // The batched lock request (OPT-1.5): a guest is refused like the other lock verbs, and its
+        // one decision is a refusal that names nothing granted and nothing denied.
+        row(.hydrangeaLockTryAcquire(HydrangeaLockTryRequest(
+            requestID: "lock-3", projectUUID: uuid, domainRef: "main",
+            sessionID: granted.rawValue, paths: ["Sources/App.swift"])),
+            "hydrangeaLockTryAcquire",
+            answer: { event in
+                if case .hydrangeaLockTryDecision(let decision) = event {
+                    return decision.requestID == "lock-3" && decision.refusal == .notPermitted
+                        && decision.granted.isEmpty && decision.denied.isEmpty
+                }
+                return false
+            }),
         // The lane refusal's frame is not an event; `laneFollowIsRefusedForEverySubject` checks it.
         row(.laneFollow(LaneFollowRequest(subject: .session(sessionID: granted))), "laneFollow",
             answer: nil),

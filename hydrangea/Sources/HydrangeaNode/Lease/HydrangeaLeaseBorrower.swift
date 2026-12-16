@@ -12,6 +12,10 @@ enum HydrangeaLeaseClientError: Error, Sendable, Equatable {
     /// sending again (`HydrangeaLeaseRemoteProcess.maxRetainedStdinBytes`), so the command can
     /// never get its whole input. The command was stopped and the process failed (OPT-0.7, F3).
     case stdinLost
+    /// The remote command's stdin was closed on the grantor without this side closing it (the
+    /// command closed its stdin or exited, so a write to it failed): nothing written now can reach
+    /// it, as a local pipe fails with EPIPE (lease stdin flow control, stage 1).
+    case stdinClosed
 }
 
 extension HydrangeaLeaseClientError: LocalizedError {
@@ -23,6 +27,8 @@ extension HydrangeaLeaseClientError: LocalizedError {
             "The input stream to the remote command was lost (more input was written than the "
                 + "host had acknowledged, and part of it did not arrive), so the command was "
                 + "stopped."
+        case .stdinClosed:
+            "The remote command's input is closed (the command closed its stdin or exited)."
         }
     }
 }
@@ -353,7 +359,7 @@ actor HydrangeaLeaseBorrower: WorkspaceLeaseClient {
         let reader = Task { [weak self] in
             do {
                 for try await frame in view.frames {
-                    await self?.receive(frame, from: grantor)
+                    await self?.receive(frame, from: grantor, on: view)
                 }
             } catch {}
             await self?.channelEnded(view, from: grantor)
@@ -371,21 +377,31 @@ actor HydrangeaLeaseBorrower: WorkspaceLeaseClient {
         try? await ensureChannel(grantor)
     }
 
+    /// Returns the input's `inputSeq` on the view it went out on: a busy refusal names it
+    /// (`inputRejected`), and the stdin send that owns it is repaired from it (stage 1, D).
+    @discardableResult
     private func send(
         _ input: WorkspaceLeaseInput, blob: Data? = nil, to grantor: String
-    ) async throws {
+    ) async throws -> UInt64 {
         try await ensureChannel(grantor)
         guard let view = channels[grantor]?.view else {
             throw HydrangeaLeaseClientError.lost(.grantorUnreachable)
         }
-        try await view.send(input.body(), blob: blob)
+        return try await view.send(input.body(), blob: blob)
     }
 
     // MARK: - Frames
 
-    private func receive(_ frame: LiveViewFrame, from grantor: String) async {
+    private func receive(_ frame: LiveViewFrame, from grantor: String, on view: LiveView) async {
         let now = clock.now()
         var effects = table.channelEpoch(frame.epoch, from: grantor, now: now)
+        // The mux refused an input (`{"inputRejected": seq, "reason": …}`): a stdin input among
+        // them is marked unsent and sent again from there after a backoff, without waiting for a
+        // probe (lease stdin flow control, stage 1, D). Only the current view's: an input seq
+        // numbers inputs of one view, so an older view's refusal names nothing sent now.
+        if let refused = Self.refusedInputSeq(frame.body), channels[grantor]?.view === view {
+            refuse(refused, grantor: grantor)
+        }
         // `inputRejected` and future shapes do not decode as an event: they still renew.
         if let event = try? WorkspaceLeaseEvent(body: frame.body) {
             effects += table.receive(event, from: grantor, now: now)
@@ -410,6 +426,29 @@ actor HydrangeaLeaseBorrower: WorkspaceLeaseClient {
         }
         await perform(effects)
         reschedule()
+    }
+
+    /// The seq of a mux refusal frame `{"inputRejected": seq, "reason": …}`; nil for anything else.
+    static func refusedInputSeq(_ body: JSONValue) -> UInt64? {
+        guard case .object(let fields) = body, case .number(let seq)? = fields["inputRejected"],
+            seq >= 1, seq <= Double(UInt64.max / 2), seq.rounded() == seq
+        else { return nil }
+        return UInt64(seq)
+    }
+
+    /// A refused input: the command whose stdin send it was marks it unsent, and its re-send runs
+    /// at the backoff's end (or at the next heartbeat, whichever comes first).
+    private func refuse(_ seq: UInt64, grantor: String) {
+        for command in commands.values where command.grantor == grantor {
+            guard let due = command.process.inputRejected(seq: seq) else { continue }
+            let process = command.process
+            let clock = clock
+            Task {
+                try? await clock.sleep(.milliseconds(Int64((due * 1000).rounded(.up))))
+                process.retryRefusedStdin()
+            }
+            return
+        }
     }
 
     private func accept(_ header: LeaseExecOutputHeader, bytes: Data, from grantor: String) {
@@ -738,7 +777,32 @@ final class HydrangeaLeaseEventHub: @unchecked Sendable {
 /// view's input limit. The line port is an adapter over the byte port (`ProcessLineAdapter`, an
 /// unterminated tail delivered at the end).
 final class HydrangeaLeaseRemoteProcess: WorkspaceExecCompletionNoting, @unchecked Sendable {
-    typealias Send = @Sendable (WorkspaceLeaseInput, Data?) async throws -> Void
+    /// Hands one input to the transport; returns its `inputSeq` on the current view (nil when
+    /// unknown), which a busy refusal names.
+    typealias Send = @Sendable (WorkspaceLeaseInput, Data?) async throws -> UInt64?
+
+    /// The rules of lease stdin flow control stage 1 that the borrower applies; all on in
+    /// production. Off, the borrower behaves as before stage 1 (tests use that as the reference
+    /// peer of the current version, and the proof rows).
+    struct StdinRules: OptionSet, Sendable {
+        let rawValue: Int
+        /// D: a busy refusal (`inputRejected`) re-sends from the refused input after a backoff.
+        static let honourRefusals = StdinRules(rawValue: 1 << 0)
+        /// R8-2: a proof at the same heartbeat as a later failed send re-sends from the proven chunk.
+        static let provenFirst = StdinRules(rawValue: 1 << 1)
+        /// R8-4: a go-back sends adjacent retained chunks as inputs of up to `maxStdinChunkBytes`.
+        static let coalesceGoBack = StdinRules(rawValue: 1 << 2)
+        /// C, as the borrower sees it: a write after the grantor closed stdin that this side did
+        /// not close throws `stdinClosed`.
+        static let closedThrows = StdinRules(rawValue: 1 << 3)
+        static let stage1: StdinRules = [.honourRefusals, .provenFirst, .coalesceGoBack, .closedThrows]
+        static let current: StdinRules = []
+    }
+
+    /// The first wait after a refusal before the refused input is sent again; doubled at every
+    /// further refusal up to ``refusalBackoffCap``, and reset when the grantor's cursor moves.
+    static let refusalBackoff: TimeInterval = 0.25
+    static let refusalBackoffCap: TimeInterval = 4
 
     /// The most stdin bytes in one input: well under `LiveViewLimits.maxInputBlobBytes`.
     static let maxStdinChunkBytes = 256 * 1024
@@ -826,20 +890,56 @@ final class HydrangeaLeaseRemoteProcess: WorkspaceExecCompletionNoting, @uncheck
     private var probeCount = 0
     private var lastProbeAt: ContinuousClock.Instant?
     private var waiters: [CheckedContinuation<Int32, Never>] = []
+    let rules: StdinRules
+    /// The stdin inputs handed over on the current channel and not yet passed by the cursor, by
+    /// their `inputSeq`: what a refusal names (stage 1, D).
+    private var sentBySeq: [UInt64: SentInput] = [:]
+    /// When the refused input is sent again, and the wait the next refusal schedules.
+    private var refusalRetryAt: ContinuousClock.Instant?
+    private var refusalWait = HydrangeaLeaseRemoteProcess.refusalBackoff
+    /// Refusals this process acted on, and re-sends their retries made (tests, diagnostics).
+    private var refusalsHonoured = 0
+    /// Re-send rounds a refusal caused since the grantor's cursor last moved. The first round sends
+    /// everything retained from the lowest refused input (the mux had no room for it a moment ago,
+    /// and may have room now); every later round, while the cursor has not moved, sends that one
+    /// input only (at most ``maxStdinChunkBytes``): a mux that stays full costs one input per
+    /// backoff, not the retained window (up to 16 MiB) per backoff. The cursor moving ends it.
+    private var refusalRound = 0
+    /// Refusals that named an input whose send had not registered yet (the transport returned its
+    /// `inputSeq`, the refusal came in before `didSend` recorded it): applied when it registers.
+    /// Bounded; cleared with the channel.
+    private var earlyRefusals: Set<UInt64> = []
+    private static let maxEarlyRefusals = 256
+    /// Stdin bytes queued by re-send rounds (go-backs and refusal retries; not first sends, not
+    /// probes): what a stalled mux costs in traffic (tests, diagnostics).
+    private var resentBytes = 0
 
     /// One queued input: stdin and its EOF say which record their send completes.
     private struct StdinOp: Sendable {
         let input: WorkspaceLeaseInput
         let blob: Data?
         let record: StdinRecord?
+        /// Stdin only: where the input ends.
+        var end: UInt64 = 0
     }
 
     private enum StdinRecord: Sendable, Equatable {
         /// The chunk that starts at this offset.
         case chunk(UInt64)
+        /// Adjacent chunks sent as one input by a go-back (R8-4), by their start offsets.
+        case chunks([UInt64])
         case eof
         /// A probe (part of a chunk): no send state, but stdin all the same.
         case probe
+    }
+
+    /// One stdin input as it was handed over: which records it completes, on which channel, at
+    /// which send, and where it ends.
+    private struct SentInput {
+        let record: StdinRecord
+        let channel: UInt64
+        let sentAt: ContinuousClock.Instant
+        let end: UInt64
     }
 
     /// When an input was last handed to the transport, and on which channel (OPT-0.7.1).
@@ -849,6 +949,11 @@ final class HydrangeaLeaseRemoteProcess: WorkspaceExecCompletionNoting, @uncheck
         /// Nil: never handed over, or the last attempt failed. On the monotonic clock.
         var sentAt: ContinuousClock.Instant?
         var channel: UInt64 = 0
+        /// The `inputSeq` the last successful send had on its view (what a refusal names); a
+        /// refusal acts only on the send that still holds it, whatever the clock says.
+        var seq: UInt64?
+        /// The last send was refused by the mux (busy): the chunk is stale because of that.
+        var refused = false
     }
 
     private struct SentStdin {
@@ -874,12 +979,14 @@ final class HydrangeaLeaseRemoteProcess: WorkspaceExecCompletionNoting, @uncheck
         leaseID: UUID, execID: UUID, grantorDeviceID: String = "grantor", send: @escaping Send,
         now: @escaping @Sendable () -> Date = { Date() },
         monotonic: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now },
-        roundTrip: @escaping @Sendable () -> TimeInterval? = { nil }
+        roundTrip: @escaping @Sendable () -> TimeInterval? = { nil },
+        rules: StdinRules = .stage1
     ) {
         self.leaseID = leaseID
         self.execID = execID
         self.grantorDeviceID = grantorDeviceID
         self.monotonic = monotonic
+        self.rules = rules
         // The first heartbeat is timed from here: a command's input is waited for from its start.
         let start = monotonic()
         self.lastHeartbeatAt = start
@@ -896,10 +1003,10 @@ final class HydrangeaLeaseRemoteProcess: WorkspaceExecCompletionNoting, @uncheck
                 if op.record != nil, self?.stdinIntegrityIsLost == true { continue }
                 let channel = self?.willSend(op.record)
                 do {
-                    try await send(op.input, op.blob)
-                    self?.didSend(op.record, on: channel, sent: true)
+                    let seq = try await send(op.input, op.blob)
+                    self?.didSend(op.record, on: channel, sent: true, seq: seq, end: op.end)
                 } catch {
-                    self?.didSend(op.record, on: channel, sent: false)
+                    self?.didSend(op.record, on: channel, sent: false, seq: nil, end: op.end)
                 }
             }
         }
@@ -939,11 +1046,16 @@ final class HydrangeaLeaseRemoteProcess: WorkspaceExecCompletionNoting, @uncheck
     ///
     /// Throws `HydrangeaLeaseClientError.stdinLost` once a chunk the grantor is missing was dropped
     /// by the retention bound (see ``grantorHoldsStdin(through:closed:)``): the input can no longer
-    /// reach the command whole, and the command was stopped.
+    /// reach the command whole, and the command was stopped. Throws
+    /// `HydrangeaLeaseClientError.stdinClosed` once the grantor reported the command's stdin closed
+    /// without this side closing it (the command closed it, or a write to it failed).
     func writeBytes(_ data: Data) throws {
         guard !data.isEmpty else { return }
         try lock.withLock {
             guard !stdinIntegrityLost else { throw HydrangeaLeaseClientError.stdinLost }
+            if rules.contains(.closedThrows), stdinClosedOnGrantor, stdinEOFAt == nil {
+                throw HydrangeaLeaseClientError.stdinClosed
+            }
             var start = data.startIndex
             while start < data.endIndex {
                 let end = data.index(start, offsetBy: Self.maxStdinChunkBytes, limitedBy: data.endIndex)
@@ -952,7 +1064,7 @@ final class HydrangeaLeaseRemoteProcess: WorkspaceExecCompletionNoting, @uncheck
                 keepForResend(chunk, at: stdinOffset)
                 stdinOps.yield(StdinOp(
                     input: .stdin(LeaseExecStdin(leaseID: leaseID, execID: execID, offset: stdinOffset)),
-                    blob: chunk, record: .chunk(stdinOffset)))
+                    blob: chunk, record: .chunk(stdinOffset), end: stdinOffset + UInt64(chunk.count)))
                 stdinOffset += UInt64(chunk.count)
                 start = end
             }
@@ -988,7 +1100,7 @@ final class HydrangeaLeaseRemoteProcess: WorkspaceExecCompletionNoting, @uncheck
             stdinOps.yield(StdinOp(
                 input: .stdin(LeaseExecStdin(
                     leaseID: leaseID, execID: execID, offset: stdinOffset, eof: true)),
-                blob: Data(), record: .eof))
+                blob: Data(), record: .eof, end: stdinOffset))
         }
     }
 
@@ -1041,6 +1153,10 @@ final class HydrangeaLeaseRemoteProcess: WorkspaceExecCompletionNoting, @uncheck
                 sentStdinBytes = 0
                 droppedStdin = []
                 probeEnds = []
+                sentBySeq = [:]
+                refusalRetryAt = nil
+                refusalRound = 0
+                earlyRefusals = []
                 stdinClosedOnGrantor = true
                 return false
             }
@@ -1056,6 +1172,13 @@ final class HydrangeaLeaseRemoteProcess: WorkspaceExecCompletionNoting, @uncheck
                 reportedCursor = offset
                 progressAt = tick
                 cursorSeenAt = tick
+                // The grantor took more: refusals back off from the start again, and the inputs
+                // it passed can no longer be refused into a loss.
+                refusalWait = Self.refusalBackoff
+                refusalRound = 0
+                if !sentBySeq.isEmpty {
+                    sentBySeq = sentBySeq.filter { $0.value.end > offset || $0.value.record == .eof }
+                }
             } else if !inSequence {
                 progressAt = tick
             }
@@ -1086,11 +1209,21 @@ final class HydrangeaLeaseRemoteProcess: WorkspaceExecCompletionNoting, @uncheck
                 sentStdinBytes = 0
                 droppedStdin = []
                 probeEnds = []
+                sentBySeq = [:]
+                refusalRetryAt = nil
+                refusalRound = 0
+                earlyRefusals = []
                 return true
             }
-            // A failed send or an earlier channel: from the first such chunk, everything once.
+            // A failed send, a refusal or an earlier channel: from the first such chunk,
+            // everything once. When a probe proved a loss at this same heartbeat the go-back
+            // starts at the cursor instead, which covers both (R8-2: otherwise the proven chunk
+            // waited for a new probe cycle, long enough to leave retention).
             if let first = sentStdin.firstIndex(where: { isStale($0.send) }) {
-                resendRetained(from: first, cursor: offset)
+                let from = proven && rules.contains(.provenFirst) ? sentStdin.startIndex : first
+                // A chunk stale because the mux refused it is sent again in rounds (see `refusalRound`).
+                let single = from == first && refusalSingle(refused: sentStdin[first].send.refused)
+                resendRetained(from: from, cursor: offset, single: single)
                 return false
             }
             // A probe proved a loss on this channel: everything from the cursor, once.
@@ -1136,6 +1269,109 @@ final class HydrangeaLeaseRemoteProcess: WorkspaceExecCompletionNoting, @uncheck
             probeEnds = []
             probedCursor = nil
             probeCount = 0
+            // Input seqs number one view's inputs: none names anything on the new one. Rule 1
+            // re-sends everything from the old channel at the first heartbeat.
+            sentBySeq = [:]
+            refusalRetryAt = nil
+            refusalRound = 0
+            earlyRefusals = []
+        }
+    }
+
+    /// The mux refused input `seq` as busy (`inputRejected`; stage 1, D). When it was a stdin
+    /// input of this command on the current channel that the grantor has not passed, and its
+    /// records' last send was that very input, they are marked unsent, and the re-send from the
+    /// first of them is due after the backoff (0.25 s, doubling to 4 s at each further refusal,
+    /// reset when the cursor moves; the next heartbeat may do it earlier, by rule 1). Returns the
+    /// seconds until that re-send when this refusal scheduled it, else nil. A refused probe is
+    /// ignored (the next probe repeats it); so is a refusal of an input already passed, or of one
+    /// sent again since.
+    func inputRejected(seq: UInt64) -> TimeInterval? {
+        lock.withLock { () -> TimeInterval? in
+            guard rules.contains(.honourRefusals), !completed, !stdinClosedOnGrantor,
+                !stdinIntegrityLost
+            else { return nil }
+            guard let sent = sentBySeq.removeValue(forKey: seq) else {
+                // Not registered (yet): the transport returned this input's seq and the refusal came
+                // in before `didSend` recorded it. Kept (bounded) and applied when it registers.
+                if earlyRefusals.count < Self.maxEarlyRefusals { earlyRefusals.insert(seq) }
+                return nil
+            }
+            guard sent.channel == channelGeneration else { return nil }
+            return applyRefusal(seq: seq, sent: sent, schedule: true)
+        }
+    }
+
+    /// The refusal of input `seq`, which was recorded as `sent`: marks the records of that very send
+    /// unsent (matched by the input's seq, not by the clock). `schedule`: sets the retry's due time
+    /// and returns the wait; false when no timer can follow (the refusal was applied by `didSend`:
+    /// the next heartbeat's rule 1 re-sends). Called with the lock held.
+    private func applyRefusal(seq: UInt64, sent: SentInput, schedule: Bool) -> TimeInterval? {
+        var marked = false
+        func unsend(_ send: inout StdinSend) {
+            guard send.seq == seq, send.channel == sent.channel else { return }
+            send.sentAt = nil
+            send.refused = true
+            marked = true
+        }
+        switch sent.record {
+        case .chunk(let offset):
+            guard sent.end > reportedCursor else { return nil }
+            if let index = sentIndex(of: offset) {
+                unsend(&sentStdin[index].send)
+            } else if let index = droppedIndex(of: offset) {
+                unsend(&droppedStdin[index].send)
+            }
+        case .chunks(let offsets):
+            guard sent.end > reportedCursor else { return nil }
+            for offset in offsets {
+                if let index = sentIndex(of: offset) {
+                    unsend(&sentStdin[index].send)
+                } else if let index = droppedIndex(of: offset) {
+                    unsend(&droppedStdin[index].send)
+                }
+            }
+        case .eof:
+            unsend(&eofSend)
+        case .probe:
+            return nil
+        }
+        guard marked else { return nil }
+        refusalsHonoured += 1
+        guard schedule, refusalRetryAt == nil else { return nil }
+        let wait = refusalWait
+        refusalWait = min(refusalWait * 2, Self.refusalBackoffCap)
+        refusalRetryAt = monotonic() + .seconds(wait)
+        return wait
+    }
+
+    /// When the re-send a refusal scheduled is due (tests drive it on their own clock).
+    var refusalRetryDue: ContinuousClock.Instant? { lock.withLock { refusalRetryAt } }
+
+    /// Refusals acted on so far.
+    var refusalCount: Int { lock.withLock { refusalsHonoured } }
+
+    /// Stdin bytes queued by re-send rounds (not the first sends, not probes), and the rounds a
+    /// refusal caused since the cursor last moved (tests, diagnostics).
+    var resentStdinBytes: Int { lock.withLock { resentBytes } }
+    var refusalRounds: Int { lock.withLock { refusalRound } }
+
+    /// The re-send a refusal scheduled, once due: rule 1 from the first unsent retained chunk
+    /// (every retained chunk from it, once, trimmed at the cursor, coalesced), then the end of
+    /// stdin; or the end of stdin alone when it is what was refused. A chunk refused after it left
+    /// retention cannot be sent: the next heartbeat's loss rule fails the process (it is lost).
+    func retryRefusedStdin() {
+        lock.withLock {
+            guard let due = refusalRetryAt, monotonic() >= due else { return }
+            refusalRetryAt = nil
+            guard !completed, !stdinClosedOnGrantor, !stdinIntegrityLost else { return }
+            if let first = sentStdin.firstIndex(where: { isStale($0.send) }) {
+                resendRetained(
+                    from: first, cursor: reportedCursor,
+                    single: refusalSingle(refused: sentStdin[first].send.refused))
+            } else if let eof = stdinEOFAt, isStale(eofSend) {
+                resendEOF(at: eof)
+            }
         }
     }
 
@@ -1181,21 +1417,45 @@ final class HydrangeaLeaseRemoteProcess: WorkspaceExecCompletionNoting, @uncheck
         if provable { probeEnds.append(cursor + UInt64(bytes.count)) }
         stdinOps.yield(StdinOp(
             input: .stdin(LeaseExecStdin(leaseID: leaseID, execID: execID, offset: cursor)),
-            blob: bytes, record: .probe))
+            blob: bytes, record: .probe, end: cursor + UInt64(bytes.count)))
     }
 
     /// Every retained chunk from `index` on, once, in offset order (the first from `cursor` when it
-    /// holds it), then the end of stdin. Called with the lock held.
-    private func resendRetained(from index: Int, cursor: UInt64) {
+    /// holds it), then the end of stdin. Adjacent chunks go as one input of up to
+    /// ``maxStdinChunkBytes`` (R8-4), so a go-back of many small chunks (lines) is a few inputs, not
+    /// thousands that would fill the grantor's 64-input queue by themselves. Every input still
+    /// ends at a chunk's end, so a probe's end (inside a chunk) stays the only proof. Called with
+    /// the lock held.
+    private func resendRetained(from index: Int, cursor: UInt64, single: Bool = false) {
         probeEnds = []
-        for at in index..<sentStdin.endIndex {
-            let chunk = sentStdin[at]
-            let skip = chunk.offset < cursor ? Int(cursor - chunk.offset) : 0
+        var at = index
+        while at < sentStdin.endIndex {
+            let first = sentStdin[at]
+            let skip = first.offset < cursor ? Int(cursor - first.offset) : 0
+            var blob = Data(first.data.dropFirst(skip))
+            var offsets = [first.offset]
+            var end = first.offset + UInt64(first.data.count)
             sentStdin[at].send.queued += 1
+            at += 1
+            while rules.contains(.coalesceGoBack), at < sentStdin.endIndex,
+                sentStdin[at].offset == end,
+                blob.count + sentStdin[at].data.count <= Self.maxStdinChunkBytes
+            {
+                blob.append(sentStdin[at].data)
+                offsets.append(sentStdin[at].offset)
+                end += UInt64(sentStdin[at].data.count)
+                sentStdin[at].send.queued += 1
+                at += 1
+            }
             stdinOps.yield(StdinOp(
                 input: .stdin(LeaseExecStdin(
-                    leaseID: leaseID, execID: execID, offset: chunk.offset + UInt64(skip))),
-                blob: Data(chunk.data.dropFirst(skip)), record: .chunk(chunk.offset)))
+                    leaseID: leaseID, execID: execID, offset: first.offset + UInt64(skip))),
+                blob: blob, record: offsets.count == 1 ? .chunk(first.offset) : .chunks(offsets),
+                end: end))
+            resentBytes += blob.count
+            // A single-input round stops here; the end of stdin is not sent then (it would overtake
+            // the chunks left out).
+            if single { return }
         }
         // Queued after the chunks, so it never overtakes them (a copy queued earlier would reach
         // the gap first and be ignored); the grantor closes stdin only once every byte before it
@@ -1203,12 +1463,21 @@ final class HydrangeaLeaseRemoteProcess: WorkspaceExecCompletionNoting, @uncheck
         if let eof = stdinEOFAt { resendEOF(at: eof) }
     }
 
+    /// Whether the re-send round that is starting carries ONE input (the first stale chunk, coalesced up
+    /// to ``maxStdinChunkBytes``) instead of everything retained from it. `refused`: the stale chunk is
+    /// stale because the mux refused it. Called with the lock held; counts the round.
+    private func refusalSingle(refused: Bool) -> Bool {
+        guard refused, rules.contains(.honourRefusals) else { return false }
+        defer { refusalRound += 1 }
+        return refusalRound > 0
+    }
+
     /// Called with the lock held.
     private func resendEOF(at eof: UInt64) {
         eofSend.queued += 1
         stdinOps.yield(StdinOp(
             input: .stdin(LeaseExecStdin(leaseID: leaseID, execID: execID, offset: eof, eof: true)),
-            blob: Data(), record: .eof))
+            blob: Data(), record: .eof, end: eof))
     }
 
     /// A send that may have been lost whatever the cursor shows: not queued, and its last attempt
@@ -1242,7 +1511,9 @@ final class HydrangeaLeaseRemoteProcess: WorkspaceExecCompletionNoting, @uncheck
         return lock.withLock { channelGeneration }
     }
 
-    private func didSend(_ record: StdinRecord?, on channel: UInt64?, sent: Bool) {
+    private func didSend(
+        _ record: StdinRecord?, on channel: UInt64?, sent: Bool, seq: UInt64?, end: UInt64
+    ) {
         guard let record, let channel else { return }
         lock.withLock {
             let at = sent ? monotonic() : nil
@@ -1253,19 +1524,41 @@ final class HydrangeaLeaseRemoteProcess: WorkspaceExecCompletionNoting, @uncheck
                 if let at {
                     send.sentAt = at
                     send.channel = channel
+                    send.seq = seq
+                    send.refused = false
                 }
             }
-            switch record {
-            case .chunk(let offset):
+            func settle(chunk offset: UInt64) {
                 if let index = sentIndex(of: offset) {
                     settle(&sentStdin[index].send)
                 } else if let index = droppedIndex(of: offset) {
                     settle(&droppedStdin[index].send)  // dropped by the bound: only its state stays
                 }  // else already held: freed
+            }
+            switch record {
+            case .chunk(let offset):
+                settle(chunk: offset)
+            case .chunks(let offsets):
+                for offset in offsets { settle(chunk: offset) }
             case .eof:
                 settle(&eofSend)
             case .probe:
                 break  // timed by the probe state, not by a send
+            }
+            // What a refusal of this input would name (D). Only while it can matter: sent on the
+            // channel that is current now, not yet passed, stdin open on the grantor.
+            if let at, let seq, record != .probe, rules.contains(.honourRefusals),
+                channel == channelGeneration, !stdinClosedOnGrantor, !stdinIntegrityLost,
+                end > reportedCursor || record == .eof
+            {
+                sentBySeq[seq] = SentInput(record: record, channel: channel, sentAt: at, end: end)
+                // Refused before it registered: apply it now (a timer cannot follow from here; the next
+                // heartbeat's rule 1 sends it again). Entries below this seq cannot name this process's
+                // later inputs: dropped.
+                if earlyRefusals.remove(seq) != nil, let sent = sentBySeq.removeValue(forKey: seq) {
+                    _ = applyRefusal(seq: seq, sent: sent, schedule: false)
+                }
+                earlyRefusals = earlyRefusals.filter { $0 > seq }
             }
         }
     }

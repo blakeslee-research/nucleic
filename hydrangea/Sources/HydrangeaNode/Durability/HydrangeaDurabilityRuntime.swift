@@ -665,12 +665,15 @@ extension HydrangeaService: HydrangeaDurabilityRuntime {
             projectUUID: projectUUID,
             stream: .lock,
             sessionID: nil)
-        guard let head = await store.heads(projectUUID: projectUUID)[key],
-              let manifest = try? await store.manifest(
-                id: head.manifestID,
-                projectUUID: projectUUID),
-              manifest.ownerDeviceID != localDeviceID
-        else { return nil }
+        guard let head = await store.heads(projectUUID: projectUUID)[key] else { return nil }
+        // A head whose manifest cannot be read yet (not back-filled, key absent) carries no
+        // attribution: it is reported as `HydrangeaLockChainHead.unreadable`, never as "nobody"
+        // (OPT-1.5 review F11, fail closed). `HydrangeaLockAuthority.anotherAuthorityMayExist` turns
+        // it into "another host may be the authority" while another roster member exists.
+        guard let manifest = try? await store.manifest(
+            id: head.manifestID, projectUUID: projectUUID)
+        else { return HydrangeaLockChainHead.unreadable }
+        guard manifest.ownerDeviceID != localDeviceID else { return nil }
         return manifest.ownerDeviceID
     }
 

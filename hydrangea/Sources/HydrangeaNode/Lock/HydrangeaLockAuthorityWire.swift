@@ -33,6 +33,11 @@ extension HydrangeaLockAuthority {
     {
         guard let paths = request.paths, !paths.isEmpty else { return .cancelled }
         let sid = SessionID(rawValue: request.sessionID)
+        // An implicit holder names the device it belongs to, and only that device may use it.
+        guard holderBelongsToSender(request.sessionID, sender: deviceID) else {
+            lockAuthorityLog.error("LOCKTRACE wire-acquire REFUSED(holder-of-other-device) session=\(sid.rawValue, privacy: .public) from=\(deviceID, privacy: .public)")
+            return .cancelled
+        }
         // Fetched exactly once, before the first refusal, and reused. Fetching it lazily inside the
         // guard, or twice, would open a window where the two refusals disagree about locality — and
         // caching it across decisions would be the §13.5 stale-locality bug.
@@ -44,15 +49,18 @@ extension HydrangeaLockAuthority {
         //    the wire. Accepting a remote acquire under its id would let a peer record itself as
         //    that session's origin and then release its locks mid-edit (see `release`).
         // 2. A session already claimed by a DIFFERENT device while that device still holds locks
-        //    for it. A stale claim holding nothing stays re-claimable, so a transferred session
-        //    arbitrating from its new host isn't wedged out.
+        //    for it, or has an ask of it in flight (a parked acquire, a batch about to grant). A
+        //    stale claim holding nothing stays re-claimable, so a transferred session arbitrating
+        //    from its new host isn't wedged out.
         guard !isLocalLiveSession(request.sessionID, in: contexts) else {
             lockAuthorityLog.error("LOCKTRACE wire-acquire REFUSED(local-session) session=\(sid.rawValue, privacy: .public) from=\(deviceID, privacy: .public)")
             return .cancelled
         }
-        if let origin = remoteLockSessions[sid], origin.deviceID != deviceID,
-            !(await engine.heldPaths(sid).isEmpty)
-        {
+        // The engine is read BEFORE the origin record, and the record is read, decided on and
+        // written with no suspension between (a read of the record before an await and a write after
+        // it would let another device's ask slip in between).
+        let holdsNow = !(await engine.heldPaths(sid).isEmpty)
+        if isClaimedByOther(sid, than: deviceID, holds: holdsNow), let origin = remoteLockSessions[sid] {
             lockAuthorityLog.error("LOCKTRACE wire-acquire REFUSED(owned-by-other) session=\(sid.rawValue, privacy: .public) from=\(deviceID, privacy: .public) owner=\(origin.deviceID, privacy: .public)")
             return .cancelled
         }
@@ -60,24 +68,168 @@ extension HydrangeaLockAuthority {
         // exemption (its parked waiter isn't culled as "gone" — its own host re-acquires after a
         // crash, the LOCKING §6.2 restart argument mesh-wide), the ledger attribution source
         // (device + project) for its events, AND the authorization record a later release checks.
-        remoteLockSessions[sid] = RemoteLockSession(
-            deviceID: deviceID, projectUUID: request.projectUUID)
-        // A holder that comes back after its locks expired arbitrates afresh, like any chat.
-        expiredRemoteSessions[sid] = nil
-        switch await engine.acquire(sid, domain: LockDomain(request.domainRef), files: paths) {
+        // A holder that comes back after its locks expired arbitrates afresh, like any chat. The ask
+        // counts itself, so no release of the holder's other paths takes the record away while this
+        // one waits or is being granted (review F1).
+        beginAsk(sid, origin: RemoteLockSession(deviceID: deviceID, projectUUID: request.projectUUID))
+        let outcome = await engine.acquire(sid, domain: LockDomain(request.domainRef), files: paths)
+        endAsk(sid)
+        switch outcome {
         case .granted, .grantedNeedsReground, .updateConflict:
             // Update-on-grant/re-ground run on the session's own host against its worktree;
             // the authority's answer is simply "you hold the locks".
             return .granted
         case .cancelled:
-            if await engine.heldPaths(sid).isEmpty { remoteLockSessions[sid] = nil }
+            await dropOriginIfIdle(sid)
             return .cancelled
         }
+    }
+
+    /// The batched, non-waiting request (OPT-1.5): every path is decided on its own in ONE engine
+    /// turn under the request's one holder, a granted set is ONE ledger record, a request that grants
+    /// nothing writes nothing, and nothing is ever queued.
+    ///
+    /// The answer is exact: `granted` and `denied` are disjoint and their union is the request's
+    /// normalised path set (a duplicate collapses; a path the holder already held is granted). It is
+    /// `granted` only for paths still held after the engine's ledger chain has run, so a grant whose
+    /// record was dropped because this host was superseded meanwhile is never answered as one: the
+    /// whole answer is then the refusal `.notAuthority` (nothing taken). The gates that decide
+    /// whether this host may grant at all (closing, superseded) are the node entry's.
+    ///
+    /// The holder's origin record (`remoteLockSessions`) is written BEFORE the engine turn, because
+    /// the engine's serial ledger chain reads it when it appends the record and can do so before this
+    /// request resumes; it is taken back when nothing was granted and nothing is held, so a request
+    /// that grants nothing leaves no state.
+    func tryAcquire(
+        _ request: HydrangeaLockTryRequest, from deviceID: String
+    ) async -> HydrangeaLockTryDecision {
+        func answer(
+            granted: [String] = [], denied: [String] = [],
+            refusal: HydrangeaLockTryDecision.Refusal? = nil
+        ) -> HydrangeaLockTryDecision {
+            HydrangeaLockTryDecision(
+                requestID: request.requestID, projectUUID: request.projectUUID,
+                domainRef: request.domainRef, sessionID: request.sessionID,
+                granted: granted, denied: denied, refusal: refusal)
+        }
+        guard request.paths.count <= HydrangeaLockTryLimits.maxPaths else {
+            return answer(refusal: .tooManyPaths)
+        }
+        let sid = SessionID(rawValue: request.sessionID)
+        // The same authorizations as `acquire` (§17.5), for the one holder; see there.
+        guard holderBelongsToSender(request.sessionID, sender: deviceID) else {
+            lockAuthorityLog.error("LOCKTRACE wire-try REFUSED(holder-of-other-device) session=\(sid.rawValue, privacy: .public) from=\(deviceID, privacy: .public)")
+            return answer(refusal: .notPermitted)
+        }
+        let contexts = await durability.lockContexts()
+        guard !isLocalLiveSession(request.sessionID, in: contexts) else {
+            lockAuthorityLog.error("LOCKTRACE wire-try REFUSED(local-session) session=\(sid.rawValue, privacy: .public) from=\(deviceID, privacy: .public)")
+            return answer(refusal: .notPermitted)
+        }
+        let wanted = Array(Set(
+            request.paths.map(HydrangeaImplicitLockHolder.normalizedPath).filter { !$0.isEmpty }
+        )).sorted()
+        guard !wanted.isEmpty else { return answer() }
+
+        let holdsNow = !(await engine.heldPaths(sid).isEmpty)
+        if isClaimedByOther(sid, than: deviceID, holds: holdsNow), let origin = remoteLockSessions[sid] {
+            lockAuthorityLog.error("LOCKTRACE wire-try REFUSED(owned-by-other) session=\(sid.rawValue, privacy: .public) from=\(deviceID, privacy: .public) owner=\(origin.deviceID, privacy: .public)")
+            return answer(refusal: .notPermitted)
+        }
+
+        // From here to the engine turn there is no suspension: the origin record is written (it must
+        // exist when the engine's chain appends the record this turn makes), the ask counts itself
+        // (no release of the holder's other paths takes the record away while this one is being
+        // granted: review F1), and the turn is the next thing that runs.
+        let previousExpired = expiredRemoteSessions[sid]
+        let dropsBefore = dropSerial
+        beginAsk(sid, origin: RemoteLockSession(deviceID: deviceID, projectUUID: request.projectUUID))
+
+        let decided = await engine.tryAcquire(sid, domain: LockDomain(request.domainRef), files: wanted)
+        let granted = wanted.filter { decided[$0] == true }
+        let denied = wanted.filter { decided[$0] != true }
+        // The record of what was granted is written on the engine's chain after the turn; wait for
+        // it before answering, then answer only for what is still held (see above).
+        if !granted.isEmpty { await engine.ledgerQuiesce() }
+        let held = Set(await engine.heldPaths(sid))
+        // A record of this holder dropped meanwhile (this host was superseded): its paths were freed
+        // by the drop hook before `ledgerQuiesce` returned.
+        let recordDropped = (lastDropSerial[sid] ?? 0) > dropsBefore
+
+        endAsk(sid)
+        let stillHeld = granted.filter { held.contains($0) }
+        let lost = granted.filter { !held.contains($0) }
+        if await dropOriginIfIdle(sid), expiredRemoteSessions[sid] == nil {
+            // Nothing was granted and nothing is held: the request leaves no state, and a device's
+            // release of locks that expired earlier is still acknowledged.
+            expiredRemoteSessions[sid] = previousExpired
+        }
+        if lost.isEmpty { return answer(granted: granted, denied: denied) }
+        // A granted path is no longer held: this host was superseded and its record dropped, or the
+        // holder's own release took it (a concurrent `release`). A refusal says NOTHING of the
+        // request is held, so it is answered only when that is true and the cause is the drop;
+        // otherwise exactly what is held is answered as granted and the rest as denied (review F4):
+        // a path answered granted is held, a path answered denied is not, and no path of this
+        // request stays held at the host that the client was told it did not take.
+        if stillHeld.isEmpty && recordDropped {
+            lockAuthorityLog.error("LOCKTRACE wire-try REVOKED(record-dropped) session=\(sid.rawValue, privacy: .public) from=\(deviceID, privacy: .public)")
+            return answer(refusal: .notAuthority)
+        }
+        lockAuthorityLog.error("LOCKTRACE wire-try PARTIAL(\(recordDropped ? "record-dropped" : "released", privacy: .public)) session=\(sid.rawValue, privacy: .public) from=\(deviceID, privacy: .public) held=\(stillHeld.count) lost=\(lost.count)")
+        return answer(granted: stillHeld, denied: (denied + lost).sorted())
+    }
+
+    /// Whether an implicit holder name (either shape) belongs to `sender`, the authenticated device
+    /// that sent the request. Every shipped client builds its implicit holder from its own host id,
+    /// which is the id the connection authenticates with (the SHA-256 of its static key), so no
+    /// client is refused; a name that is no implicit holder (a chat id) is not judged here.
+    func holderBelongsToSender(_ sessionID: String, sender: String) -> Bool {
+        guard let device = HydrangeaImplicitLockHolder.device(of: sessionID) else { return true }
+        return device == sender
+    }
+
+    /// Whether `request` names the sender's own implicit holder (either shape; the sender binding is
+    /// already checked) and that holder demonstrably holds nothing on this authority: this host is the
+    /// authority now (not a superseded one whose view is stale), no origin record and no ask of the
+    /// holder is in flight or began while this was decided, the engine holds nothing for it, and the
+    /// replicated fold shows it neither holding, releasing nor waiting in any domain. An unreadable
+    /// fold, a chat id or a holder of another project answers false: the refusal stays, the client
+    /// retries (fail closed).
+    private func implicitHolderHoldsNothing(
+        _ request: HydrangeaLockRequest, from deviceID: String, askSerialAtStart: UInt64
+    ) async -> Bool {
+        guard let shape = HydrangeaImplicitLockHolder.parse(request.sessionID), shape.device == deviceID
+        else { return false }
+        if case .shared(_, let project?) = shape, project != request.projectUUID { return false }
+        let sid = SessionID(rawValue: request.sessionID)
+        guard remoteLockSessions[sid] == nil, triesInFlight[sid] == nil else { return false }
+        guard !(await anotherAuthorityMayExist(projectUUID: request.projectUUID)) else { return false }
+        guard await engine.heldPaths(sid).isEmpty else { return false }
+        guard let fold = await runtimeBox.withRuntime({ runtime in
+            await runtime.lockFold(projectUUID: request.projectUUID)
+        }) ?? nil else { return false }
+        for domain in fold.domains.values {
+            if domain.held.values.contains(where: { $0.sessionID == request.sessionID })
+                || domain.releasing.values.contains(where: { $0.sessionID == request.sessionID })
+                || domain.waiters.contains(where: { $0.sessionID == request.sessionID })
+            {
+                return false
+            }
+        }
+        // Nothing began while the engine and the fold were read: a batch that arrived meanwhile
+        // wrote its origin record and may be about to grant.
+        return remoteLockSessions[sid] == nil && triesInFlight[sid] == nil
+            && (lastAskSerial[sid] ?? 0) <= askSerialAtStart
     }
 
     @discardableResult
     func release(_ request: HydrangeaLockRequest, from deviceID: String) async -> Bool {
         let sid = SessionID(rawValue: request.sessionID)
+        let askSerialAtStart = askSerial
+        guard holderBelongsToSender(request.sessionID, sender: deviceID) else {
+            lockAuthorityLog.error("LOCKTRACE wire-release REFUSED(holder-of-other-device) session=\(sid.rawValue, privacy: .public) from=\(deviceID, privacy: .public)")
+            return false
+        }
         // AUTHORIZATION (§17.5). Releasing is the destructive half of arbitration — it hands the
         // session's files to whoever is queued behind them — so it is honored ONLY from the device
         // that owns the session. `deviceID` is the authenticated peer identity; the origin record
@@ -131,6 +283,14 @@ extension HydrangeaLockAuthority {
             }
         }
         guard let origin else {
+            // R2-F3b: a release of the sender's OWN implicit holder that holds nothing here is not a
+            // refusal: there is nothing to release, and a refusal would have the client retry for
+            // the life of the process. Only the authority says so, and only when its engine, its
+            // origin records and the replicated fold all show the holder holding and asking nothing.
+            if await implicitHolderHoldsNothing(request, from: deviceID, askSerialAtStart: askSerialAtStart) {
+                lockAuthorityLog.notice("LOCKTRACE wire-release ACK(implicit-not-held) session=\(sid.rawValue, privacy: .public) from=\(deviceID, privacy: .public)")
+                return true
+            }
             lockAuthorityLog.error("LOCKTRACE wire-release REFUSED(not-a-remote-session) session=\(sid.rawValue, privacy: .public) from=\(deviceID, privacy: .public)")
             return false
         }
@@ -157,7 +317,9 @@ extension HydrangeaLockAuthority {
         // The acknowledgement is an applied/durable boundary. It cannot race ahead of the
         // ledger append, because the origin host uses it to decide whether the claim is gone.
         await engine.ledgerQuiesce()
-        if await engine.heldPaths(sid).isEmpty { remoteLockSessions[sid] = nil }
+        // The record goes only when nothing keeps it: not while an ask of this holder (a batch, a
+        // parked acquire) is in flight and about to grant (review F1).
+        await dropOriginIfIdle(sid)
         return true
     }
 }
@@ -219,6 +381,10 @@ extension HydrangeaNode {
         guard let lockAuthority else { return true }
         // R15: a project whose authority is being handed over grants nothing new.
         guard !lockAuthorityIsClosing(for: request.projectUUID) else { return true }
+        // OPT-1.5 A6: superseded (see `lockAcquire`): the acquire answers `.cancelled` at once and
+        // parks nothing, so there is no waiter to announce with an interim `queued`.
+        guard await !lockAuthority.anotherAuthorityMayExist(projectUUID: request.projectUUID)
+        else { return false }
         return await lockAuthority.wouldBlock(request, from: deviceID)
     }
 
@@ -229,7 +395,62 @@ extension HydrangeaNode {
         // R15: stop granting once this host's authority for the project is closing (fail closed;
         // the requester re-resolves the authority when the new head reaches it).
         guard !lockAuthorityIsClosing(for: request.projectUUID) else { return .cancelled }
-        return await lockAuthority.acquire(request, from: deviceID)
+        // OPT-1.5 A6, the grant gate: a host that has SEEN another roster member's head for this
+        // project's lock chain, or whose head it cannot attribute while another member may exist
+        // (`anotherAuthorityMayExist`, fail closed), is superseded and grants nothing, whoever still
+        // routes to it. The reply is the one the closing gate above already uses, `.cancelled`: "not
+        // granted"; the requester re-resolves the authority on its next ask (an edit gate's ask is
+        // denied once and the next one routes to the new authority; the implicit-lock port parks the
+        // edit and asks again; a ship's merge lease reports the authority refused).
+        let project = request.projectUUID
+        guard await !lockAuthority.anotherAuthorityMayExist(projectUUID: project) else {
+            return .cancelled
+        }
+        let outcome = await lockAuthority.acquire(request, from: deviceID)
+        guard outcome == .granted else { return outcome }
+        // Never reply "granted" for a grant whose ledger record was dropped. The engine appends its
+        // record on a serial chain after the grant; wait for it. If the successor's head arrived
+        // meanwhile, the append was refused as stale, `HydrangeaService.appendLockEvent` dropped it
+        // and the authority freed exactly the paths of that record (`revokeAfterDroppedAppend`).
+        // This function undoes NOTHING itself (review F2/F3): the answer is `.granted` iff every
+        // requested path is still held by the session now, so a grant whose record committed before
+        // the head arrived stays granted, and a remote chat's earlier locks are never touched.
+        await serverDependencies.lockEngine.ledgerQuiesce()
+        let held = Set(await serverDependencies.lockEngine.heldPaths(
+            SessionID(rawValue: request.sessionID)))
+        let wanted = (request.paths ?? []).map(HydrangeaImplicitLockHolder.normalizedPath)
+            .filter { !$0.isEmpty }
+        return wanted.allSatisfy { held.contains($0) } ? .granted : .cancelled
+    }
+
+    /// Whether this node answers the batched lock request: true exactly while its lock authority
+    /// exists, so a host with no authority never announces `canTryAcquireLocks`.
+    var advertisesCanTryAcquireLocks: Bool { lockAuthority != nil }
+
+    /// The batched, non-waiting request (OPT-1.5). Every refusal here leaves nothing taken: no
+    /// authority yet, a handover closing this project's authority (R15), a host another roster
+    /// member's head has superseded (A6, `anotherAuthorityMayExist`, fail closed), more paths than
+    /// `HydrangeaLockTryLimits.maxPaths`. The gates are the ones `lockAcquire` applies, in the same
+    /// order; the request then runs in the authority (`HydrangeaLockAuthority.tryAcquire`), which
+    /// answers a grant only after its ledger record has been written and the path is still held.
+    func lockTryAcquire(
+        _ request: HydrangeaLockTryRequest, from deviceID: String
+    ) async -> HydrangeaLockTryDecision {
+        func refused(_ why: HydrangeaLockTryDecision.Refusal) -> HydrangeaLockTryDecision {
+            HydrangeaLockTryDecision(
+                requestID: request.requestID, projectUUID: request.projectUUID,
+                domainRef: request.domainRef, sessionID: request.sessionID,
+                granted: [], denied: [], refusal: why)
+        }
+        guard let lockAuthority else { return refused(.notAuthority) }
+        guard request.paths.count <= HydrangeaLockTryLimits.maxPaths else {
+            return refused(.tooManyPaths)
+        }
+        guard !lockAuthorityIsClosing(for: request.projectUUID) else { return refused(.closing) }
+        guard await !lockAuthority.anotherAuthorityMayExist(projectUUID: request.projectUUID) else {
+            return refused(.notAuthority)
+        }
+        return await lockAuthority.tryAcquire(request, from: deviceID)
     }
 
     func lockRelease(_ request: HydrangeaLockRequest, from deviceID: String) async -> Bool {

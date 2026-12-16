@@ -156,7 +156,7 @@ struct GitTestRepo {
         #if os(Windows)
         try await git.checked(["init", "--bare"], in: path)
         #else
-        try Self.plainGit(["init", "-q", "--bare"], in: path)
+        try await Self.plainGit(["init", "-q", "--bare"], in: path)
         #endif
         try await git.checked(["remote", "add", name, path], in: root)
         return path
@@ -173,7 +173,7 @@ struct GitTestRepo {
         return try await git.run(identity + args, in: cwd ?? root).status
         #else
         do {
-            try Self.plainGit(identity + args, in: cwd ?? root)
+            try await Self.plainGit(identity + args, in: cwd ?? root)
             return 0
         } catch GitError.commandFailed(_, let status, _) {
             return status
@@ -184,7 +184,7 @@ struct GitTestRepo {
     #if !os(Windows)
     /// `git <args>` in `cwd`, run directly (never through `GitRunner`), with the test process's own environment minus the
     /// variables that name a repository. Bounded: killed after 60 seconds. Throws on a non-zero exit.
-    private static func plainGit(_ args: [String], in cwd: String) throws {
+    private static func plainGit(_ args: [String], in cwd: String) async throws {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         process.arguments = ["git"] + args
@@ -195,13 +195,9 @@ struct GitTestRepo {
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
-        let exited = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in exited.signal() }
         let command = "git " + args.joined(separator: " ")
-        try process.run()
-        if exited.wait(timeout: .now() + 60) == .timedOut {
-            process.terminate()
-            _ = exited.wait(timeout: .now() + 5)
+        // Suspends (no cooperative-pool thread held); past the bound the child is ended by its pid.
+        guard try await AsyncTestLatch.runProcess(process, within: 60) else {
             throw GitError.timedOut(command: command, seconds: 60)
         }
         guard process.terminationStatus == 0 else {

@@ -81,6 +81,45 @@ private enum SixH {
     @discardableResult
     static func git(
         _ arguments: [String], in directory: String, allowFailure: Bool = false
+    ) async throws -> (status: Int32, out: String) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = ["git"] + identity + arguments
+        process.currentDirectoryURL = URL(fileURLWithPath: directory)
+        var environment = ProcessInfo.processInfo.environment
+        for key in environment.keys where key.hasPrefix("GIT_") { environment.removeValue(forKey: key) }
+        environment["GIT_CONFIG_NOSYSTEM"] = "1"
+        environment["GIT_CONFIG_GLOBAL"] = "/dev/null"
+        environment["GIT_TERMINAL_PROMPT"] = "0"
+        environment["GIT_EDITOR"] = "true"
+        process.environment = environment
+        let output = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nucleic-tests-6h4-out-\(UUID().uuidString)")
+        FileManager.default.createFile(atPath: output.path, contents: nil)
+        defer { try? FileManager.default.removeItem(at: output) }
+        let handle = try FileHandle(forWritingTo: output)
+        defer { try? handle.close() }
+        process.standardOutput = handle
+        process.standardError = FileHandle.nullDevice
+        process.standardInput = FileHandle.nullDevice
+        // Suspends (no cooperative-pool thread held); past the bound the child is ended by its pid.
+        guard try await AsyncTestLatch.runProcess(process, within: 30) else {
+            throw SixHFailure("git \(arguments.first ?? "") timed out")
+        }
+        let out = String(decoding: try Data(contentsOf: output), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard allowFailure || process.terminationStatus == 0 else {
+            throw SixHFailure("git \(arguments.joined(separator: " ")) exited \(process.terminationStatus)")
+        }
+        return (process.terminationStatus, out)
+    }
+
+    /// The synchronous twin of `git`, ONLY for the product's synchronous test hooks: a hook runs inside the product's
+    /// own call, so it cannot suspend, and the git it runs there is what the test is about (an agent acting at that
+    /// moment). Everywhere else use `git`, which suspends instead of holding a cooperative-pool thread.
+    @discardableResult
+    static func blockingGit(
+        _ arguments: [String], in directory: String, allowFailure: Bool = false
     ) throws -> (status: Int32, out: String) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
@@ -119,29 +158,37 @@ private enum SixH {
     }
 
     /// Commits a new file `name` on whatever branch the checkout at `directory` is on; returns the new commit.
-    static func commitFile(_ name: String, in directory: String) throws -> String {
+    static func commitFile(_ name: String, in directory: String) async throws -> String {
         try Data("\(name)\n".utf8).write(to: URL(fileURLWithPath: directory + "/" + name))
-        try git(["add", "--", name], in: directory)
-        try git(["commit", "-q", "-m", "late " + name], in: directory)
-        return try git(["rev-parse", "HEAD"], in: directory).out
+        try await git(["add", "--", name], in: directory)
+        try await git(["commit", "-q", "-m", "late " + name], in: directory)
+        return try await git(["rev-parse", "HEAD"], in: directory).out
     }
 
-    static func tip(_ ref: String, in directory: String) throws -> String {
-        try git(["rev-parse", "--verify", ref + "^{commit}"], in: directory).out
+    /// `commitFile` for the product's synchronous test hooks only (see `blockingGit`).
+    static func blockingCommitFile(_ name: String, in directory: String) throws -> String {
+        try Data("\(name)\n".utf8).write(to: URL(fileURLWithPath: directory + "/" + name))
+        try blockingGit(["add", "--", name], in: directory)
+        try blockingGit(["commit", "-q", "-m", "late " + name], in: directory)
+        return try blockingGit(["rev-parse", "HEAD"], in: directory).out
+    }
+
+    static func tip(_ ref: String, in directory: String) async throws -> String {
+        try await git(["rev-parse", "--verify", ref + "^{commit}"], in: directory).out
     }
 
     /// `merge-base --is-ancestor ancestor descendant` said yes.
-    static func isAncestor(_ ancestor: String, of descendant: String, in directory: String) -> Bool {
-        (try? git(["merge-base", "--is-ancestor", ancestor, descendant], in: directory, allowFailure: true))?.status == 0
+    static func isAncestor(_ ancestor: String, of descendant: String, in directory: String) async -> Bool {
+        (try? await git(["merge-base", "--is-ancestor", ancestor, descendant], in: directory, allowFailure: true))?.status == 0
     }
 
     /// Whether `<ref>:<path>` names an object.
-    static func holds(_ ref: String, _ path: String, in directory: String) -> Bool {
-        (try? git(["cat-file", "-e", "\(ref):\(path)"], in: directory, allowFailure: true))?.status == 0
+    static func holds(_ ref: String, _ path: String, in directory: String) async -> Bool {
+        (try? await git(["cat-file", "-e", "\(ref):\(path)"], in: directory, allowFailure: true))?.status == 0
     }
 
-    static func subject(_ ref: String, in directory: String) -> String? {
-        try? git(["log", "-1", "--format=%s", ref], in: directory).out
+    static func subject(_ ref: String, in directory: String) async -> String? {
+        try? await git(["log", "-1", "--format=%s", ref], in: directory).out
     }
 
     /// A fresh canonical scratch folder named `nucleic-tests-6h4-<tag>-…`.
@@ -240,11 +287,11 @@ struct HostGitMergeByIdRoundSixHTests {
         let (manager, project, wt) = try await SixH.chat(repo, slug: "six-h-merge")
         let root = repo.root
         let chat = wt.path
-        let journaled = try SixH.tip("refs/heads/" + wt.branch, in: root)
+        let journaled = try await SixH.tip("refs/heads/" + wt.branch, in: root)
         let late = SixHBox()
         let hook: @Sendable (String, String) -> Void = { site, _ in
             guard site == "integrate.merge", late.first() else { return }
-            late.set((try? SixH.commitFile("late.txt", in: chat)) ?? "")
+            late.set((try? SixH.blockingCommitFile("late.txt", in: chat)) ?? "")
         }
         let result = try await HostGitPlumbingCommit.$testAfterPorcelainHeadCheck.withValue(hook) {
             try await manager.integrate(wt, in: project, into: "main", strategy: .merge)
@@ -255,9 +302,9 @@ struct HostGitMergeByIdRoundSixHTests {
             Issue.record("expected the ship to land, got \(result)")
             return
         }
-        #expect(SixH.isAncestor(journaled, of: landed, in: root))
-        #expect(!SixH.isAncestor(lateCommit, of: "main", in: root), "the agent's late commit was merged")
-        #expect(SixH.isAncestor(lateCommit, of: "refs/heads/" + wt.branch, in: root), "the late commit was lost")
+        #expect(await SixH.isAncestor(journaled, of: landed, in: root))
+        #expect(!(await SixH.isAncestor(lateCommit, of: "main", in: root)), "the agent's late commit was merged")
+        #expect(await SixH.isAncestor(lateCommit, of: "refs/heads/" + wt.branch, in: root), "the late commit was lost")
     }
 
     /// `integrate`'s fast-forward: right after its pre-check, the agent commits on the chat's branch. The target is brought
@@ -280,8 +327,8 @@ struct HostGitMergeByIdRoundSixHTests {
         let late = SixHBox()
         let hook: @Sendable (String, String) -> Void = { site, _ in
             guard site == "integrate.fastForward", late.first() else { return }
-            read.set((try? SixH.tip(chatRef, in: root)) ?? "")
-            late.set((try? SixH.commitFile("late.txt", in: chat)) ?? "")
+            read.set((try? SixH.blockingGit(["rev-parse", "--verify", chatRef + "^{commit}"], in: root).out) ?? "")
+            late.set((try? SixH.blockingCommitFile("late.txt", in: chat)) ?? "")
         }
         let result = try await HostGitPlumbingCommit.$testAfterPorcelainHeadCheck.withValue(hook) {
             try await manager.integrate(wt, in: project, into: "main", strategy: .rebase)
@@ -294,8 +341,8 @@ struct HostGitMergeByIdRoundSixHTests {
             return
         }
         #expect(landed == chatTip)
-        #expect(try SixH.tip("main", in: root) == chatTip)
-        #expect(!SixH.isAncestor(lateCommit, of: "main", in: root))
+        #expect(try await SixH.tip("main", in: root) == chatTip)
+        #expect(!(await SixH.isAncestor(lateCommit, of: "main", in: root)))
     }
 
 }

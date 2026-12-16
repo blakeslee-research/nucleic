@@ -144,6 +144,12 @@ public enum ClientMsg: Sendable, Equatable {
     /// Release a remote session's locks (`paths == nil` = all). No reply; the ledger carries
     /// the released state to every member.
     case hydrangeaLockRelease(HydrangeaLockRequest)
+    /// Try to take `paths` in a lock domain for ONE holder, without waiting: every path is decided
+    /// on its own in one engine turn, and the reply names exactly which were granted and which were
+    /// denied. Never parks, never queues. Sent only to a host whose Welcome set
+    /// `WireCapabilities.canTryAcquireLocks` (an older host throws on the unknown tag). Answered by
+    /// exactly one `hydrangeaLockTryDecision`. Same spelling in both dialects. Mutating (scope ≥ control).
+    case hydrangeaLockTryAcquire(HydrangeaLockTryRequest)
 
     /// Register (or refresh) this device's Live Activity push token so the host can keep the
     /// lock-screen glance fresh over APNs while the phone is backgrounded and its socket is
@@ -369,6 +375,9 @@ public enum HostMsg: Sendable, Equatable {
     /// Lock-arbitration outcome for a `hydrangeaLockAcquire` (HYDRANGEA_SHARDING §17.5). Safe as a
     /// new tag (`.unknown` fallback) but needs its `SyncClient.Event` case + branch.
     case hydrangeaLockDecision(HydrangeaLockDecisionMsg)
+    /// The answer to a `hydrangeaLockTryAcquire`: exactly one per request, never interim. Safe as
+    /// a new tag (`.unknown` fallback) and only ever sent in answer to a verb the peer sent.
+    case hydrangeaLockTryDecision(HydrangeaLockTryDecision)
     /// Authority push on every lock-ledger append (§17.5) — members chain-sync the `lock`
     /// stream exactly like any other Hydrangea head and re-fold.
     case hydrangeaLockLedgerAdvanced(HydrangeaHead)
@@ -574,6 +583,9 @@ private enum EnvelopeKey: String, CodingKey {
     case hydrangeaLockDecisionV2 = "hydrangeaLockDecision"
     // Storage advertisement is new and has the same spelling in both dialects.
     case hydrangeaStorage
+    // The batched lock verb and its decision are new too: one spelling in both dialects.
+    case hydrangeaLockTry
+    case hydrangeaLockTryDecision
     // Collapsed tool-call summaries (mesh session sync).
     case toolSummaries
     // Transcript revert/undo fan-out (a truncate-to-tip across the mesh).
@@ -769,6 +781,9 @@ extension ClientMsg: Codable {
             self = .hydrangeaLockRelease(try c.decode(HydrangeaLockRequest.self, forKey: .hydrangeaLock))
         case "hydrangeaLockRelease":
             self = .hydrangeaLockRelease(try c.decode(HydrangeaLockRequest.self, forKey: .hydrangeaLockV2))
+        case "hydrangeaLockTryAcquire":
+            self = .hydrangeaLockTryAcquire(
+                try c.decode(HydrangeaLockTryRequest.self, forKey: .hydrangeaLockTry))
         case "registerLiveActivity":
             self = .registerLiveActivity(
                 try c.decode(String.self, forKey: .pushToken),
@@ -1002,6 +1017,9 @@ extension ClientMsg: Codable {
         case .hydrangeaLockRelease(let req):
             try c.encode(v2 ? "hydrangeaLockRelease" : "carbonLockRelease", forKey: .t)
             try c.encode(req, forKey: v2 ? .hydrangeaLockV2 : .hydrangeaLock)
+        case .hydrangeaLockTryAcquire(let req):
+            try c.encode("hydrangeaLockTryAcquire", forKey: .t)
+            try c.encode(req, forKey: .hydrangeaLockTry)
         case .fetchTranscript(let f):
             try c.encode("fetchTranscript", forKey: .t); try c.encode(f, forKey: .fetch)
         case .registerLiveActivity(let token, let activityID):
@@ -1163,6 +1181,9 @@ extension HostMsg: Codable {
         case "hydrangeaLockDecision":
             self = .hydrangeaLockDecision(
                 try c.decode(HydrangeaLockDecisionMsg.self, forKey: .hydrangeaLockDecisionV2))
+        case "hydrangeaLockTryDecision":
+            self = .hydrangeaLockTryDecision(
+                try c.decode(HydrangeaLockTryDecision.self, forKey: .hydrangeaLockTryDecision))
         case "carbonLockLedgerAdvanced":
             self = .hydrangeaLockLedgerAdvanced(try c.decode(HydrangeaHead.self, forKey: .hydrangeaHead))
         case "hydrangeaLockLedgerAdvanced":
@@ -1302,6 +1323,9 @@ extension HostMsg: Codable {
         case .hydrangeaLockDecision(let decision):
             try c.encode(v2 ? "hydrangeaLockDecision" : "carbonLockDecision", forKey: .t)
             try c.encode(decision, forKey: v2 ? .hydrangeaLockDecisionV2 : .hydrangeaLockDecision)
+        case .hydrangeaLockTryDecision(let decision):
+            try c.encode("hydrangeaLockTryDecision", forKey: .t)
+            try c.encode(decision, forKey: .hydrangeaLockTryDecision)
         case .hydrangeaLockLedgerAdvanced(let head):
             try c.encode(v2 ? "hydrangeaLockLedgerAdvanced" : "carbonLockLedgerAdvanced", forKey: .t)
             try c.encode(head, forKey: v2 ? .hydrangeaHeadV2 : .hydrangeaHead)

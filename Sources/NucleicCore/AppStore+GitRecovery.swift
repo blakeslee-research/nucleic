@@ -448,6 +448,10 @@ extension AppStore {
                 GitRunner.sweepStagingAtLaunch(trust: sweepTrust, dataRoot: launchDataRoot)
             }
         }.value
+        // Round SB1 (host-git confinement): with the switch `nucleic.hostgit.confinement` on, start the confinement state
+        // (the root source, the helper, the module's sweep of earlier launches' areas and the self-test). With the switch
+        // off (the default in round SB1) this returns at once: no folder, no helper lookup, no self-test.
+        await HostGitConfinementAdapter.start(dataRoot: launchDataRoot)
     }
 
     /// H3 6d (honest-use H2-8): the user chose Discard on a record that failed the app's checks. Removes exactly that
