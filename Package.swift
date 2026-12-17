@@ -164,6 +164,8 @@ let darwinOnlyTargets: [Target] = [
                 "-Xlinker", Context.packageDirectory + "/Sources/NucleicPowerHelper/Info.plist",
             ]),
         ]),
+    // Host-git confinement helper: one C file, no dependency, libSystem only (libsandbox is dlopen'ed).
+    .executableTarget(name: "NucleicGitSandbox", path: "Sources/NucleicGitSandbox"),
     // Prebuild plugin: stamps the built-from commit into a generated `GitCommit.swift`
     // at build time, so the hash is baked into the binary (correct even on a
     // packaged beta / rc / stable archive, where git isn't present at runtime).
@@ -351,6 +353,8 @@ let darwinOnlyProducts: [Product] = [
         // Product (binary / process) name varies by channel — see `appProductName`.
         .executable(name: appProductName, targets: ["NucleicApp"]),
         .executable(name: "nucleic-power-helper", targets: ["NucleicPowerHelper"]),
+        // Host-git confinement helper (C only; starts git under Seatbelt). Shipped in Contents/MacOS.
+        .executable(name: "nucleic-git-sandbox", targets: ["NucleicGitSandbox"]),
         // Adapter-contract test stubs (fed to NucleicCoreTests). Darwin-only: they lean on
         // Foundation surfaces corelibs doesn't ship (`FileHandle.bytes`), and the core test
         // suite they feed runs on Darwin.

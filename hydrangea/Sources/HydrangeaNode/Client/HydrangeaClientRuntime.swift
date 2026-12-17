@@ -338,6 +338,15 @@ protocol HydrangeaPeerClientRuntime: Sendable {
     func peerServesLaneMirrors(_ deviceID: String) async -> Bool?
     /// Track S: whether the peer's last Welcome advertised `canShareState`; nil when none is held.
     func peerSharesState(_ deviceID: String) async -> Bool?
+    /// OPT-1.5: whether the peer's CURRENT connection's Welcome set `canTryAcquireLocks`: true,
+    /// false, or nil when there is no live connection (nothing may be concluded). Defaulted nil.
+    func peerTriesLocks(_ deviceID: String) async -> Bool?
+    /// OPT-1.5: the batched, non-waiting lock request (`PeerClient.hydrangeaLockTryAcquire`).
+    /// Defaulted nil for runtime doubles: never a grant.
+    func hydrangeaLockTryAcquire(
+        projectUUID: UUID, domainRef: String, sessionID: String, paths: [String],
+        authorityEpoch: UInt64?, from deviceID: String
+    ) async -> HydrangeaLockTryDecision?
 }
 
 extension HydrangeaPeerClientRuntime {
@@ -375,6 +384,11 @@ extension HydrangeaPeerClientRuntime {
     }
     func peerServesLaneMirrors(_ deviceID: String) async -> Bool? { nil }
     func peerSharesState(_ deviceID: String) async -> Bool? { nil }
+    func peerTriesLocks(_ deviceID: String) async -> Bool? { nil }
+    func hydrangeaLockTryAcquire(
+        projectUUID: UUID, domainRef: String, sessionID: String, paths: [String],
+        authorityEpoch: UInt64?, from deviceID: String
+    ) async -> HydrangeaLockTryDecision? { nil }
 }
 
 // Track V wave V2: fail closed for runtime doubles; nothing vault is pushed to a host, and no host
@@ -588,6 +602,17 @@ private struct HydrangeaLivePeerClientRuntime: HydrangeaPeerClientRuntime {
     }
     func peerSharesState(_ deviceID: String) async -> Bool? {
         await client.canShareState(on: deviceID)
+    }
+    func peerTriesLocks(_ deviceID: String) async -> Bool? {
+        await client.canTryAcquireLocks(on: deviceID)
+    }
+    func hydrangeaLockTryAcquire(
+        projectUUID: UUID, domainRef: String, sessionID: String, paths: [String],
+        authorityEpoch: UInt64?, from deviceID: String
+    ) async -> HydrangeaLockTryDecision? {
+        await client.hydrangeaLockTryAcquire(
+            projectUUID: projectUUID, domainRef: domainRef, sessionID: sessionID, paths: paths,
+            authorityEpoch: authorityEpoch, from: deviceID)
     }
     func fetchTranscript(
         _ sessionID: SessionID,

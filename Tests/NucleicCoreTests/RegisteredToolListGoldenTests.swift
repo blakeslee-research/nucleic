@@ -269,7 +269,7 @@ import Testing
     static let golden: [String: [String]] = [
         "all-grants": [
             "copy_artifact schema=a21880263c450d4d entry=1a628e772c580e77",
-            "host_exec schema=d5db3d672aa6fd0e entry=d8d2f454a95aeec3",
+            "host_exec schema=dbe74f59fa440db0 entry=f8982c10abeefca7",
             "linux_container schema=b519f989b1fd78f0 entry=c19e72622a0a6dde",
             "linux_vm_computer schema=836370b070be17c9 entry=673664c6fac1181a",
             "linux_vm_computer_batch schema=a27394d176fe2cb1 entry=5d7c199fd2e2e9af",
@@ -293,13 +293,13 @@ import Testing
         ],
         "no-monitor-sink": [
             "copy_artifact schema=a21880263c450d4d entry=1a628e772c580e77",
-            "host_exec schema=d5db3d672aa6fd0e entry=d8d2f454a95aeec3",
+            "host_exec schema=dbe74f59fa440db0 entry=f8982c10abeefca7",
             "nucleic_ask_user schema=e2ae8821812032f8 entry=0496f0ff636545e2",
             "nucleic_review_plan schema=a995e8c8dc17458a entry=d083828a2879f704",
         ],
         "host-exec": [
             "copy_artifact schema=a21880263c450d4d entry=1a628e772c580e77",
-            "host_exec schema=d5db3d672aa6fd0e entry=d8d2f454a95aeec3",
+            "host_exec schema=dbe74f59fa440db0 entry=f8982c10abeefca7",
             "nucleic_ask_user schema=e2ae8821812032f8 entry=0496f0ff636545e2",
             "nucleic_monitor schema=efff7df48fd23524 entry=e624e3b6dc72dcf2",
             "nucleic_review_plan schema=a995e8c8dc17458a entry=d083828a2879f704",
@@ -349,14 +349,14 @@ import Testing
         ],
         "all-grants-no-managers": [
             "copy_artifact schema=a21880263c450d4d entry=1a628e772c580e77",
-            "host_exec schema=d5db3d672aa6fd0e entry=d8d2f454a95aeec3",
+            "host_exec schema=dbe74f59fa440db0 entry=f8982c10abeefca7",
             "nucleic_ask_user schema=e2ae8821812032f8 entry=0496f0ff636545e2",
             "nucleic_monitor schema=efff7df48fd23524 entry=e624e3b6dc72dcf2",
             "nucleic_review_plan schema=a995e8c8dc17458a entry=d083828a2879f704",
         ],
         "all-grants-container-manager-only": [
             "copy_artifact schema=a21880263c450d4d entry=1a628e772c580e77",
-            "host_exec schema=d5db3d672aa6fd0e entry=d8d2f454a95aeec3",
+            "host_exec schema=dbe74f59fa440db0 entry=f8982c10abeefca7",
             "linux_container schema=b519f989b1fd78f0 entry=c19e72622a0a6dde",
             "nucleic_ask_user schema=e2ae8821812032f8 entry=0496f0ff636545e2",
             "nucleic_monitor schema=efff7df48fd23524 entry=e624e3b6dc72dcf2",
@@ -364,7 +364,7 @@ import Testing
         ],
         "all-grants-vm-manager-only": [
             "copy_artifact schema=a21880263c450d4d entry=1a628e772c580e77",
-            "host_exec schema=d5db3d672aa6fd0e entry=d8d2f454a95aeec3",
+            "host_exec schema=dbe74f59fa440db0 entry=f8982c10abeefca7",
             "linux_vm_computer schema=836370b070be17c9 entry=673664c6fac1181a",
             "linux_vm_computer_batch schema=a27394d176fe2cb1 entry=5d7c199fd2e2e9af",
             "linux_vm_control schema=4d5fd8423250daea entry=c3e120f30a454e07",
@@ -381,7 +381,7 @@ import Testing
         ],
         "worker-all-grants": [
             "copy_artifact schema=a21880263c450d4d entry=1a628e772c580e77",
-            "host_exec schema=d5db3d672aa6fd0e entry=d8d2f454a95aeec3",
+            "host_exec schema=dbe74f59fa440db0 entry=f8982c10abeefca7",
             "linux_container schema=b519f989b1fd78f0 entry=c19e72622a0a6dde",
             "linux_vm_computer schema=836370b070be17c9 entry=673664c6fac1181a",
             "linux_vm_computer_batch schema=a27394d176fe2cb1 entry=5d7c199fd2e2e9af",

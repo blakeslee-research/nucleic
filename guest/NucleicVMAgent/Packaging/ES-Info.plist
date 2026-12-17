@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!-- Bundle metadata for HydrangeaVMAgentES.app, the macOS guest's Endpoint Security client (platform
+     plan C4; docs/MACOS_VM_NATIVE_AGENT.md §15). It is a root LaunchDaemon, not an app anyone opens:
+     the bundle exists so the executable can carry the provisioning profile that authorizes the
+     restricted com.apple.developer.endpoint-security.client entitlement. Nested in the agent at
+     HydrangeaVMAgent.app/Contents/Helpers/. The host compares CFBundleIdentifier with the extension ID
+     it expects before it turns on any kernel-level trace facet. -->
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>xyz.blakeslee.hydrangea.vmagent.es</string>
+    <key>CFBundleName</key>
+    <string>HydrangeaVMAgentES</string>
+    <key>CFBundleDisplayName</key>
+    <string>Hydrangea VM Agent Endpoint Security</string>
+    <key>CFBundleExecutable</key>
+    <string>HydrangeaVMAgentES</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>27.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>LSBackgroundOnly</key>
+    <true/>
+</dict>
+</plist>

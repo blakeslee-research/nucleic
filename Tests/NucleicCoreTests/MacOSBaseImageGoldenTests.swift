@@ -65,8 +65,9 @@ struct MacOSBaseImageGoldenTests {
     }
 
     #if arch(arm64)
-    /// The recipe numbers every existing base was sealed with. Unchanged by the move, so no base
-    /// is rebuilt or re-enrolled because of it.
+    /// The current recipe numbers, which every base is stamped with at sealing. A change here
+    /// re-provisions every existing base (macOS recipe 22: the Endpoint Security helper's
+    /// provisioning phase), so it is made on purpose, together with this golden.
     @Test func theBaseStampIsUnchanged() throws {
         try Self.pin(
             Self.encode(BaseStamp(

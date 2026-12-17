@@ -442,6 +442,13 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// `bridgeOpen` only to a host that set it (an older host throws on the unknown tags). Forced
     /// from the node like `canHoldGuests`. Encoded only when true; omitted means false.
     public let canBridge: Bool
+    /// Whether this host answers `ClientMsg.previewIntelligence` with `HostMsg.intelligencePreview`:
+    /// it resolves every rail stop for one draft or chat with its own classifier and router, so a
+    /// remote rail names what will actually run. A client sends the verb only when this is set
+    /// (an older host throws on the unknown tag) and otherwise previews from the projected
+    /// `WireIntelligenceCatalog`. Implies `canRouteIntelligence`. Encoded only when true; omitted
+    /// means false.
+    public let canPreviewIntelligence: Bool
     /// Whether this host's `CBORDecoder` takes a CBOR byte string wherever it expects `Data`: the
     /// client-to-host half of `WireClientCapabilities.canReceiveByteStrings`. A client that sees it
     /// in the Welcome seals the frames it sends on that one connection with
@@ -456,6 +463,16 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// it changes only how the client encodes. Encoded only when true, so every Welcome an older
     /// host sends stays byte-identical. Omitted ⇒ `false`.
     public package(set) var canReceiveByteStrings: Bool
+    /// Whether this host answers `ClientMsg.hydrangeaLockTryAcquire` with
+    /// `HostMsg.hydrangeaLockTryDecision`: one non-waiting, per-path request under one shared
+    /// holder, decided in one engine turn with one ledger record. A client sends the verb only to
+    /// a host that set it (an older host throws on the unknown tag) and otherwise keeps today's
+    /// per-path `hydrangeaLockAcquire` flow. Stamped by the node while its lock authority exists,
+    /// so a host with no authority never claims it. The public initialiser has no parameter for it
+    /// and starts every value at `false`; the setter is `package`, and decoding a Welcome that
+    /// carries the key restores it. Encoded only when true, so every Welcome an older host sends
+    /// stays byte-identical. Omitted ⇒ `false`.
+    public package(set) var canTryAcquireLocks: Bool
 
     public init(
         canModifyToolInput: Bool, allowAlwaysScopes: [AlwaysScope],
@@ -501,7 +518,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         canEnforceGuests: Bool = false,
         canHoldVaultEntries: Bool = false,
         canHostVaultExecutors: Bool = false,
-        canBridge: Bool = false
+        canBridge: Bool = false,
+        canPreviewIntelligence: Bool = false
     ) {
         self.canModifyToolInput = canModifyToolInput
         self.allowAlwaysScopes = allowAlwaysScopes
@@ -555,7 +573,9 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canHoldVaultEntries = canHoldVaultEntries
         self.canHostVaultExecutors = canHostVaultExecutors
         self.canBridge = canBridge
+        self.canPreviewIntelligence = canPreviewIntelligence
         self.canReceiveByteStrings = false
+        self.canTryAcquireLocks = false
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -596,7 +616,9 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         case canHoldVaultEntries
         case canHostVaultExecutors
         case canBridge
+        case canPreviewIntelligence
         case canReceiveByteStrings
+        case canTryAcquireLocks
     }
 
     public init(from decoder: Decoder) throws {
@@ -693,8 +715,12 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canHostVaultExecutors =
             try c.decodeIfPresent(Bool.self, forKey: .canHostVaultExecutors) ?? false
         self.canBridge = try c.decodeIfPresent(Bool.self, forKey: .canBridge) ?? false
+        self.canPreviewIntelligence =
+            try c.decodeIfPresent(Bool.self, forKey: .canPreviewIntelligence) ?? false
         self.canReceiveByteStrings =
             try c.decodeIfPresent(Bool.self, forKey: .canReceiveByteStrings) ?? false
+        self.canTryAcquireLocks =
+            try c.decodeIfPresent(Bool.self, forKey: .canTryAcquireLocks) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -781,8 +807,14 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         if canBridge {
             try c.encode(true, forKey: .canBridge)
         }
+        if canPreviewIntelligence {
+            try c.encode(true, forKey: .canPreviewIntelligence)
+        }
         if canReceiveByteStrings {
             try c.encode(true, forKey: .canReceiveByteStrings)
+        }
+        if canTryAcquireLocks {
+            try c.encode(true, forKey: .canTryAcquireLocks)
         }
     }
 }

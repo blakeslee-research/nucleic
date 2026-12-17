@@ -7,12 +7,16 @@ import HydrangeaWorkspaces
 /// hydrangea/docs/HYDRANGEA_TRACE_C3_PLAN.md §6): the extension identity the host expects, and what
 /// `VMGuestEndpointSecurityPump` needs from the store.
 ///
-/// The pump decorates the macOS VM engine's observation sink (`AppStore.installHydrangeaTraceEngineSink`).
-/// Until the guest agent speaks `es-events` there is no source, so every VM a session touches
-/// declares a truthful shell-only `environment` with gate `es:absent` instead of reading `unknown`.
+/// The pump decorates the macOS VM engine's observation sink (`AppStore.installHydrangeaTraceEngineSink`)
+/// and reads the guests' feed from the engine (``TraceGatedSource`` over
+/// ``MacVMManager/endpointSecuritySource``). A guest whose agent is older than wire v4, or whose
+/// Endpoint Security daemon is missing, refused or unapproved, declares a truthful shell-only
+/// `environment` with a named `es:*` gate; one whose daemon is active adds `processExec` and
+/// `fileWrites`.
 enum NucleicVMEndpointSecurity {
-    /// The bundle identifier of the guest's Endpoint Security system extension. The SDK takes it as
-    /// data: the guest's reply must name this extension before any facet turns on.
+    /// The bundle identifier of the guest's Endpoint Security client (the `HydrangeaVMAgentES` daemon
+    /// in guest/NucleicVMAgent). The SDK takes it as data: the guest's reply must name this client
+    /// before any facet turns on.
     static let extensionID = "xyz.blakeslee.hydrangea.vmagent.es"
 
     private final class Current: @unchecked Sendable {
@@ -41,15 +45,41 @@ enum NucleicVMEndpointSecurity {
     ///   - roots: a session's roots in a VM (``Roots/roots(for:vm:)``).
     ///   - leaseTap: the tap that hosts leased guests, so a leased VM's evidence goes to the lease's
     ///     owner instead of this Mac's trace.
+    ///   - source: the guests' feed (``MacVMManager/endpointSecuritySource``); nil declares every VM
+    ///     shell only (`es:absent`) without asking the guest.
     static func makePump(
         downstream: any WorkspaceObservationSink, roots: @escaping VMGuestEndpointSecurityPump.Roots,
-        leaseTap: LeaseGuestTraceTap?
+        leaseTap: LeaseGuestTraceTap?, source: (any VMGuestEndpointSecuritySource)? = nil
     ) -> VMGuestEndpointSecurityPump {
         let pump = VMGuestEndpointSecurityPump(
-            downstream: downstream, source: nil,
+            downstream: downstream, source: source,
             capability: .init(expectedExtensionID: extensionID), roots: roots, leaseTap: leaseTap)
         current.swap(pump)?.close()
         return pump
+    }
+
+    /// A source whose drains wait while the trace is off, so a guest is never polled for evidence the
+    /// node would discard. The status check still answers at once, so a VM's coverage is declared
+    /// truthfully from its first session. When the trace comes back on, the next drain takes what the
+    /// guest still holds; what its bounded ring lost meanwhile arrives as a `dropped` jump, which the
+    /// trace records as a gap rather than as silence.
+    struct TraceGatedSource: VMGuestEndpointSecuritySource {
+        static let defaultRecheck: Duration = .seconds(5)
+
+        let base: any VMGuestEndpointSecuritySource
+        let isTraceOn: @Sendable () -> Bool
+        var recheck: Duration = TraceGatedSource.defaultRecheck
+
+        func status(vm: String) async -> VMGuestEndpointSecurityStatus? {
+            await base.status(vm: vm)
+        }
+
+        func drain(vm: String, afterSeq: UInt64, maxBytes: Int) async throws -> VMGuestEndpointSecurityDrain {
+            // A cancelled wait (the VM stopped, the pump closed) throws, which the pump ignores once its
+            // VM is gone.
+            while !isTraceOn() { try await Task.sleep(for: recheck) }
+            return try await base.drain(vm: vm, afterSeq: afterSeq, maxBytes: maxBytes)
+        }
     }
 
     /// Stop the current pump's polls and forget it. Observations it still receives go downstream.

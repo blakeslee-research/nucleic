@@ -14,7 +14,9 @@ public enum AgentWire {
     /// Protocol version reported in the `ping` reply, bumped on incompatible wire changes.
     /// v2 adds the streaming ``Exec`` op — the vsock replacement for the retired SSH exec path.
     /// v3 adds detached long-running exec launches with guest PID handoff and log redirection.
-    public static let version = 3
+    /// v4 adds the `es` status object on `ping` and the ``EndpointSecurity`` `es-events` drain op
+    /// (additive: a v4 agent answers every v3 op unchanged, and the host accepts v3 and v4).
+    public static let version = 4
 
     /// The streaming **`exec`** sub-protocol (docs/MACOS_VM_NATIVE_AGENT.md §4.4). Unlike every other
     /// op (one request line → one reply line), `exec` takes over its vsock connection for the life of

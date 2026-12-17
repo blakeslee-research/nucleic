@@ -40,12 +40,12 @@ struct DrainRoundTenTests {
         let root = try r10Temporary()
         defer { try? FileManager.default.removeItem(atPath: root) }
         let repo = root + "/repo"
-        try r10Repository(git, at: repo)
+        try await r10Repository(git, at: repo)
         for index in 0..<3000 {
             try r10Write("\(index)\n", to: repo + "/" + r10LongName(index, length: 58))
         }
-        try r10Run(git, ["add", "-A"], in: repo)
-        let before = try r10Output(git, ["ls-files"], in: repo, root: root)
+        try await r10Run(git, ["add", "-A"], in: repo)
+        let before = try await r10Output(git, ["ls-files"], in: repo, root: root)
         #expect(before.split(separator: "\n").count == 3000)
 
         let runner = GitRunner(executable: git)
@@ -57,7 +57,7 @@ struct DrainRoundTenTests {
             }
         }
         #expect(ContinuousClock.now - started < .seconds(110))
-        let after = try r10Output(git, ["ls-files"], in: repo, root: root)
+        let after = try await r10Output(git, ["ls-files"], in: repo, root: root)
         #expect(after.isEmpty, "git did not run to its end: \(after.split(separator: "\n").count) entries left")
         #endif
     }
@@ -121,7 +121,7 @@ private struct R10GitFailure: Error {
 /// git started directly (not through the runner), with no system or global config, `HOME` the folder itself and a
 /// made-up identity; standard output to `stdoutPath` (else discarded); bounded at 60 s (then terminated). Throws on a
 /// non-zero exit or the bound.
-private func r10Run(_ git: String, _ args: [String], in cwd: String, stdoutPath: String? = nil) throws {
+private func r10Run(_ git: String, _ args: [String], in cwd: String, stdoutPath: String? = nil) async throws {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: git)
     process.arguments = args
@@ -144,12 +144,8 @@ private func r10Run(_ git: String, _ args: [String], in cwd: String, stdoutPath:
     }
     defer { try? output?.close() }
     process.standardError = FileHandle.nullDevice
-    let exited = DispatchSemaphore(value: 0)
-    process.terminationHandler = { _ in exited.signal() }
-    try process.run()
-    if exited.wait(timeout: .now() + 60) == .timedOut {
-        process.terminate()
-        _ = exited.wait(timeout: .now() + 5)
+    // Suspends (no cooperative-pool thread held); past the bound the child is ended by its pid.
+    guard try await AsyncTestLatch.runProcess(process, within: 60) else {
         throw R10GitFailure(arguments: args, status: -1)
     }
     guard process.terminationReason == .exit, process.terminationStatus == 0 else {
@@ -158,19 +154,19 @@ private func r10Run(_ git: String, _ args: [String], in cwd: String, stdoutPath:
 }
 
 /// `r10Run` returning what git printed on standard output (through a file under `root`, so no pipe can fill).
-private func r10Output(_ git: String, _ args: [String], in cwd: String, root: String) throws -> String {
+private func r10Output(_ git: String, _ args: [String], in cwd: String, root: String) async throws -> String {
     let path = root + "/output-\(UUID().uuidString)"
     defer { try? FileManager.default.removeItem(atPath: path) }
-    try r10Run(git, args, in: cwd, stdoutPath: path)
+    try await r10Run(git, args, in: cwd, stdoutPath: path)
     return String(decoding: FileManager.default.contents(atPath: path) ?? Data(), as: UTF8.self)
 }
 
 /// A repository on an unborn `main`, made with plain git, with a local made-up identity.
-private func r10Repository(_ git: String, at path: String) throws {
+private func r10Repository(_ git: String, at path: String) async throws {
     try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
-    try r10Run(git, ["init", "-q", "-b", "main", path], in: path)
-    try r10Run(git, ["config", "user.name", "t"], in: path)
-    try r10Run(git, ["config", "user.email", "t@t.invalid"], in: path)
+    try await r10Run(git, ["init", "-q", "-b", "main", path], in: path)
+    try await r10Run(git, ["config", "user.name", "t"], in: path)
+    try await r10Run(git, ["config", "user.email", "t@t.invalid"], in: path)
 }
 
 /// Runs `body` with the builder's listing of the user's files on an empty global file and git's default user files

@@ -139,7 +139,7 @@ struct SidebarPresentationSnapshotTests {
     /// (the row draws, selects on or acts on it) or carried (handed to the existing row view and
     /// store verbs, never read for what is drawn).
     private static let documentedCompared: Set<String> = [
-        "rowID", "sessionID", "hostID", "projectID", "project", "title", "keywords", "status",
+        "rowID", "listID", "sessionID", "hostID", "projectID", "project", "title", "keywords", "status",
         "disposition", "statusLabel", "favorite", "archived", "auto", "isOrchestraActive",
         "diffStat", "movedTo", "arrivedFromDeviceID", "arrivedByResuscitation", "foldedHostLabel",
         "unseenCompletion", "completionAcknowledgedAt", "needsAttention", "blockingApprovalCount",
@@ -151,6 +151,7 @@ struct SidebarPresentationSnapshotTests {
         let sample = try presentation(base(), "a")
         let mutations: [String: (inout SidebarSessionPresentation) -> Void] = [
             "rowID": { $0.rowID += "x" },
+            "listID": { $0.listID = SidebarListID(key: $0.listID.key, generation: 99) },
             "sessionID": { $0.sessionID = SessionID(rawValue: "other") },
             "hostID": { $0.hostID = "some-host" },
             "projectID": { $0.projectID = ProjectID(rawValue: "other") },
@@ -195,6 +196,112 @@ struct SidebarPresentationSnapshotTests {
         carried.summary.effort = "max"
         carried.projected = nil
         #expect(carried == sample)
+    }
+
+    // MARK: List identity — no update is ever a move (`MoveFreeListIdentity`)
+    //
+    // AppKit raises (and the app terminates) when SwiftUI moves a row whose swipe is animating,
+    // so the published snapshots must never present a change as a move.
+
+    /// Every identity in the snapshot, in drawing order: each section, then its rows.
+    private func listIDs(_ snapshot: SidebarPresentationSnapshot) -> [SidebarListID] {
+        snapshot.recents.map(\.listID)
+            + snapshot.sections.flatMap { [$0.listID] + $0.active.map(\.listID) + $0.archived.map(\.listID) }
+    }
+
+    /// Whether the identities `before` and `after` share appear in the same relative order in
+    /// both lists — i.e. whether a diff of the two could contain a move.
+    private func isMoveFree(_ before: [SidebarListID], _ after: [SidebarListID]) -> Bool {
+        let common = Set(before).intersection(after)
+        return before.filter(common.contains) == after.filter(common.contains)
+    }
+
+    private func id(_ rows: [SidebarSessionPresentation], _ session: String) -> SidebarListID? {
+        rows.first { $0.sessionID.rawValue == session }?.listID
+    }
+
+    @Test("re-deriving an unchanged sidebar keeps every identity, so publication is unaffected")
+    func unchangedSidebarKeepsIdentities() {
+        var generation: UInt64 = 0
+        let published = snapshot(base()).assigningListIdentities(after: .empty, nextGeneration: &generation)
+        let issued = generation
+        let again = snapshot(base()).assigningListIdentities(after: published, nextGeneration: &generation)
+        #expect(again == published)
+        #expect(generation == issued)
+    }
+
+    @Test("favoriting re-keys only the chat that moved")
+    func favoriteReKeysTheMovedChat() throws {
+        var generation: UInt64 = 0
+        let before = snapshot(base()).assigningListIdentities(after: .empty, nextGeneration: &generation)
+        var rows = base()
+        rows[3] = row(wire("peer", title: "remote", favorite: true,
+                           lastUserMessageAt: t0.addingTimeInterval(10)),
+                      host: "peer-host", hostLabel: "Peer Mac")
+        let after = snapshot(rows).assigningListIdentities(after: before, nextGeneration: &generation)
+
+        let was = try #require(before.sections.first).active
+        let now = try #require(after.sections.first).active
+        #expect(now.map(\.sessionID.rawValue) == ["peer", "a", "b"])
+        #expect(id(now, "a") == id(was, "a"))
+        #expect(id(now, "b") == id(was, "b"))
+        #expect(id(now, "peer") != id(was, "peer"))
+        #expect(isMoveFree(listIDs(before), listIDs(after)))
+    }
+
+    @Test("archiving into the expanded Archived group arrives under an identity never drawn")
+    func archivingArrivesUnderAFreshIdentity() throws {
+        var generation: UInt64 = 0
+        let before = snapshot(base()).assigningListIdentities(after: .empty, nextGeneration: &generation)
+        var rows = base()
+        rows[1] = row(wire("b", title: "beta", archived: true,
+                           lastUserMessageAt: t0.addingTimeInterval(20)))
+        let after = snapshot(rows).assigningListIdentities(after: before, nextGeneration: &generation)
+
+        let section = try #require(after.sections.first)
+        let previousActive = try #require(before.sections.first).active
+        let archived = try #require(id(section.archived, "b"))
+        #expect(!listIDs(before).contains(archived))
+        #expect(id(section.active, "a") == id(previousActive, "a"))
+        #expect(isMoveFree(listIDs(before), listIDs(after)))
+    }
+
+    @Test("identities are unique across the whole List, Recents included")
+    func identitiesAreUniqueAcrossTheList() {
+        var generation: UInt64 = 0
+        let published = snapshot(base()).assigningListIdentities(after: .empty, nextGeneration: &generation)
+        let all = listIDs(published)
+        #expect(Set(all).count == all.count)
+        // The same chat is in Recents and under its project; the two rows must stay distinct.
+        #expect(published.recents.contains { $0.sessionID.rawValue == "a" })
+    }
+
+    @Test("a section that moves is re-keyed together with its rows; the other keeps its own")
+    func movedSectionReKeysItsRows() throws {
+        let rows = try #require(snapshot(base()).sections.first).active
+        let p1 = ProjectSummary(id: ProjectID(rawValue: "p1"), name: "One")
+        let p2 = ProjectSummary(id: ProjectID(rawValue: "p2"), name: "Two")
+        func sidebar(_ order: [ProjectSummary]) -> SidebarPresentationSnapshot {
+            SidebarPresentationSnapshot(
+                sections: order.map { project in
+                    SidebarProjectSection(
+                        project: project,
+                        active: project == p1 ? [rows[0]] : [rows[1], rows[2]], archived: [])
+                },
+                recents: [], recentsCaption: "", updateRequired: [])
+        }
+        var generation: UInt64 = 0
+        let before = sidebar([p1, p2]).assigningListIdentities(after: .empty, nextGeneration: &generation)
+        let after = sidebar([p2, p1]).assigningListIdentities(after: before, nextGeneration: &generation)
+
+        let kept = before.sections.filter { old in after.sections.contains { $0.listID == old.listID } }
+        #expect(kept.count == 1)
+        let keptSection = try #require(kept.first)
+        let keptNow = try #require(after.sections.first { $0.listID == keptSection.listID })
+        #expect(keptNow.active.map(\.listID) == keptSection.active.map(\.listID))
+        let moved = try #require(after.sections.first { $0.listID != keptSection.listID })
+        #expect(moved.active.allSatisfy { !listIDs(before).contains($0.listID) })
+        #expect(isMoveFree(listIDs(before), listIDs(after)))
     }
 
     // MARK: Derivation is pure over the fold output

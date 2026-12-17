@@ -133,3 +133,65 @@ public struct WireIntelligenceCatalog: Sendable, Codable, Equatable {
             ?? routes.first { $0.purpose == PromptPurpose.general.rawValue && $0.level == rawValue }
     }
 }
+
+/// Ask the host what each rail stop resolves to for one concrete context
+/// (`ClientMsg.previewIntelligence`), answered by `HostMsg.intelligencePreview` with the same
+/// `requestID`.
+///
+/// `WireIntelligenceCatalog` is a flat table that a client indexes with its own classifier. That is
+/// not the routing the host does: the host's classifier stack is richer than the shared heuristic,
+/// and an existing chat routes inside its fixed backend lane, a constraint the flat table can't
+/// express. A client that wants the rail to name what will actually run asks the host instead,
+/// and the host runs its own router for every stop.
+///
+/// Exactly one context applies. A `sessionID` asks for an existing chat's ladder (its recorded
+/// purpose, its lane), the same routing `setSessionIntelligence` applies. Otherwise `prompt` is a
+/// new-chat draft the host classifies. Send only when the host advertised
+/// `WireCapabilities.canPreviewIntelligence`; an older host throws on the unknown tag.
+public struct WireIntelligencePreviewRequest: Sendable, Codable, Equatable {
+    /// Client-minted correlation id, echoed on the answer. A client drops an answer whose id is
+    /// not its latest request, so a slow reply can never overwrite a newer draft's ladder.
+    public let requestID: String
+    /// The new-chat draft, with any `/override:` directive already removed. Ignored when
+    /// `sessionID` is set.
+    public let prompt: String?
+    /// The existing chat whose rail is being previewed.
+    public let sessionID: SessionID?
+
+    public init(requestID: String, prompt: String? = nil, sessionID: SessionID? = nil) {
+        self.requestID = requestID
+        self.prompt = prompt
+        self.sessionID = sessionID
+    }
+
+    /// The longest draft the host classifies. Classification reads the prompt's opening, and a
+    /// pasted log must not turn a per-keystroke preview into a large frame on a cellular link.
+    public static let promptLimit = 4_000
+}
+
+/// The host's answer to `WireIntelligencePreviewRequest`: one resolved route per rail stop, plus
+/// the purpose they were routed under. `error` is set (and `routes` empty) when the host could not
+/// route this context: routing switched off, an unknown chat, or a guest sender.
+public struct WireIntelligencePreview: Sendable, Codable, Equatable {
+    public let requestID: String
+    /// `PromptPurpose.rawValue` the routes were resolved under.
+    public let purpose: String?
+    /// One route per stop in the host's ladder. `Route.purpose` repeats `purpose`.
+    public let routes: [WireIntelligenceCatalog.Route]
+    public let error: String?
+
+    public init(
+        requestID: String, purpose: String?, routes: [WireIntelligenceCatalog.Route],
+        error: String? = nil
+    ) {
+        self.requestID = requestID
+        self.purpose = purpose
+        self.routes = routes
+        self.error = error
+    }
+
+    /// The resolved route at one stop, if the host sent it.
+    public func route(level rawValue: Int) -> WireIntelligenceCatalog.Route? {
+        routes.first { $0.level == rawValue }
+    }
+}

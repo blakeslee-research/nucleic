@@ -663,3 +663,81 @@ public struct HydrangeaLockDecisionMsg: Sendable, Codable, Equatable {
         self.outcome = outcome
     }
 }
+
+// MARK: - Batched, non-waiting lock request (OPT-1.5 wire part)
+
+/// Remote session → lock authority: try to take every path of `paths` in one lock domain for ONE
+/// holder (`sessionID`), without waiting. Sent only to a host whose Welcome set
+/// `WireCapabilities.canTryAcquireLocks`. Answered by exactly one `hydrangeaLockTryDecision` with
+/// the same `requestID`. Never parks and never queues: a path someone else holds is `denied`.
+///
+/// `authorityEpoch` is carried from the start so the wire form of this message never changes again;
+/// a sender that has no epoch to name leaves it nil (it is then omitted from the frame), and a
+/// receiver that does not enforce one ignores it.
+public struct HydrangeaLockTryRequest: Sendable, Codable, Equatable {
+    public let requestID: String
+    public let projectUUID: UUID
+    /// The LOCKING §2 `rootRef` (worktree projects) or the trunk branch (nvrsion).
+    public let domainRef: String
+    /// ONE holder for every path of the request.
+    public let sessionID: String
+    public let paths: [String]
+    public let authorityEpoch: UInt64?
+    public let formatVersion: Int
+
+    public init(
+        requestID: String, projectUUID: UUID, domainRef: String, sessionID: String,
+        paths: [String], authorityEpoch: UInt64? = nil,
+        formatVersion: Int = HydrangeaFormat.version
+    ) {
+        self.requestID = requestID
+        self.projectUUID = projectUUID
+        self.domainRef = domainRef
+        self.sessionID = sessionID
+        self.paths = paths
+        self.authorityEpoch = authorityEpoch
+        self.formatVersion = formatVersion
+    }
+}
+
+/// Lock authority → remote session: the one correlated answer to a `HydrangeaLockTryRequest`.
+///
+/// Without a `refusal`, `granted` and `denied` are disjoint and their union is the request's
+/// normalised path set (duplicates collapsed); a path the holder already held is `granted`. With a
+/// `refusal` both are empty and NOTHING was taken. Never interim.
+public struct HydrangeaLockTryDecision: Sendable, Codable, Equatable {
+    public enum Refusal: String, Sendable, Codable {
+        case notAuthority, staleEpoch, tooManyPaths, closing, notPermitted
+    }
+
+    public let requestID: String
+    public let projectUUID: UUID
+    public let domainRef: String
+    public let sessionID: String
+    public let granted: [String]
+    public let denied: [String]
+    public let refusal: Refusal?
+    public let authorityEpoch: UInt64?
+
+    public init(
+        requestID: String, projectUUID: UUID, domainRef: String, sessionID: String,
+        granted: [String], denied: [String], refusal: Refusal? = nil,
+        authorityEpoch: UInt64? = nil
+    ) {
+        self.requestID = requestID
+        self.projectUUID = projectUUID
+        self.domainRef = domainRef
+        self.sessionID = sessionID
+        self.granted = granted
+        self.denied = denied
+        self.refusal = refusal
+        self.authorityEpoch = authorityEpoch
+    }
+}
+
+/// Limits of the batched lock request.
+public enum HydrangeaLockTryLimits {
+    /// The most paths one `HydrangeaLockTryRequest` may name; a longer one is answered
+    /// `refusal: .tooManyPaths` and nothing is done. A sender chunks and pipelines the chunks.
+    public static let maxPaths = 256
+}

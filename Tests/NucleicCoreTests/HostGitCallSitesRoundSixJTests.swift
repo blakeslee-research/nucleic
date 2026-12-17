@@ -77,6 +77,45 @@ private enum SixJ {
     @discardableResult
     static func git(
         _ arguments: [String], in directory: String, allowFailure: Bool = false
+    ) async throws -> (status: Int32, out: String) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = ["git"] + identity + arguments
+        process.currentDirectoryURL = URL(fileURLWithPath: directory)
+        var environment = ProcessInfo.processInfo.environment
+        for key in environment.keys where key.hasPrefix("GIT_") { environment.removeValue(forKey: key) }
+        environment["GIT_CONFIG_NOSYSTEM"] = "1"
+        environment["GIT_CONFIG_GLOBAL"] = "/dev/null"
+        environment["GIT_TERMINAL_PROMPT"] = "0"
+        environment["GIT_EDITOR"] = "true"
+        process.environment = environment
+        let output = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nucleic-tests-6j2-out-\(UUID().uuidString)")
+        FileManager.default.createFile(atPath: output.path, contents: nil)
+        defer { try? FileManager.default.removeItem(at: output) }
+        let handle = try FileHandle(forWritingTo: output)
+        defer { try? handle.close() }
+        process.standardOutput = handle
+        process.standardError = FileHandle.nullDevice
+        process.standardInput = FileHandle.nullDevice
+        // Suspends (no cooperative-pool thread held); past the bound the child is ended by its pid.
+        guard try await AsyncTestLatch.runProcess(process, within: 30) else {
+            throw SixJFailure("git \(arguments.first ?? "") timed out")
+        }
+        let out = String(decoding: try Data(contentsOf: output), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard allowFailure || process.terminationStatus == 0 else {
+            throw SixJFailure("git \(arguments.joined(separator: " ")) exited \(process.terminationStatus)")
+        }
+        return (process.terminationStatus, out)
+    }
+
+    /// The synchronous twin of `git`, ONLY for the product's synchronous test hooks: a hook runs inside the product's
+    /// own call, so it cannot suspend, and the git it runs there is what the test is about (an agent acting at that
+    /// moment). Everywhere else use `git`, which suspends instead of holding a cooperative-pool thread.
+    @discardableResult
+    static func blockingGit(
+        _ arguments: [String], in directory: String, allowFailure: Bool = false
     ) throws -> (status: Int32, out: String) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
@@ -114,8 +153,8 @@ private enum SixJ {
         return (process.terminationStatus, out)
     }
 
-    static func tip(_ ref: String, in directory: String) throws -> String {
-        try git(["rev-parse", "--verify", ref + "^{commit}"], in: directory).out
+    static func tip(_ ref: String, in directory: String) async throws -> String {
+        try await git(["rev-parse", "--verify", ref + "^{commit}"], in: directory).out
     }
 
     static func write(_ name: String, _ contents: String, in directory: String) throws {
@@ -123,8 +162,8 @@ private enum SixJ {
     }
 
     /// Whether `MERGE_HEAD` exists for the checkout at `directory`.
-    static func mergeInProgress(in directory: String) -> Bool {
-        (try? git(["rev-parse", "-q", "--verify", "MERGE_HEAD"], in: directory, allowFailure: true))?.status == 0
+    static func mergeInProgress(in directory: String) async -> Bool {
+        (try? await git(["rev-parse", "-q", "--verify", "MERGE_HEAD"], in: directory, allowFailure: true))?.status == 0
     }
 
     static func exists(_ path: String) -> Bool {
@@ -167,18 +206,18 @@ private enum SixJ {
     }
 
     /// A commit on top of `main`'s tip with the same tree, made with `commit-tree`; no ref moves.
-    static func childOfMain(in root: String) throws -> String {
-        let base = try tip("main", in: root)
-        let tree = try git(["rev-parse", "--verify", base + "^{tree}"], in: root).out
-        return try git(["commit-tree", tree, "-p", base, "-m", "x on top of the target"], in: root).out
+    static func childOfMain(in root: String) async throws -> String {
+        let base = try await tip("main", in: root)
+        let tree = try await git(["rev-parse", "--verify", base + "^{tree}"], in: root).out
+        return try await git(["commit-tree", tree, "-p", base, "-m", "x on top of the target"], in: root).out
     }
 
     /// A commit object with `parent`'s tree whose message is `bodyBytes` bytes long; written with `hash-object` (the object
     /// only: no ref moves).
     static func commitObject(
         parent: String, bodyBytes: Int, in directory: String, scratch: String
-    ) throws -> String {
-        let tree = try git(["rev-parse", "--verify", parent + "^{tree}"], in: directory).out
+    ) async throws -> String {
+        let tree = try await git(["rev-parse", "--verify", parent + "^{tree}"], in: directory).out
         var object = "tree \(tree)\nparent \(parent)\n"
             + "author Nucleic Test <test@nucleic.invalid> 1700000000 +0000\n"
             + "committer Nucleic Test <test@nucleic.invalid> 1700000000 +0000\n"
@@ -189,7 +228,7 @@ private enum SixJ {
         }
         let file = scratch + "/commit-object-\(UUID().uuidString.prefix(6))"
         try Data(object.utf8).write(to: URL(fileURLWithPath: file))
-        return try git(["hash-object", "-t", "commit", "-w", "--literally", file], in: directory).out
+        return try await git(["hash-object", "-t", "commit", "-w", "--literally", file], in: directory).out
     }
 
     /// The journal's records of `kind` for the repository at `root`.
@@ -405,17 +444,17 @@ struct HostGitShipSettlementRoundSixJTests {
         let (manager, project, wt) = try await SixJ.chat(repo, slug: "six-j-stash")
         try await SixJ.moveMain(repo)
         let root = repo.root
-        let moved = try SixJ.childOfMain(in: root)
+        let moved = try await SixJ.childOfMain(in: root)
         let chatRef = "refs/heads/" + wt.branch
-        let original = try SixJ.tip(chatRef, in: root)
-        let mainBefore = try SixJ.tip("main", in: root)
+        let original = try await SixJ.tip(chatRef, in: root)
+        let mainBefore = try await SixJ.tip("main", in: root)
         let dirt = "# test repo\nlocal wip\n"
         try repo.write("README.md", dirt)
 
         let movedBox = SixJBox()
         let hook: @Sendable (String, String) -> Void = { site, _ in
             guard site == "integrate.rebase", movedBox.first() else { return }
-            let ok = (try? SixJ.git(["update-ref", chatRef, moved], in: root)) != nil
+            let ok = (try? SixJ.blockingGit(["update-ref", chatRef, moved], in: root)) != nil
             movedBox.set(ok ? "yes" : "")
         }
         var refusal: HostGitChatBranchMoved?
@@ -430,17 +469,17 @@ struct HostGitShipSettlementRoundSixJTests {
         }
         try #require(movedBox.value == "yes", "the chat's branch was never moved")
         #expect(refusal != nil, "the ship was not refused")
-        #expect(try SixJ.tip("main", in: root) == mainBefore, "the target moved")
+        #expect(try await SixJ.tip("main", in: root) == mainBefore, "the target moved")
         #expect(repo.read("README.md") == dirt, "the user's work was not given back")
-        #expect(try SixJ.git(["stash", "list"], in: root).out.isEmpty, "a stash is still set aside")
+        #expect(try await SixJ.git(["stash", "list"], in: root).out.isEmpty, "a stash is still set aside")
         #expect(
-            try SixJ.git(["for-each-ref", "--format=%(refname)", "refs/nucleic-recovery/"], in: root).out.isEmpty,
+            try await SixJ.git(["for-each-ref", "--format=%(refname)", "refs/nucleic-recovery/"], in: root).out.isEmpty,
             "a recovery ref is left")
         let records = try await SixJ.records(kind: GitOperationRecord.integrateKind, in: root)
         #expect(records.isEmpty, "a record is left: \(records.map(\.phase))")
 
         // Not blocked: with the chat's branch back where the ship read it, the next ship lands.
-        try SixJ.git(["update-ref", chatRef, original, moved], in: root)
+        try await SixJ.git(["update-ref", chatRef, original, moved], in: root)
         let second = try await manager.integrate(wt, in: project, into: "main", strategy: .rebase)
         guard case .clean = second else {
             Issue.record("expected the second ship to land, got \(second)")
@@ -462,14 +501,14 @@ struct HostGitShipSettlementRoundSixJTests {
         let root = repo.root
         let branch = "six-j-chat"
         let chatPath = repo.container + "/six-j-chat"
-        try SixJ.git(["worktree", "add", "-q", "-b", branch, chatPath], in: root)
+        try await SixJ.git(["worktree", "add", "-q", "-b", branch, chatPath], in: root)
         try SixJ.write("README.md", "chat\n", in: chatPath)
-        try SixJ.git(["commit", "-q", "-am", "chat edit"], in: chatPath)
-        let source = try SixJ.tip("refs/heads/" + branch, in: root)
+        try await SixJ.git(["commit", "-q", "-am", "chat edit"], in: chatPath)
+        let source = try await SixJ.tip("refs/heads/" + branch, in: root)
         try SixJ.write("README.md", "main\n", in: root)
-        try SixJ.git(["commit", "-q", "-am", "main edit"], in: root)
-        let before = try SixJ.tip("main", in: root)
-        let stopped = try SixJ.git(["rebase", "main"], in: chatPath, allowFailure: true)
+        try await SixJ.git(["commit", "-q", "-am", "main edit"], in: root)
+        let before = try await SixJ.tip("main", in: root)
+        let stopped = try await SixJ.git(["rebase", "main"], in: chatPath, allowFailure: true)
         try #require(stopped.status != 0, "the rebase did not stop on its conflict")
 
         let target = try #require(await GitOperationSafety.identity(of: root, git: GitRunner()))
@@ -491,8 +530,8 @@ struct HostGitShipSettlementRoundSixJTests {
         let hook: @Sendable (String) -> Void = { verb in
             if verb == "rebase" { sawAbort.set("yes"); return }
             guard sawAbort.value == "yes", verb == "rev-parse", moved.first() else { return }
-            let tagged = (try? SixJ.git(["tag", branch, source], in: root)) != nil
-            let elsewhere = (try? SixJ.git(["update-ref", "refs/heads/" + branch, before, source], in: root)) != nil
+            let tagged = (try? SixJ.blockingGit(["tag", branch, source], in: root)) != nil
+            let elsewhere = (try? SixJ.blockingGit(["update-ref", "refs/heads/" + branch, before, source], in: root)) != nil
             moved.set(tagged && elsewhere ? "yes" : "")
         }
         let settlement = try await HostGitNotices.$testCapture.withValue(HostGitLogCapture()) {

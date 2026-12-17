@@ -769,6 +769,67 @@ PLIST
   # writable with SIP on, and SIP stays on. The agent's vsock exec channel — which is what
   # provisioning and `mac_vm_exec` actually use — needs no TCC at all. Its AX/screen-capture ops do,
   # and they stay unavailable until an MDM PPPC payload grants Accessibility.
+
+  # ── 7e: the ENDPOINT SECURITY daemon (platform plan C4; docs/MACOS_VM_NATIVE_AGENT.md §15) ─────────
+  # The agent app carries the trace's ES client as a nested, separately signed bundle when the host
+  # built it with the ES provisioning profile (scripts/build-vm-agent.sh). It runs as a root
+  # LaunchDaemon, not a system extension: it needs only the Full Disk Access row the policy lane writes
+  # (Lane B's macvm-policy-grants.sh, or the PPPC profile under Lane A), never a user approval. A build
+  # without the helper installs nothing here and the host reports the guest as shell-only (es:notInstalled).
+  ES_HELPER="$AGENT_APP_DEST/Contents/Helpers/HydrangeaVMAgentES.app"
+  ES_LABEL="xyz.blakeslee.hydrangea.vmagent.es"
+  ES_PLIST="/Library/LaunchDaemons/$ES_LABEL.plist"
+  sudo /bin/launchctl bootout "system/$ES_LABEL" 2>/dev/null || true
+  if [ -x "$ES_HELPER/Contents/MacOS/HydrangeaVMAgentES" ]; then
+    echo "  ▸ [7e] Installing the Endpoint Security daemon ($ES_LABEL) …"
+    ES_PLIST_SRC="$(dirname "$AGENT_APP_SRC")/$ES_LABEL.plist"
+    if [ -f "$ES_PLIST_SRC" ]; then
+      sudo cp "$ES_PLIST_SRC" "$ES_PLIST"
+    else
+      sudo tee "$ES_PLIST" >/dev/null <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>xyz.blakeslee.hydrangea.vmagent.es</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Applications/HydrangeaVMAgent.app/Contents/Helpers/HydrangeaVMAgentES.app/Contents/MacOS/HydrangeaVMAgentES</string>
+    </array>
+    <key>MachServices</key>
+    <dict>
+        <key>xyz.blakeslee.hydrangea.vmagent.es.xpc</key>
+        <true/>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>AssociatedBundleIdentifiers</key>
+    <string>xyz.blakeslee.hydrangea.vmagent</string>
+    <key>StandardOutPath</key>
+    <string>/var/log/hydrangea-vmagent-es.log</string>
+    <key>StandardErrorPath</key>
+    <string>/var/log/hydrangea-vmagent-es.log</string>
+</dict>
+</plist>
+PLIST
+    fi
+    sudo chown root:wheel "$ES_PLIST"
+    sudo chmod 644 "$ES_PLIST"
+    if ! sudo /usr/bin/codesign -v "$ES_HELPER" 2>/dev/null; then
+      echo "    ⚠ $ES_HELPER fails codesign verification; the daemon will report its refusal (es:*)." >&2
+    fi
+    # Load it now; on every later boot launchd starts it from the plist. Until the Full Disk Access
+    # row lands it reports notPermitted and retries every 30 s, so the order does not matter.
+    sudo /bin/launchctl bootstrap system "$ES_PLIST" 2>/dev/null \
+      || echo "    ⚠ launchctl bootstrap of $ES_LABEL failed; it loads on the next boot." >&2
+    echo "    ✓ LaunchDaemon at $ES_PLIST (root, RunAtLoad, KeepAlive, Mach service $ES_LABEL.xpc)."
+  else
+    sudo rm -f "$ES_PLIST"
+    echo "  ▸ [7e] No Endpoint Security helper in this agent build — skipped (the guest stays shell-only)."
+  fi
 fi
 
 echo ""

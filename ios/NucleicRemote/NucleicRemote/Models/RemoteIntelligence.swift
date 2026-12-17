@@ -9,10 +9,12 @@ import HydrangeaProtocol
 /// - **The host publishes the routes.** The matrix, connected providers, Settings pin, live quota,
 ///   and provider incidents live on the Mac. The phone only chooses among the concrete routes in
 ///   that projection; it does not recreate the matrix.
-/// - **The phone previews.** It runs the shared `HeuristicPurposeClassifier` — the same code the
-///   host runs, moved into NucleicProtocol precisely so both sides classify identically — over
-///   the draft, and looks the answer up in the host's projected route table. Sub-millisecond, no
-///   round trip, so the route line can follow every keystroke on a cellular link.
+/// - **The host previews.** A host that advertises `canPreviewIntelligence` resolves every stop
+///   for the draft or open chat with its own classifier and router (`previewIntelligence`, held
+///   per composer by `IntelligencePreviewModel`); the route line shows a skeleton until it
+///   answers. The flat table, indexed with the shared `HeuristicPurposeClassifier`, is only the
+///   fallback for an older host, demo mode, or a preview that failed. It can't express a chat's
+///   backend lane, which is why several stops used to show the same model.
 /// - **The displayed pair is the launch authority.** A new-chat send carries the stop *and* the
 ///   projected model/effort pair. The host preserves that explicit pair rather than classifying a
 ///   second time, so the session cannot start on a model the route line never showed.

@@ -204,23 +204,24 @@ struct AgentLoginFileLinkTests {
 
     /// Runs `work` on a plain thread. True when it finished by itself within `bound` seconds.
     /// Otherwise it releases a thread stuck on the FIFO at `fifo` by opening the other end, waits
-    /// for it, and answers false.
+    /// for it, and answers false. The waits suspend (`AsyncTestLatch`): the test holds no thread
+    /// of the cooperative pool meanwhile.
     private static func finishes(
         within bound: TimeInterval = 10, releasing fifo: String? = nil,
         _ work: @escaping @Sendable () -> Void
-    ) -> Bool {
-        let done = DispatchSemaphore(value: 0)
+    ) async -> Bool {
+        let done = AsyncTestLatch()
         let thread = Thread {
             work()
             done.signal()
         }
         thread.start()
-        if done.wait(timeout: .now() + bound) == .success { return true }
+        if await done.wait(seconds: bound) { return true }
         if let fifo {
             let descriptor = open(fifo, O_WRONLY | O_NONBLOCK)
             if descriptor >= 0 { _ = close(descriptor) }
         }
-        _ = done.wait(timeout: .now() + 5)
+        _ = await done.wait(seconds: 5)
         return false
     }
 
@@ -429,7 +430,7 @@ struct AgentLoginFileLinkTests {
 
     @Test("auth.json as a FIFO: the push, the removal and the read-back each return within the bound; the push replaces the FIFO with a regular login, the removal leaves it, the read-back adopts nothing",
           .timeLimit(.minutes(2)))
-    func aFifoLoginFileNeverBlocks() throws {
+    func aFifoLoginFileNeverBlocks() async throws {
         for backend in ["codex", "grok"] {
             let fixture = try Fixture()
             defer { fixture.cleanup() }
@@ -444,7 +445,7 @@ struct AgentLoginFileLinkTests {
             try fifo(at: homeAuth)
 
             // The read-back first (it must not adopt, and must not open the FIFO).
-            #expect(Self.finishes(releasing: homeAuth) {
+            #expect(await Self.finishes(releasing: homeAuth) {
                 if kind == .codex {
                     AgentHomeLogin.adoptCodexLogin(
                         fromHome: home, into: userAuth, sessionTag: Self.tag, log: log)
@@ -457,14 +458,14 @@ struct AgentLoginFileLinkTests {
             #expect(log.mentions("\(Self.prefix) auth.json under \(kind.rawValue) is not a regular file; nothing adopted"))
 
             // The removal leaves a FIFO.
-            #expect(Self.finishes(releasing: homeAuth) {
+            #expect(await Self.finishes(releasing: homeAuth) {
                 AgentHomeLogin.removeLogin(kind, inHome: home, sessionTag: Self.tag, log: log)
             })
             #expect(Self.exists(homeAuth) && !Self.isRegularFile(homeAuth))
             #expect(log.mentions("not a file or a link; left in place"))
 
             // The push reads the FIFO as nothing and replaces it.
-            #expect(Self.finishes(releasing: homeAuth) {
+            #expect(await Self.finishes(releasing: homeAuth) {
                 if kind == .codex {
                     AgentHomeLogin.pushCodexLogin(
                         from: userAuth, inHome: home, sessionTag: Self.tag, log: log)

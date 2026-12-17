@@ -574,6 +574,30 @@ public actor PeerClient {
         let continuation: CheckedContinuation<HydrangeaLockDecisionMsg.Outcome?, Never>
     }
     private var hydrangeaLockSinks: [String: HydrangeaLockSink] = [:]
+    /// In-flight batched lock requests (`hydrangeaLockTryAcquire`), keyed by requestID. One
+    /// decision settles one request; the entry remembers what the request named so a decision that
+    /// is not its answer (another peer's, another project's, another holder's) settles nothing.
+    private struct HydrangeaLockTrySink {
+        let deviceID: String
+        let projectUUID: UUID
+        let domainRef: String
+        let sessionID: String
+        let timeout: Task<Void, Never>
+        let continuation: CheckedContinuation<HydrangeaLockTryDecision?, Never>
+    }
+    private var hydrangeaLockTrySinks: [String: HydrangeaLockTrySink] = [:]
+    /// How long a batched request waits for its decision. A try never parks on the authority, so a
+    /// missing answer means a dead connection; the answer is then nil, never a grant.
+    private var hydrangeaLockTryTimeout: Duration = .seconds(10)
+    /// The lock verbs' wire order (review F2). Every lock frame (acquire, release, try) is queued
+    /// here in the order the verbs were called and sent by ONE drain, each send awaited before the
+    /// next, so two back-to-back calls reach the connection in call order. They used to be sent from
+    /// one unstructured task each, which has no order between them: a request for a path could
+    /// overtake the release of the same path that was called before it. One queue for the whole
+    /// client: a send is one short hop to the connection's actor, and a connection that is gone
+    /// answers `.noSession` at once, so no peer holds another's frames back for longer than that.
+    private var lockSendQueue: [(client: SyncClient, message: ClientMsg)] = []
+    private var lockSendDraining = false
     /// Where a peer's `hydrangeaHeadAdvanced` push lands (HYDRANGEA_SHARDING §8.2 step 1) — set by
     /// the app to route into its `HydrangeaSyncCoordinator`. Nil in tests/minimal hosts → dropped.
     private var hydrangeaHeadObserver: (@Sendable (HydrangeaHead, String) async -> Void)?
@@ -1717,12 +1741,28 @@ public actor PeerClient {
         return await withCheckedContinuation { continuation in
             hydrangeaLockSinks[requestID] = HydrangeaLockSink(
                 deviceID: deviceID, onQueued: onQueued, continuation: continuation)
-            Task {
-                await client.send(.hydrangeaLockAcquire(HydrangeaLockRequest(
-                    requestID: requestID, projectUUID: projectUUID, domainRef: domainRef,
-                    sessionID: sessionID, paths: paths)))
-            }
+            enqueueLockSend(client, .hydrangeaLockAcquire(HydrangeaLockRequest(
+                requestID: requestID, projectUUID: projectUUID, domainRef: domainRef,
+                sessionID: sessionID, paths: paths)))
         }
+    }
+
+    /// Queues a lock frame behind every lock frame queued before it (see `lockSendQueue`).
+    private func enqueueLockSend(_ client: SyncClient, _ message: ClientMsg) {
+        lockSendQueue.append((client, message))
+        guard !lockSendDraining else { return }
+        lockSendDraining = true
+        Task { await self.drainLockSends() }
+    }
+
+    private func drainLockSends() async {
+        // No suspension between the emptiness check and the flag, so a frame queued meanwhile is
+        // either seen by this loop or starts the next drain.
+        while !lockSendQueue.isEmpty {
+            let next = lockSendQueue.removeFirst()
+            await next.client.send(next.message)
+        }
+        lockSendDraining = false
     }
 
     /// Release a remote-arbitrated session's locks on the authority (`paths == nil` = all),
@@ -1752,16 +1792,85 @@ public actor PeerClient {
         let outcome = await withCheckedContinuation { continuation in
             hydrangeaLockSinks[requestID] = HydrangeaLockSink(
                 deviceID: deviceID, onQueued: {}, continuation: continuation)
+            enqueueLockSend(client, .hydrangeaLockRelease(HydrangeaLockRequest(
+                requestID: requestID, projectUUID: projectUUID, domainRef: domainRef,
+                sessionID: sessionID, paths: paths,
+                requiredHeads: requiredHeads.isEmpty ? nil : requiredHeads)))
             Task { [weak self] in
-                await client.send(.hydrangeaLockRelease(HydrangeaLockRequest(
-                    requestID: requestID, projectUUID: projectUUID, domainRef: domainRef,
-                    sessionID: sessionID, paths: paths,
-                    requiredHeads: requiredHeads.isEmpty ? nil : requiredHeads)))
                 try? await Task.sleep(for: .seconds(3))
                 await self?.expireHydrangeaLockRequest(requestID)
             }
         }
         return outcome == .released
+    }
+
+    /// Try to take `paths` on the authority host `deviceID` for ONE holder (`sessionID`), without
+    /// waiting (OPT-1.5): every path is decided on its own and the one decision names exactly which
+    /// were granted and which were denied. Returns nil when the peer is not connected, when its
+    /// current Welcome did not set `canTryAcquireLocks` (nothing is sent: an older host throws on
+    /// the unknown tag), when the connection ends first, or when no decision arrives within the
+    /// timeout (10 s). Nil is never a grant, and says nothing about what the host did: a request
+    /// whose answer was lost may have granted its paths, and asking again under the same holder is
+    /// idempotent (a path the holder already holds is granted). Paths: at most
+    /// `HydrangeaLockTryLimits.maxPaths`; the caller chunks. `authorityEpoch` is carried for the
+    /// fence step and is not enforced by this host yet.
+    public func hydrangeaLockTryAcquire(
+        projectUUID: UUID, domainRef: String, sessionID: String, paths: [String],
+        authorityEpoch: UInt64?, from deviceID: String
+    ) async -> HydrangeaLockTryDecision? {
+        guard let client = liveClients[deviceID],
+              peerCapabilities[deviceID]?.canTryAcquireLocks == true else { return nil }
+        let requestID = UUID().uuidString
+        let limit = hydrangeaLockTryTimeout
+        return await withCheckedContinuation { continuation in
+            let timeout = Task { [weak self] in
+                try? await Task.sleep(for: limit)
+                guard !Task.isCancelled else { return }
+                await self?.expireHydrangeaLockTry(requestID)
+            }
+            hydrangeaLockTrySinks[requestID] = HydrangeaLockTrySink(
+                deviceID: deviceID, projectUUID: projectUUID, domainRef: domainRef,
+                sessionID: sessionID, timeout: timeout, continuation: continuation)
+            enqueueLockSend(client, .hydrangeaLockTryAcquire(HydrangeaLockTryRequest(
+                requestID: requestID, projectUUID: projectUUID, domainRef: domainRef,
+                sessionID: sessionID, paths: paths, authorityEpoch: authorityEpoch)))
+        }
+    }
+
+    /// Whether `deviceID`'s CURRENT connection's Welcome set `canTryAcquireLocks`: true or false
+    /// for a live connection, nil when there is none (no live connection, so no current Welcome:
+    /// nothing may be concluded about the host, and a kept Welcome of an earlier connection is not
+    /// consulted). Read afresh on every request: a host that was replaced by an older build, or the
+    /// other way round, is never judged by a connection that has ended.
+    package func canTryAcquireLocks(on deviceID: String) -> Bool? {
+        guard liveClients[deviceID] != nil, let capabilities = peerCapabilities[deviceID] else {
+            return nil
+        }
+        return capabilities.canTryAcquireLocks
+    }
+
+    /// Test seam: how long a batched lock request waits for its decision (default 10 s).
+    package func setHydrangeaLockTryTimeout(_ timeout: Duration) {
+        hydrangeaLockTryTimeout = timeout
+    }
+
+    private func expireHydrangeaLockTry(_ requestID: String) {
+        guard let sink = hydrangeaLockTrySinks.removeValue(forKey: requestID) else { return }
+        sink.continuation.resume(returning: nil)
+    }
+
+    /// A batched decision arrived: it settles its request only when it comes from the peer the
+    /// request went to and echoes the holder, project and domain the request named.
+    private func settleHydrangeaLockTryDecision(
+        _ decision: HydrangeaLockTryDecision, from deviceID: String
+    ) {
+        guard let sink = hydrangeaLockTrySinks[decision.requestID],
+              sink.deviceID == deviceID, sink.projectUUID == decision.projectUUID,
+              sink.domainRef == decision.domainRef, sink.sessionID == decision.sessionID
+        else { return }
+        hydrangeaLockTrySinks[decision.requestID] = nil
+        sink.timeout.cancel()
+        sink.continuation.resume(returning: decision)
     }
 
     /// A project-content head that names its producer lane: the two project-scoped streams
@@ -3127,6 +3236,8 @@ public actor PeerClient {
                 }
             case .hydrangeaLockDecision(let decision):
                 settleHydrangeaLockDecision(decision)
+            case .hydrangeaLockTryDecision(let decision):
+                settleHydrangeaLockTryDecision(decision, from: deviceID)
             case .hydrangeaManifestData(let data):
                 settleHydrangeaBlob(requestID: data.requestID, id: data.id, blob: data.blob, on: nil)
             case .hydrangeaManifestUnavailable(let un):
@@ -3237,6 +3348,12 @@ public actor PeerClient {
         // against the authority once reconnected (never granted locally; §17.3 fail-closed).
         for (requestID, sink) in hydrangeaLockSinks where sink.deviceID == deviceID {
             hydrangeaLockSinks[requestID] = nil
+            sink.continuation.resume(returning: nil)
+        }
+        // A batched request dies with the wire the same way: nil, never a grant.
+        for (requestID, sink) in hydrangeaLockTrySinks where sink.deviceID == deviceID {
+            hydrangeaLockTrySinks[requestID] = nil
+            sink.timeout.cancel()
             sink.continuation.resume(returning: nil)
         }
         // An open remote session on this peer likewise dies with the connection.

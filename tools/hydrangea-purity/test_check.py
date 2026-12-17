@@ -426,11 +426,15 @@ class SurfaceModeTests(unittest.TestCase):
         self.assertEqual(failures, [])
         self.assertGreater(count, 600)
         # A pin: every round that adds or removes an SPI declaration updates this list deliberately (U0: A1-A3;
-        # U1: DescriptorFileOpen, its POSIX and Windows branches each counted; group F: the capacity protocol).
+        # U1: DescriptorFileOpen, its POSIX and Windows branches each counted; group F: the capacity protocol;
+        # SB1: group C, the confinement core, 51 keys).
         self.assertEqual(
             sorted(decl.approval_key for decl in decls if check.HOST_SAFETY_GROUP in decl.own_spi),
-            ["enum DescriptorFileOpen", "enum DescriptorFileOpen.Access", "enum DescriptorFileOpen.MapStrategy",
-             "enum SpawnSignalMask",
+            ["actor HostGitConfinementState", "class HostGitConfinementArea", "enum DescriptorFileOpen",
+             "enum DescriptorFileOpen.Access", "enum DescriptorFileOpen.MapStrategy", "enum HostGitAcceptedLoss",
+             "enum HostGitConfinedOutcome", "enum HostGitConfinement", "enum HostGitConfinementCallKind",
+             "enum HostGitConfinementClass", "enum HostGitConfinementDecision", "enum HostGitConfinementStatus",
+             "enum HostGitConfinementUnavailable", "enum HostGitHalfDoneState.Marker", "enum SpawnSignalMask",
              "func DescriptorFileOpen.createExclusive(_:mode:)", "func DescriptorFileOpen.identity(ofDescriptor:)",
              "func DescriptorFileOpen.inspectRegularFile(_:)", "func DescriptorFileOpen.inspectRegularFile(_:)",
              "func DescriptorFileOpen.mapRegularFile(_:limit:)", "func DescriptorFileOpen.mapRegularFile(_:limit:)",
@@ -441,18 +445,39 @@ class SurfaceModeTests(unittest.TestCase):
              "func DescriptorFileOpen.temporaryPath(besides:)", "func DescriptorFileOpen.temporaryPath(besides:)",
              "func DescriptorFileOpen.writeNewFile(_:contents:mode:)",
              "func DescriptorFileOpen.writeNewFile(_:contents:mode:)",
-             "func SpawnSignalMask.applyEmptyMask(to:)", "func SpawnSignalMask.withEmptyMaskForSpawn(_:)",
-             "init DescriptorFileOpen.Failure.init(code:)", "init DescriptorFileOpen.Identity.init(_:)",
-             "init DescriptorFileOpen.Identity.init(device:inode:)",
+             "func HostGitConfinement.addHelperPipes(to:statusWriteEnd:profileReadEnd:)",
+             "func HostGitConfinement.classify(status:stderr:statusByte:plan:)",
+             "func HostGitConfinement.decide(_:status:)", "func HostGitConfinement.helperPath(named:besideExecutable:)",
+             "func HostGitConfinement.wrap(executable:arguments:environment:plan:helperPath:)",
+             "func HostGitConfinementArea.release()", "func HostGitConfinementState.compiledProfile(for:)",
+             "func HostGitConfinementState.helperFailed(code:)", "func HostGitConfinementState.leaseArea(repository:)",
+             "func HostGitConfinementState.roots()",
+             "func HostGitConfinementState.start(dataRoot:helperPath:agentWritableRoots:)",
+             "func HostGitConfinementState.status()", "func SpawnSignalMask.applyEmptyMask(to:)",
+             "func SpawnSignalMask.withEmptyMaskForSpawn(_:)", "init DescriptorFileOpen.Failure.init(code:)",
+             "init DescriptorFileOpen.Identity.init(_:)", "init DescriptorFileOpen.Identity.init(device:inode:)",
+             "init HostGitConfinementRequest.init(switchOn:governed:callKind:roots:commonDirectory:gitDirectory:workTree:workingDirectory:profileFolder:gitExecutable:gitExecPath:programFolders:readFiles:argumentFiles:signingReads:knownHostsFiles:indexCopy:stage:area:)",
              "property DescriptorFileOpen.Failure.code", "property DescriptorFileOpen.Failure.description",
              "property DescriptorFileOpen.FileInfo.identity", "property DescriptorFileOpen.FileInfo.size",
              "property DescriptorFileOpen.Identity.device", "property DescriptorFileOpen.Identity.inode",
-             "protocol WorkspaceCapacityReserving",
+             "property HostGitConfinementArea.argumentsFolder", "property HostGitConfinementPlan.profileClass",
+             "property HostGitConfinementRequest.area", "property HostGitConfinementRequest.argumentFiles",
+             "property HostGitConfinementRequest.callKind", "property HostGitConfinementRequest.commonDirectory",
+             "property HostGitConfinementRequest.gitDirectory", "property HostGitConfinementRequest.gitExecPath",
+             "property HostGitConfinementRequest.gitExecutable", "property HostGitConfinementRequest.governed",
+             "property HostGitConfinementRequest.indexCopy", "property HostGitConfinementRequest.knownHostsFiles",
+             "property HostGitConfinementRequest.profileFolder", "property HostGitConfinementRequest.programFolders",
+             "property HostGitConfinementRequest.readFiles", "property HostGitConfinementRequest.roots",
+             "property HostGitConfinementRequest.signingReads", "property HostGitConfinementRequest.stage",
+             "property HostGitConfinementRequest.switchOn", "property HostGitConfinementRequest.workTree",
+             "property HostGitConfinementRequest.workingDirectory", "property HostGitConfinementState.shared",
+             "property HostGitHalfDoneState.markers", "protocol WorkspaceCapacityReserving",
              "struct DescriptorFileOpen.Failure", "struct DescriptorFileOpen.FileInfo",
-             "struct DescriptorFileOpen.Identity"],
+             "struct DescriptorFileOpen.Identity", "struct HostGitConfinementPlan", "struct HostGitConfinementRequest",
+             "struct HostGitConfinementRoots", "struct HostGitHalfDoneState"],
         )
         # The capacity protocol of HydrangeaWorkspaceRuntime (group F, owner 2026-12-11: VM provider only, via SPI):
-        # the protocol carries the attribute (one more key in the list above that the pin holds: 37 in all), and its
+        # the protocol carries the attribute (one more key in the list above that the pin holds: 88 in all), and its
         # three requirements inherit it (each has its own approval key, F2 to F4). Four keys in all.
         self.assertEqual(
             sorted(

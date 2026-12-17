@@ -42,10 +42,25 @@ final class StdinSendLog: @unchecked Sendable {
     /// A test that sends many large chunks again counts them and keeps no bytes.
     private let keepsBlobs: Bool
     init(keepsBlobs: Bool = true) { self.keepsBlobs = keepsBlobs }
-    func add(_ input: WorkspaceLeaseInput, _ blob: Data?) {
-        lock.withLock { all.append((input, keepsBlobs ? blob : nil)) }
+    @discardableResult
+    func add(_ input: WorkspaceLeaseInput, _ blob: Data?) -> UInt64? {
+        lock.withLock {
+            all.append((input, keepsBlobs ? blob : nil))
+            return UInt64(all.count)
+        }
     }
     var count: Int { lock.withLock { all.count } }
+    /// The input seq (`add`'s answer) of the first / the last stdin input at `offset`.
+    func seq(ofOffset offset: UInt64, eof: Bool) -> UInt64? {
+        lock.withLock { all.firstIndex { Self.isStdin($0.input, offset, eof) }.map { UInt64($0 + 1) } }
+    }
+    func lastSeq(ofOffset offset: UInt64, eof: Bool) -> UInt64? {
+        lock.withLock { all.lastIndex { Self.isStdin($0.input, offset, eof) }.map { UInt64($0 + 1) } }
+    }
+    private static func isStdin(_ input: WorkspaceLeaseInput, _ offset: UInt64, _ eof: Bool) -> Bool {
+        guard case .stdin(let stdin) = input else { return false }
+        return stdin.offset == offset && stdin.eof == eof
+    }
     var signals: Int {
         lock.withLock { all.filter { if case .signal = $0.input { return true } else { return false } }.count }
     }
@@ -84,7 +99,9 @@ final class StdinLink: @unchecked Sendable {
     /// Signals handed to the link so far (the tests' end-of-queue markers).
     var signalCount: Int { lock.withLock { signals } }
 
-    func send(_ input: WorkspaceLeaseInput, _ blob: Data?) async throws {
+    /// Returns no input seq: this link never answers with a refusal frame.
+    @discardableResult
+    func send(_ input: WorkspaceLeaseInput, _ blob: Data?) async throws -> UInt64? {
         let decided = lock.withLock { () -> Fate in
             handed += 1
             guard case .stdin(let stdin) = input else {
@@ -99,9 +116,10 @@ final class StdinLink: @unchecked Sendable {
         }
         switch decided {
         case .deliver: await grantor.receive(input, blob: blob, from: LeaseNodeFixtures.borrowerID)
-        case .hold, .lose: return
+        case .hold, .lose: return nil
         case .fail: throw Failed()
         }
+        return nil
     }
 
     /// Deliver the oldest copy in flight, as a slow link carries one chunk at a time.
@@ -312,7 +330,7 @@ struct LeaseStdinResendTests {
                 if case .stdin(let stdin) = input, stdin.offset == 3, attempts.stdin.count == 2 {
                     throw StdinLink.Failed()
                 }
-                log.add(input, blob)
+                return log.add(input, blob)
             }, now: { clock.now() }, monotonic: { clock.instant() })
         try remote.writeBytes(Data("abc".utf8))
         try remote.writeBytes(Data("def".utf8))      // its first send fails
@@ -333,10 +351,33 @@ struct LeaseStdinResendTests {
         let link: StdinLink
         let clock: StdinTestClock
         let remote: HydrangeaLeaseRemoteProcess
+        let grantor: HydrangeaLeaseGrantor
 
-        /// The grantor's position, as its heartbeat would report it now.
-        var held: UInt64 { UInt64(command.inner.receivedBytes.count) }
-        var closed: Bool { command.closeCount > 0 }
+        /// The grantor's position, as its heartbeat would report it now (stage 1: bytes received
+        /// into the command's writer), once the writer has written what it holds to the command.
+        func held() async -> UInt64 {
+            await stdinWriterSettles(grantor, remote)
+            return await grantor.stdinState(leaseID: remote.leaseID, execID: remote.execID)?.received
+                ?? UInt64(command.inner.receivedBytes.count)
+        }
+        /// The command's stdin was closed (the writer closes it once it wrote every byte).
+        func closed() async -> Bool { await closeCount() > 0 }
+        func closeCount() async -> Int {
+            await stdinWriterSettles(grantor, remote)
+            return command.closeCount
+        }
+        /// What the command has read from its stdin, once the writer settled.
+        func bytes() async -> Data {
+            await stdinWriterSettles(grantor, remote)
+            return command.inner.receivedBytes
+        }
+        /// The grantor's heartbeat as it would carry this command's stdin now.
+        func beat() async {
+            let state = await grantor.stdinState(leaseID: remote.leaseID, execID: remote.execID)
+            remote.grantorHoldsStdin(
+                through: state?.received ?? UInt64(command.inner.receivedBytes.count),
+                closed: state?.closed ?? (command.closeCount > 0))
+        }
     }
 
     /// A lease and a running command on the real grantor; stdin reaches it from a remote process
@@ -360,7 +401,7 @@ struct LeaseStdinResendTests {
             monotonic: { clock.instant() })
         return Rig(
             mesh: mesh, borrower: borrower, serving: serving, command: command, link: link,
-            clock: clock, remote: remote)
+            clock: clock, remote: remote, grantor: grantor)
     }
 
     private func finish(_ rig: Rig) async {
@@ -386,26 +427,27 @@ struct LeaseStdinResendTests {
         try rig.remote.writeBytes(Data("def".utf8))
         rig.remote.closeStdin()
         #expect(await handed(rig))
-        #expect(await leaseEventually { rig.command.inner.receivedBytes == Data("abc".utf8) })
-        #expect(!rig.closed, "stdin must stay open while a byte before the EOF is missing")
+        #expect(await leaseEventually { (await rig.bytes()) == Data("abc".utf8) })
+        #expect(!(await rig.closed()), "stdin must stay open while a byte before the EOF is missing")
 
         // The heartbeats report 3, open: once the cursor has stood still a probe ("de") lands, and
         // the heartbeat that finds the cursor at its end sends the rest ("f") and the EOF once.
-        for _ in 0..<4 where !rig.closed {
+        for _ in 0..<4 {
+            if await rig.closed() { break }
             rig.clock.advance(5)
-            rig.remote.grantorHoldsStdin(through: rig.held, closed: rig.closed)
+            await rig.beat()
             #expect(await handed(rig))
         }
-        #expect(await leaseEventually { rig.closed })
-        #expect(rig.command.inner.receivedBytes == Data("abcdef".utf8))
-        #expect(rig.command.closeCount == 1)
+        #expect(await leaseEventually { await rig.closed() })
+        #expect((await rig.bytes()) == Data("abcdef".utf8))
+        #expect((await rig.closeCount()) == 1)
 
         // A duplicate EOF (and a duplicate chunk) after the close change nothing.
         rig.remote.channelReopened()
         rig.remote.grantorHoldsStdin(through: 3, closed: false)
         #expect(await handed(rig))
-        #expect(rig.command.inner.receivedBytes == Data("abcdef".utf8))
-        #expect(rig.command.closeCount == 1)
+        #expect((await rig.bytes()) == Data("abcdef".utf8))
+        #expect((await rig.closeCount()) == 1)
         await finish(rig)
     }
 
@@ -418,14 +460,14 @@ struct LeaseStdinResendTests {
         try rig.remote.writeBytes(Data("in-2".utf8))
         rig.remote.closeStdin()
         #expect(await handed(rig))
-        #expect(await leaseEventually { rig.held == 4 })
+        #expect(await leaseEventually { await rig.held() == 4 })
         // The resumed view's first frame is a heartbeat; no time has passed.
         rig.remote.channelReopened()
-        rig.remote.grantorHoldsStdin(through: rig.held, closed: rig.closed)
+        await rig.beat()
         #expect(await handed(rig))
-        #expect(await leaseEventually { rig.closed })
-        #expect(rig.command.inner.receivedBytes == Data("in-1in-2".utf8))
-        #expect(rig.command.closeCount == 1)
+        #expect(await leaseEventually { await rig.closed() })
+        #expect((await rig.bytes()) == Data("in-1in-2".utf8))
+        #expect((await rig.closeCount()) == 1)
         await finish(rig)
     }
 
@@ -444,18 +486,18 @@ struct LeaseStdinResendTests {
         }
         try rig.remote.writeBytes(payload)
         #expect(await handed(rig))
-        #expect(await leaseEventually { rig.held == second })
+        #expect(await leaseEventually { await rig.held() == second })
         rig.remote.channelReopened()
         // A heartbeat computed mid-way: lower than what the grantor holds by now.
         rig.remote.grantorHoldsStdin(through: second - 1000, closed: false)
         #expect(await handed(rig))
-        #expect(await leaseEventually { rig.held == UInt64(payload.count) })
+        #expect(await leaseEventually { await rig.held() == UInt64(payload.count) })
         await rig.link.land()            // the old copy of the third chunk, late
         rig.remote.closeStdin()
         #expect(await handed(rig))
-        #expect(await leaseEventually { rig.closed })
-        #expect(rig.command.inner.receivedBytes == payload, "every byte once, in order")
-        #expect(rig.command.closeCount == 1)
+        #expect(await leaseEventually { await rig.closed() })
+        #expect((await rig.bytes()) == payload, "every byte once, in order")
+        #expect((await rig.closeCount()) == 1)
         await finish(rig)
     }
 
@@ -479,16 +521,17 @@ struct LeaseStdinResendTests {
             // link holds the FIRST copy of every offset, so the go-back's piece from the probe's
             // end is held too and the cursor stands still again: probe, go-back, then the EOF
             // probed at the end (about seven heartbeats; bounded at ten).
-            for _ in 0..<10 where !rig.closed {
+            for _ in 0..<10 {
+                if await rig.closed() { break }
                 rig.clock.advance(5)
-                rig.remote.grantorHoldsStdin(through: rig.held, closed: rig.closed)
+                await rig.beat()
                 #expect(await handed(rig))
             }
-            #expect(await leaseEventually { rig.closed })
+            #expect(await leaseEventually { await rig.closed() })
             // The first copies land late, in order or newest first.
             await rig.link.land(reversed: reversed)
-            #expect(rig.command.inner.receivedBytes == Data("slow-link".utf8))
-            #expect(rig.command.closeCount == 1)
+            #expect((await rig.bytes()) == Data("slow-link".utf8))
+            #expect((await rig.closeCount()) == 1)
             await finish(rig)
         }
     }
@@ -501,13 +544,13 @@ struct LeaseStdinResendTests {
             try rig.remote.writeBytes(Data(payload[index..<(index + 4)]))
         }
         #expect(await handed(rig))
-        #expect(await leaseEventually { rig.held == UInt64(payload.count) })
+        #expect(await leaseEventually { await rig.held() == UInt64(payload.count) })
         for offset in [UInt64(0), 3, 4, 9, 15] {
             rig.clock.advance(1)
             rig.remote.grantorHoldsStdin(through: offset, closed: false)
             #expect(await handed(rig))
         }
-        #expect(rig.command.inner.receivedBytes == payload)
+        #expect((await rig.bytes()) == payload)
         await finish(rig)
     }
 
@@ -585,13 +628,13 @@ struct LeaseStdinResendTests {
         try rig.remote.writeBytes(payload)
         #expect(await handed(rig))
         // The grantor holds chunks 0...4 and drops every later chunk as a gap.
-        #expect(rig.held == 5 * c)
+        #expect(await rig.held() == 5 * c)
         #expect(!rig.remote.isComplete, "a dropped chunk is not a failure by itself: nothing needs it yet")
 
         // The reopened view's first frame is a heartbeat: the grantor's cursor is below the oldest
         // byte still retained (chunk 16), and the chunks that would fill the gap are gone.
         rig.remote.channelReopened()
-        rig.remote.grantorHoldsStdin(through: rig.held, closed: rig.closed)
+        await rig.beat()
         #expect(rig.remote.isComplete, "failed within that one heartbeat")
         // (Bounded: without the failure, `wait()` and the stream below would never return.)
         guard rig.remote.isComplete else {
@@ -613,13 +656,13 @@ struct LeaseStdinResendTests {
         // The command was stopped (SIGTERM reached it), and no stdin went out after the failure.
         #expect(await leaseEventually { rig.command.inner.receivedSignals.contains(SIGTERM) })
         let sent = rig.link.handedCount
-        rig.remote.grantorHoldsStdin(through: rig.held, closed: false)
+        rig.remote.grantorHoldsStdin(through: await rig.held(), closed: false)
         rig.remote.channelReopened()
         rig.remote.closeStdin()
         try? await Task.sleep(for: .milliseconds(200))
         #expect(rig.link.handedCount == sent, "nothing is sent again, and no EOF")
-        #expect(!rig.closed)
-        #expect(sameBytes(rig.command.inner.receivedBytes, Data(payload.prefix(Int(5 * c)))), "no byte after the gap")
+        #expect(!(await rig.closed()))
+        #expect(sameBytes((await rig.bytes()), Data(payload.prefix(Int(5 * c)))), "no byte after the gap")
         await finish(rig)
     }
 
@@ -630,12 +673,12 @@ struct LeaseStdinResendTests {
         try rig.remote.writeBytes(payload)
         rig.remote.closeStdin()
         #expect(await handed(rig))
-        #expect(await leaseEventually { rig.closed })
+        #expect(await leaseEventually { await rig.closed() })
         rig.clock.advance(1)
-        rig.remote.grantorHoldsStdin(through: rig.held, closed: rig.closed)
+        await rig.beat()
         #expect(!rig.remote.isComplete)
-        #expect(sameBytes(rig.command.inner.receivedBytes, payload))
-        #expect(rig.command.closeCount == 1)
+        #expect(sameBytes((await rig.bytes()), payload))
+        #expect((await rig.closeCount()) == 1)
         await finish(rig)
     }
 
@@ -649,25 +692,26 @@ struct LeaseStdinResendTests {
         try rig.remote.writeBytes(payload)
         rig.remote.closeStdin()
         #expect(await handed(rig))
-        #expect(rig.held == 0)
+        #expect(await rig.held() == 0)
         rig.clock.advance(1)       // older than the resend age, far younger than the failure grace
         rig.remote.grantorHoldsStdin(through: 0, closed: false)
         #expect(!rig.remote.isComplete, "the dropped chunks are in flight, not lost")
         #expect(await handed(rig))
-        #expect(rig.held == 0)
+        #expect(await rig.held() == 0)
         await rig.link.land()
-        #expect(rig.held == 16 * c)
+        #expect(await rig.held() == 16 * c)
         // The grantor refused chunks 16...79 as a gap (this link reorders): once the cursor stands
         // still a probe lands, and the cursor at its end sends them again, once.
-        for _ in 0..<6 where !rig.closed {
+        for _ in 0..<6 {
+            if await rig.closed() { break }
             rig.clock.advance(5)
-            rig.remote.grantorHoldsStdin(through: rig.held, closed: rig.closed)
+            await rig.beat()
             #expect(!rig.remote.isComplete)
             #expect(await handed(rig))
         }
-        #expect(await leaseEventually { rig.closed })
-        #expect(sameBytes(rig.command.inner.receivedBytes, payload))
-        #expect(rig.command.closeCount == 1)
+        #expect(await leaseEventually { await rig.closed() })
+        #expect(sameBytes((await rig.bytes()), payload))
+        #expect((await rig.closeCount()) == 1)
         #expect(!rig.remote.isComplete)
         await finish(rig)
     }
@@ -684,12 +728,12 @@ struct LeaseStdinResendTests {
         try rig.remote.writeBytes(payload)
         rig.remote.closeStdin()
         #expect(await handed(rig))
-        #expect(rig.held == 0)
+        #expect(await rig.held() == 0)
         for beat in 1...16 {
             rig.clock.advance(7.5)
             await rig.link.landNext()
-            #expect(rig.held == UInt64(beat) * c)
-            rig.remote.grantorHoldsStdin(through: rig.held, closed: rig.closed)
+            #expect(await rig.held() == UInt64(beat) * c)
+            await rig.beat()
             #expect(!rig.remote.isComplete, "heartbeat \(beat): the cursor is moving, the link is only slow")
             guard !rig.remote.isComplete else {
                 await finish(rig)
@@ -699,16 +743,17 @@ struct LeaseStdinResendTests {
         }
         // The last dropped chunk landed; the retained rest (refused as a gap by this reordering
         // link) goes again once a probe at the standing cursor has proved it missing.
-        for _ in 0..<6 where !rig.closed {
+        for _ in 0..<6 {
+            if await rig.closed() { break }
             rig.clock.advance(5)
-            rig.remote.grantorHoldsStdin(through: rig.held, closed: rig.closed)
+            await rig.beat()
             #expect(!rig.remote.isComplete)
             #expect(await handed(rig))
         }
-        #expect(await leaseEventually { rig.closed })
+        #expect(await leaseEventually { await rig.closed() })
         #expect(!rig.remote.isComplete)
-        #expect(sameBytes(rig.command.inner.receivedBytes, payload), "every byte, once, in order")
-        #expect(rig.command.closeCount == 1)
+        #expect(sameBytes((await rig.bytes()), payload), "every byte, once, in order")
+        #expect((await rig.closeCount()) == 1)
         await finish(rig)
     }
 
@@ -722,11 +767,11 @@ struct LeaseStdinResendTests {
         let payload = pattern(Self.twentyMiB)
         try rig.remote.writeBytes(payload)
         #expect(await handed(rig))
-        #expect(rig.held == 5 * c)
+        #expect(await rig.held() == 5 * c)
         var failedAt: TimeInterval?
         for beat in 1...12 where failedAt == nil {
             rig.clock.advance(5)
-            rig.remote.grantorHoldsStdin(through: rig.held, closed: rig.closed)
+            await rig.beat()
             if rig.remote.isComplete { failedAt = TimeInterval(beat * 5) }
             else { #expect(await handed(rig)) }   // the retained chunks, refused as a gap again
         }
@@ -734,7 +779,7 @@ struct LeaseStdinResendTests {
         #expect(failedAt.map { $0 <= bound } == true, "failed within the grace and one heartbeat, not never")
         #expect(throws: HydrangeaLeaseClientError.stdinLost) { try rig.remote.writeBytes(Data("more".utf8)) }
         #expect(await leaseEventually { rig.command.inner.receivedSignals.contains(SIGTERM) })
-        #expect(sameBytes(rig.command.inner.receivedBytes, Data(payload.prefix(Int(5 * c)))), "no byte after the gap")
+        #expect(sameBytes((await rig.bytes()), Data(payload.prefix(Int(5 * c)))), "no byte after the gap")
         await finish(rig)
     }
 
@@ -822,7 +867,7 @@ struct LeaseStdinResendTests {
             leaseID: UUID(), execID: UUID(),
             send: { input, blob in
                 if case .stdin(let stdin) = input, stdin.offset == 0, !stdin.eof { throw StdinLink.Failed() }
-                log.add(input, blob)
+                return log.add(input, blob)
             }, now: { clock.now() }, monotonic: { clock.instant() })
         try remote.writeBytes(pattern(Self.twentyMiB))
         #expect(await settle(remote, log))
@@ -925,13 +970,13 @@ struct LeaseStdinResendTests {
         // Dropped like a gap: nothing delivered, the cursor did not move, stdin is still open.
         try remote.writeBytes(Data("alive".utf8))
         #expect(await handed(rig))
-        #expect(await leaseEventually { rig.command.inner.receivedBytes == Data("alive".utf8) })
-        #expect(rig.held == 5)
-        #expect(!rig.closed)
+        #expect(await leaseEventually { (await rig.bytes()) == Data("alive".utf8) })
+        #expect(await rig.held() == 5)
+        #expect(!(await rig.closed()))
         remote.closeStdin()
         #expect(await handed(rig))
-        #expect(await leaseEventually { rig.closed })
-        #expect(rig.command.closeCount == 1)
+        #expect(await leaseEventually { await rig.closed() })
+        #expect((await rig.closeCount()) == 1)
         await finish(rig)
     }
 
@@ -961,19 +1006,19 @@ struct LeaseStdinResendTests {
             try await rig.link.send(.stdin(stdin), Data(text.utf8))
         }
         try await input(0, "abcdef")                 // cursor 6
-        #expect(rig.command.inner.receivedBytes == Data("abcdef".utf8))
+        #expect((await rig.bytes()) == Data("abcdef".utf8))
         try await input(3, "defghi")                 // 3..<9 overlaps 3..<6: only "ghi" is new
-        #expect(rig.command.inner.receivedBytes == Data("abcdefghi".utf8))
+        #expect((await rig.bytes()) == Data("abcdefghi".utf8))
         try await input(0, "abcdefghi")              // a whole duplicate: nothing
         try await input(5, "fghij")                  // 5..<10: only "j"
-        #expect(rig.command.inner.receivedBytes == Data("abcdefghij".utf8))
+        #expect((await rig.bytes()) == Data("abcdefghij".utf8))
         // The same with the EOF: starts before the cursor, ends exactly at the new cursor.
         try await input(8, "ijkl", eof: true)        // 8..<12: "kl", then it closes
-        #expect(rig.command.inner.receivedBytes == Data("abcdefghijkl".utf8))
-        #expect(rig.command.closeCount == 1)
+        #expect((await rig.bytes()) == Data("abcdefghijkl".utf8))
+        #expect((await rig.closeCount()) == 1)
         try await input(8, "ijkl", eof: true)        // a duplicate EOF after the close
-        #expect(rig.command.inner.receivedBytes == Data("abcdefghijkl".utf8))
-        #expect(rig.command.closeCount == 1)
+        #expect((await rig.bytes()) == Data("abcdefghijkl".utf8))
+        #expect((await rig.closeCount()) == 1)
         await finish(rig)
     }
 }
@@ -1024,13 +1069,16 @@ final class StdinFIFOLink: @unchecked Sendable {
     var queuedBytes: Int { lock.withLock { queue[head...].reduce(0) { $0 + $1.count } } }
     var refusedCount: Int { lock.withLock { refused } }
 
-    func send(_ input: WorkspaceLeaseInput, _ blob: Data?) async throws {
+    /// Returns no input seq: this link's refusals are silent (the fix-7 model); the stage-1 grid
+    /// (`StdinGridLink`) answers refusals with the mux's frame.
+    @discardableResult
+    func send(_ input: WorkspaceLeaseInput, _ blob: Data?) async throws -> UInt64? {
         if case .signal(let signal) = input, signal.signal == 0 {
             let marker = lock.withLock { markers.isEmpty ? nil : markers.removeFirst() }
             marker?.resume()
-            return
+            return nil
         }
-        lock.withLock {
+        return lock.withLock {
             let item: Item
             if case .stdin(let stdin) = input {
                 item = Item(input: input, blob: blob, offset: stdin.offset, count: blob?.count ?? 0, eof: stdin.eof)
@@ -1040,6 +1088,7 @@ final class StdinFIFOLink: @unchecked Sendable {
             }
             if head == queue.count { headLeft = Double(item.count) }
             queue.append(item)
+            return nil
         }
     }
 
@@ -1122,6 +1171,24 @@ final class StdinFIFOLink: @unchecked Sendable {
     }
 }
 
+/// Waits (bounded, 10 s of real time) until the grantor's stdin writer for `remote`'s command has
+/// nothing queued and no write in flight, or the command has no writer (not started, or ended).
+/// Stage 1 writes to the command off the grantor's actor, so what the command read lags the
+/// grantor's cursor by however long the writer's thread takes; with a command that reads at once
+/// that is microseconds. A writer blocked in a command that does not read never settles: callers
+/// with such a command use `stdinWriterQuiesces` instead.
+func stdinWriterSettles(_ grantor: HydrangeaLeaseGrantor, _ remote: HydrangeaLeaseRemoteProcess) async {
+    let deadline = ContinuousClock.now + .seconds(10)
+    var spins = 0
+    while ContinuousClock.now < deadline {
+        guard let state = await grantor.stdinState(leaseID: remote.leaseID, execID: remote.execID),
+            !state.idle
+        else { return }
+        spins += 1
+        if spins < 200 { await Task.yield() } else { try? await Task.sleep(for: .milliseconds(1)) }
+    }
+}
+
 /// A lease and a running command on the real grantor, fed by a remote process over `StdinFIFOLink`.
 struct StdinFIFORig {
     let mesh: LeaseTestMesh
@@ -1130,11 +1197,17 @@ struct StdinFIFORig {
     let link: StdinFIFOLink
     let clock: StdinTestClock
     let remote: HydrangeaLeaseRemoteProcess
+    let grantor: HydrangeaLeaseGrantor
 
-    var held: UInt64 { UInt64(command.inner.receivedBytes.count) }
-    var closed: Bool { command.closeCount > 0 }
+    /// The grantor's cursor and closed flag, as its heartbeat would carry them now (stage 1: the
+    /// cursor counts bytes received into the command's writer, as before it counted bytes written).
+    func position() async -> (held: UInt64, closed: Bool) {
+        let state = await grantor.stdinState(leaseID: remote.leaseID, execID: remote.execID)
+        return (state?.received ?? UInt64(command.inner.receivedBytes.count),
+            state?.closed ?? (command.closeCount > 0))
+    }
 
-    static func make(rate: Double?) async throws -> StdinFIFORig {
+    static func make(rate: Double?, rules: HydrangeaLeaseRemoteProcess.StdinRules = .stage1) async throws -> StdinFIFORig {
         let serving = CloseCountingServing()
         let mesh = try await LeaseTestMesh.make(runServing: serving)
         let client = try await mesh.connect()
@@ -1151,9 +1224,10 @@ struct StdinFIFORig {
         let remote = HydrangeaLeaseRemoteProcess(
             leaseID: lease.id, execID: request.execID,
             send: { input, blob in try await link.send(input, blob) }, now: { clock.now() },
-            monotonic: { clock.instant() })
+            monotonic: { clock.instant() }, rules: rules)
         return StdinFIFORig(
-            mesh: mesh, borrower: borrower, command: command, link: link, clock: clock, remote: remote)
+            mesh: mesh, borrower: borrower, command: command, link: link, clock: clock, remote: remote,
+            grantor: grantor)
     }
 
     func finish() async {
@@ -1244,9 +1318,10 @@ func stdinSameBytes(_ a: Data, _ b: Data) -> Bool {
 /// or at `limit` seconds of test clock.
 func runStdinTransfer(
     rate: Double?, writer: StdinWriter, total: Int, fault: StdinFault = .none,
-    heartbeat: Double = 5, payload: Data, limit: Double
+    heartbeat: Double = 5, payload: Data, limit: Double,
+    rules: HydrangeaLeaseRemoteProcess.StdinRules = .stage1
 ) async throws -> StdinTransferOutcome {
-    let rig = try await StdinFIFORig.make(rate: rate)
+    let rig = try await StdinFIFORig.make(rate: rate, rules: rules)
     let c = HydrangeaLeaseRemoteProcess.maxStdinChunkBytes
     let bound = HydrangeaLeaseRemoteProcess.maxRetainedStdinBytes
     switch fault {
@@ -1274,6 +1349,9 @@ func runStdinTransfer(
     var sizes: [Int] = []
     var front = 0
     var retained = 0
+    // The grantor's cursor and closed flag, read at every step (a heartbeat would carry them).
+    var cursor: UInt64 = 0
+    var grantorClosed = false
     func noteWritten(_ from: Int, _ to: Int) {
         var at = from
         while at < to {
@@ -1283,7 +1361,7 @@ func runStdinTransfer(
             retained += size
             at += size
             while retained > bound, starts.count - front > 1 {
-                if UInt64(starts[front] + sizes[front]) > rig.held { outcome.droppedAhead = true }
+                if UInt64(starts[front] + sizes[front]) > cursor { outcome.droppedAhead = true }
                 retained -= sizes[front]
                 front += 1
             }
@@ -1291,17 +1369,18 @@ func runStdinTransfer(
     }
     func noteLoss() {
         let oldest = front < starts.count ? UInt64(starts[front]) : UInt64(written)
-        if outcome.trueLossAt == nil, !rig.closed, rig.link.reachable(from: rig.held) < oldest {
+        if outcome.trueLossAt == nil, !grantorClosed, rig.link.reachable(from: cursor) < oldest {
             outcome.trueLossAt = t
         }
     }
     while true {
-        let held = rig.held
+        (cursor, grantorClosed) = await rig.position()
+        let held = cursor
         if rig.remote.isComplete {
             outcome.failedAt = t
             break
         }
-        if rig.closed, held == UInt64(total) {
+        if grantorClosed, held == UInt64(total) {
             outcome.completed = true
             break
         }
@@ -1331,7 +1410,8 @@ func runStdinTransfer(
                 noteLoss()
                 rig.remote.channelReopened()
                 // The reopened view's first frame is a heartbeat.
-                rig.remote.grantorHoldsStdin(through: rig.held, closed: rig.closed)
+                (cursor, grantorClosed) = await rig.position()
+                rig.remote.grantorHoldsStdin(through: cursor, closed: grantorClosed)
                 await rig.link.barrier(rig.remote)
             case .wallStep(let seconds):
                 rig.clock.step(seconds)
@@ -1352,11 +1432,14 @@ func runStdinTransfer(
             await rig.link.barrier(rig.remote)
         } else {
             nextBeat += heartbeat
-            rig.remote.grantorHoldsStdin(through: rig.held, closed: rig.closed)
+            (cursor, grantorClosed) = await rig.position()
+            rig.remote.grantorHoldsStdin(through: cursor, closed: grantorClosed)
             await rig.link.barrier(rig.remote)
         }
     }
     outcome.endAt = t
+    // The writer writes to the command off the grantor's actor: what the command read, once it settled.
+    await stdinWriterSettles(rig.grantor, rig.remote)
     outcome.received = rig.command.inner.receivedBytes
     outcome.closes = rig.command.closeCount
     outcome.extraBytes = rig.link.stdinBytesHanded - min(written, total)

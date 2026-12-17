@@ -2796,6 +2796,30 @@ public final class HydrangeaService {
 
     // MARK: - Lock ledger (§17.2–17.5)
 
+    /// OPT-1.5 (A5): whether this host may re-claim `project`'s lock chain after another host's head
+    /// reached it, and what to do with a lock event it did not append because it may not. Installed by
+    /// the node's lock authority; unset (every other embedding) keeps the unconditional re-claim.
+    private var lockAuthorityEntitled: (@Sendable (UUID) async -> Bool)?
+    private var lockEventDropped: (@Sendable (HydrangeaLockLedgerRecord) async -> Void)?
+
+    package func setLockAuthorityEntitlement(
+        entitled: @escaping @Sendable (UUID) async -> Bool,
+        onDrop: @escaping @Sendable (HydrangeaLockLedgerRecord) async -> Void
+    ) {
+        lockAuthorityEntitled = entitled
+        lockEventDropped = onDrop
+    }
+
+    /// A lock event this host may not append (it is superseded): logged, and reported to the
+    /// authority so that a wire-arbitrated grant without a record is undone.
+    private func dropSupersededLockEvent(
+        _ record: HydrangeaLockLedgerRecord, project: UUID
+    ) async {
+        compactionLog.notice(
+            "HYDRANGEA lock event dropped: superseded project=\(project.uuidString, privacy: .public) kind=\(record.kind.rawValue, privacy: .public)")
+        await lockEventDropped?(record)
+    }
+
     /// Append one lock-table mutation to the owning project's ledger — the
     /// `HydrangeaLockManager.setLedgerAppend` collaborator, resolved per domain by `AppStore`.
     /// Claims the chain first (§17.3, see `claimLockAuthority`). Pushes `onLockLedgerAdvanced`
@@ -2811,7 +2835,12 @@ public final class HydrangeaService {
             skipProduction("appendLockEvent")
             return
         }
-        var generation = await claimLockAuthority(for: project.uuid, ref: ref, device: device)
+        guard var generation = await claimLockAuthority(
+            for: project.uuid, ref: ref, device: device)
+        else {
+            await dropSupersededLockEvent(record, project: project.uuid)
+            return
+        }
         let event = HydrangeaLockEvent(
             kind: record.kind, domainRef: record.domain.ref,
             sessionID: record.session?.rawValue, deviceID: sessionDeviceID ?? device,
@@ -2825,12 +2854,33 @@ public final class HydrangeaService {
             // The chain advanced past our memoized generation — someone else claimed it. Re-read
             // and retry once rather than dropping the event: silently losing a lock mutation
             // desynchronizes every member's fold from this host's actual lock table.
+            //
+            // OPT-1.5 (A5): only if this host is still the authority. When another roster member's
+            // head has reached it, re-claiming would take the chain BACK (`authorityChanged(head+1)`),
+            // and two hosts that both keep granting would flip the chain between them. The event is
+            // dropped instead, and the generation memo is KEPT stale on purpose: the next append is
+            // stale again and asks again, so the moment this host is entitled once more (the stamped
+            // host left the roster) the clear-and-claim below runs as before. The drop is reported to
+            // the authority, which revokes a wire-arbitrated grant whose record was never written.
+            if let entitled = lockAuthorityEntitled, !(await entitled(project.uuid)) {
+                await dropSupersededLockEvent(record, project: project.uuid)
+                return
+            }
             lockAuthorityGeneration[project.uuid] = nil
-            generation = await claimLockAuthority(
+            guard let reclaimed = await claimLockAuthority(
                 for: project.uuid, ref: ref, device: device)
+            else {
+                await dropSupersededLockEvent(record, project: project.uuid)
+                return
+            }
+            generation = reclaimed
             guard let retried = try? await lockLedger.append(
                 event, project: ref, ownerDeviceID: device, generation: generation)
-            else { return }
+            else {
+                // The retried append failed too: no record will exist for this event (review F14).
+                await lockEventDropped?(record)
+                return
+            }
             head = retried
         } catch {
             return
@@ -2869,9 +2919,14 @@ public final class HydrangeaService {
     /// Deliberately lazy rather than a startup sweep: the claim belongs at the first *grant*, so a
     /// host that merely replicates a project's ledger without ever locking in it never takes an
     /// authority it isn't using.
+    ///
+    /// OPT-1.5 (A5, review F1): nil when another roster member's head is on the chain (or the head
+    /// cannot be attributed while another member may exist) and the installed entitlement predicate
+    /// says this host is not the authority: it neither writes into that chain nor claims it. The
+    /// caller drops the event. The memo is left unset so the next append asks again.
     private func claimLockAuthority(
         for projectUUID: UUID, ref: HydrangeaManifest.ProjectRef, device: String
-    ) async -> UInt64 {
+    ) async -> UInt64? {
         if let known = lockAuthorityGeneration[projectUUID] { return known }
         let chainKey = HydrangeaStreamKey(
             projectUUID: projectUUID, stream: .lock, sessionID: nil)
@@ -2890,13 +2945,18 @@ public final class HydrangeaService {
         // it is handled like our own: writing at the generation already on the chain is what
         // `append` accepts, whereas claiming on a chain we cannot even read would bump the fence
         // on evidence we don't have.
-        guard let manifest = try? await store.manifest(
-                id: head.manifestID, projectUUID: projectUUID),
-            manifest.ownerDeviceID != device
-        else {
+        let readable = try? await store.manifest(id: head.manifestID, projectUUID: projectUUID)
+        guard let manifest = readable, manifest.ownerDeviceID != device else {
+            // Our own chain, or one whose head cannot be read yet. An unreadable head may be
+            // another member's (F11): without the predicate's say-so this host does not write into it.
+            if readable == nil, let entitled = lockAuthorityEntitled, !(await entitled(projectUUID)) {
+                return nil
+            }
             lockAuthorityGeneration[projectUUID] = head.ownerGeneration
             return head.ownerGeneration
         }
+        // Another device's chain: only an entitled host succeeds it (A5, F1).
+        if let entitled = lockAuthorityEntitled, !(await entitled(projectUUID)) { return nil }
         let generation = head.ownerGeneration + 1
         lockAuthorityGeneration[projectUUID] = generation
         if (try? await lockLedger.append(

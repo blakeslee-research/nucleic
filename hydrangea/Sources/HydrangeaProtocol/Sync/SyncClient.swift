@@ -53,6 +53,8 @@ public actor SyncClient {
         // Hydrangea lock verbs (HYDRANGEA_SHARDING §17.5): the authority's arbitration answer for a
         // remote acquire, and its unsolicited push on every lock-ledger append.
         case hydrangeaLockDecision(HydrangeaLockDecisionMsg)
+        /// The batched, non-waiting answer to `hydrangeaLockTryAcquire` (exactly one per request).
+        case hydrangeaLockTryDecision(HydrangeaLockTryDecision)
         case hydrangeaLockLedgerAdvanced(HydrangeaHead)
         /// The owner pushed the current collapsed Bash summaries for a subscribed session (mesh
         /// session sync) — a viewer drops each line onto its matching card.
@@ -108,6 +110,9 @@ public actor SyncClient {
         /// replace the local mirror so the rail's preview follows the host's live provider/quota
         /// posture. The connect-time value arrives inside `ready(Welcome)`'s `Welcome.intelligence`.
         case intelligenceCatalog(WireIntelligenceCatalog)
+        /// The host's resolved rail ladder for one draft or chat (`HostMsg.intelligencePreview`),
+        /// answering this client's `ClientMsg.previewIntelligence` by `requestID`.
+        case intelligencePreview(WireIntelligencePreview)
         /// The consent challenge for a remote agent sign-in this client began
         /// (`ClientMsg.agentLoginBegin`, docs/REMOTE_AGENT_LOGIN.md): open the authorize URL in
         /// a browser and capture the redirect as described.
@@ -621,6 +626,7 @@ public actor SyncClient {
             case .hydrangeaShardData(let data): emit?.yield(.hydrangeaShardData(data))
             case .hydrangeaShardUnavailable(let un): emit?.yield(.hydrangeaShardUnavailable(un))
             case .hydrangeaLockDecision(let d): emit?.yield(.hydrangeaLockDecision(d))
+            case .hydrangeaLockTryDecision(let d): emit?.yield(.hydrangeaLockTryDecision(d))
             case .hydrangeaLockLedgerAdvanced(let head): emit?.yield(.hydrangeaLockLedgerAdvanced(head))
             case .toolSummaries(let b): emit?.yield(.toolSummaries(b))
             case .transcriptReverted(let r): emit?.yield(.transcriptReverted(r))
@@ -639,6 +645,7 @@ public actor SyncClient {
             case .castCatchUp(let catchUp): emit?.yield(.castCatchUp(catchUp))
             case .settings(let s): emit?.yield(.settings(s))
             case .intelligenceCatalog(let catalog): emit?.yield(.intelligenceCatalog(catalog))
+            case .intelligencePreview(let preview): emit?.yield(.intelligencePreview(preview))
             case .agentLoginChallenge(let challenge): emit?.yield(.agentLoginChallenge(challenge))
             case .agentLoginResult(let result): emit?.yield(.agentLoginResult(result))
             case .agentAuthStatus(let statuses): emit?.yield(.agentAuthStatus(statuses))

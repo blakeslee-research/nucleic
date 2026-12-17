@@ -1578,6 +1578,16 @@ enum HostGitRefusal: Error, LocalizedError, Sendable, Equatable, CustomStringCon
     /// call, so its whole process group was killed and reaped as at a time-out, and the call failed with this instead of
     /// a cut answer a caller could take for a whole one. No path, no number, no command.
     case outputTooLarge
+    /// Round SB1 (M117; the owner's B-1 to B-3): the operating-system confinement the switch asks for cannot protect this call
+    /// (`HostGitConfinementUnavailable` says why, as a fixed code), so a call that writes is not run, never run unprotected
+    /// and never retried without the protection. Thrown before git starts, or after the helper reported that it could not
+    /// start git (nothing ran). No path, no value.
+    case confinementUnavailable(HostGitConfinementUnavailable, repositoryHash: String)
+    /// Round SB1 (M118): the confinement refused a write git believed was inside the project (a link in the project led
+    /// outside it); the repository is quarantined until the app restarts, as for any change found during a call. `halfDone`
+    /// lists the operation state git left in the git directory (empty: none). Git may have changed the project before it
+    /// stopped. The interim wording; the final one belongs to round SB2.
+    case confinedWriteStoppedOutside(repositoryHash: String, halfDone: HostGitHalfDoneState)
 
     /// The case's text in section 3.10's table of refusal texts (H3-D119): no path, no hash, no value; "this repository"
     /// in place of the display name; `flag` and `argument` shown only in the checked form that table gives.
@@ -1674,6 +1684,13 @@ enum HostGitRefusal: Error, LocalizedError, Sendable, Equatable, CustomStringCon
                 + "Nucleic reads in one call. If that program was changing the repository, some or all of its change may "
                 + "be in place although Nucleic reports a failure. Ask the agent of one of this project's chats to look "
                 + "at the repository before you try again."
+        case .confinementUnavailable(let reason, _):
+            // M117 (round SB1).
+            return HostGitNoticeTexts.confinementUnavailableText(reason, subject: Self.thisRepository)
+        case .confinedWriteStoppedOutside(let repositoryHash, let halfDone):
+            // M118 (round SB1, interim wording).
+            return HostGitNoticeTexts.confinedRefusalText(
+                markers: halfDone.markers, subject: Self.thisRepository, folder: nil, repositoryHash: repositoryHash)
         }
     }
 
@@ -1684,11 +1701,13 @@ enum HostGitRefusal: Error, LocalizedError, Sendable, Equatable, CustomStringCon
     /// instead of `is HostGitRefusal` before it says what is left (M47). Exhaustive on purpose: a new case must decide.
     var provesNothingWasWritten: Bool {
         switch self {
-        case .outputTooLarge, .settingsChangeNotSaved:
+        case .outputTooLarge, .settingsChangeNotSaved, .confinedWriteStoppedOutside:
+            // A confined call that was stopped part-way may have changed the project before it stopped (round SB1).
             return false
         case .location, .gitLFSMissing, .quarantined, .profileUnavailable, .shallowWriteInProfile, .verbRefusedInProfile,
              .partialCloneWrite, .stashWithGitlink, .mergeWithGitlink, .autostashPresent, .operationInProgress,
-             .unknownExtension, .gitProtocolRemote, .linkedFolder, .setupDestinationReplaced, .cloneAcrossVolumes:
+             .unknownExtension, .gitProtocolRemote, .linkedFolder, .setupDestinationReplaced, .cloneAcrossVolumes,
+             .confinementUnavailable:
             return true
         }
     }
@@ -2228,6 +2247,11 @@ struct HostGitNotice: Sendable, Equatable {
         /// M32 (delta review 7 F3): an interrupted update of the index was finished (detail `completed`) or undone (detail
         /// `rolled-back`) at launch. One line, low priority.
         case indexRecovered
+        /// M117 (round SB1): the operating-system confinement cannot protect a project; `detail` the
+        /// `HostGitConfinementUnavailable` raw value. Once per repository and app run.
+        case confinementUnavailable
+        /// M118 (round SB1, interim wording): the confinement stopped a write outside the project; `detail` nil.
+        case confinedRefusal
     }
 
     let kind: Kind

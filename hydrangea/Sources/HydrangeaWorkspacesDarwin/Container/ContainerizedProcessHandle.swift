@@ -179,6 +179,17 @@ public final class ContainerizedProcessHandle: ProcessHandle, @unchecked Sendabl
     }
 }
 
+/// Lease stdin flow control (stage 1): the grantor's writer awaits each element until the
+/// framework's relay has written it into the guest, and fails once the process ended.
+extension ContainerizedProcessHandle: ProcessStdinPacing {
+    package var pacesStdin: Bool { true }
+
+    package func writeStdinPaced(_ data: Data) async throws {
+        let exit = exitTask
+        try await stdin.writePaced(data, exit: { _ = await exit.value })
+    }
+}
+
 /// stdout/stderr sink handed to a `LinuxProcessConfiguration`. The framework calls `write(_:)` with
 /// each raw byte chunk the guest process emits. In `.lines` framing (the default) we run it through
 /// the shared ``LineSplitter`` so the stream carries one newline-stripped line per element —
@@ -256,13 +267,15 @@ final class StreamWriter: Containerization.Writer, @unchecked Sendable {
 /// stdin source handed to a `LinuxProcessConfiguration`. The framework iterates `stream()` and
 /// forwards each `Data` chunk to the guest process's stdin. ``send(_:)`` appends a newline so each
 /// call writes exactly one NDJSON line (matching ``ChildProcess/writeLine(_:)``); ``finish()`` ends
-/// the stream, which the framework translates into guest-stdin EOF.
+/// the stream, which the framework translates into guest-stdin EOF. ``writePaced(_:exit:)`` returns
+/// once the framework's relay has written the bytes into the guest (lease stdin flow control,
+/// stage 1; see `PacedStdinStream`).
 final class StreamReader: Containerization.ReaderStream, @unchecked Sendable {
+    private let paced = PacedStdinStream()
     private let backing: AsyncStream<Data>
-    private let continuation: AsyncStream<Data>.Continuation
 
     init() {
-        (backing, continuation) = AsyncStream<Data>.makeStream()
+        backing = paced.stream()
     }
 
     func stream() -> AsyncStream<Data> { backing }
@@ -270,16 +283,26 @@ final class StreamReader: Containerization.ReaderStream, @unchecked Sendable {
     func send(_ data: Data) {
         var framed = data
         framed.append(0x0A)
-        continuation.yield(framed)
+        paced.yield(framed)
     }
 
     /// Raw bytes, as given (the byte port's stdin).
     func write(_ data: Data) {
-        if !data.isEmpty { continuation.yield(data) }
+        if !data.isEmpty { paced.yield(data) }
     }
 
+    /// Raw bytes, returning once the relay wrote them into the guest; throws once stdin is
+    /// finished or the process ended (`exit` returned).
+    func writePaced(_ data: Data, exit: @escaping @Sendable () async -> Void) async throws {
+        paced.endWhen(exit)
+        try await paced.writePaced(data)
+    }
+
+    /// Elements queued and not yet taken by the relay (tests).
+    var queuedCount: Int { paced.queuedCount }
+
     func finish() {
-        continuation.finish()
+        paced.finish()
     }
 }
 #endif

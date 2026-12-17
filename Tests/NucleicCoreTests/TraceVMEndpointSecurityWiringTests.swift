@@ -12,7 +12,8 @@ import Testing
 /// hydrangea/docs/HYDRANGEA_TRACE_C3_PLAN.md §6): the macOS VM engine reports through
 /// `VMGuestEndpointSecurityPump`, so a session's first exec in a VM declares a truthful shell-only
 /// `environment` (gate `es:absent`) in the node's trace, and a leased VM's goes to the lease's
-/// owner instead. The guest has no `es-events` source yet, so every VM reads `es:absent`.
+/// owner instead. These pumps are built without a source, so every VM reads `es:absent`; the gated
+/// source the app installs is covered by `TraceVMEndpointSecurityGatedSourceTests`.
 @MainActor
 @Suite("TraceIngest VM Endpoint Security wiring", .serialized)
 struct TraceVMEndpointSecurityWiringTests {

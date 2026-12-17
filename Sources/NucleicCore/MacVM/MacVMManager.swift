@@ -151,6 +151,10 @@ public actor MacVMManager {
         await engine.setObservationSink(sink)
     }
 
+    /// The guests' Endpoint Security feed (C4): the engine answers the guest agent's `es` status and
+    /// `es-events` drain. No lifecycle effect; the trace pump polls it only for VMs a session uses.
+    public nonisolated var endpointSecuritySource: any VMGuestEndpointSecuritySource { engine }
+
     /// Run `argv` inside the named VM over SSH, returning a process handle (forwards to the engine; no
     /// lifecycle effect). Satisfies the same ``ProcessHandle`` contract a host/container exec does.
     public func exec(

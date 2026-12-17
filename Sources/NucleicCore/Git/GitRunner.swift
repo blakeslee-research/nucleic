@@ -126,7 +126,8 @@ public struct GitRunner: Sendable {
     private func prepareSpawn(_ args: [String], _ env: [String: String], cwd: String) async throws
         -> (
             command: HostGitPreparedCommand, after: HostGitAfterCall, cleanup: @Sendable () -> Void,
-            target: HostGitNoLocationTarget, unprofiledRead: HostGitUnprofiledRead?
+            target: HostGitNoLocationTarget, unprofiledRead: HostGitUnprofiledRead?,
+            confinement: HostGitConfinementSpawnInfo?
         )
     {
         // Step 1: the Managed Git splice decides from the caller's own, unhardened argv and environment (H3-D2).
@@ -138,7 +139,7 @@ public struct GitRunner: Sendable {
         guard kind != .passThrough else {
             do {
                 let command = try passThroughCommand(spliced, callerEnvironment, inherited: inherited)
-                return (command, .nothing, credentialCleanup, .none, nil)
+                return (command, .nothing, credentialCleanup, .none, nil, nil)
             } catch {
                 credentialCleanup()
                 throw error
@@ -160,14 +161,20 @@ public struct GitRunner: Sendable {
         let held = hardened.held
         let journal: (commonDirectory: String, dataRoot: URL)? = hardened.after.journaled
             ? hardened.after.location.map { (commonDirectory: $0.commonDirectory, dataRoot: hardened.dataRoot) } : nil
+        // Round SB1: the scratch area a confined call leased goes back with the rest of the call's cleanup, on every path
+        // (the after-steps, the spawn path's `defer`: success, throw, time-out, cancellation). nil with the switch off.
+        let confinedArea = hardened.confinement?.area
         let once = HostGitOnce {
             credentialCleanup()
             if let journal {
                 HostGitReplayJournal.clear(commonDirectory: journal.commonDirectory, dataRoot: journal.dataRoot)
             }
             held?.release()
+            confinedArea?.release()
         }
-        return (hardened.command, hardened.after, { once.run() }, hardened.target, hardened.unprofiledRead)
+        return (
+            hardened.command, hardened.after, { once.run() }, hardened.target, hardened.unprofiledRead,
+            hardened.confinement)
     }
 
     // MARK: - Host git rule: private helpers of `prepareSpawn` and the after-call check (parts D and R2)
@@ -794,6 +801,43 @@ public struct GitRunner: Sendable {
             #endif
         }
 
+        // Round SB1 (host-git confinement; freeze (b.8) region 1). With the switch off (the default in round SB1) nothing
+        // below runs: no area is leased, no helper is looked for, no self-test is waited for, and the command, the
+        // environment and the files are exactly what the code above made. With it on, a call the adapter governs is
+        // confined or refused: a write that cannot be confined is refused with M117 (never run unprotected, never retried
+        // without the protection); a read that cannot be confined runs as it does with the switch off.
+        var confinement: HostGitConfinementSpawnInfo?
+        var confinedCommand: HostGitPreparedCommand?
+        if HostGitConfinementSwitch.isOn {
+            let signs = Self.confinedCallSigns(
+                args: args, arguments: arguments, callerEnvironment: callerEnvironment, userPrograms: userPrograms,
+                keepsRepositoryPrograms: keepsRepositoryPrograms, trust: trust, inherited: inherited, isGit: isGit)
+            let confinementHash = location != nil
+                ? hash : noLocationTarget.gitDirectory.map { HostGitNotices.repositoryHash(commonDirectory: $0) } ?? "-"
+            switch await confineCall(
+                isGit: isGit, location: location, readLocation: readLocation, target: noLocationTarget,
+                verbClass: verbClass, logVerb: logVerb, command: command, signs: signs, userPrograms: userPrograms,
+                gitLFSPath: gitLFSPath, keepsRepositoryPrograms: keepsRepositoryPrograms, trust: trust, cwd: cwd,
+                globalConfigFile: readLocation?.globalConfigPath ?? (profileKind == .noLocation ? globalPath : nil),
+                dataRoot: dataRoot, hash: confinementHash)
+            {
+            case .unconfined:
+                break
+            case .confined(let info, let confinedArguments):
+                confinement = info
+                confinedCommand = confinedArguments
+            case .refused(let refusal):
+                // As the `.failure` branch of `prepare` above: the journal entry and the repository lock go, then the throw
+                // (the staging folder of a set-up, made above, is removed with its call folder).
+                if journaled, let location {
+                    HostGitReplayJournal.clear(commonDirectory: location.commonDirectory, dataRoot: dataRoot)
+                }
+                held?.release()
+                Self.discardSetupStage(noLocationTarget)
+                throw refusal
+            }
+        }
+
         let after = HostGitAfterCall(
             location: location, identity: identity, verbClass: verbClass, verb: verb, profile: readLocation,
             profileConfigBefore: before, fixUpPath: fixUpPath, journaled: journaled,
@@ -803,8 +847,8 @@ public struct GitRunner: Sendable {
             // `if !keepsRepositoryPrograms`), read by the replay (`replayProfileConfig`).
             firstURLOnly: !keepsRepositoryPrograms)
         return HostGitHardenedSpawn(
-            command: command, after: after, held: held, dataRoot: dataRoot, target: noLocationTarget,
-            unprofiledRead: unprofiledRead)
+            command: confinedCommand ?? command, after: after, held: held, dataRoot: dataRoot, target: noLocationTarget,
+            unprofiledRead: unprofiledRead, confinement: confinement)
     }
 
     /// Round 6f (S2-4, M36): the `signingSkipped` detail of the user's own repository-state conditional include.
@@ -1467,6 +1511,22 @@ public struct GitRunner: Sendable {
         /// choke point that hands the argument list to the process, `pointAtExecutable`), with the arguments exactly as
         /// they are handed to git (everything after the executable). No behaviour change.
         @TaskLocal static var spawnedArguments: (@Sendable (_ arguments: [String]) -> Void)? = nil
+
+        /// Round SB1 (region 5): runs, with the call's verb, right after the LAST `checkBeforeSpawn` of a spawn path (git's,
+        /// and git-lfs's inside the LFS step) and before the spawn, with no await between: the exact window of the race
+        /// the confinement closes. What a test plants here (a link in the git directory, in the work tree) is in place when
+        /// git runs. Release: compiled out.
+        @TaskLocal static var afterLastCheck: (@Sendable (_ verb: String) -> Void)? = nil
+
+        /// Round SB1 (region 5): called once for every git (and git-lfs) process of a governed spawn path, with the
+        /// executable, the arguments and the environment exactly as they are handed to the child (the helper's command
+        /// line and `TMPDIR` for a confined call; `prepared.command` itself otherwise). The runner's own probes (`collect`) are
+        /// reported too.
+        @TaskLocal static var spawnedCommand: (@Sendable (_ command: HostGitPreparedCommand) -> Void)? = nil
+
+        /// Round SB1 (region 5): while set, the confinement's status as the runner sees it, in place of the state's answer
+        /// (`HostGitConfinementState.status()`): a test forces `.unavailable(…)` or `.pending` without a helper.
+        @TaskLocal static var confinementStatus: HostGitConfinementStatus? = nil
 
         /// Round 6h (review X, X6g-6 and X-T4): runs right before a staged clone reserves its destination's name
         /// (`makeChild` in the held parent), with the parent's path and the name: what a test plants there, or how it
@@ -3199,17 +3259,20 @@ public struct GitRunner: Sendable {
     /// reaped as at the bound, and the call throws `HostGitRefusal.outputTooLarge` (LOG2 `code=output-too-large`).
     private func collect(
         _ command: HostGitPreparedCommand, cwd: String, timeout: TimeInterval, label: String, limit: Int,
-        logVerb: String
+        logVerb: String, confinement: HostGitConfinementSpawnInfo? = nil, after: HostGitAfterCall? = nil,
+        target: HostGitNoLocationTarget = .none, confinementCleanup: @Sendable () -> Void = {}
     ) async throws -> GitCommandResult {
         let process = Process()
-        try pointAtExecutable(process, prepared: command)
+        // Round SB1 (R-1): the LFS push step of a confined call runs confined too (same plan, same area, its own pipes).
+        let spawnCommand = Self.spawnCommand(command, confinement: confinement)
+        try pointAtExecutable(process, prepared: spawnCommand)
         process.currentDirectoryURL = URL(fileURLWithPath: cwd)
-        process.environment = command.environment
+        process.environment = spawnCommand.environment
         let outPipe: Pipe
         let errPipe: Pipe
         let child: GitSpawnedProcess
         do {
-            (outPipe, errPipe, child) = try await Self.spawn(process, pipes: pipeFactory)
+            (outPipe, errPipe, child) = try await Self.spawn(process, pipes: pipeFactory, confinement: confinement)
         } catch {
             throw GitError.spawnFailed("\(command.executablePath) (cwd \(cwd)): " + error.localizedDescription)
         }
@@ -3239,6 +3302,15 @@ public struct GitRunner: Sendable {
             Self.terminateProcessGroup(child, afterGrace: Self.cancellationKillGraceNanos)
         }
         deadline?.cancel()
+        if let after, confinement != nil {
+            let cut = killed.isSet || overflowed.isSet
+            try await finishConfinement(
+                confinement, child: child, status: cut ? nil : child.terminationStatus,
+                stderr: Self.confinedStderr(
+                    String(decoding: err, as: UTF8.self), overflowed: overflowed.isSet, keptBytes: err.count,
+                    limit: limit),
+                after: after, target: target, cleanup: confinementCleanup)
+        }
         if killed.isSet || overflowed.isSet {
             _ = await withTimeout(2.0) { await outTask.value as Data? }
             _ = await withTimeout(2.0) { await errTask.value as Data? }
@@ -3323,7 +3395,8 @@ public struct GitRunner: Sendable {
     /// git-lfs is spawned, after the step's last await (delta review 5, SF2), with the same handling as before git's spawn.
     private func lfsPushStep(
         _ args: [String], after: HostGitAfterCall, command: HostGitPreparedCommand, cwd: String, timeout: TimeInterval,
-        cleanup: @Sendable () -> Void
+        cleanup: @Sendable () -> Void, confinement: HostGitConfinementSpawnInfo? = nil,
+        target: HostGitNoLocationTarget = .none
     ) async throws {
         guard after.verb == "push", let location = after.location,
               HostGitExecutableKind.of(resolvedPath: executable) == .git
@@ -3362,6 +3435,9 @@ public struct GitRunner: Sendable {
         // store over the walk's bound) with a text about agents. Decided before the last check, with no await after it.
         let walksLFSFolder = HostGitLocationResolver.appliesInsideRootChecks(to: location, trust: trust)
         try checkBeforeSpawn(after: after, cwd: cwd, cleanup: cleanup)
+        #if DEBUG
+        HostGitTestHooks.afterLastCheck?(after.verb)
+        #endif
         // Round 6d (item 8b, the `lfs/` folder): git-lfs writes below `<C>/lfs` at several depths, so the walk of the
         // whole folder by descriptor (no link at any depth, `HostGitLFS.storageHoldsNoLink`) runs immediately before
         // git-lfs starts (no await between it and the spawn) and again when it has returned. A link found before
@@ -3376,7 +3452,8 @@ public struct GitRunner: Sendable {
         }
         let result = try await collect(
             lfsCommand, cwd: cwd, timeout: timeout, label: pinnedEndpoints == nil ? "git-lfs push \(push.remote)" : "git-lfs push",   // never the address
-            limit: Self.effectiveOutputLimit(caller: nil, readWithoutProfile: false), logVerb: "push")
+            limit: Self.effectiveOutputLimit(caller: nil, readWithoutProfile: false), logVerb: "push",
+            confinement: confinement, after: after, target: target, confinementCleanup: cleanup)
         HostGitNotices.log(
             "hostgit.lfs.push repo=\(hash) ok=\(result.ok) exit=\(result.status) profile=app-owned", dedupeKey: nil)
         // A link below `lfs/` after git-lfs returned (planted during the call, or a write it made through one): logged,
@@ -3538,6 +3615,273 @@ public struct GitRunner: Sendable {
         let target: HostGitNoLocationTarget
         /// Round 6f (RB-11): set for an inert located call inside a root: bounded, and a kill at the bound refuses.
         let unprofiledRead: HostGitUnprofiledRead?
+        /// Round SB1 (region 2): what a confined call keeps from the decision to the after-call steps (its plan, its leased
+        /// area, the helper, the compiled profile); nil for every call with the switch off, an ungoverned call and a
+        /// read the confinement could not cover.
+        let confinement: HostGitConfinementSpawnInfo?
+    }
+
+    // MARK: - Host git confinement (round SB1; freeze (b.8) regions 1 and 4)
+
+    /// What `confineCall` decided.
+    private enum HostGitConfinementResolution {
+        /// Not confined: the switch's call is ungoverned, or a read the confinement could not cover (runs as before).
+        case unconfined
+        /// With the command to run when its argument files were moved into the area (`--pathspec-from-file`).
+        case confined(HostGitConfinementSpawnInfo, command: HostGitPreparedCommand)
+        /// A write that cannot be confined: refused before anything is spawned.
+        case refused(HostGitRefusal)
+    }
+
+    /// Whether the call's commit is signed (class G): a commit-making verb whose signing plan signs, or a caller's own `-S`
+    /// or `--gpg-sign` (plumbing passes it). Over-inclusive is safe (class G only adds reads); never consulted with the
+    /// switch off.
+    private static func confinedCallSigns(
+        args: [String], arguments: [String], callerEnvironment: [String: String], userPrograms: HostGitUserPrograms,
+        keepsRepositoryPrograms: Bool, trust: HostGitTrustSnapshot, inherited: [String: String], isGit: Bool
+    ) -> Bool {
+        guard isGit else { return false }
+        if arguments.contains(where: { $0 == "-S" || $0.hasPrefix("--gpg-sign") || ($0.hasPrefix("-S") && $0.count > 2) }) {
+            return true
+        }
+        guard HostGitArgs.makesCommits(args) else { return false }
+        let plan = HostGitHardening.signingPlan(
+            arguments: arguments, callerEnvironment: callerEnvironment, userPrograms: userPrograms,
+            keepsRepositoryPrograms: keepsRepositoryPrograms,
+            defaultPrograms: keepsRepositoryPrograms
+                ? .notLookedUp : .located(inheritedEnvironment: inherited, trust: trust))
+        return plan.decision != .unsigned
+    }
+
+    /// Removes the staging call folder of a set-up the call made before it was refused (the placeholder of a clone goes
+    /// with the target's last reference).
+    private static func discardSetupStage(_ target: HostGitNoLocationTarget) {
+        #if !os(Windows)
+        switch target {
+        case .none:
+            break
+        case .initialise(_, _, _, let stage):
+            stage?.removeCall(verb: HostGitSetupVerb.initialise.rawValue)
+        case .clone(_, _, _, _, _, let stage):
+            stage?.removeCall(verb: HostGitSetupVerb.clone.rawValue)
+        }
+        #endif
+    }
+
+    /// Region 1: the decision for one call, with the switch on. Leases the call's scratch area only when the call is
+    /// governed and the protection is available; releases it on every path that does not hand it to the spawn. The area
+    /// of a confined call is released by the call's cleanup (`prepareSpawn`).
+    private func confineCall(
+        isGit: Bool, location: HostGitLocation?, readLocation: HostGitReadLocation?, target: HostGitNoLocationTarget,
+        verbClass: HostGitVerbClass, logVerb: String, command: HostGitPreparedCommand, signs: Bool,
+        userPrograms: HostGitUserPrograms, gitLFSPath: String?, keepsRepositoryPrograms: Bool,
+        trust: HostGitTrustSnapshot, cwd: String, globalConfigFile: String?, dataRoot: URL, hash: String
+    ) async -> HostGitConfinementResolution {
+        var setup: HostGitConfinementCall.Setup?
+        var setupFolder: String?
+        var stage: HostGitStage?
+        switch target {
+        case .none:
+            break
+        case .initialise(let folder, _, _, let made):
+            setup = .initialise
+            setupFolder = folder
+            stage = made
+        case .clone(let parent, _, _, _, _, let made):
+            setup = .clone
+            setupFolder = parent
+            stage = made
+        }
+        var call = HostGitConfinementCall(
+            isGit: isGit, location: location, readLocation: readLocation, setup: setup, setupFolder: setupFolder,
+            stage: stage?.call.path, verbClass: verbClass, arguments: command.arguments,
+            environment: command.environment, signs: signs, userPrograms: userPrograms, gitLFSPath: gitLFSPath,
+            keepsRepositoryPrograms: keepsRepositoryPrograms, trust: trust,
+            workingDirectory: target.spawnDirectory?.path ?? cwd, gitPath: command.executablePath,
+            globalConfigFile: globalConfigFile)
+        // An ungoverned call (an exempt location, a location outside every root, a program that is not git) runs as before:
+        // no area, no wait for the self-test.
+        guard HostGitConfinementAdapter.governed(call) else { return .unconfined }
+
+        let state = HostGitConfinementAdapter.state
+        var status = await state.status()
+        #if DEBUG
+        if let forced = HostGitTestHooks.confinementStatus { status = forced }
+        #endif
+        var area: HostGitConfinementArea?
+        if status == .available, let key = HostGitConfinementAdapter.leaseKey(call) {
+            area = state.leaseArea(repository: key)
+        }
+        func unavailable(_ reason: HostGitConfinementUnavailable) -> HostGitConfinementResolution {
+            area?.release()
+            guard verbClass != .read else {
+                HostGitNotices.log(
+                    "hostgit.confine.unavailable repo=\(hash) verb=\(logVerb) reason=\(reason.rawValue) read=1",
+                    dedupeKey: "confine.unavailable.read.\(hash).\(reason.rawValue)")
+                return .unconfined
+            }
+            HostGitRunnerLog.refused(hash: hash, verb: logVerb, code: "confine-" + reason.rawValue)
+            HostGitRunnerLog.post(
+                .confinementUnavailable, location: location, workTree: location == nil ? setupFolder : nil,
+                verb: logVerb, detail: reason.rawValue)
+            return .refused(HostGitRefusal.confinementUnavailable(reason, repositoryHash: hash))
+        }
+        // `runPathspecFile` (ruling R-3): the pathspec file git reads moves into the leased area's `args` folder, which the
+        // confined git can read without an extra slot; the argument names the new path. Written with exclusive create. An
+        // area that cannot hold it makes the call unavailable (a write is refused, nothing runs without its file).
+        var spawned = command
+        if let pending = HostGitConfinementAdapter.pendingPathspecFile, let area,
+           let index = command.arguments.firstIndex(of: "--pathspec-from-file=" + pending.path)
+        {
+            guard let placed = HostGitConfinementAdapter.writeArgumentFile(pending.contents, named: "pathspec", in: area)
+            else { return unavailable(.scratchUnavailable) }
+            var arguments = command.arguments
+            arguments[index] = "--pathspec-from-file=" + placed
+            spawned = HostGitPreparedCommand(
+                executablePath: command.executablePath, arguments: arguments, environment: command.environment)
+            call.arguments = arguments
+        }
+        let request = HostGitConfinementAdapter.request(
+            call, switchOn: true, roots: state.roots(), area: area, dataRoot: dataRoot)
+        switch HostGitConfinement.decide(request, status: status) {
+        case .off, .notGoverned:
+            area?.release()
+            return .unconfined
+        case .unavailable(let reason):
+            return unavailable(reason)
+        case .confined(let plan):
+            guard let area else { return unavailable(.scratchUnavailable) }
+            guard let helper = HostGitConfinementAdapter.helperPath() else { return unavailable(.helperMissing) }
+            let blob = await state.compiledProfile(for: plan)
+            HostGitNotices.log(
+                "hostgit.confine.call repo=\(hash) verb=\(logVerb) class=\(plan.profileClass.rawValue) "
+                    + "profile=\(blob == nil ? "text" : "compiled")",
+                dedupeKey: nil)
+            return .confined(
+                HostGitConfinementSpawnInfo(plan: plan, area: area, helperPath: helper, blob: blob, state: state),
+                command: spawned)
+        }
+    }
+
+    /// The command a call is spawned as: with the switch off (or an unconfined call) `command` itself, byte for byte; a
+    /// confined one the helper's command line around it (`HostGitConfinement.wrap`: the helper, the protocol version, the
+    /// class, the 43 values, `--`, git and its arguments; `TMPDIR` = the area's `tmp`). The argument ceiling
+    /// (`pointAtExecutable`) therefore counts the helper's prefix.
+    private static func spawnCommand(
+        _ command: HostGitPreparedCommand, confinement: HostGitConfinementSpawnInfo?
+    ) -> HostGitPreparedCommand {
+        guard let confinement else {
+            #if DEBUG
+            HostGitTestHooks.spawnedCommand?(command)
+            #endif
+            return command
+        }
+        let wrapped = HostGitConfinement.wrap(
+            executable: command.executablePath, arguments: command.arguments, environment: command.environment,
+            plan: confinement.plan, helperPath: confinement.helperPath)
+        // The confined call's environment (review r1, N3 and the classifier's English forms): no `DYLD_*` reaches the
+        // helper or the git it starts, and git's messages are in English, because `classify` reads git's own words.
+        var environment = wrapped.environment.filter { !$0.key.hasPrefix("DYLD_") }
+        Self.pinConfinedMessageLocale(&environment)
+        let confined = HostGitPreparedCommand(
+            executablePath: wrapped.executable, arguments: wrapped.arguments, environment: environment)
+        #if DEBUG
+        HostGitTestHooks.spawnedCommand?(confined)
+        #endif
+        return confined
+    }
+
+    /// What the classifier needs from the locale: git's messages (and the C library's `strerror` text) in English, and
+    /// nothing else changed. The message category is pinned: `LC_MESSAGES=C`, and `LANGUAGE` (GNU gettext's list, which
+    /// beats `LC_MESSAGES`) dropped. A set `LC_ALL` would override `LC_MESSAGES`, so it is dissolved into the categories it
+    /// stood for (`LC_CTYPE`, `LC_COLLATE`, `LC_NUMERIC`, `LC_MONETARY`, `LC_TIME`: the same effective locale as before
+    /// for everything but messages); `LANG` is the lowest of all and needs no change. So with the switch on, a user's
+    /// character classes, collation and formats still apply to git, its hooks, filters and helpers; only the language of
+    /// git's own messages is English, as it is for the app's other git calls whose text the app reads. With the switch
+    /// off this is never called: the environment is byte-identical to the one the rule prepared.
+    static func pinConfinedMessageLocale(_ environment: inout [String: String]) {
+        if let all = environment.removeValue(forKey: "LC_ALL"), !all.isEmpty {
+            for category in ["LC_CTYPE", "LC_COLLATE", "LC_NUMERIC", "LC_MONETARY", "LC_TIME"] {
+                environment[category] = all
+            }
+        }
+        environment["LC_MESSAGES"] = "C"
+        environment.removeValue(forKey: "LANGUAGE")
+    }
+
+    /// What `classify` is given as standard error (review r1, M2; fix round 1, "for the app writer"): everything the call's
+    /// capture holds, a call that was killed included (its partial output may already hold the refusal). A capture that
+    /// DROPPED part of the stream (a call that drains past its limit keeps only the first `limit` bytes, so git's last
+    /// line, where its fatal message stands, is missing) is passed as its first 128 KiB, then a filler of lines that decide
+    /// nothing, so that the string is longer than 256 KiB: `classify` then reads the head and the tail, knows that a
+    /// middle was not read, and a failed call with no deciding line reads as a refusal inside (the safe side).
+    /// - `droppedPart`: the call's output passed its limit and this stream kept (nearly) all the limit allows. The runner's
+    ///   readers deliver chunks of at most a few hundred KiB, so a stream that kept less than the limit less one MiB did not
+    ///   overflow, whatever the other stream did.
+    static func confinedStderr(_ captured: String, overflowed: Bool, keptBytes: Int, limit: Int) -> String {
+        guard overflowed, keptBytes + (1 << 20) > limit else { return captured }
+        // The classifier's bound is 256 KiB, read as the first and the last 128 KiB (the module's own constants are not
+        // visible here; a test pins that this string is over the bound).
+        let bound = 256 * 1024
+        let half = bound / 2
+        var head = Array(captured.utf8.prefix(half))
+        if let last = head.lastIndex(of: UInt8(ascii: "\n")) { head.removeSubrange((last + 1)...) } else { head = [] }
+        // The filler alone is longer than the classifier's whole bound, so the result is over it whatever the head holds.
+        let line = "(Nucleic: standard error was cut here)\n"
+        let filler = String(repeating: line, count: bound / line.utf8.count + 2)
+        return String(decoding: head, as: UTF8.self) + filler
+    }
+
+    /// Region 4: after the child ended (and `finishAfterCall` ran its identity check), the outcome of a confined call:
+    /// the helper's status byte and git's own words, read by the module's `classify`.
+    /// - `.helperFailed`: git never ran. One self-test re-run is asked for (bounded by the module), the call throws M117;
+    ///   it is NEVER run again, confined or not.
+    /// - `.refusedInsideLocation`: a link led a write out of the project. The repository is quarantined (as any change
+    ///   found during a call is), the cleanup runs, the notice M118 is posted and the call throws.
+    /// - `.acceptedLoss`, `.refusedElsewhere`: a log line only; the call's own result stands (git's failure, if any).
+    private func finishConfinement(
+        _ info: HostGitConfinementSpawnInfo?, child: GitSpawnedProcess, status: Int32?, stderr: String,
+        after: HostGitAfterCall, target: HostGitNoLocationTarget, cleanup: @Sendable () -> Void
+    ) async throws {
+        guard let info else { return }
+        let statusByte = child.takeConfinementStatusByte()
+        let outcome = HostGitConfinement.classify(
+            status: status, stderr: stderr, statusByte: statusByte, plan: info.plan)
+        let logVerb = HostGitArgs.logVerb(after.verb)
+        let gitDirectory = after.location?.commonDirectory ?? target.gitDirectory
+        let hash = gitDirectory.map { HostGitNotices.repositoryHash(commonDirectory: $0) } ?? "-"
+        switch outcome {
+        case .clean:
+            return
+        case .acceptedLoss(let loss):
+            HostGitNotices.log(
+                "hostgit.confine.accepted repo=\(hash) verb=\(logVerb) loss=\(loss.rawValue)", dedupeKey: nil)
+        case .refusedElsewhere:
+            HostGitNotices.log("hostgit.confine.denied-outside repo=\(hash) verb=\(logVerb)", dedupeKey: nil)
+        case .helperFailed(let code):
+            await info.state.helperFailed(code: code)
+            HostGitRunnerLog.refused(hash: hash, verb: logVerb, code: "confine-helper-failed")
+            HostGitRunnerLog.post(
+                .confinementUnavailable, location: after.location,
+                workTree: after.location == nil ? target.gitDirectory.flatMap { HostPathBytes.parent($0) } : nil,
+                verb: logVerb, detail: HostGitConfinementUnavailable.helperRefused.rawValue)
+            throw HostGitRefusal.confinementUnavailable(.helperRefused, repositoryHash: hash)
+        case .refusedInsideLocation(let halfDone):
+            if let gitDirectory {
+                HostGitQuarantine.add(
+                    repositoryHash: HostGitProfile.repositoryKey(commonDirectory: gitDirectory),
+                    commonDirectory: gitDirectory, commonIdentity: after.identity?.common)
+            }
+            HostGitNotices.log(
+                "hostgit.confine.refused-inside repo=\(hash) verb=\(logVerb) markers=\(halfDone.markers.count)",
+                dedupeKey: nil)
+            HostGitNotices.log("hostgit.quarantine repo=\(hash) cause=confined-refusal", dedupeKey: nil)
+            HostGitRunnerLog.post(
+                .confinedRefusal, location: after.location, workTree: after.location?.workTree, verb: logVerb,
+                detail: nil)
+            cleanup()   // clears the journal entry, releases the repository lock and the area
+            throw HostGitRefusal.confinedWriteStoppedOutside(repositoryHash: hash, halfDone: halfDone)
+        }
     }
 
     /// Round 6f (review RB, RB-11; H3-D133; the package's correction two, h3-sdk-int-4): an inert located call inside an
@@ -4168,7 +4512,12 @@ public struct GitRunner: Sendable {
     /// host-git rule's prefix (pins, hook switches, helpers, verb flags; `HostGitHardening.maxPrefixCount`,
     /// section 3.1). The batching budget of `runSpliced`; a pass-through program is still checked
     /// against ``maxSpawnArguments`` itself.
-    public static var maxArguments: Int { maxSpawnArguments - 1 - HostGitHardening.maxPrefixCount }
+    /// Round SB1: with the switch on, the helper's command line (47 more arguments in front of git) is counted too; with
+    /// it off this is the number it always was.
+    public static var maxArguments: Int {
+        maxSpawnArguments - 1 - HostGitHardening.maxPrefixCount
+            - (HostGitConfinementSwitch.isOn ? HostGitConfinementAdapter.helperPrefixCount : 0)
+    }
 
     /// Split `items` into runs that each fit in one invocation alongside `leading` fixed arguments.
     /// Returns `[]` for empty input so a caller can tell "nothing to do" from "one empty batch".
@@ -4265,11 +4614,21 @@ public struct GitRunner: Sendable {
             .appendingPathComponent("nucleic-pathspec-\(UUID().uuidString)")
         // NUL-delimited (`--pathspec-file-nul`) so paths containing spaces, quotes or newlines
         // survive — the same reason the argv sites pass them as discrete arguments.
-        try Data(paths.joined(separator: "\0").utf8).write(to: file)
+        let contents = Data(paths.joined(separator: "\0").utf8)
+        try contents.write(to: file)
         defer { try? FileManager.default.removeItem(at: file) }
-        return try await run(
-            args + ["--pathspec-from-file=\(file.path)", "--pathspec-file-nul"],
-            in: cwd, env: env, timeout: timeout, outputLimit: outputLimit)
+        let arguments = args + ["--pathspec-from-file=\(file.path)", "--pathspec-file-nul"]
+        // Round SB1 (ruling R-3): with the switch on, a confined call reads its pathspec file from the leased area's `args`
+        // folder (`confineCall` copies these bytes there and points the argument at the copy); a call that is not confined
+        // uses the file above, as always. With the switch off this is the call above, nothing else.
+        guard HostGitConfinementSwitch.isOn else {
+            return try await run(arguments, in: cwd, env: env, timeout: timeout, outputLimit: outputLimit)
+        }
+        return try await HostGitConfinementAdapter.$pendingPathspecFile.withValue(
+            HostGitPathspecFile(path: file.path, contents: contents)
+        ) {
+            try await run(arguments, in: cwd, env: env, timeout: timeout, outputLimit: outputLimit)
+        }
     }
 
     /// Wall-clock bound for one invocation. Generous because it exists to catch the
@@ -4334,7 +4693,8 @@ public struct GitRunner: Sendable {
         // releases what a config-writing call holds, on every exit path.
         let prepared: (
             command: HostGitPreparedCommand, after: HostGitAfterCall, cleanup: @Sendable () -> Void,
-            target: HostGitNoLocationTarget, unprofiledRead: HostGitUnprofiledRead?
+            target: HostGitNoLocationTarget, unprofiledRead: HostGitUnprofiledRead?,
+            confinement: HostGitConfinementSpawnInfo?
         )
         do {
             prepared = try await prepareSpawn(args, env, cwd: cwd)
@@ -4352,20 +4712,26 @@ public struct GitRunner: Sendable {
         try checkBeforeSpawn(after: after, cwd: cwd, cleanup: prepared.cleanup, target: prepared.target)
         do {
             try await lfsPushStep(
-                args, after: after, command: prepared.command, cwd: cwd, timeout: timeout, cleanup: prepared.cleanup)
+                args, after: after, command: prepared.command, cwd: cwd, timeout: timeout, cleanup: prepared.cleanup,
+                confinement: prepared.confinement, target: prepared.target)
         } catch let immediate as HostGitImmediateResult {
             return (immediate.result.status, Data(immediate.result.stdout.utf8), immediate.result.stderr)
         }
         try checkBeforeSpawn(after: after, cwd: cwd, cleanup: prepared.cleanup, target: prepared.target)
+        #if DEBUG
+        HostGitTestHooks.afterLastCheck?(after.verb)
+        #endif
 
         let process = Process()
-        try pointAtExecutable(process, prepared: prepared.command)
+        // Round SB1: with the switch off (or an unconfined call) the spawn command is `prepared.command` itself.
+        let spawnCommand = Self.spawnCommand(prepared.command, confinement: prepared.confinement)
+        try pointAtExecutable(process, prepared: spawnCommand)
         // Review 1, MF5: gh starts in the app's empty directory, which `HostGitHardening.prepare` also names as its
         // `GIT_WORK_TREE`, so the git gh runs by itself has no work tree to walk; git and every other program start in `cwd`.
         let spawnDirectory = HostGitExecutableKind.of(resolvedPath: executable) == .gh
             ? try HostGitExecutables.emptyWorkingDirectory() : cwd
         process.currentDirectoryURL = URL(fileURLWithPath: spawnDirectory)
-        process.environment = prepared.command.environment
+        process.environment = spawnCommand.environment
 
         // Foundation leaves this invocation's pipe write-ends briefly open in the parent while it
         // forks/execs. If a *concurrent* Process spawn forks during that window, its child inherits —
@@ -4378,7 +4744,10 @@ public struct GitRunner: Sendable {
         let errPipe: Pipe
         let child: GitSpawnedProcess
         do {
-            (outPipe, errPipe, child) = try await Self.spawn(process, pipes: pipeFactory, workingDirectory: heldWorkingDirectory(for: process, args: args, cwd: cwd, target: prepared.target))
+            (outPipe, errPipe, child) = try await Self.spawn(
+                process, pipes: pipeFactory,
+                workingDirectory: heldWorkingDirectory(for: process, args: args, cwd: cwd, target: prepared.target),
+                confinement: prepared.confinement)
         } catch {
             // Report what we actually tried to launch, not just the requested name: on Windows
             // `executable` is a bare `git` while `executableURL` is the PATH × PATHEXT match, and
@@ -4441,6 +4810,10 @@ public struct GitRunner: Sendable {
         try await finishAfterCall(
             after, status: cut ? nil : child.terminationStatus, stderr: cut ? "" : errText, cleanup: prepared.cleanup)
         try finishNoLocationAfterCall(prepared.target, cwd: cwd, status: cut ? nil : child.terminationStatus)
+        try await finishConfinement(
+            prepared.confinement, child: child, status: cut ? nil : child.terminationStatus,
+            stderr: Self.confinedStderr(errText, overflowed: overflowed.isSet, keptBytes: err.count, limit: limit),
+            after: after, target: prepared.target, cleanup: prepared.cleanup)
 
         if cut {
             // A killed tree normally closes the pipes, but a survivor (an unkillable or
@@ -4530,7 +4903,8 @@ public struct GitRunner: Sendable {
         // comment there.
         let prepared: (
             command: HostGitPreparedCommand, after: HostGitAfterCall, cleanup: @Sendable () -> Void,
-            target: HostGitNoLocationTarget, unprofiledRead: HostGitUnprofiledRead?
+            target: HostGitNoLocationTarget, unprofiledRead: HostGitUnprofiledRead?,
+            confinement: HostGitConfinementSpawnInfo?
         )
         do {
             prepared = try await prepareSpawn(args, env, cwd: cwd)
@@ -4542,12 +4916,16 @@ public struct GitRunner: Sendable {
         let callTimeout = prepared.unprofiledRead?.bound(timeout) ?? timeout
         // The location against its baseline, after the last await (3.5.4).
         try checkBeforeSpawn(after: prepared.after, cwd: cwd, cleanup: prepared.cleanup, target: prepared.target)
+        #if DEBUG
+        HostGitTestHooks.afterLastCheck?(prepared.after.verb)
+        #endif
 
         // Not QoS-clamped, for the same reason as `run` (see the comment there).
         let process = Process()
-        try pointAtExecutable(process, prepared: prepared.command)
+        let spawnCommand = Self.spawnCommand(prepared.command, confinement: prepared.confinement)
+        try pointAtExecutable(process, prepared: spawnCommand)
         process.currentDirectoryURL = URL(fileURLWithPath: cwd)
-        process.environment = prepared.command.environment
+        process.environment = spawnCommand.environment
 
         var inHandle: FileHandle?
         var outHandle: FileHandle?
@@ -4574,7 +4952,10 @@ public struct GitRunner: Sendable {
                 // pipe creation always throws (see ``PipeFactory``) and never reaches here.
                 process.standardOutput = FileHandle.nullDevice
             }
-            (errPipe, child) = try await Self.spawnRedirected(process, pipes: pipeFactory, workingDirectory: heldWorkingDirectory(for: process, args: args, cwd: cwd, target: prepared.target))
+            (errPipe, child) = try await Self.spawnRedirected(
+                process, pipes: pipeFactory,
+                workingDirectory: heldWorkingDirectory(for: process, args: args, cwd: cwd, target: prepared.target),
+                confinement: prepared.confinement)
         } catch {
             try? inHandle?.close()
             try? outHandle?.close()
@@ -4632,6 +5013,10 @@ public struct GitRunner: Sendable {
             prepared.after, status: cut ? nil : child.terminationStatus, stderr: cut ? "" : errText,
             cleanup: prepared.cleanup)
         try finishNoLocationAfterCall(prepared.target, cwd: cwd, status: cut ? nil : child.terminationStatus)
+        try await finishConfinement(
+            prepared.confinement, child: child, status: cut ? nil : child.terminationStatus,
+            stderr: Self.confinedStderr(errText, overflowed: overflowed.isSet, keptBytes: err.count, limit: limit),
+            after: prepared.after, target: prepared.target, cleanup: prepared.cleanup)
 
         if cut {
             _ = await withTimeout(2.0) { await errTask.value as Data? }
@@ -4655,7 +5040,8 @@ public struct GitRunner: Sendable {
     /// `spawn(_:)`'s sibling for file-redirected IO: only stderr gets a pipe, created on the same
     /// serial spawn queue so no concurrent spawn inherits its write end.
     static func spawnRedirected(
-        _ process: Process, pipes: PipeFactory = .system, workingDirectory: HostGitHeldDirectory? = nil
+        _ process: Process, pipes: PipeFactory = .system, workingDirectory: HostGitHeldDirectory? = nil,
+        confinement: HostGitConfinementSpawnInfo? = nil
     ) async throws -> (err: Pipe, child: GitSpawnedProcess) {
         let box = ProcessBox(process)
         // Round 6e: as `spawn`'s `workingDirectory`.
@@ -4671,7 +5057,7 @@ public struct GitRunner: Sendable {
                 }
                 box.process.standardError = errPipe
                 do {
-                    let child = try GitSpawnedProcess.launch(box.process, workingDirectory: held)
+                    let child = try GitSpawnedProcess.launch(box.process, workingDirectory: held, confinement: confinement)
                     GitSpawnedProcess.closeParentPipeEndsAfterSpawn(
                         stdin: nil, stdout: nil, stderr: errPipe)
                     continuation.resume(returning: (errPipe, child))
@@ -4731,7 +5117,8 @@ public struct GitRunner: Sendable {
         // comment there. A call the rule answers itself never starts the producer.
         let prepared: (
             command: HostGitPreparedCommand, after: HostGitAfterCall, cleanup: @Sendable () -> Void,
-            target: HostGitNoLocationTarget, unprofiledRead: HostGitUnprofiledRead?
+            target: HostGitNoLocationTarget, unprofiledRead: HostGitUnprofiledRead?,
+            confinement: HostGitConfinementSpawnInfo?
         )
         do {
             prepared = try await prepareSpawn(args, env, cwd: cwd)
@@ -4743,12 +5130,16 @@ public struct GitRunner: Sendable {
         let callTimeout = prepared.unprofiledRead?.bound(timeout) ?? timeout
         // The location against its baseline, after the last await (3.5.4).
         try checkBeforeSpawn(after: prepared.after, cwd: cwd, cleanup: prepared.cleanup, target: prepared.target)
+        #if DEBUG
+        HostGitTestHooks.afterLastCheck?(prepared.after.verb)
+        #endif
 
         // Not QoS-clamped, for the same reason as `run` (see the comment there).
         let process = Process()
-        try pointAtExecutable(process, prepared: prepared.command)
+        let spawnCommand = Self.spawnCommand(prepared.command, confinement: prepared.confinement)
+        try pointAtExecutable(process, prepared: spawnCommand)
         process.currentDirectoryURL = URL(fileURLWithPath: cwd)
-        process.environment = prepared.command.environment
+        process.environment = spawnCommand.environment
 
         // One wake-up shared by the writer and both drains: whatever tears the stream down fires
         // it once, and all three threads leave `poll(2)` without waiting on the other end of a
@@ -4772,7 +5163,9 @@ public struct GitRunner: Sendable {
         let child: GitSpawnedProcess
         do {
             (inPipe, outPipe, errPipe, child) = try await Self.spawnStreaming(
-                process, pipes: pipeFactory, workingDirectory: heldWorkingDirectory(for: process, args: args, cwd: cwd, target: prepared.target)
+                process, pipes: pipeFactory,
+                workingDirectory: heldWorkingDirectory(for: process, args: args, cwd: cwd, target: prepared.target),
+                confinement: prepared.confinement
             ) {
                 idle.noteChildExited()
             }
@@ -4897,6 +5290,10 @@ public struct GitRunner: Sendable {
             prepared.after, status: completed ? child.terminationStatus : nil,
             stderr: completed ? errText : "", cleanup: prepared.cleanup)
         try finishNoLocationAfterCall(prepared.target, cwd: cwd, status: completed ? child.terminationStatus : nil)
+        try await finishConfinement(
+            prepared.confinement, child: child, status: completed ? child.terminationStatus : nil,
+            stderr: Self.confinedStderr(errText, overflowed: overflowed.isSet, keptBytes: err.count, limit: limit),
+            after: prepared.after, target: prepared.target, cleanup: prepared.cleanup)
 
         if overflowed.isSet {
             if Task.isCancelled { throw CancellationError() }
@@ -5607,7 +6004,8 @@ public struct GitRunner: Sendable {
     /// (`launchPOSIX`); the process's own `currentDirectoryURL` is then not used. The closure below
     /// holds the reference until the launch has returned.
     static func spawn(
-        _ process: Process, pipes: PipeFactory = .system, workingDirectory: HostGitHeldDirectory? = nil
+        _ process: Process, pipes: PipeFactory = .system, workingDirectory: HostGitHeldDirectory? = nil,
+        confinement: HostGitConfinementSpawnInfo? = nil
     ) async throws -> (out: Pipe, err: Pipe, child: GitSpawnedProcess) {
         let box = ProcessBox(process)
         let held = workingDirectory
@@ -5626,7 +6024,7 @@ public struct GitRunner: Sendable {
                 box.process.standardError = errPipe
                 box.process.standardInput = FileHandle.nullDevice
                 do {
-                    let child = try GitSpawnedProcess.launch(box.process, workingDirectory: held)
+                    let child = try GitSpawnedProcess.launch(box.process, workingDirectory: held, confinement: confinement)
                     GitSpawnedProcess.closeParentPipeEndsAfterSpawn(
                         stdin: nil, stdout: outPipe, stderr: errPipe)
                     continuation.resume(returning: (outPipe, errPipe, child))
@@ -5643,7 +6041,7 @@ public struct GitRunner: Sendable {
     /// has to keep. Pipe creation failure throws ``StdioPipeFailure`` before anything is launched.
     static func spawnStreaming(
         _ process: Process, pipes: PipeFactory = .system, workingDirectory: HostGitHeldDirectory? = nil,
-        onExit: @escaping @Sendable () -> Void
+        confinement: HostGitConfinementSpawnInfo? = nil, onExit: @escaping @Sendable () -> Void
     ) async throws -> (stdin: Pipe, out: Pipe, err: Pipe, child: GitSpawnedProcess) {
         let box = ProcessBox(process)
         // Round 6e: as `spawn`'s `workingDirectory`.
@@ -5664,7 +6062,8 @@ public struct GitRunner: Sendable {
                 box.process.standardOutput = stdoutPipe
                 box.process.standardError = stderrPipe
                 do {
-                    let child = try GitSpawnedProcess.launch(box.process, onExit: onExit, workingDirectory: held)
+                    let child = try GitSpawnedProcess.launch(
+                        box.process, onExit: onExit, workingDirectory: held, confinement: confinement)
                     GitSpawnedProcess.closeParentPipeEndsAfterSpawn(
                         stdin: stdinPipe, stdout: stdoutPipe, stderr: stderrPipe)
                     continuation.resume(returning: (stdinPipe, stdoutPipe, stderrPipe, child))
@@ -5894,6 +6293,9 @@ final class GitSpawnedProcess: @unchecked Sendable {
         self.termination = termination
         self.onExit = onExit
     }
+
+    /// Round SB1: no confinement on Windows (the switch is never on there).
+    func takeConfinementStatusByte() -> UInt8? { nil }
     #else
     let pid: pid_t
     private let statusLock = NSLock()
@@ -5949,13 +6351,23 @@ final class GitSpawnedProcess: @unchecked Sendable {
         statusLock.unlock()
     }
 
+    /// Round SB1: the read end of a confined spawn's status pipe (descriptor 3 of the helper); nil for every other spawn.
+    private let confinementStatus: HostGitHelperStatusPipe?
+
+    /// Round SB1: the byte the helper wrote when it could not start git (usage, parameters, apply, exec), or nil. Read
+    /// once, after the child ended; the pipe is closed by it. Always nil for a spawn without the helper.
+    func takeConfinementStatusByte() -> UInt8? {
+        confinementStatus?.takeByte()
+    }
+
     private init(
         pid: pid_t, termination: TerminationSignal,
-        onExit: @escaping @Sendable () -> Void
+        onExit: @escaping @Sendable () -> Void, confinementStatus: HostGitHelperStatusPipe? = nil
     ) {
         self.pid = pid
         self.termination = termination
         self.onExit = onExit
+        self.confinementStatus = confinementStatus
     }
     #endif
 
@@ -5963,11 +6375,13 @@ final class GitSpawnedProcess: @unchecked Sendable {
     /// directory by descriptor, in place of `process.currentDirectoryURL` (`launchPOSIX`).
     static func launch(
         _ process: Process, onExit: @escaping @Sendable () -> Void = {},
-        workingDirectory: HostGitHeldDirectory? = nil
+        workingDirectory: HostGitHeldDirectory? = nil, confinement: HostGitConfinementSpawnInfo? = nil
     ) throws -> GitSpawnedProcess {
         let termination = TerminationSignal()
         #if os(Windows)
         _ = workingDirectory
+        // Round SB1: a confined call is never started without the helper (the switch is never on here).
+        if confinement != nil { throw GitError.spawnFailed("confinement is not available on this platform") }
         process.terminationHandler = { _ in
             onExit()
             termination.fire()
@@ -5975,8 +6389,9 @@ final class GitSpawnedProcess: @unchecked Sendable {
         try process.run()
         return GitSpawnedProcess(process: process, termination: termination, onExit: onExit)
         #else
-        let pid = try launchPOSIX(process, workingDirectory: workingDirectory)
-        let child = GitSpawnedProcess(pid: pid, termination: termination, onExit: onExit)
+        let launched = try launchPOSIX(process, workingDirectory: workingDirectory, confinement: confinement)
+        let child = GitSpawnedProcess(
+            pid: launched.pid, termination: termination, onExit: onExit, confinementStatus: launched.status)
         child.startWaiter()
         return child
         #endif
@@ -6071,8 +6486,9 @@ final class GitSpawnedProcess: @unchecked Sendable {
     /// inherit it. The caller keeps ownership: the reference is held across `posix_spawn` (`withExtendedLifetime`), and
     /// the object's `deinit` closes the descriptor when its last owner lets go.
     private static func launchPOSIX(
-        _ process: Process, workingDirectory: HostGitHeldDirectory? = nil
-    ) throws -> pid_t {
+        _ process: Process, workingDirectory: HostGitHeldDirectory? = nil,
+        confinement: HostGitConfinementSpawnInfo? = nil
+    ) throws -> (pid: pid_t, status: HostGitHelperStatusPipe?) {
         guard let executable = process.executableURL?.path else {
             throw POSIXSpawnFailure("missing executable")
         }
@@ -6190,6 +6606,31 @@ final class GitSpawnedProcess: @unchecked Sendable {
         try addStdio(process.standardOutput, target: STDOUT_FILENO, input: false)
         try addStdio(process.standardError, target: STDERR_FILENO, input: false)
 
+        // Round SB1 (region 3): a confined spawn hands the helper its two descriptors: 3, the status pipe's write end (the
+        // helper writes one byte when it cannot start git), and 4, the compiled profile's read end (written here before the
+        // spawn: at most 16 KiB, so the write never blocks). The parent's copies of the child ends are closed right after
+        // `posix_spawn`, or when this function throws; the read end of the status pipe is kept for the after-call steps.
+        // Both pipes are made here, on the spawn queue, close-on-exec and at descriptor 10 or above. A spawn with no
+        // confinement takes none of this: the code below is today's.
+        var helperStatus: HostGitHelperStatusPipe?
+        #if os(macOS)
+        var helperChildEnds: [Int32] = []
+        defer { for descriptor in helperChildEnds { close(descriptor) } }
+        if let confinement {
+            guard let pipes = HostGitHelperPipes.make(profile: confinement.blob) else {
+                throw POSIXSpawnFailure("the helper's pipes could not be made")
+            }
+            helperChildEnds = [pipes.statusWrite] + (pipes.profileRead.map { [$0] } ?? [])
+            helperStatus = HostGitHelperStatusPipe(readEnd: pipes.statusRead)
+            code = HostGitConfinement.addHelperPipes(
+                to: &actions, statusWriteEnd: pipes.statusWrite, profileReadEnd: pipes.profileRead)
+            guard code == 0 else { throw POSIXSpawnFailure(code) }
+        }
+        #else
+        // Never a confined call without the helper: the switch is off on this platform, so this is unreachable.
+        if confinement != nil { throw POSIXSpawnFailure("confinement is not available on this platform") }
+        #endif
+
         let argv = try CStringVector([executable] + (process.arguments ?? []))
         let environment = process.environment ?? ProcessInfo.processInfo.environment
         let envp = try CStringVector(environment.sorted(by: { $0.key < $1.key }).map {
@@ -6203,11 +6644,94 @@ final class GitSpawnedProcess: @unchecked Sendable {
             posix_spawn(&pid, executable, &actions, &attributes, &argvValues, &environmentValues)
         }
         guard code == 0, pid > 0 else { throw POSIXSpawnFailure(code == 0 ? EINVAL : code) }
-        return pid
+        return (pid, helperStatus)
     }
 
     #endif
 }
+
+#if !os(Windows)
+/// Round SB1: the read end of one confined spawn's status pipe. The helper writes one byte on descriptor 3 only when it
+/// fails before it starts git, and closes the descriptor on exec, so once the child ended the pipe holds that byte or
+/// nothing; one non-blocking read answers. Closed by `takeByte` or when the last owner lets go.
+final class HostGitHelperStatusPipe: @unchecked Sendable {
+    private let lock = NSLock()
+    private var descriptor: Int32
+
+    init(readEnd: Int32) {
+        descriptor = readEnd
+    }
+
+    func takeByte() -> UInt8? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard descriptor >= 0 else { return nil }
+        let flags = fcntl(descriptor, F_GETFL)
+        if flags >= 0 { _ = fcntl(descriptor, F_SETFL, flags | O_NONBLOCK) }
+        var byte: UInt8 = 0
+        var count: Int
+        repeat { count = read(descriptor, &byte, 1) } while count < 0 && errno == EINTR
+        close(descriptor)
+        descriptor = -1
+        return count == 1 ? byte : nil
+    }
+
+    deinit {
+        if descriptor >= 0 { close(descriptor) }
+    }
+}
+
+#if os(macOS)
+/// Round SB1: the two pipes of one confined spawn (status: helper writes, this process reads; profile: this process
+/// writes the compiled rules and closes its end, the helper reads). Every descriptor is close-on-exec and at 10 or above,
+/// so the helper's own descriptors 3 and 4 are never one of these.
+struct HostGitHelperPipes {
+    let statusRead: Int32
+    let statusWrite: Int32
+    let profileRead: Int32?
+
+    /// A pipe with both ends at descriptor 10 or above, close-on-exec.
+    private static func highPipe() -> (read: Int32, write: Int32)? {
+        var ends: [Int32] = [-1, -1]
+        guard pipe(&ends) == 0 else { return nil }
+        let read = fcntl(ends[0], F_DUPFD_CLOEXEC, 10)
+        let write = fcntl(ends[1], F_DUPFD_CLOEXEC, 10)
+        close(ends[0])
+        close(ends[1])
+        guard read >= 0, write >= 0 else {
+            if read >= 0 { close(read) }
+            if write >= 0 { close(write) }
+            return nil
+        }
+        return (read, write)
+    }
+
+    /// The pipes, with `profile` (at most 16 KiB, the helper's bound) already written and its write end closed; nil when a pipe cannot be made
+    /// or the profile does not fit (the caller then does not start the call: a confined call never runs without them).
+    static func make(profile: [UInt8]?) -> HostGitHelperPipes? {
+        if let profile, profile.count > 16384 { return nil }
+        guard let status = highPipe() else { return nil }
+        guard let profile else {
+            return HostGitHelperPipes(statusRead: status.read, statusWrite: status.write, profileRead: nil)
+        }
+        guard let made = highPipe() else {
+            close(status.read)
+            close(status.write)
+            return nil
+        }
+        let written = profile.withUnsafeBytes { write(made.write, $0.baseAddress, $0.count) }
+        close(made.write)
+        guard written == profile.count else {
+            close(made.read)
+            close(status.read)
+            close(status.write)
+            return nil
+        }
+        return HostGitHelperPipes(statusRead: status.read, statusWrite: status.write, profileRead: made.read)
+    }
+}
+#endif
+#endif
 
 #if !os(Windows)
 private final class CStringVector {

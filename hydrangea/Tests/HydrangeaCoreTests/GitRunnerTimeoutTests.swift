@@ -9,10 +9,21 @@ import Testing
 /// app quit. `executable` is injectable, so the "hung git" is simply `sleep`.
 @Suite("GitRunner — bounded execution")
 struct GitRunnerTimeoutTests {
-    @Test func hungCommandIsKilledAtTheDeadline() async {
-        let started = ContinuousClock.now
+    /// What the runner promises: a hung child is killed and the call throws `.timedOut`, never
+    /// waiting the child out. The child (`exec sleep 300` in the shell's own pid and group) lives
+    /// 300 s, so a runner that waited for it would take all of that; the bound is half of it.
+    /// NOT bounded here: promptness in wall-clock seconds. The runner's deadline clock starts when
+    /// its task resumes after the spawn, and on a loaded machine (load 25 to 35, whole-target runs)
+    /// that resumption came about 11 s after the child started, then the kill followed about 1 s
+    /// after the deadline as the runner saw it. The child marks when it started (a shell
+    /// redirection, no extra process), and the times are reported when the bound fails.
+    @Test func hungCommandIsKilledAtTheDeadline() async throws {
+        let marker = NSTemporaryDirectory() + "gitrunner-hung-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: marker) }
+        let called = Date()
         do {
-            _ = try await GitRunner(executable: "/bin/sleep").run(["30"], in: "/tmp", timeout: 0.3)
+            _ = try await GitRunner(executable: "/bin/sh").run(
+                ["-c", ": > \"$0\"; exec sleep 300", marker], in: "/tmp", timeout: 0.3)
             Issue.record("a hung command must throw, not return")
         } catch let GitError.timedOut(command, seconds) {
             #expect(command.contains("sleep"))
@@ -20,8 +31,13 @@ struct GitRunnerTimeoutTests {
         } catch {
             Issue.record("expected GitError.timedOut, got \(error)")
         }
-        // Bounded promptly: deadline (0.3s) + at most the TERM→KILL grace, never the 30s sleep.
-        #expect(ContinuousClock.now - started < .seconds(10))
+        let returned = Date()
+        let spawned = (try? FileManager.default.attributesOfItem(atPath: marker))?[.modificationDate] as? Date
+        let timeline = spawned.map {
+            "the child started \($0.timeIntervalSince(called)) s after the call; the call returned "
+                + "\(returned.timeIntervalSince($0)) s after that"
+        } ?? "the child was killed before it marked its start"
+        #expect(returned.timeIntervalSince(called) < 150, "the child was waited out: \(timeline)")
     }
 
     /// The premise is measured before it is relied on. What this asserts is that a run whose leader
@@ -33,7 +49,7 @@ struct GitRunnerTimeoutTests {
     @Test func timedOutGroupKillsReparentedDescendantsWithoutTouchingUnrelatedProcess() async throws {
         let preflight = try ProcessGroupFixture()
         defer { preflight.cleanup() }
-        guard shellHoldsPipesInBackgroundedDescendant(preflight.pidFile) else {
+        guard await shellHoldsPipesInBackgroundedDescendant(preflight.pidFile) else {
             Issue.record("""
                 \(shellIdentity()) does not keep a run's stdout and stderr open in a backgrounded \
                 descendant, so the drains this test is about cannot outlive the leader. The \
@@ -95,7 +111,7 @@ private func detachedHolderScript(pidFile: String, seconds: Int) -> String {
 /// that leader on Linux, so a `Process`-based probe would report every environment as unable to
 /// hold the pipes. This mirrors the runner's own spawn — group leader, `/dev/null` stdin, the
 /// write end on both output descriptors — and nothing else.
-private func shellHoldsPipesInBackgroundedDescendant(_ pidFile: String) -> Bool {
+private func shellHoldsPipesInBackgroundedDescendant(_ pidFile: String) async -> Bool {
     var ends: [Int32] = [-1, -1]
     guard ends.withUnsafeMutableBufferPointer({ pipe($0.baseAddress!) }) == 0 else { return false }
     let (readEnd, writeEnd) = (ends[0], ends[1])
@@ -137,11 +153,15 @@ private func shellHoldsPipesInBackgroundedDescendant(_ pidFile: String) -> Bool 
     // The leader exits within milliseconds of the spawn, so a shell that hands the pipes on shows
     // no EOF for the whole window and one that does not shows it almost at once.
     _ = fcntl(readEnd, F_SETFL, fcntl(readEnd, F_GETFL) | O_NONBLOCK)
-    for _ in 0..<20 {
+    // The window is 0.2 s of wall time (20 samples 10 ms apart before), measured rather than counted: the
+    // pause suspends (no pool thread held), and a late wake-up must not stretch the window towards the
+    // descendant's own 3 s life.
+    let window = ContinuousClock.now + .milliseconds(200)
+    repeat {
         var byte: UInt8 = 0
         if read(readEnd, &byte, 1) == 0 { return false }  // EOF: every write end is gone
-        Thread.sleep(forTimeInterval: 0.01)
-    }
+        try? await Task.sleep(for: .milliseconds(10))
+    } while ContinuousClock.now < window
     return true
 }
 

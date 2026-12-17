@@ -196,14 +196,14 @@ struct ShipLandingRuleTests {
         ]
         let before = try await repo.git.checked(walk, in: repo.root)
         guard before.isEmpty else { throw SetupFailure(description: "the trunk's history already holds x.log: \(before.debugDescription)") }
-        let plainBefore = try Self.plainGitOutput(walk, in: repo.root)
+        let plainBefore = try await Self.plainGitOutput(walk, in: repo.root)
         guard plainBefore.isEmpty else {
             throw SetupFailure(description: "plain git already prints x.log before any graft file: \(plainBefore.debugDescription)")
         }
         let wt = try await manager.create(for: .generate(), in: repo.project(), base: "main", slug: "graft")
 
         try repo.write(".git/info/grafts", "\(first) \(fabricated)\n")
-        let plainFooled = try Self.plainGitOutput(walk, in: repo.root)
+        let plainFooled = try await Self.plainGitOutput(walk, in: repo.root)
         guard plainFooled.contains("x.log") else {
             throw SetupFailure(description: "plain git does not honour info/grafts: the walk printed \(plainFooled.debugDescription)")
         }
@@ -224,7 +224,7 @@ struct ShipLandingRuleTests {
     /// `git <args>` in `cwd`, run directly (never through `GitRunner`), with the test process's own environment minus every
     /// `GIT_*` variable, an empty global configuration and no system one. Bounded: killed after 60 seconds. Returns standard
     /// output (a few bytes here); throws on a non-zero exit.
-    private static func plainGitOutput(_ args: [String], in cwd: String) throws -> String {
+    private static func plainGitOutput(_ args: [String], in cwd: String) async throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         process.arguments = ["git"] + args
@@ -238,13 +238,9 @@ struct ShipLandingRuleTests {
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
-        let exited = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in exited.signal() }
         let command = "git " + args.joined(separator: " ")
-        try process.run()
-        if exited.wait(timeout: .now() + 60) == .timedOut {
-            process.terminate()
-            _ = exited.wait(timeout: .now() + 5)
+        // Suspends (no cooperative-pool thread held); past the bound the child is ended by its pid.
+        guard try await AsyncTestLatch.runProcess(process, within: 60) else {
             throw SetupFailure(description: "\(command) did not finish in 60 seconds")
         }
         guard process.terminationStatus == 0 else {

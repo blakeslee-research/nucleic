@@ -48,7 +48,7 @@ private enum W6Git {
     @discardableResult
     static func run(
         _ arguments: [String], in directory: String, allowFailure: Bool = false
-    ) throws -> (status: Int32, out: String) {
+    ) async throws -> (status: Int32, out: String) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         process.arguments = ["git"] + identity + arguments
@@ -69,12 +69,8 @@ private enum W6Git {
         process.standardOutput = handle
         process.standardError = FileHandle.nullDevice
         process.standardInput = FileHandle.nullDevice
-        let exited = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in exited.signal() }
-        try process.run()
-        if exited.wait(timeout: .now() + 30) == .timedOut {
-            process.terminate()
-            _ = exited.wait(timeout: .now() + 5)
+        // Suspends (no cooperative-pool thread held); past the bound the child is ended by its pid.
+        guard try await AsyncTestLatch.runProcess(process, within: 30) else {
             throw W6Failure("git \(arguments.first ?? "") timed out")
         }
         let out = String(decoding: try Data(contentsOf: output), as: UTF8.self)
@@ -165,7 +161,7 @@ private struct W6Fixture {
         HostGitTrustSnapshot(recordedCommonDirectories: [common], agentWritableRoots: [root], exemptCommonDirectories: [])
     }
 
-    init() throws {
+    init() async throws {
         let raw = FileManager.default.temporaryDirectory
             .appendingPathComponent("nucleic-tests-6hw6-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased())")
             .path
@@ -177,14 +173,14 @@ private struct W6Fixture {
         do {
             try FileManager.default.createDirectory(atPath: work, withIntermediateDirectories: true)
             try FileManager.default.createDirectory(atPath: outside, withIntermediateDirectories: true)
-            try W6Git.run(["init", "-q", "-b", "main", work], in: work)
-            try W6Git.run(["config", "user.name", "Nucleic Test"], in: work)
-            try W6Git.run(["config", "user.email", "test@nucleic.invalid"], in: work)
-            try W6Git.run(["config", "commit.gpgsign", "false"], in: work)
+            try await W6Git.run(["init", "-q", "-b", "main", work], in: work)
+            try await W6Git.run(["config", "user.name", "Nucleic Test"], in: work)
+            try await W6Git.run(["config", "user.email", "test@nucleic.invalid"], in: work)
+            try await W6Git.run(["config", "commit.gpgsign", "false"], in: work)
             try Data("base\n".utf8).write(to: URL(fileURLWithPath: work + "/a.txt"))
             try Data("b\n".utf8).write(to: URL(fileURLWithPath: work + "/b.txt"))
-            try W6Git.run(["add", "a.txt", "b.txt"], in: work)
-            try W6Git.run(["commit", "-q", "-m", "initial"], in: work)
+            try await W6Git.run(["add", "a.txt", "b.txt"], in: work)
+            try await W6Git.run(["commit", "-q", "-m", "initial"], in: work)
         } catch {
             try? FileManager.default.removeItem(atPath: scratch)
             throw error
@@ -222,15 +218,15 @@ private struct W6Fixture {
 
     /// A chat worktree `<work>/.nucleic/worktrees/chat` (branch `chat`) whose `rebase --autostash main` stopped on a
     /// conflict in `a.txt`, with the change to `b.txt` held as the rebase's autostash; and its admin directory.
-    func stoppedRebase() throws -> (chat: String, admin: String) {
+    func stoppedRebase() async throws -> (chat: String, admin: String) {
         let chat = work + "/.nucleic/worktrees/chat"
-        try W6Git.run(["worktree", "add", "-q", "-b", "chat", chat], in: work)
+        try await W6Git.run(["worktree", "add", "-q", "-b", "chat", chat], in: work)
         try Data("chat\n".utf8).write(to: URL(fileURLWithPath: chat + "/a.txt"))
-        try W6Git.run(["commit", "-q", "-am", "chat edit"], in: chat)
+        try await W6Git.run(["commit", "-q", "-am", "chat edit"], in: chat)
         try Data("main\n".utf8).write(to: URL(fileURLWithPath: work + "/a.txt"))
-        try W6Git.run(["commit", "-q", "-am", "main edit"], in: work)
+        try await W6Git.run(["commit", "-q", "-am", "main edit"], in: work)
         try Data("dirty\n".utf8).write(to: URL(fileURLWithPath: chat + "/b.txt"))
-        let stopped = try W6Git.run(["rebase", "--autostash", "main"], in: chat, allowFailure: true)
+        let stopped = try await W6Git.run(["rebase", "--autostash", "main"], in: chat, allowFailure: true)
         guard stopped.status != 0 else { throw W6Failure("the rebase did not stop") }
         let admin = common + "/worktrees/chat"
         guard W6Git.exists(admin + "/rebase-merge/autostash") else { throw W6Failure("the rebase holds no autostash") }
@@ -301,12 +297,12 @@ struct GitRecoveryEndRebaseStoreRoundSixHTests {
     /// Revert (row h-endrebase): AppStore+GitRecovery.swift, `endGitRecoveryRebase`: delete the `try await HostGitPlumbingCommit
     /// .endRebaseKeepingChanges(…)` call: the rebase is still in progress and the stash list is empty.
     @Test(.hostGitTestTrust) func endRebaseKeepsTheChangesAndTheFiles() async throws {
-        let f = try W6Fixture()
+        let f = try await W6Fixture()
         defer { f.remove() }
-        let (chat, admin) = try f.stoppedRebase()
+        let (chat, admin) = try await f.stoppedRebase()
         let (item, record) = try f.rebaseItem(chat: chat, admin: admin)
         try f.plant(record)
-        let chatTip = try W6Git.run(["rev-parse", "--verify", "refs/heads/chat^{commit}"], in: f.work).out
+        let chatTip = try await W6Git.run(["rev-parse", "--verify", "refs/heads/chat^{commit}"], in: f.work).out
         let a = try Data(contentsOf: URL(fileURLWithPath: chat + "/a.txt"))
         let b = try Data(contentsOf: URL(fileURLWithPath: chat + "/b.txt"))
         let store = try f.makeStore()
@@ -321,16 +317,16 @@ struct GitRecoveryEndRebaseStoreRoundSixHTests {
         #expect(store.gitRecovery.items.isEmpty, "the item is still listed")
         #expect(store.lastError == nil)
         #expect(!W6Git.exists(admin + "/rebase-merge"), "the rebase is still in progress")
-        #expect(try W6Git.run(["symbolic-ref", "HEAD"], in: chat).out == "refs/heads/chat")
-        #expect(try W6Git.run(["rev-parse", "--verify", "refs/heads/chat^{commit}"], in: f.work).out == chatTip,
+        #expect(try await W6Git.run(["symbolic-ref", "HEAD"], in: chat).out == "refs/heads/chat")
+        #expect(try await W6Git.run(["rev-parse", "--verify", "refs/heads/chat^{commit}"], in: f.work).out == chatTip,
                 "the chat's branch moved")
         #expect(try Data(contentsOf: URL(fileURLWithPath: chat + "/a.txt")) == a, "a file was checked out")
         #expect(try Data(contentsOf: URL(fileURLWithPath: chat + "/b.txt")) == b, "a file was checked out")
-        let unmerged = try W6Git.run(["ls-files", "-u"], in: chat).out
+        let unmerged = try await W6Git.run(["ls-files", "-u"], in: chat).out
         #expect(!unmerged.isEmpty, "the unmerged entries are gone")
-        let stashes = try W6Git.run(["stash", "list"], in: chat).out
+        let stashes = try await W6Git.run(["stash", "list"], in: chat).out
         #expect(stashes.split(separator: "\n").count == 1, "stash list: \(stashes)")
-        #expect(try W6Git.run(["show", "stash@{0}:b.txt"], in: chat).out == "dirty")
+        #expect(try await W6Git.run(["show", "stash@{0}:b.txt"], in: chat).out == "dirty")
         // The record stays as evidence, acknowledged, in the phase it had.
         let kept = try await f.trusted { try f.journal.entries() }
         let found = kept.compactMap { entry -> GitOperationRecord? in
@@ -348,13 +344,13 @@ struct GitRecoveryEndRebaseStoreRoundSixHTests {
     /// GitOperationSafety.identity(of: checkout, git: git), HostPathBytes.same(identity.commonDir, item.repository) else
     /// { … }` block: B's `rebase-merge` is gone afterwards.
     @Test(.hostGitTestTrust) func aSwappedFolderIsNeverRebased() async throws {
-        let a = try W6Fixture()
-        let b = try W6Fixture()
+        let a = try await W6Fixture()
+        let b = try await W6Fixture()
         defer {
             a.remove()
             b.remove()
         }
-        let (otherChat, otherAdmin) = try b.stoppedRebase()
+        let (otherChat, otherAdmin) = try await b.stoppedRebase()
         let record = W6Records.integrate(
             common: a.common, target: a.work, source: otherChat, branch: "chat", strategy: "rebase", phase: .integrating)
         let reason = HostGitAutostashKept(verb: "rebase").recoveryReason
@@ -393,7 +389,7 @@ struct GitRecoveryRefreshRoundSixHTests {
     /// adds nothing. Before: the list was filled once at launch.
     /// Revert (row h-refresh): AppStore+GitRecovery.swift, `refreshGitRecoveryItems`: empty body: nothing is listed.
     @Test(.hostGitTestTrust) func aRetainedStashShowsAfterTheShip() async throws {
-        let f = try W6Fixture()
+        let f = try await W6Fixture()
         defer { f.remove() }
         let retained = W6Records.integrate(
             common: f.common, target: f.work, source: f.work, phase: .retained,

@@ -271,6 +271,66 @@ public actor HydrangeaLockManager {
         return !needed.isEmpty && !isFree(needed, in: domain, for: session)
     }
 
+    /// Non-waiting, per-path acquisition for a holder that is no chat (OPT-1.5: the device user's
+    /// implicit locks). Every path is decided on its own, in ONE actor turn with no suspension
+    /// between the decisions, so no other request can interleave and no path is granted twice: a path
+    /// `session` already holds, or that is free for it (`isFree`: no other holder, no fence of another
+    /// session, directory-aware), is taken; any other path is left alone and answers `false`.
+    ///
+    /// It never enqueues, never reorders or reserves against the waiter queue (it takes a free path
+    /// exactly as `acquire` would), runs no update-on-grant (the holder has no worktree), and publishes
+    /// ONE `acquired` record for everything it granted and NOTHING for a call that granted nothing:
+    /// a denied path costs no ledger append. The answer is keyed by the caller's own strings.
+    package func tryAcquire(
+        _ session: SessionID, domain: LockDomain, files: [String]
+    ) -> [String: Bool] {
+        var answers: [String: Bool] = [:]
+        var granted: [String] = []
+        var mine = heldPaths(by: session, in: domain)
+        for file in files {
+            let path = ConflictDetector.normalize(file)
+            guard !path.isEmpty else {
+                answers[file] = false
+                continue
+            }
+            if mine.contains(path) {
+                answers[file] = true
+            } else if isFree([path], in: domain, for: session) {
+                grant([path], to: session, in: domain)
+                mine.insert(path)
+                granted.append(path)
+                answers[file] = true
+            } else {
+                answers[file] = false
+            }
+        }
+        if !granted.isEmpty {
+            appendLedger(.acquired, domain: domain, session: session, paths: granted.sorted())
+            emitLockEvent(session, .acquired(granted.sorted()))
+        }
+        return answers
+    }
+
+    /// Ends `session`'s PARKED waits in `domain` (each `acquire` resumes `.cancelled`) and touches
+    /// nothing it HOLDS (OPT-1.5, review F2): a session that holds paths and has a later delta
+    /// queued keeps the holds. The wait leaves the fold with an empty `released`, as `releaseAll`
+    /// publishes it.
+    package func cancelWait(_ session: SessionID, domain: LockDomain) {
+        guard let queue = queues[domain], queue.contains(where: { $0.session == session }) else {
+            return
+        }
+        var survivors: [Waiter] = []
+        for waiter in queue {
+            if waiter.session == session {
+                waiter.continuation.resume(returning: .cancelled)
+            } else {
+                survivors.append(waiter)
+            }
+        }
+        queues[domain] = survivors.isEmpty ? nil : survivors
+        appendLedger(.released, domain: domain, session: session, paths: [])
+    }
+
     // MARK: Release (LOCKING §4.4)
 
     /// Release specific paths held by `session`, then re-poll so waiters advance.

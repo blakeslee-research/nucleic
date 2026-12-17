@@ -89,6 +89,45 @@ private enum SixI {
     @discardableResult
     static func git(
         _ arguments: [String], in directory: String, allowFailure: Bool = false
+    ) async throws -> (status: Int32, out: String) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = ["git"] + identity + arguments
+        process.currentDirectoryURL = URL(fileURLWithPath: directory)
+        var environment = ProcessInfo.processInfo.environment
+        for key in environment.keys where key.hasPrefix("GIT_") { environment.removeValue(forKey: key) }
+        environment["GIT_CONFIG_NOSYSTEM"] = "1"
+        environment["GIT_CONFIG_GLOBAL"] = "/dev/null"
+        environment["GIT_TERMINAL_PROMPT"] = "0"
+        environment["GIT_EDITOR"] = "true"
+        process.environment = environment
+        let output = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nucleic-tests-6i2-out-\(UUID().uuidString)")
+        FileManager.default.createFile(atPath: output.path, contents: nil)
+        defer { try? FileManager.default.removeItem(at: output) }
+        let handle = try FileHandle(forWritingTo: output)
+        defer { try? handle.close() }
+        process.standardOutput = handle
+        process.standardError = FileHandle.nullDevice
+        process.standardInput = FileHandle.nullDevice
+        // Suspends (no cooperative-pool thread held); past the bound the child is ended by its pid.
+        guard try await AsyncTestLatch.runProcess(process, within: 30) else {
+            throw SixIFailure("git \(arguments.first ?? "") timed out")
+        }
+        let out = String(decoding: try Data(contentsOf: output), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard allowFailure || process.terminationStatus == 0 else {
+            throw SixIFailure("git \(arguments.joined(separator: " ")) exited \(process.terminationStatus)")
+        }
+        return (process.terminationStatus, out)
+    }
+
+    /// The synchronous twin of `git`, ONLY for the product's synchronous test hooks: a hook runs inside the product's
+    /// own call, so it cannot suspend, and the git it runs there is what the test is about (an agent acting at that
+    /// moment). Everywhere else use `git`, which suspends instead of holding a cooperative-pool thread.
+    @discardableResult
+    static func blockingGit(
+        _ arguments: [String], in directory: String, allowFailure: Bool = false
     ) throws -> (status: Int32, out: String) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
@@ -127,28 +166,28 @@ private enum SixI {
     }
 
     /// Commits a new file `name` on whatever branch the checkout at `directory` is on; returns the new commit.
-    static func commitFile(_ name: String, contents: String? = nil, in directory: String) throws -> String {
+    static func commitFile(_ name: String, contents: String? = nil, in directory: String) async throws -> String {
         try Data((contents ?? "\(name)\n").utf8).write(to: URL(fileURLWithPath: directory + "/" + name))
-        try git(["add", "--", name], in: directory)
-        try git(["commit", "-q", "-m", "late " + name], in: directory)
-        return try git(["rev-parse", "HEAD"], in: directory).out
+        try await git(["add", "--", name], in: directory)
+        try await git(["commit", "-q", "-m", "late " + name], in: directory)
+        return try await git(["rev-parse", "HEAD"], in: directory).out
     }
 
-    static func tip(_ ref: String, in directory: String) throws -> String {
-        try git(["rev-parse", "--verify", ref + "^{commit}"], in: directory).out
+    static func tip(_ ref: String, in directory: String) async throws -> String {
+        try await git(["rev-parse", "--verify", ref + "^{commit}"], in: directory).out
     }
 
-    static func isAncestor(_ ancestor: String, of descendant: String, in directory: String) -> Bool {
-        (try? git(["merge-base", "--is-ancestor", ancestor, descendant], in: directory, allowFailure: true))?.status == 0
+    static func isAncestor(_ ancestor: String, of descendant: String, in directory: String) async -> Bool {
+        (try? await git(["merge-base", "--is-ancestor", ancestor, descendant], in: directory, allowFailure: true))?.status == 0
     }
 
-    static func holds(_ ref: String, _ path: String, in directory: String) -> Bool {
-        (try? git(["cat-file", "-e", "\(ref):\(path)"], in: directory, allowFailure: true))?.status == 0
+    static func holds(_ ref: String, _ path: String, in directory: String) async -> Bool {
+        (try? await git(["cat-file", "-e", "\(ref):\(path)"], in: directory, allowFailure: true))?.status == 0
     }
 
     /// Whether `MERGE_HEAD` exists for the checkout at `directory`.
-    static func mergeInProgress(in directory: String) -> Bool {
-        (try? git(["rev-parse", "-q", "--verify", "MERGE_HEAD"], in: directory, allowFailure: true))?.status == 0
+    static func mergeInProgress(in directory: String) async -> Bool {
+        (try? await git(["rev-parse", "-q", "--verify", "MERGE_HEAD"], in: directory, allowFailure: true))?.status == 0
     }
 
     /// `realpath` of an existing path (macOS keeps `/private` and `/System/Volumes/Data` as `realpath` gives them).
@@ -202,8 +241,8 @@ private enum SixI {
     /// like a signature); written with `hash-object` (the object only: no ref moves).
     static func commitObject(
         parent: String, bodyBytes: Int, gpgsig: Bool, in directory: String, scratch: String
-    ) throws -> String {
-        let tree = try git(["rev-parse", "--verify", parent + "^{tree}"], in: directory).out
+    ) async throws -> String {
+        let tree = try await git(["rev-parse", "--verify", parent + "^{tree}"], in: directory).out
         var object = "tree \(tree)\nparent \(parent)\n"
             + "author Nucleic Test <test@nucleic.invalid> 1700000000 +0000\n"
             + "committer Nucleic Test <test@nucleic.invalid> 1700000000 +0000\n"
@@ -217,7 +256,7 @@ private enum SixI {
         }
         let file = scratch + "/commit-object-\(UUID().uuidString.prefix(6))"
         try Data(object.utf8).write(to: URL(fileURLWithPath: file))
-        return try git(["hash-object", "-t", "commit", "-w", "--literally", file], in: directory).out
+        return try await git(["hash-object", "-t", "commit", "-w", "--literally", file], in: directory).out
     }
 
     /// The journal's records of `kind` for the repository at `root`.
@@ -263,10 +302,10 @@ private enum SixI {
 struct HostGitRebaseArmRoundSixITests {
     /// A commit on top of `main`'s tip with the same tree (a child of the target's tip, so the after-rebase rule
     /// `contains(base)` holds for it), made with `commit-tree`; no ref moves.
-    private static func childOfMain(in root: String) throws -> String {
-        let base = try SixI.tip("main", in: root)
-        let tree = try SixI.git(["rev-parse", "--verify", base + "^{tree}"], in: root).out
-        return try SixI.git(["commit-tree", tree, "-p", base, "-m", "x on top of the target"], in: root).out
+    private static func childOfMain(in root: String) async throws -> String {
+        let base = try await SixI.tip("main", in: root)
+        let tree = try await SixI.git(["rev-parse", "--verify", base + "^{tree}"], in: root).out
+        return try await SixI.git(["commit-tree", tree, "-p", base, "-m", "x on top of the target"], in: root).out
     }
 
     /// Z6h-2: the chat's branch is moved to `X` (a child of the target's tip) on the first runner call AFTER the
@@ -283,7 +322,7 @@ struct HostGitRebaseArmRoundSixITests {
         let (manager, project, wt) = try await SixI.chat(repo, slug: "six-i-after")
         try await SixI.moveMain(repo)
         let root = repo.root
-        let moved = try Self.childOfMain(in: root)
+        let moved = try await Self.childOfMain(in: root)
         let chatRef = "refs/heads/" + wt.branch
         let rebased = SixIBox(), ancestorSeen = SixIBox(), movedBox = SixIBox()
         let hook: @Sendable (String) -> Void = { verb in
@@ -291,18 +330,18 @@ struct HostGitRebaseArmRoundSixITests {
             guard rebased.value == "yes" else { return }
             if verb == "merge-base" { ancestorSeen.set("yes"); return }
             guard ancestorSeen.value == "yes", movedBox.first() else { return }
-            let ok = (try? SixI.git(["update-ref", chatRef, moved], in: root)) != nil
+            let ok = (try? SixI.blockingGit(["update-ref", chatRef, moved], in: root)) != nil
             movedBox.set(ok ? "yes" : "")
         }
         let result = try? await GitRunner.HostGitTestHooks.$beforeSpawnCheck.withValue(hook) {
             try await manager.integrate(wt, in: project, into: "main", strategy: .rebase)
         }
         try #require(movedBox.value == "yes", "the chat's branch was never moved after the check")
-        #expect(try SixI.tip("main", in: root) != moved, "the target was brought to the commit the chat was moved to")
-        #expect(!SixI.isAncestor(moved, of: "main", in: root))
+        #expect(try await SixI.tip("main", in: root) != moved, "the target was brought to the commit the chat was moved to")
+        #expect(!(await SixI.isAncestor(moved, of: "main", in: root)))
         if case .clean(_, let landed)? = result {
             #expect(landed != moved)
-            #expect(try SixI.tip("main", in: root) == landed)
+            #expect(try await SixI.tip("main", in: root) == landed)
         }
     }
 
@@ -320,16 +359,17 @@ struct HostGitRebaseArmRoundSixITests {
         let project = repo.project()
         let wt = try await manager.create(for: .generate(), in: project, base: "main", slug: "six-i-agent-merge")
         let chat = wt.path
-        _ = try SixI.commitFile("f.txt", contents: "chat f\n", in: chat)
-        _ = try SixI.commitFile("h.txt", contents: "chat h\n", in: chat)
+        _ = try await SixI.commitFile("f.txt", contents: "chat f\n", in: chat)
+        _ = try await SixI.commitFile("h.txt", contents: "chat h\n", in: chat)
         let root = repo.root
-        _ = try SixI.commitFile("f.txt", contents: "main f\n", in: root)
-        _ = try SixI.commitFile("h.txt", contents: "main h\n", in: root)
-        let stopped = try SixI.git(["merge", "main"], in: chat, allowFailure: true)
-        try #require(stopped.status != 0 && SixI.mergeInProgress(in: chat), "the agent's merge did not stop")
+        _ = try await SixI.commitFile("f.txt", contents: "main f\n", in: root)
+        _ = try await SixI.commitFile("h.txt", contents: "main h\n", in: root)
+        let stopped = try await SixI.git(["merge", "main"], in: chat, allowFailure: true)
+        let merging = await SixI.mergeInProgress(in: chat)
+        try #require(stopped.status != 0 && merging, "the agent's merge did not stop")
         try Data("resolved f\n".utf8).write(to: URL(fileURLWithPath: chat + "/f.txt"))
-        try SixI.git(["add", "f.txt"], in: chat)
-        let unmergedBefore = try SixI.git(["ls-files", "-u"], in: chat).out
+        try await SixI.git(["add", "f.txt"], in: chat)
+        let unmergedBefore = try await SixI.git(["ls-files", "-u"], in: chat).out
 
         let calls = SixIBox()
         let hook: @Sendable (String) -> Void = { calls.record($0) }
@@ -337,10 +377,10 @@ struct HostGitRebaseArmRoundSixITests {
             try await manager.updateFromParent(wt, parentRef: "main", requestedFiles: ["f.txt"])
         }
         #expect(!calls.recorded.isEmpty, "the update spawned no git call")
-        #expect(SixI.mergeInProgress(in: chat), "the agent's merge was ended")
+        #expect(await SixI.mergeInProgress(in: chat), "the agent's merge was ended")
         #expect(!calls.recorded.contains("reset"), "a reset was spawned: \(calls.recorded)")
-        #expect(try SixI.git(["show", ":f.txt"], in: chat).out == "resolved f", "the staged resolution was lost")
-        #expect(try SixI.git(["ls-files", "-u"], in: chat).out == unmergedBefore, "the unmerged entries changed")
+        #expect(try await SixI.git(["show", ":f.txt"], in: chat).out == "resolved f", "the staged resolution was lost")
+        #expect(try await SixI.git(["ls-files", "-u"], in: chat).out == unmergedBefore, "the unmerged entries changed")
     }
 
 }

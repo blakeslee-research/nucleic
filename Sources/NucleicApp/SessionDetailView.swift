@@ -6721,6 +6721,20 @@ struct ApprovalBar: View {
         return reason
     }
 
+    /// For a `host_exec` card that runs code the agent wrote: what the gate found, and why each is
+    /// the agent's (from the files, not from the agent). Nil for an ordinary host command.
+    private var hostExecAgentCode: [String]? {
+        guard HostExecPolicy.isAgentCodeRequest(toolName: request.toolName, input: request.input),
+              case .array(let items) = request.input[HostExecPolicy.agentCodeInputKey]
+        else { return nil }
+        return items.compactMap(\.stringValue)
+    }
+
+    /// The agent's unverified claim of the real-host state its code must read.
+    private var hostExecHostState: String? {
+        request.input[HostExecPolicy.hostStateInputKey]?.stringValue
+    }
+
     /// The host-command conflict payload of a `host_exec` override prompt, when this request is one
     /// (HOST_EXEC §concurrency): another session is already running a *similar* command. Drives the
     /// dedicated conflict card + "Run anyway" / "Cancel" buttons. Nil for an ordinary host-exec gate.
@@ -6894,7 +6908,8 @@ struct ApprovalBar: View {
                 // to run on the host, pretty-formatted, instead of the raw `{"command": …}` JSON.
                 HostExecCard(
                     command: hostExecCommand, toolName: request.toolName,
-                    reason: hostExecReason, reasonAudit: reasonAudit, tint: palette.attention,
+                    reason: hostExecReason, reasonAudit: reasonAudit,
+                    agentCode: hostExecAgentCode, hostState: hostExecHostState, tint: palette.attention,
                     projectRoot: store.openSession.flatMap { store.project($0.projectID)?.rootPath },
                     worktreeRoot: store.openTranscriptWorktreeRoot)
                 .task(id: request.id) {

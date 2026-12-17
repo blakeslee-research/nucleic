@@ -44,6 +44,9 @@ extension ConnectionHandler {
             ready.signal()
         }
         var reply: [String: Any] = ["version": AgentWire.version]
+        // v4: the Endpoint Security feed's status (bounded; the daemon's answer is cached briefly). The
+        // host turns the guest's kernel facets on only when this says `active`.
+        reply[AgentWire.EndpointSecurity.esKey] = ESLink.shared.statusObject()
         if ready.wait(timeout: .now() + 2) == .success {
             reply.merge(extras) { current, _ in current }
         }

@@ -42,6 +42,26 @@ actor HydrangeaLockAuthority {
     /// arrives from that same device once it is back is acknowledged (it has nothing left to
     /// release) instead of refused, so the returning host stops retrying it forever.
     var expiredRemoteSessions: [SessionID: RemoteLockSession] = [:]
+    /// Asks in flight per holder: every batched request (`tryAcquire`) and every `acquire` (a parked
+    /// one included) from the moment its origin record is written until its answer is decided.
+    ///
+    /// THE PROPERTY (review F1): the origin record of a holder exists for as long as the holder
+    /// holds, waits for, or is being granted ANY path, and is taken away only when none of those is
+    /// true (`dropOriginIfIdle`, the one place that does it, apart from the expiry of an unreachable
+    /// device). An ask records the origin BEFORE its engine turn (the engine's serial ledger chain
+    /// reads it when the record is appended, which can run before the request resumes), counts
+    /// itself here, and a `release` or a dropped-record revoke that finds the holder holding nothing
+    /// still leaves the record while an ask is in flight: the ask is about to grant.
+    var triesInFlight: [SessionID: Int] = [:]
+    /// The serial of the latest ask begun for each holder in flight: a `dropOriginIfIdle` that read
+    /// the engine before a later ask began knows its answer is stale and leaves the record alone.
+    var lastAskSerial: [SessionID: UInt64] = [:]
+    var askSerial: UInt64 = 0
+    /// Dropped `acquired` records (this host was superseded while they were written): a serial, and
+    /// the latest one that hit each holder with an ask in flight, so a request can tell "my record
+    /// was dropped" (a superseded host: revoked, refused) from "the client released a path itself".
+    var dropSerial: UInt64 = 0
+    var lastDropSerial: [SessionID: UInt64] = [:]
 
     init(
         engine: HydrangeaLockManager,
@@ -70,13 +90,31 @@ actor HydrangeaLockAuthority {
         // §4.5 preparation runs against the granted session's own worktree, through the delegate —
         // exactly today's one hop (`engine -> app`), with a DTO in between.
         //
-        // The closure captures `durability`, NEVER `self`. The engine invokes `updateOnGrant` from
-        // inside `acquire`/`poll` while this actor is already suspended awaiting that same engine
-        // call, so routing the callback back through the authority would close an
+        // The closure captures `durability` for the real work, and `self` ONLY for the one pure map
+        // read `sessionIsRemote` (OPT-1.5 A2). The engine invokes `updateOnGrant` from inside
+        // `acquire`/`poll` while this actor is already suspended awaiting that same engine call, so a
+        // callback that awaited the ENGINE through this actor would close an
         // `engine -> authority -> engine` edge (LOCKING §11's exact two-workers-one-supervisor
-        // scenario).
-        await engine.setUpdateOnGrant { [durability] session, files in
+        // scenario). `sessionIsRemote` never touches the engine, and the authority is suspended, not
+        // running, at that await: the same hop already happens through the app's `reapCheck`.
+        await engine.setUpdateOnGrant { [durability, weak self] session, files in
+            // A2: a holder that is no chat has no worktree to bring up to its parent, and the
+            // preparation of one is wasted work (it comes back `.failed` -> `.updateConflict`, which
+            // both callers read as granted). Exactly two kinds skip it: the device user's implicit
+            // holder (`user@<device>:<path>` or `user@<device>#<project>`, never a chat id: `HydrangeaImplicitLockHolder.matches`) and a session this authority serves
+            // for another host (`remoteLockSessions`; its update-on-grant runs on its own host).
+            //
+            // F8: a remote session's entry can outlive its remoteness (the session was transferred
+            // here and arbitrates locally now), so for a remote CHAT the skip is taken only once the
+            // contexts say no controller runs it here. That costs the one `lockContexts()` this
+            // grant needed anyway (the wire acquire's own is a separate, earlier read).
+            if HydrangeaImplicitLockHolder.matches(session.rawValue) { return .clean }
             let contexts = await durability.lockContexts()
+            if let self, await self.sessionIsRemote(session),
+                !(await self.isLocalLiveSession(session.rawValue, in: contexts))
+            {
+                return .clean
+            }
             // The domain the host resolved for this session (LOCKING §2 precedence, already
             // applied host-side). Absent only for a session in no lock context or in a project
             // that isn't Nucleic Control — neither has a domain to name.
@@ -102,6 +140,108 @@ actor HydrangeaLockAuthority {
             guard let self else { return false }
             return await self.fenceSatisfied(heads)
         }
+        // OPT-1.5 A5: a host another roster member's head has superseded does not take the chain
+        // back, and says so when it drops an event (see `HydrangeaService.appendLockEvent`).
+        let service = await runtimeBox.withRuntime { await $0.hydrangeaService } ?? nil
+        await service?.setLockAuthorityEntitlement(
+            entitled: { [weak self] projectUUID in
+                guard let self else { return false }
+                return await !self.anotherAuthorityMayExist(projectUUID: projectUUID)
+            },
+            onDrop: { [weak self] record in await self?.revokeAfterDroppedAppend(record) })
+    }
+
+    /// Whether another host may be this project's lock authority right now: the head of the project's
+    /// lock chain names a roster member other than this host (`remoteAuthority`), OR it exists but its
+    /// manifest cannot be read yet (review F11, fail CLOSED) and another roster member exists to have
+    /// written it. What ends the unreadable state: the manifest becomes readable (the §8.2 coordinator
+    /// back-fills it, or the key arrives), or no other member remains on the roster (the only other
+    /// host left: nobody else can be the authority). A manifest that stays unreadable while another
+    /// member is on the roster refuses wire grants and drops this host's lock events until the user
+    /// removes that member or the chain is readable; it never grants on a guess.
+    func anotherAuthorityMayExist(projectUUID: UUID) async -> Bool {
+        let localDeviceID = ownerDeviceIDProvider.value()
+        let stamped = await runtimeBox.withRuntime { runtime in
+            await runtime.remoteLockAuthority(projectUUID: projectUUID, localDeviceID: localDeviceID)
+        } ?? nil
+        guard let stamped else { return false }
+        guard let members = await knownMembers() else { return true }
+        if stamped == HydrangeaLockChainHead.unreadable {
+            return !members.subtracting([localDeviceID ?? ""]).isEmpty
+        }
+        return members.contains(stamped)
+    }
+
+    /// A lock event was not appended because this host is no longer the authority. A grant or a wait
+    /// of a wire-arbitrated holder (a session served for another host, or an implicit device-user
+    /// holder, wherever it asked) is undone in the engine, and ONLY what the dropped record covers
+    /// (review F2): an `acquired` frees exactly the paths of that record, a `queued` ends the parked
+    /// wait and touches no hold. So no grant of such a holder stands without its ledger record, and
+    /// a remote chat's earlier valid locks are neither destroyed nor handed to a queued waiter. A
+    /// local CHAT's lock is the app's own arbitration and is left as it is (revoking it under the
+    /// chat would let it edit unlocked); it re-routes to the new authority through
+    /// `lockRemoteAuthority`. A dropped `released` needs nothing here: the path is already free in
+    /// this engine, and the holder's own release to the new authority is recovered from the ledger
+    /// fold by `release`.
+    func revokeAfterDroppedAppend(_ record: HydrangeaLockLedgerRecord) async {
+        guard let session = record.session,
+            sessionIsRemote(session) || HydrangeaImplicitLockHolder.matches(session.rawValue)
+        else { return }
+        switch record.kind {
+        case .acquired:
+            // Noted before the first suspension, so a request of this holder that is waiting for
+            // the ledger chain finds the mark when it resumes (see `tryAcquire`).
+            dropSerial &+= 1
+            if triesInFlight[session] != nil { lastDropSerial[session] = dropSerial }
+            await engine.release(session, paths: record.paths, requiredHeads: [])
+        case .queued:
+            await engine.cancelWait(session, domain: record.domain)
+        default:
+            return
+        }
+        await dropOriginIfIdle(session)
+    }
+
+    // MARK: - The origin record's lifetime (review F1)
+
+    /// Starts an ask (a batched request or an acquire) of `sid` from `deviceID`: records the origin,
+    /// counts the ask and stamps it. Synchronous on purpose: the caller reads the ownership state,
+    /// decides and calls this with no suspension between, and the engine call that follows is the
+    /// next thing it does.
+    func beginAsk(_ sid: SessionID, origin: RemoteLockSession) {
+        remoteLockSessions[sid] = origin
+        expiredRemoteSessions[sid] = nil
+        triesInFlight[sid, default: 0] += 1
+        askSerial &+= 1
+        lastAskSerial[sid] = askSerial
+    }
+
+    func endAsk(_ sid: SessionID) {
+        guard let count = triesInFlight[sid] else { return }
+        triesInFlight[sid] = count > 1 ? count - 1 : nil
+    }
+
+    /// Whether another device's claim on `sid` stands: it holds a path, or an ask of it is in flight.
+    func isClaimedByOther(_ sid: SessionID, than deviceID: String, holds: Bool) -> Bool {
+        guard let origin = remoteLockSessions[sid], origin.deviceID != deviceID else { return false }
+        return holds || triesInFlight[sid] != nil
+    }
+
+    /// Takes the origin record of `sid` away when nothing keeps it: the engine shows the holder
+    /// holding nothing, and no ask for it is in flight, and none began after the engine was read.
+    /// Returns whether it was taken away. Every place that used to clear the record on an empty
+    /// held set goes through here (a `release`, a cancelled `acquire`, a denied try, the revoke of
+    /// a dropped record).
+    @discardableResult
+    func dropOriginIfIdle(_ sid: SessionID) async -> Bool {
+        let readAt = askSerial
+        let held = await engine.heldPaths(sid)
+        guard held.isEmpty, triesInFlight[sid] == nil, (lastAskSerial[sid] ?? 0) <= readAt
+        else { return false }
+        remoteLockSessions[sid] = nil
+        lastAskSerial[sid] = nil
+        lastDropSerial[sid] = nil
+        return true
     }
 
     // MARK: - Reads for the app (§17.3)
@@ -211,8 +351,9 @@ actor HydrangeaLockAuthority {
         // bindings go only once the appends have landed — the same order `release` keeps.
         await engine.ledgerQuiesce()
         for (sessionID, origin) in sessions {
-            remoteLockSessions[sessionID] = nil
-            expiredRemoteSessions[sessionID] = origin
+            // Not while an ask of the holder is in flight: it may still grant, and a grant needs its
+            // origin (review F1). The next pass releases what it granted.
+            if await dropOriginIfIdle(sessionID) { expiredRemoteSessions[sessionID] = origin }
         }
         for device in expiredDevices.keys { unreachableSince[device] = nil }
         return expired
@@ -226,8 +367,7 @@ actor HydrangeaLockAuthority {
         let paths = await engine.heldPaths(sessionID)
         await engine.releaseAll(sessionID, requiredHeads: [])
         await engine.ledgerQuiesce()
-        remoteLockSessions[sessionID] = nil
-        expiredRemoteSessions[sessionID] = origin
+        if await dropOriginIfIdle(sessionID) { expiredRemoteSessions[sessionID] = origin }
         return ExpiredHolder(
             sessionID: sessionID, deviceID: origin.deviceID, paths: paths,
             unreachableSince: unreachableSince[origin.deviceID] ?? now)

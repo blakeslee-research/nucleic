@@ -30,6 +30,15 @@ public actor VZWorkspaceEngine {
     /// ``setObservationSink(_:)``; a no-op without a sink.
     /// Named as the shell feed names a guest (`mac-vm:<name>`), so both feeds agree on the id.
     nonisolated let observer = WorkspaceEngineObserver(environmentKind: .macVM, namePrefix: "mac-vm:")
+    /// The same for a Linux guest, which the shell feed and the tool target name `linux-vm:<name>`:
+    /// the engine runs both kinds of guest, and a Linux guest reported as `mac-vm:` was declared
+    /// under an id nothing else used. ``traceObserver(for:)`` picks by the guest's OS.
+    nonisolated let linuxObserver = WorkspaceEngineObserver(
+        environmentKind: .linuxVM, namePrefix: "linux-vm:")
+
+    nonisolated func traceObserver(for os: WorkspaceGuestOS?) -> WorkspaceEngineObserver {
+        os == .linux ? linuxObserver : observer
+    }
 
     /// One live macOS guest the engine is currently running.
     struct LiveVM {
@@ -1103,7 +1112,7 @@ public actor VZWorkspaceEngine {
         syncBackgroundActivity()
         signalSlotFreed()  // a slot just freed — wake a boot parked on the admission queue
         emitRegistryChanged()
-        observer.containerStopped(container: name, generation: nil)
+        traceObserver(for: entry.os).containerStopped(container: name, generation: nil)
     }
 
     /// Suspend the named running guest, **freeing its concurrency slot** so another VM can boot in its
@@ -1911,7 +1920,7 @@ public actor VZWorkspaceEngine {
             }) {
                 let client = MacVMAgentClient(connection: box)
                 if let pong = try? await client.request(op: "ping", timeout: 5),
-                    pong["version"]?.intValue == MacVMAgentWire.version
+                    MacVMAgentWire.accepts(pong["version"]?.intValue)
                 {
                     if live[name] != nil { live[name]?.agent = .available(client) }
                     return

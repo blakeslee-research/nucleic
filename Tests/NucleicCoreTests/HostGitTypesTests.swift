@@ -621,6 +621,9 @@ private extension HostGitRefusal {
         case .settingsChangeNotSaved: return "settingsChangeNotSaved"
         // Round 6h (W1, the capture limit): the new case's arm; its text is pinned in GitRunnerRoundSixHTests.
         case .outputTooLarge: return "outputTooLarge"
+        // Round SB1: the confinement's two refusals (their texts and kinds are pinned in HostGitConfinementTextTests).
+        case .confinementUnavailable: return "confinementUnavailable"
+        case .confinedWriteStoppedOutside: return "confinedWriteStoppedOutside"
         }
     }
 }

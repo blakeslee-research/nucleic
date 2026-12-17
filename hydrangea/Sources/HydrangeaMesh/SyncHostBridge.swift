@@ -237,6 +237,11 @@ public protocol SyncHostBridge: Sendable {
     /// re-routes within the chat's fixed backend lane and applies the resulting model + effort +
     /// routing note — the remote names the stop, never the pair.
     func setSessionIntelligence(_ id: SessionID, level: Int) async throws
+    /// Resolve every rail stop for one draft or chat (`ClientMsg.previewIntelligence`) with this
+    /// host's own classifier and router. Always answers: a context the host can't route comes
+    /// back with `error` set. Defaulted to that refusal, so a bridge that doesn't route keeps
+    /// compiling; it just shouldn't advertise `canPreviewIntelligence`.
+    func previewIntelligence(_ request: WireIntelligencePreviewRequest) async -> WireIntelligencePreview
     func setSessionAuto(_ id: SessionID, _ auto: Bool) async throws
     func setSessionAutoShip(_ id: SessionID, _ autoShip: Bool) async throws
     func setSessionShipBranch(_ id: SessionID, _ branch: String?) async throws
@@ -298,6 +303,14 @@ public protocol SyncHostBridge: Sendable {
     /// Release a remote session's locks (`paths == nil` = all). True only after the authority
     /// accepted, applied, and durably observed the corresponding ledger mutation.
     func hydrangeaLockRelease(_ request: HydrangeaLockRequest, from deviceID: String) async -> Bool
+    /// Arbitrate a remote holder's batched, non-waiting request (`hydrangeaLockTryAcquire`): every
+    /// path decided on its own in one engine turn under ONE holder, one ledger record for the
+    /// granted set, never parks. The caller runs it off the message loop. Defaulted to a
+    /// `notPermitted` refusal, so a bridge with no lock authority compiles unchanged and never
+    /// grants (it does not advertise `canTryAcquireLocks` either).
+    func hydrangeaLockTryAcquire(
+        _ request: HydrangeaLockTryRequest, from deviceID: String
+    ) async -> HydrangeaLockTryDecision
 
     /// Live host-side changes to fan out to subscribed clients. One shared stream; `SyncHost`
     /// multiplexes per-connection filtering/verbosity on top.
@@ -575,6 +588,17 @@ extension SyncHostBridge {
 }
 
 extension SyncHostBridge {
+    public func hydrangeaLockTryAcquire(
+        _ request: HydrangeaLockTryRequest, from deviceID: String
+    ) async -> HydrangeaLockTryDecision {
+        HydrangeaLockTryDecision(
+            requestID: request.requestID, projectUUID: request.projectUUID,
+            domainRef: request.domainRef, sessionID: request.sessionID,
+            granted: [], denied: [], refusal: .notPermitted)
+    }
+}
+
+extension SyncHostBridge {
     public func laneFollow(
         _ request: LaneFollowRequest, from peer: SyncLanePeer,
         sink: @escaping @Sendable (LaneFrame) async -> Bool
@@ -604,6 +628,13 @@ extension SyncHostBridge {
     /// falls back to picking a model and effort by hand.
     public var intelligenceCatalog: WireIntelligenceCatalog { get async { .empty } }
     public func setSessionIntelligence(_ id: SessionID, level: Int) async throws {}
+    public func previewIntelligence(
+        _ request: WireIntelligencePreviewRequest
+    ) async -> WireIntelligencePreview {
+        WireIntelligencePreview(
+            requestID: request.requestID, purpose: nil, routes: [],
+            error: "This host doesn't route Intelligence.")
+    }
     public func resolveProcessStall(_ id: SessionID, stallID: String, kill: Bool) async throws {}
     public func markSessionDoneRemote(_ id: SessionID) async throws {}
     public func resolveOwnedApproval(

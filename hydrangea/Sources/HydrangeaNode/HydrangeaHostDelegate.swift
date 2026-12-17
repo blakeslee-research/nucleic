@@ -192,6 +192,9 @@ public protocol HydrangeaHostControlDelegate: Sendable {
     func setSessionModel(_ id: SessionID, _ model: String?) async throws
     func setSessionEffort(_ id: SessionID, _ effort: String?) async throws
     func setSessionIntelligence(_ id: SessionID, level: Int) async throws
+    /// Resolve every rail stop for one draft or chat (`ClientMsg.previewIntelligence`). Defaulted
+    /// to a refusal, so an adopter that doesn't route keeps compiling.
+    func previewIntelligence(_ request: WireIntelligencePreviewRequest) async -> WireIntelligencePreview
     func setSessionAuto(_ id: SessionID, _ auto: Bool) async throws
     func setSessionAutoShip(_ id: SessionID, _ autoShip: Bool) async throws
     func setSessionShipBranch(_ id: SessionID, _ branch: String?) async throws
@@ -233,6 +236,14 @@ public protocol HydrangeaHostDelegate:
 public extension HydrangeaHostControlDelegate {
     func interrupt(_ id: SessionID) async throws {
         try await interrupt(id, reason: nil)
+    }
+
+    func previewIntelligence(
+        _ request: WireIntelligencePreviewRequest
+    ) async -> WireIntelligencePreview {
+        WireIntelligencePreview(
+            requestID: request.requestID, purpose: nil, routes: [],
+            error: "This host doesn't route Intelligence.")
     }
 
     @available(*, deprecated, message: "Implement HydrangeaCredentialDelegate instead")

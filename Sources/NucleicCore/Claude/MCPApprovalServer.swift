@@ -32,10 +32,15 @@ public actor MCPApprovalServer {
         /// host shell is hydrashell — the per-call escape hatch for a zsh-ism hydrashell can't parse
         /// (docs/HYDRASHELL.md §7.7.6), mirroring the macOS-VM wire op's `shell` field.
         public let shell: String?
-        public init(command: String, reason: String = "", shell: String? = nil) {
+        /// Only for a command that runs code the agent wrote: the state that exists only on this
+        /// real Mac and that the code must read. Without it such a command is refused; with it a
+        /// person decides (``HostExecPolicy/Decision/agentCode``). An unverified claim, like `reason`.
+        public let hostState: String?
+        public init(command: String, reason: String = "", shell: String? = nil, hostState: String? = nil) {
             self.command = command
             self.reason = reason
             self.shell = shell
+            self.hostState = hostState
         }
     }
 
@@ -2609,9 +2614,15 @@ public actor MCPApprovalServer {
                                 + "only if a command genuinely needs zsh. Also pass `reason`: a "
                                 + "specific justification for why "
                                 + "this cannot run in the container (a container-runnable command is "
-                                + "rejected, and an empty/vague reason is rejected). Returns "
-                                + "{exit_code, stdout, stderr}. Every call needs explicit user "
-                                + "approval and is NEVER auto-approved, so call it only when host "
+                                + "rejected, and an empty/vague reason is rejected). Never use it to "
+                                + "run code you wrote, in any language or form: a script, inline "
+                                + "code, a one-off binary you compiled, or a probe. Those are refused "
+                                + "wherever the file is and whatever runs it; run them in your own "
+                                + "container or VM. Only when such code must read state that exists "
+                                + "solely on this real Mac, pass `host_state` naming it, and a person "
+                                + "approves that call. A refusal covers the goal, not the spelling: "
+                                + "never retry a refused goal another way. Returns "
+                                + "{exit_code, stdout, stderr}. Call it only when host "
                                 + "execution is genuinely unavoidable."),
                         "inputSchema": .object([
                             "type": .string("object"),
@@ -2635,6 +2646,18 @@ public actor MCPApprovalServer {
                                         "Optional: \"zsh\" runs this one command under /bin/zsh "
                                             + "instead of the default bash-compatible host shell — "
                                             + "only for a command that genuinely needs zsh syntax."),
+                                ]),
+                                "host_state": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "Only when the command runs code you wrote (a script, inline "
+                                            + "code, or a binary you built): the specific state that "
+                                            + "exists only on this real Mac, and not in your own "
+                                            + "container or VM, that this code must read (e.g. \"the "
+                                            + "running Nucleic app's open file descriptors\"). Without "
+                                            + "it, running your own code on the host is refused. With "
+                                            + "it, a person must approve the call; it is never "
+                                            + "approved automatically. Leave it out otherwise."),
                                 ]),
                             ]),
                             "required": .array([.string("command"), .string("reason")]),
@@ -4639,7 +4662,8 @@ public actor MCPApprovalServer {
                 let call = HostExecCall(
                     command: arguments?["command"]?.stringValue ?? "",
                     reason: arguments?["reason"]?.stringValue ?? "",
-                    shell: arguments?["shell"]?.stringValue)
+                    shell: arguments?["shell"]?.stringValue,
+                    hostState: arguments?["host_state"]?.stringValue)
                 // No handler (tool shouldn't be visible) → refuse rather than run anything.
                 guard let hostExecHandler = hostExecHandlers[token] else {
                     return toolResult(

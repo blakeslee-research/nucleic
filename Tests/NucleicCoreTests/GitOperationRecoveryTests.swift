@@ -200,7 +200,7 @@ struct GitOperationRecoveryTests {
         try f.repo.write("other.txt", "someone else\n")
         // The other stash is the user's or the agent's own, made with their own git, not by the app: `stash push` through
         // the app's runner is refused unless it runs on the app's checked copy of the index (`GitRunner.stashIndexGate`).
-        try plainGit(["stash", "push", "--include-untracked", "-m", "unrelated work"], in: f.repo.root)
+        try await plainGit(["stash", "push", "--include-untracked", "-m", "unrelated work"], in: f.repo.root)
 
         _ = await recover(f)
         let remaining = try await stashes(f)
@@ -215,7 +215,7 @@ struct GitOperationRecoveryTests {
     /// Plain git, as a user or an agent runs it (not the app's runner): `/usr/bin/env git` in `directory` with this test
     /// process's environment less the variables that name another repository or index, and an identity given by `-c` so
     /// that it does not depend on the machine's configuration. A hard wait bound; throws unless the exit status is 0.
-    private func plainGit(_ arguments: [String], in directory: String, timeout: TimeInterval = 60) throws {
+    private func plainGit(_ arguments: [String], in directory: String, timeout: TimeInterval = 60) async throws {
         var environment = ProcessInfo.processInfo.environment
         for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"] { environment[key] = nil }
         let shown = "git " + arguments.joined(separator: " ")
@@ -233,12 +233,8 @@ struct GitOperationRecoveryTests {
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = output
         process.standardError = output
-        let exited = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in exited.signal() }
-        try process.run()
-        if exited.wait(timeout: .now() + timeout) == .timedOut {
-            process.terminate()
-            if exited.wait(timeout: .now() + 5) == .timedOut { kill(process.processIdentifier, SIGKILL) }
+        // Suspends (no cooperative-pool thread held); past the bound the child is ended by its pid (TERM, then KILL).
+        guard try await AsyncTestLatch.runProcess(process, within: timeout) else {
             throw GitError.commandFailed(command: shown, status: -1, stderr: "timed out after \(timeout) s")
         }
         guard process.terminationStatus == 0 else {

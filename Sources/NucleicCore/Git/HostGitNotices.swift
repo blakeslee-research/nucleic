@@ -1,5 +1,6 @@
 import Foundation
 import HydrangeaCore
+@_spi(HostSafety) import HydrangeaHostSafety
 #if canImport(CryptoKit)
 import CryptoKit
 #else
@@ -170,12 +171,12 @@ extension HostGitNotice.Kind {
     /// How often a notice of this kind may show.
     var repetition: HostGitNoticeRepetition {
         switch self {
-        case .hooksSkipped, .signingSkipped: return .oncePerRepository
+        case .hooksSkipped, .signingSkipped, .confinementUnavailable: return .oncePerRepository
         case .globalConfigIgnored: return .oncePerRun
         case .configRefused, .locationRefused, .localRemote, .identityChanged, .lfsMissing, .unsupportedLayout,
              .indexRefused, .profileUnavailable, .repositoryFilter, .excludesOutside, .partialClone, .stashGitlink,
              .mergeGitlink, .autostashPresent, .operationInProgress, .gitProtocolRemote, .linkedFolder, .setupReplaced,
-             .indexRecovered:
+             .indexRecovered, .confinedRefusal:
             return .everyInterval
         }
     }
@@ -213,7 +214,8 @@ extension HostGitNotice.Kind {
             }
         case .configRefused, .localRemote, .identityChanged, .lfsMissing, .unsupportedLayout, .indexRefused,
              .profileUnavailable, .repositoryFilter, .excludesOutside, .mergeGitlink, .hooksSkipped, .signingSkipped,
-             .globalConfigIgnored, .gitProtocolRemote, .linkedFolder, .indexRecovered:
+             .globalConfigIgnored, .gitProtocolRemote, .linkedFolder, .indexRecovered, .confinementUnavailable,
+             .confinedRefusal:
             return "-"
         }
     }
@@ -306,6 +308,13 @@ enum HostGitNoticeTexts {
                 beforeSpawn: detail == HostGitRefusal.setupBeforeSpawnDetail)
         case .indexRecovered:
             return indexRecovered(detail: detail, subject: subject)
+        case .confinementUnavailable:
+            // M117 (round SB1); a code this build does not know reads as the generic "not working" reason.
+            return confinementUnavailableText(HostGitConfinementUnavailable(rawValue: detail) ?? .selfTestFailed, subject: subject)
+        case .confinedRefusal:
+            // M118 (round SB1, interim): the notice carries no half-done state; the refusal's own text names it.
+            return confinedRefusalText(
+                markers: [], subject: subject, folder: nil, repositoryHash: repositoryHash)
         case .configRefused, .localRemote, .identityChanged, .lfsMissing, .indexRefused, .repositoryFilter, .partialClone:
             return nil
         }
@@ -1148,5 +1157,105 @@ extension HostGitNoticeTexts {
     static func pinPublishNote(address: String) -> String {
         "Nucleic didn't add this address to the repository's own git settings. For your own git in Terminal, run: "
             + "git remote add origin \(HostGitOriginPinRules.shownForm(address))"
+    }
+}
+
+// MARK: - Confinement texts (round SB1: M117 and the interim M118)
+
+extension HostGitNoticeTexts {
+    /// M117 (round SB1; the owner's B-3 "the project is unavailable"): the operating-system protection the switch asks for
+    /// cannot be applied to this project, so a call that would write is not run (never run without the protection, never
+    /// retried without it); reads still run. `subject` is “<display name>” or "this repository" (the caller's, already
+    /// escaped and bounded). Fixed phrases only: no path, no value, no git command, no terminal.
+    static func confinementUnavailableText(_ reason: HostGitConfinementUnavailable, subject: String) -> String {
+        let lead = "Nucleic didn't run git in \(subject). Nucleic runs git for sandboxed projects inside a macOS protection "
+            + "that keeps git from changing anything outside the project, and "
+        let tail = ", so Nucleic won't let git write there."
+        let because: String
+        let way: String
+        switch reason {
+        case .selfTestFailed:
+            because = "that protection isn't working on this Mac right now"
+            way = " Restarting Nucleic runs the check again."
+        case .helperRefused:
+            because = "the part of Nucleic that applies that protection didn't pass Nucleic's own checks"
+            way = " Restarting Nucleic runs the check again."
+        case .selfTestPending:
+            because = "Nucleic is still checking that protection"
+            way = " Try again in a moment."
+        case .helperMissing:
+            because = "the part of Nucleic that applies that protection is missing from this copy of Nucleic"
+            way = " Installing Nucleic again puts it back."
+        case .caseSensitiveVolume:
+            because = "that protection can't tell apart names that differ only in upper- and lower-case letters, and the "
+                + "disk holding this project does"
+            way = " Moving the project to your Mac's own disk lets Nucleic work in it again."
+        case .caseSensitivityUnknown:
+            because = "Nucleic couldn't tell whether the disk holding this project treats upper- and lower-case letters "
+                + "alike, which that protection needs to know"
+            way = " Moving the project to your Mac's own disk lets Nucleic work in it again."
+        case .tooManyRoots:
+            because = "this project spans more folders than the protection can hold for one command"
+            way = ""
+        case .tooManyPaths:
+            because = "this action needs more files than the protection can hold for one command"
+            way = ""
+        case .unresolvedPath:
+            because = "a folder it needs couldn't be found or has a name the protection can't hold"
+            way = ""
+        case .argumentFileOutside:
+            because = "a file this action needs lies where that protection can't reach it yet"
+            way = ""
+        case .scratchUnavailable:
+            because = "Nucleic couldn't make a private work folder for it"
+            way = " Restarting Nucleic tries again."
+        case .locationOutsideRoots:
+            because = "this project's folders aren't where Nucleic expects them"
+            way = ""
+        case .writeTargetMisplaced:
+            because = "a file this action writes isn't in Nucleic's own data folder"
+            way = ""
+        }
+        return lead + because + tail + way + " Change counts keep updating."
+    }
+
+    /// The operation named by a half-done marker, as a sentence part.
+    private static func halfDoneOperation(_ marker: HostGitHalfDoneState.Marker) -> String {
+        switch marker {
+        case .mergeHead: return "merge"
+        case .cherryPickHead: return "cherry-pick"
+        case .revertHead: return "revert"
+        case .rebaseMerge, .rebaseApply: return "rebase"
+        case .sequencer: return "series of picks"
+        }
+    }
+
+    /// M118, INTERIM wording (round SB1; the final wording belongs to round SB2, limit 196): the protection refused a write
+    /// git believed was inside the project. The repository is stopped until Nucleic restarts. With markers, one sentence
+    /// names the operation git left half done (a refused rebase, switch or fast-forward merge can leave none at all, with
+    /// the files already at the target: the text says so only through "may"). `folder` is the notice's work tree (its last
+    /// component is shown, escaped and bounded); nil shows a general phrase. `repositoryHash` decides the agent route.
+    static func confinedRefusalText(
+        markers: [HostGitHalfDoneState.Marker], subject: String, folder: String?, repositoryHash: String?
+    ) -> String {
+        let first = "Nucleic stopped git from writing outside \(subject) while it worked there: something in the project "
+            + "points outside it, and an agent may have put it there. Nothing outside the project was changed, and "
+            + "Nucleic won't run git in this project again until you restart Nucleic."
+        var rest = "Ask the agent of one of this project's chats to remove what points outside the project."
+        if !markers.isEmpty {
+            var names: [String] = []
+            for marker in markers {
+                let name = halfDoneOperation(marker)
+                if !names.contains(name) { names.append(name) }
+            }
+            let place = folder.map { HostGitRefusal.folderName(of: $0) } ?? "the project"
+            let list = names.count == 1 ? "a \(names[0])" : "a " + names.dropLast().joined(separator: ", ") + " and a "
+                + (names.last ?? "")
+            rest += " Git stopped part-way through \(list), so \(place) may hold it half done: once that is removed, "
+                + "ask the agent to finish or undo it."
+        } else {
+            rest += " Some of what git was doing may already be in the project's folder."
+        }
+        return HostGitRefusal.withAgentRoute(first + " " + rest, whatHappened: first, repositoryHash: repositoryHash)
     }
 }

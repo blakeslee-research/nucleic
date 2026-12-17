@@ -247,7 +247,7 @@ public actor WorkspaceLeaseServer: WorkspaceLeaseServing {
 /// A leased command's handle that reports the exit the first time `wait()` returns, and otherwise
 /// forwards everything: the grantor waits exactly once, and a second waiter on a handle is not
 /// something every launcher's handle supports.
-private final class ObservedExecHandle: ProcessHandle, @unchecked Sendable {
+private final class ObservedExecHandle: ProcessHandle, ProcessStdinPacing, @unchecked Sendable {
     private let inner: any ProcessHandle
     private let started = ContinuousClock.now
     private let exited: @Sendable (_ code: Int32, _ durationMs: Int) -> Void
@@ -269,6 +269,12 @@ private final class ObservedExecHandle: ProcessHandle, @unchecked Sendable {
     var stderrBytes: AsyncThrowingStream<Data, Error> { inner.stderrBytes }
     func writeLine(_ data: Data) throws { try inner.writeLine(data) }
     func writeBytes(_ data: Data) throws { try inner.writeBytes(data) }
+    /// The inner handle's stdin pacing, forwarded (lease stdin flow control, stage 1).
+    var pacesStdin: Bool { (inner as? any ProcessStdinPacing)?.pacesStdin ?? false }
+    func writeStdinPaced(_ data: Data) async throws {
+        guard let paced = inner as? any ProcessStdinPacing else { return try inner.writeBytes(data) }
+        try await paced.writeStdinPaced(data)
+    }
     func closeStdin() { inner.closeStdin() }
     func sendSignal(_ sig: Int32) { inner.sendSignal(sig) }
     func forceCloseStreams() { inner.forceCloseStreams() }

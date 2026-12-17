@@ -122,7 +122,12 @@ extension VZWorkspaceEngine {
     //      installs the old app, label and TCC/PPPC grants, none of which the renamed engine addresses,
     //      so every base rebuilds once and re-keys its grants; clones cut from an older recipe are
     //      re-cut (``cloneIsStale(_:os:)``).
-    public static let macOSProvisioningRecipe = 21
+    // v22: the agent speaks wire v4 (the `es` status on `ping` and the `es-events` drain, platform plan
+    //      C4) and, when the build was given the Endpoint Security provisioning profile, carries the
+    //      `HydrangeaVMAgentES` helper: provisioning Phase 7e installs its root LaunchDaemon and Lane B
+    //      grants it Full Disk Access. A v21 base has a v3 agent, which the host still drives but which
+    //      can only ever report the guest as shell-only, so every base re-provisions once.
+    public static let macOSProvisioningRecipe = 22
 
     /// The current Linux base **provisioning-recipe version**. Bump when the bundled Linux provisioning
     /// assets change in a way that must re-provision an already-built base — a new step in

@@ -60,6 +60,11 @@ public enum ClientMsg: Sendable, Equatable {
     /// routing note, so the phone never has to know the matrix — it just names the stop. Gated on
     /// `WireCapabilities.canRouteIntelligence`; an older host throws on the unknown tag.
     case setSessionIntelligence(SessionID, Int)
+    /// Ask the host to resolve every rail stop for one context — a new-chat draft or an existing
+    /// chat — with its own classifier and router (`WireIntelligencePreviewRequest`), answered by
+    /// `HostMsg.intelligencePreview`. Read-only. Send only when the host advertised
+    /// `WireCapabilities.canPreviewIntelligence`; an older host throws on the unknown tag.
+    case previewIntelligence(WireIntelligencePreviewRequest)
     case setSessionAuto(SessionID, Bool)
     case setSessionAutoShip(SessionID, Bool)
     case setSessionShipBranch(SessionID, String?)
@@ -139,6 +144,12 @@ public enum ClientMsg: Sendable, Equatable {
     /// Release a remote session's locks (`paths == nil` = all). No reply; the ledger carries
     /// the released state to every member.
     case hydrangeaLockRelease(HydrangeaLockRequest)
+    /// Try to take `paths` in a lock domain for ONE holder, without waiting: every path is decided
+    /// on its own in one engine turn, and the reply names exactly which were granted and which were
+    /// denied. Never parks, never queues. Sent only to a host whose Welcome set
+    /// `WireCapabilities.canTryAcquireLocks` (an older host throws on the unknown tag). Answered by
+    /// exactly one `hydrangeaLockTryDecision`. Same spelling in both dialects. Mutating (scope ≥ control).
+    case hydrangeaLockTryAcquire(HydrangeaLockTryRequest)
 
     /// Register (or refresh) this device's Live Activity push token so the host can keep the
     /// lock-screen glance fresh over APNs while the phone is backgrounded and its socket is
@@ -364,6 +375,9 @@ public enum HostMsg: Sendable, Equatable {
     /// Lock-arbitration outcome for a `hydrangeaLockAcquire` (HYDRANGEA_SHARDING §17.5). Safe as a
     /// new tag (`.unknown` fallback) but needs its `SyncClient.Event` case + branch.
     case hydrangeaLockDecision(HydrangeaLockDecisionMsg)
+    /// The answer to a `hydrangeaLockTryAcquire`: exactly one per request, never interim. Safe as
+    /// a new tag (`.unknown` fallback) and only ever sent in answer to a verb the peer sent.
+    case hydrangeaLockTryDecision(HydrangeaLockTryDecision)
     /// Authority push on every lock-ledger append (§17.5) — members chain-sync the `lock`
     /// stream exactly like any other Hydrangea head and re-fold.
     case hydrangeaLockLedgerAdvanced(HydrangeaHead)
@@ -471,6 +485,10 @@ public enum HostMsg: Sendable, Equatable {
     /// client that acts on it ALSO needs a `SyncClient.Event.intelligenceCatalog` case +
     /// `messageLoop` branch.
     case intelligenceCatalog(WireIntelligenceCatalog)
+    /// The answer to this connection's `ClientMsg.previewIntelligence`, correlated by
+    /// `requestID`. Safe as a new tag (`.unknown` fallback), but a client that acts on it ALSO
+    /// needs the `SyncClient.Event.intelligencePreview` case + `messageLoop` branch.
+    case intelligencePreview(WireIntelligencePreview)
 
     /// The host's half of a direct-path upgrade (Hydrangea direct, SYNC_PROTOCOL §3.3),
     /// answering `ClientMsg.directOffer` — its own candidates, NAT class, probe token, and
@@ -565,6 +583,9 @@ private enum EnvelopeKey: String, CodingKey {
     case hydrangeaLockDecisionV2 = "hydrangeaLockDecision"
     // Storage advertisement is new and has the same spelling in both dialects.
     case hydrangeaStorage
+    // The batched lock verb and its decision are new too: one spelling in both dialects.
+    case hydrangeaLockTry
+    case hydrangeaLockTryDecision
     // Collapsed tool-call summaries (mesh session sync).
     case toolSummaries
     // Transcript revert/undo fan-out (a truncate-to-tip across the mesh).
@@ -584,6 +605,8 @@ private enum EnvelopeKey: String, CodingKey {
     // The Intelligence rail on a remote surface: the stop a client selects
     // (`setSessionIntelligence`) and the host's projected ladder + routes (`intelligenceCatalog`).
     case level, intelligenceCatalog
+    // A host-resolved rail ladder for one context (`previewIntelligence` / `intelligencePreview`).
+    case intelligencePreview
     // Mesh-wide credential deletion (key deletion from any device).
     case tombstones
     // Remote project creation (CLOUD_RUNTIME §4.3).
@@ -689,6 +712,9 @@ extension ClientMsg: Codable {
             self = .setSessionIntelligence(
                 try c.decode(SessionID.self, forKey: .sessionID),
                 try c.decode(Int.self, forKey: .level))
+        case "previewIntelligence":
+            self = .previewIntelligence(
+                try c.decode(WireIntelligencePreviewRequest.self, forKey: .request))
         case "setSessionAuto":
             self = .setSessionAuto(
                 try c.decode(SessionID.self, forKey: .sessionID),
@@ -755,6 +781,9 @@ extension ClientMsg: Codable {
             self = .hydrangeaLockRelease(try c.decode(HydrangeaLockRequest.self, forKey: .hydrangeaLock))
         case "hydrangeaLockRelease":
             self = .hydrangeaLockRelease(try c.decode(HydrangeaLockRequest.self, forKey: .hydrangeaLockV2))
+        case "hydrangeaLockTryAcquire":
+            self = .hydrangeaLockTryAcquire(
+                try c.decode(HydrangeaLockTryRequest.self, forKey: .hydrangeaLockTry))
         case "registerLiveActivity":
             self = .registerLiveActivity(
                 try c.decode(String.self, forKey: .pushToken),
@@ -924,6 +953,9 @@ extension ClientMsg: Codable {
             try c.encode("setSessionIntelligence", forKey: .t)
             try c.encode(id, forKey: .sessionID)
             try c.encode(level, forKey: .level)
+        case .previewIntelligence(let request):
+            try c.encode("previewIntelligence", forKey: .t)
+            try c.encode(request, forKey: .request)
         case .setSessionAuto(let id, let flag):
             try c.encode("setSessionAuto", forKey: .t)
             try c.encode(id, forKey: .sessionID)
@@ -985,6 +1017,9 @@ extension ClientMsg: Codable {
         case .hydrangeaLockRelease(let req):
             try c.encode(v2 ? "hydrangeaLockRelease" : "carbonLockRelease", forKey: .t)
             try c.encode(req, forKey: v2 ? .hydrangeaLockV2 : .hydrangeaLock)
+        case .hydrangeaLockTryAcquire(let req):
+            try c.encode("hydrangeaLockTryAcquire", forKey: .t)
+            try c.encode(req, forKey: .hydrangeaLockTry)
         case .fetchTranscript(let f):
             try c.encode("fetchTranscript", forKey: .t); try c.encode(f, forKey: .fetch)
         case .registerLiveActivity(let token, let activityID):
@@ -1146,6 +1181,9 @@ extension HostMsg: Codable {
         case "hydrangeaLockDecision":
             self = .hydrangeaLockDecision(
                 try c.decode(HydrangeaLockDecisionMsg.self, forKey: .hydrangeaLockDecisionV2))
+        case "hydrangeaLockTryDecision":
+            self = .hydrangeaLockTryDecision(
+                try c.decode(HydrangeaLockTryDecision.self, forKey: .hydrangeaLockTryDecision))
         case "carbonLockLedgerAdvanced":
             self = .hydrangeaLockLedgerAdvanced(try c.decode(HydrangeaHead.self, forKey: .hydrangeaHead))
         case "hydrangeaLockLedgerAdvanced":
@@ -1191,6 +1229,9 @@ extension HostMsg: Codable {
         case "intelligenceCatalog":
             self = .intelligenceCatalog(
                 try c.decode(WireIntelligenceCatalog.self, forKey: .intelligenceCatalog))
+        case "intelligencePreview":
+            self = .intelligencePreview(
+                try c.decode(WireIntelligencePreview.self, forKey: .intelligencePreview))
         case "directAnswer":
             self = .directAnswer(try c.decode(DirectPunchOffer.self, forKey: .direct))
         case "directGo": self = .directGo
@@ -1282,6 +1323,9 @@ extension HostMsg: Codable {
         case .hydrangeaLockDecision(let decision):
             try c.encode(v2 ? "hydrangeaLockDecision" : "carbonLockDecision", forKey: .t)
             try c.encode(decision, forKey: v2 ? .hydrangeaLockDecisionV2 : .hydrangeaLockDecision)
+        case .hydrangeaLockTryDecision(let decision):
+            try c.encode("hydrangeaLockTryDecision", forKey: .t)
+            try c.encode(decision, forKey: .hydrangeaLockTryDecision)
         case .hydrangeaLockLedgerAdvanced(let head):
             try c.encode(v2 ? "hydrangeaLockLedgerAdvanced" : "carbonLockLedgerAdvanced", forKey: .t)
             try c.encode(head, forKey: v2 ? .hydrangeaHeadV2 : .hydrangeaHead)
@@ -1343,6 +1387,9 @@ extension HostMsg: Codable {
         case .intelligenceCatalog(let catalog):
             try c.encode("intelligenceCatalog", forKey: .t)
             try c.encode(catalog, forKey: .intelligenceCatalog)
+        case .intelligencePreview(let preview):
+            try c.encode("intelligencePreview", forKey: .t)
+            try c.encode(preview, forKey: .intelligencePreview)
         case .directAnswer(let offer):
             try c.encode("directAnswer", forKey: .t)
             try c.encode(offer, forKey: .direct)

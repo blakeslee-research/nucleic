@@ -2606,37 +2606,82 @@ extension AppStore {
         guard trace.configuration.enabled else { return }
         hydrashellEvents.shellBatchObserver = { [trace] sessionID, calls, environment, at in
             guard let observation = Self.hydrangeaTraceShellObservation(
-                sessionID: sessionID, calls: calls, environment: environment, at: at)
+                sessionID: sessionID, calls: calls, environment: environment, at: at,
+                agentContainer: HydrangeaGateTraceFeed.liveAgents[sessionID]?.container)
             else { return }
             trace.ingest([observation])
         }
     }
 
     /// One shell batch as a trace observation; nil for an app-scoped origin or an empty batch.
+    ///
+    /// `agentContainer` is the logical name of the container the session's agent CLI runs in right
+    /// now, when the port reported it (``AgentExecTap``). The agent's own shell reports itself as
+    /// the environment `agent`, which no `environment` event declares; the gate declares the
+    /// container under its logical name. So the agent's shell events are filed under that name, and
+    /// the summary reads them against the coverage the container declared. With no live agent (a
+    /// host-run session, a batch after the run ended) the id stays `agent`: undeclared, so the step
+    /// reads `unknown` (the safe side). Any other environment (a scratch box's `container:<name>`, a
+    /// VM, the host) is untouched. (The viewer's restore tells the two id shapes apart:
+    /// ``HydrangeaTraceHydration``.)
     nonisolated static func hydrangeaTraceShellObservation(
         sessionID: SessionID, calls: [MCPApprovalServer.ShellReportCall],
-        environment: HydrashellEnvironment?, at: Date
+        environment: HydrashellEnvironment?, at: Date, agentContainer: String? = nil
     ) -> HydrangeaTraceObservation? {
         let batchEnvironment = environment ?? calls.first?.environment ?? .agent
+        func filed(_ environment: HydrashellEnvironment) -> HydrashellEnvironment {
+            guard environment.kind == .agent, let agentContainer else { return environment }
+            return HydrashellEnvironment(
+                kind: .container, id: agentContainer, label: environment.label)
+        }
         guard batchEnvironment.kind != .app, !calls.isEmpty,
-            let reference = hydrangeaTraceEnvironment(batchEnvironment)
+            let reference = hydrangeaTraceEnvironment(filed(batchEnvironment))
         else { return nil }
         let events = calls.map { call -> JSONValue in
             var wire = call.wireEvent()
             // The batch's environment is the one the ring files the call under; the decoder reads
             // it from each event, so a call that did not carry its own gets the batch's.
-            if case .object(var fields) = wire, fields["environmentKind"] == nil {
-                let effective = call.environment ?? batchEnvironment
-                fields["environmentKind"] = .string(effective.kind.rawValue)
-                fields["environmentId"] = .string(effective.id)
-                fields["environmentLabel"] = .string(effective.label)
-                wire = .object(fields)
+            if case .object(var fields) = wire {
+                let effective = filed(call.environment ?? batchEnvironment)
+                if fields["environmentKind"] == nil
+                    || (call.environment.map { $0 != effective } ?? false)
+                {
+                    fields["environmentKind"] = .string(effective.kind.rawValue)
+                    fields["environmentId"] = .string(effective.id)
+                    fields["environmentLabel"] = .string(effective.label)
+                    wire = .object(fields)
+                }
             }
             return wire
         }
         return .shell(
             sessionID: sessionID, environment: reference, events: events,
             atMs: hydrangeaTraceMs(at))
+    }
+
+    /// The viewer's emitter for a trace event it restores. THE ONE PLACE that tells the agent's own
+    /// shell from a scratch box's, and it does so by the SHAPE of the id: the agent's shell is filed
+    /// under its container's bare logical name (new traces; see
+    /// ``hydrangeaTraceShellObservation(sessionID:calls:environment:at:agentContainer:)``) or under
+    /// `agent` (traces recorded before), a scratch box's under `container:<name>`. Do not strip that
+    /// prefix, or add a shell producer with another id shape, without giving the viewer an explicit
+    /// emitter field first: the two would come back as one.
+    nonisolated static func hydrashellEmitter(of event: HydrangeaTraceEvent) -> HydrashellEnvironment {
+        let ref = event.attribution.environment
+        // The shell's rows: a command, an activity, and the gap a dropped batch leaves (it carries
+        // the same environment as the batch it stands for).
+        let isShellRow: Bool
+        switch event.body {
+        case .shellCommand, .shellActivity: isShellRow = true
+        case .gap(let gap): isShellRow = gap.reason == .shellDropped
+        default: isShellRow = false
+        }
+        if isShellRow, ref.kind.known == .container, ref.id != HydrashellEnvironment.agent.id,
+            !ref.id.hasPrefix("container:")
+        {
+            return .agent
+        }
+        return HydrangeaTraceHydration.hydrashellEnvironment(ref)
     }
 
     /// The shell's environment kinds as the trace spells them (the agent's own environment is its
@@ -2719,7 +2764,10 @@ struct HydrangeaNodeTraceViewerSource: TraceViewerSource {
 extension AppStore {
     /// Every session controller's step-relevant agent events go to the node's trace ingest, through
     /// the process-wide ``SessionTraceTap``. A nonisolated yield: nothing here waits on the node.
-    func installHydrangeaTraceAgentFeed(_ trace: HydrangeaNodeTrace) {
+    func installHydrangeaTraceAgentFeed(
+        _ trace: HydrangeaNodeTrace,
+        agentExecDelivery: @escaping AgentExecTap.Delivery = AgentExecTap.orderedDelivery
+    ) {
         guard trace.configuration.enabled else { return }
         SessionTraceTap.install { [trace] sessionID, signal, at in
             // Only a tool call start reads the target, and it is always stated: a call this build
@@ -2731,6 +2779,20 @@ extension AppStore {
             trace.ingest([.agent(
                 sessionID: sessionID, signal: signal, atMs: Self.hydrangeaTraceMs(at),
                 environment: target)])
+        }
+        // The agent CLI's start and end in its container (the port reports both): the marker on the
+        // container's declaration, and the identity the agent's own shell is filed under. Weak: the
+        // tap outlives any store, and holds no handle. The notices reach the main actor through ONE
+        // consumer, in the order the ledger issued them (`agentExecDelivery`, the real one by
+        // default; a test passes its own to force an interleaving), never through a task per
+        // notice: two such tasks have no order, and an `ended` applied before its `started` would
+        // leave the session's live agent and marker standing for ever.
+        AgentExecTap.installDelivered(delivery: agentExecDelivery) { [weak self] event in
+            guard let self else { return }
+            switch event {
+            case .started(let launch): self.feedHydrangeaTrace(agentStarted: launch)
+            case .ended(let launch): self.feedHydrangeaTrace(agentEnded: launch)
+            }
         }
     }
 
@@ -2924,7 +2986,7 @@ enum HydrangeaTraceHydration {
     ]
 
     static func record(from event: HydrangeaTraceEvent) -> HydrashellEventRecord? {
-        let environment = hydrashellEnvironment(event.attribution.environment)
+        let environment = AppStore.hydrashellEmitter(of: event)
         let at = Date(timeIntervalSince1970: Double(event.atMs) / 1_000)
         func row(_ kind: MCPApprovalServer.ShellReportCall.Kind, shellID: String) -> HydrashellEventRecord {
             HydrashellEventRecord(

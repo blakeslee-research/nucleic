@@ -16,6 +16,12 @@ public enum JSONValue: Sendable, Equatable, Hashable {
 
 extension JSONValue: Codable {
     public init(from decoder: Decoder) throws {
+        // `CBORDecoder` builds the value straight from the bytes; the probing below is for every
+        // other decoder (it gives the same value, one failed `try?` at a time).
+        if let source = decoder as? JSONValueSource {
+            self = try source.decodeJSONValue()
+            return
+        }
         let container = try decoder.singleValueContainer()
         if container.decodeNil() {
             self = .null

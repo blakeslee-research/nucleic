@@ -26,8 +26,19 @@ enum MacVMAgentWire {
     /// Protocol version this client speaks; the agent reports its own in the `ping` reply.
     /// v2 adds the streaming ``Exec`` op — the vsock replacement for the retired SSH exec path.
     /// v3 adds detached long-running exec launches with guest PID handoff and log redirection.
+    /// v4 (macOS agent) adds the Endpoint Security `es` status on `ping` and the `es-events` op
+    /// (``VMGuestEndpointSecurityWire``); every v3 op is unchanged.
     /// Mirror of `VMAgentCore.AgentWire.version`; keep the two in lockstep.
-    static let version = 3
+    static let version = 4
+    /// The oldest agent this host drives. v4 is additive, so a v3 agent (a clone cut before the bump,
+    /// and the Linux agents, which stay at v3) keeps every op it had; only the v4 ops are missing.
+    static let minimumVersion = 3
+
+    /// Whether a `ping` reply's `version` is one this host drives. Pure, unit-tested.
+    static func accepts(_ version: Int?) -> Bool {
+        guard let version else { return false }
+        return (minimumVersion...self.version).contains(version)
+    }
 
     /// The streaming **`exec`** sub-protocol (docs/MACOS_VM_NATIVE_AGENT.md §4.4), mirror of
     /// `VMAgentCore.AgentWire.Exec`. After the single `{"op":"exec","command":…}` request line, the
@@ -305,10 +316,11 @@ extension VZWorkspaceEngine {
             let pong = try await client.request(op: "ping", timeout: 5)
             // Readiness is informational (each op re-checks its own TCC grant and reports
             // precisely); version is the only hard gate.
-            guard let version = pong["version"]?.intValue, version == MacVMAgentWire.version else {
+            guard MacVMAgentWire.accepts(pong["version"]?.intValue) else {
                 await client.close()
                 throw MacVMAgentError.protocolError(
-                    "agent protocol v\(pong["version"]?.intValue ?? 0) ≠ host v\(MacVMAgentWire.version)")
+                    "agent protocol v\(pong["version"]?.intValue ?? 0) is outside the host's "
+                        + "v\(MacVMAgentWire.minimumVersion)…v\(MacVMAgentWire.version)")
             }
             live[name]?.agent = .available(client)
             return client
@@ -343,7 +355,7 @@ extension VZWorkspaceEngine {
             }
             let client = MacVMAgentClient(connection: box)
             let pong = try await client.request(op: "ping", timeout: 5)
-            guard let version = pong["version"]?.intValue, version == MacVMAgentWire.version else {
+            guard MacVMAgentWire.accepts(pong["version"]?.intValue) else {
                 await client.close()
                 throw MacVMAgentError.protocolError("a11y agent protocol mismatch")
             }

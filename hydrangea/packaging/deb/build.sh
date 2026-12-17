@@ -20,7 +20,7 @@
 # microVM rung use at run time; the daemon is shell-only and fully functional without them.
 #
 # Needs: dpkg-deb (dpkg), and for the default path swift plus the build libraries
-# libarchive-dev libbz2-dev liblzma-dev zlib1g-dev libssl-dev (dpkg-dev for dpkg-shlibdeps).
+# libarchive-dev libbz2-dev liblzma-dev zlib1g-dev libssl-dev libsqlite3-dev (dpkg-dev for dpkg-shlibdeps).
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -107,7 +107,7 @@ fi
 if [ -z "$depends" ]; then
     # dpkg-shlibdeps unavailable (or the binary is fully static): the Ubuntu noble set for the
     # --static-swift-stdlib build.
-    depends="libc6, libgcc-s1, libstdc++6, zlib1g, libbz2-1.0, liblzma5, libarchive13t64, libssl3t64"
+    depends="libc6, libgcc-s1, libstdc++6, zlib1g, libbz2-1.0, liblzma5, libarchive13t64, libssl3t64, libsqlite3-0"
 fi
 depends="$depends, adduser"
 

@@ -101,7 +101,19 @@ process.stdin.on('end', () => {
   process.exit(0);
 });
 
+// Keep identical to HostExecPolicy.refusalScope (Sources/NucleicCore/HostExecPolicy.swift);
+// HostExecAgentCodeGateTests checks that the two match.
+const REFUSAL_SCOPE =
+  "This refusal covers what you were trying to do, not the exact command: don't retry the same " +
+  "goal another way (another language, a compiled binary, a wrapper script, a different path, " +
+  "tool, or flag). Do the work in your own sandbox, or stop and tell the user what you needed " +
+  "and why.";
+
 function reasonFor(hit) {
+  return `${reasonText(hit)} ${REFUSAL_SCOPE}`;
+}
+
+function reasonText(hit) {
   const base =
     `Blocked host_exec: this command runs a container-shimmed program on the macOS host, ` +
     `which bypasses the Nucleic interceptor shims (/usr/local/bin/git, /usr/local/bin/gh) ` +

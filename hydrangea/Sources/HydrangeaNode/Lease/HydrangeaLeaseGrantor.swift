@@ -48,10 +48,13 @@ actor HydrangeaLeaseGrantor {
         let borrower: String
         var handle: (any ProcessHandle)?
         var task: Task<Void, Never>?
-        /// Stdin bytes received in order. A byte-native handle is written them as they come; a
-        /// line-only one gets whole lines, the unterminated tail held in `stdinLines` (§8.19).
+        /// Stdin bytes received in order, into the command's writer (lease stdin flow control,
+        /// stage 1): what the heartbeat reports. The writer writes them to the command off this
+        /// actor; a line-only handle gets whole lines from it (§8.19).
         var stdinReceived: UInt64 = 0
-        var stdinLines = ProcessLineStdin()
+        var stdinWriter: HydrangeaLeaseStdinWriter?
+        /// The end of stdin was received with every byte before it, or a write to the command
+        /// failed (it closed its stdin or exited): nothing more is taken, and the heartbeat says so.
         var stdinClosed = false
         var ended = false
         var exitSent = false
@@ -258,6 +261,33 @@ actor HydrangeaLeaseGrantor {
         return positions.isEmpty ? nil : positions
     }
 
+    /// One running command's stdin as the heartbeat would report it now, with its writer's queue
+    /// (tests, diagnostics). Nil before the command's handle exists or after it ended.
+    struct StdinState: Sendable, Equatable {
+        let received: UInt64
+        let closed: Bool
+        let queuedBytes: Int
+        let peakQueuedBytes: Int
+        let writing: Bool
+        let idle: Bool
+    }
+
+    func stdinState(leaseID: UUID, execID: UUID) -> StdinState? {
+        guard let process = running[ExecKey(leaseID: leaseID, execID: execID)],
+            process.handle != nil, !process.ended
+        else { return nil }
+        let writer = process.stdinWriter
+        return StdinState(
+            received: process.stdinReceived, closed: process.stdinClosed,
+            queuedBytes: writer?.queuedBytes ?? 0, peakQueuedBytes: writer?.peakQueuedBytes ?? 0,
+            writing: writer?.isWriting ?? false, idle: writer?.isIdle ?? true)
+    }
+
+    /// The bound on a command's stdin queue when its handle does not pace
+    /// (``HydrangeaLeaseStdinWriter/unpacedQueueBytes``); tests change it.
+    private var unpacedStdinQueueBytes: Int? = HydrangeaLeaseStdinWriter.unpacedQueueBytes
+    func setUnpacedStdinQueueBytes(_ bytes: Int?) { unpacedStdinQueueBytes = bytes }
+
     /// The mux discarded queued frames: every ring rewinds and the next output is a `replace`.
     func resync(borrower: String, channel: UUID) {
         guard borrowers[borrower]?.channel?.id == channel else { return }
@@ -324,6 +354,7 @@ actor HydrangeaLeaseGrantor {
         timer?.cancel()
         timer = nil
         for (key, process) in running {
+            process.stdinWriter?.stop()
             process.handle?.sendSignal(SIGKILL)
             process.task?.cancel()
             wakeReaders(key)
@@ -571,6 +602,14 @@ actor HydrangeaLeaseGrantor {
     private func started(_ key: ExecKey, _ handle: any ProcessHandle) -> Bool {
         guard var process = running[key], !process.ended else { return false }
         process.handle = handle
+        // The command's stdin writer: bounded when the engine does not pace (the host pipe, whose
+        // write would otherwise block), unbounded for a pacing engine as before stage 1.
+        let paced = (handle as? any ProcessStdinPacing)?.pacesStdin == true && handle.hasByteStreams
+        process.stdinWriter = HydrangeaLeaseStdinWriter(
+            handle: handle, maxQueuedBytes: paced ? nil : unpacedStdinQueueBytes,
+            broken: { [weak self] writer, _ in
+                Task { await self?.stdinBroken(key, writer) }
+            })
         let early = zip(process.early, process.earlyBlobs)
         process.early = []
         process.earlyBlobs = []
@@ -635,6 +674,8 @@ actor HydrangeaLeaseGrantor {
         guard var process = running[key], !process.ended else { return }
         process.ended = true
         process.handle = nil
+        // The command is gone: what its stdin still held goes with it.
+        process.stdinWriter?.stop()
         running[key] = process
         wakeReaders(key)
         let now = clock.now()
@@ -690,24 +731,21 @@ actor HydrangeaLeaseGrantor {
             // Dedupe a re-sent range; a gap is dropped (the borrower re-sends from its position).
             if stdin.offset <= process.stdinReceived, end > process.stdinReceived {
                 let fresh = Data(bytes.dropFirst(Int(process.stdinReceived - stdin.offset)))
+                // Into the command's writer, which writes it off this actor (stage 1, decision C):
+                // exactly the bytes the borrower wrote (§8.19), or whole lines for a line-only
+                // handle. A writer whose bound is reached refuses the whole input: it is dropped
+                // like a gap (the cursor does not move), and the borrower sends it again.
+                guard process.stdinWriter?.append(fresh) == true else { return }
                 process.stdinReceived = end
-                if handle.hasByteStreams {
-                    // The command's stdin gets exactly the bytes the borrower wrote (§8.19).
-                    try? handle.writeBytes(fresh)
-                } else {
-                    // A line-only handle gets whole lines; an unterminated tail waits for its
-                    // newline or EOF.
-                    try? process.stdinLines.write(fresh, to: handle)
-                }
             }
             // The end of stdin closes it only once every byte before it is in. An EOF that crossed
             // a gap (the chunk before it lost with a connection, or refused as busy) is not acted
             // on: the borrower sends it again, after the missing bytes, from the heartbeat's
-            // position (OPT-0.7.1; closing here lost those bytes for good).
+            // position (OPT-0.7.1; closing here lost those bytes for good). The close is queued
+            // behind the bytes: the writer closes the command's stdin once it wrote them all.
             if stdin.eof, process.stdinReceived >= end {
-                if !handle.hasByteStreams { try? process.stdinLines.finish(to: handle) }
                 process.stdinClosed = true
-                handle.closeStdin()
+                process.stdinWriter?.closeWhenDrained()
             }
             running[key] = process
         default:
@@ -724,8 +762,22 @@ actor HydrangeaLeaseGrantor {
         forget(key)
     }
 
+    /// A write to the command's stdin failed (it closed its stdin, or exited): stdin is closed, and
+    /// the heartbeat says so, where before stage 1 the failure was swallowed after the cursor had
+    /// counted the bytes (review 4, F5). The writer already dropped what it held.
+    private func stdinBroken(_ key: ExecKey, _ writer: HydrangeaLeaseStdinWriter) {
+        guard var process = running[key], !process.ended, process.stdinWriter === writer,
+            let handle = process.handle
+        else { return }
+        process.stdinClosed = true
+        running[key] = process
+        // Once: a broken writer never reaches its own close step.
+        handle.closeStdin()
+    }
+
     private func forget(_ key: ExecKey) {
         guard let process = running.removeValue(forKey: key) else { return }
+        process.stdinWriter?.stop()
         for waiter in process.roomWaiters { waiter.resume() }
         borrowers[process.borrower]?.pump.finish(leaseID: key.leaseID, execID: key.execID)
         borrowers[process.borrower]?.execs.remove(key)

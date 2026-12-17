@@ -33,3 +33,21 @@ agent is strictly additive. Wire constants are mirrored between `VMAgentCore.Age
 `MacVMAgentWire` (host); keep them in lockstep.
 
 Agent log inside the guest: `/tmp/hydrangea-vmagent.log`.
+
+## Endpoint Security (wire v4)
+
+`HydrangeaVMAgentES` is the guest's Endpoint Security client for the C3 trace (platform plan C4): a
+root LaunchDaemon in its own signed bundle, nested at `HydrangeaVMAgent.app/Contents/Helpers/`, that
+records the agent's own process and file-write activity and vends it over the XPC Mach service
+`xyz.blakeslee.hydrangea.vmagent.es.xpc`. The agent serves it to the host as `es-events` and reports
+its state in `ping`'s `es` object. Design, limits and signing:
+[docs/MACOS_VM_NATIVE_AGENT.md §15](../../docs/MACOS_VM_NATIVE_AGENT.md).
+
+```sh
+# Embed it (needs the ES provisioning profile and a real identity):
+NUCLEIC_VMAGENT_SIGN_IDENTITY="Developer ID Application: …" \
+NUCLEIC_VMAGENT_ES_PROFILE=/path/to/HydrangeaVMAgentES.provisionprofile \
+  ../../scripts/build-vm-agent.sh
+```
+
+Daemon log inside the guest: `/var/log/hydrangea-vmagent-es.log`.

@@ -69,6 +69,7 @@ struct ApprovalCardView: View {
             // way that lets the next one through unseen. Mirrors the Mac.
             if approval.risk != .destructive,
                !SandboxToolDisplay.isCopyArtifact(approval.toolName),
+               agentCode == nil,
                !store.capabilities.allowAlwaysScopes.isEmpty {
                 Menu("Allow always…") {
                     ForEach(store.capabilities.allowAlwaysScopes, id: \.self) { scope in
@@ -129,11 +130,24 @@ struct ApprovalCardView: View {
         return true
     }
 
+    /// A `host_exec` card that runs code the agent wrote (the Mac's `HostExecPolicy.agentCodeInputKey`):
+    /// what the gate found and why. Such a card offers no remembered allow, as on the Mac.
+    private var agentCode: [String]? {
+        guard approval.toolName == HostCommandSummary.hostExecToolName,
+              case .array(let items) = approval.input["agent_code"]
+        else { return nil }
+        return items.compactMap(\.stringValue)
+    }
+
+    /// The agent's unverified claim of the state, existing only on the Mac, that its code must read.
+    private var hostState: String? { approval.input["host_state"]?.stringValue }
+
     @ViewBuilder private var detailContent: some View {
         switch detail {
         case .commit(let commit, let command):
             GitCommitCard(commit: commit, rawCommand: command)
         case .host(let parsed, let command):
+            if let agentCode { AgentCodeWarning(items: agentCode, hostState: hostState) }
             HostCommandBreakdown(summary: parsed)
             Text("Exact command").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
             ApprovalDetailBox(text: Self.truncatedForDisplay(command))
@@ -366,6 +380,34 @@ private struct ApprovalDetailBox: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(8)
             .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
+    }
+}
+
+/// The warning at the top of a `host_exec` card that runs code the agent wrote: what was found,
+/// why each is the agent's, and the agent's claim of why only the real Mac will do.
+private struct AgentCodeWarning: View {
+    let items: [String]
+    let hostState: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Runs code the agent wrote", systemImage: "exclamationmark.triangle.fill")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.red)
+            Text("Approving lets the agent run its own program on your Mac, outside every sandbox.")
+                .font(.caption).foregroundStyle(.secondary)
+            ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                Text("• " + item).font(.caption).textSelection(.enabled)
+            }
+            if let hostState, !hostState.isEmpty {
+                Text("What the agent says it must read on the Mac")
+                    .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                Text(hostState).font(.callout).textSelection(.enabled)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
     }
 }
 

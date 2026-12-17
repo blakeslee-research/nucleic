@@ -57,6 +57,11 @@ struct StartChatComposer: View {
     /// The stop under the finger mid-drag, so the route line follows it before the binding
     /// commits on release. `nil` between gestures.
     @State private var intelligencePreview: Int?
+    /// What each stop resolves to for this draft, asked of the host that would run the chat.
+    @StateObject private var routePreview = IntelligencePreviewModel()
+    /// Bumped whenever the host pushes a new catalog (its routing posture moved), so the host is
+    /// asked again for the draft already on screen.
+    @State private var catalogEpoch = 0
     // Advanced options (the Mac new-session sheet's base branch + worktree fields). Now reached
     // from the `⋯` menu rather than a disclosed row — they're set once per project, not per chat.
     @State private var showOptions = false
@@ -115,6 +120,7 @@ struct StartChatComposer: View {
         // after this view first appears. A later catalog only moves the rail if its stop left the
         // ladder.
         .task(id: store.intelligenceCatalog) {
+            catalogEpoch &+= 1
             guard store.routesIntelligence else { return }
             if !seededIntelligence {
                 seededIntelligence = true
@@ -131,6 +137,17 @@ struct StartChatComposer: View {
                 ? store.modelCatalog.orchestraSentinelOrFallback
                 : (store.modelCatalog.offeredEfforts(forModel: model).last ?? MobileEfforts.fallback)
         }
+        // Ask the host that would run this chat what every stop resolves to for the draft. Only
+        // while the rail is what picks the model: Orchestra and `/override:` name their own.
+        .task(id: previewContext) {
+            routePreview.update(
+                store: store,
+                prompt: previewContext.active ? previewContext.prompt : nil,
+                session: nil,
+                project: previewContext.project,
+                refresh: String(previewContext.epoch))
+        }
+        .onDisappear { routePreview.reset() }
         // Switching to a model with a lower effort cap can't leave an unsupported level selected.
         .onChange(of: model) { _, newModel in
             let levels = store.modelCatalog.offeredEfforts(forModel: newModel)
@@ -270,31 +287,41 @@ struct StartChatComposer: View {
     @ViewBuilder
     private var intelligenceRow: some View {
         if store.routesIntelligence {
+            let override = composerOverride
             VStack(alignment: .leading, spacing: 2) {
                 IntelligenceRail(
-                    level: $intelligence,
-                    orchestra: $orchestra,
+                    // A `/override:` directive owns the pair, so the rail parks on the stop that
+                    // pair is closest to and stays put until the token is removed, as on the Mac.
+                    level: Binding(
+                        get: { overrideLevel ?? intelligence },
+                        set: { if composerOverride == nil { intelligence = $0 } }),
+                    orchestra: Binding(
+                        get: { override == nil && orchestra },
+                        set: { if composerOverride == nil { orchestra = $0 } }),
                     catalog: store.intelligenceCatalog,
-                    enabled: store.canControl,
+                    enabled: store.canControl && override == nil,
                     // Always offered. Orchestra used to be gated on the project being under
                     // Nucleic Control, which meant the constellation appeared and vanished as the
                     // project picker moved — the rail changing shape under the user's thumb for a
                     // reason nothing on screen explained.
                     orchestraAvailable: store.intelligenceCatalog.orchestraAvailable,
                     composerText: draft,
-                    routeDescription: store.intelligenceRouteDescription(
-                        for: routingPrompt, level: previewLevel),
-                    unavailableReason: store.canControl ? nil : "This device is view-only.",
+                    routeDescription: routeDescription(at: previewLevel),
+                    unavailableReason: !store.canControl
+                        ? "This device is view-only."
+                        : override.map { overrideLockReason($0) },
                     onPreviewChanged: { intelligencePreview = $0 })
                 IntelligenceRouteLine(
                     level: previewLevel,
-                    orchestra: orchestra,
+                    orchestra: orchestra && override == nil,
                     catalog: store.intelligenceCatalog,
-                    model: previewRoute?.model,
-                    effort: previewRoute?.effort,
-                    unavailableReason: previewRoute?.isAvailable == false
+                    model: override?.model ?? previewRoute?.model,
+                    effort: override?.effort ?? previewRoute?.effort,
+                    unavailableReason: override == nil && previewRoute?.isAvailable == false
                         ? "at its usage limit" : nil,
-                    modelCatalog: store.modelCatalog)
+                    modelCatalog: store.modelCatalog,
+                    isPending: override == nil && routePending,
+                    isOverride: override != nil)
             }
         } else {
             // No routing on this host (older Mac, or the Settings toggle off) — the pair of menus
@@ -312,60 +339,136 @@ struct StartChatComposer: View {
     /// The stop the route line describes: under the finger during a drag, else the committed one.
     private var previewLevel: Int { intelligencePreview ?? intelligence }
 
-    private var previewRoute: WireIntelligenceCatalog.Route? {
-        store.intelligenceRoute(for: routingPrompt, level: previewLevel)
-    }
+    private var previewRoute: WireIntelligenceCatalog.Route? { route(at: previewLevel) }
 
     /// The route at the committed stop, distinct from the under-finger preview. This exact pair is
     /// copied into the start request so the host cannot classify again and run something other
     /// than the model and effort named by the route line.
-    private var committedRoute: WireIntelligenceCatalog.Route? {
-        store.intelligenceRoute(for: routingPrompt, level: intelligence)
+    private var committedRoute: WireIntelligenceCatalog.Route? { route(at: intelligence) }
+
+    /// What a stop resolves to for this draft. The host's own answer when it can give one; the
+    /// projected catalog (with the shared heuristic) only for an older host or a failed preview.
+    private func route(at level: Int) -> WireIntelligenceCatalog.Route? {
+        if usesHostPreview { return routePreview.route(level: level) }
+        return store.intelligenceRoute(for: routingPrompt, level: level)
     }
 
-    /// Attachment-only starts still need a visible concrete route. The host ultimately adds file
-    /// references to the opening prompt; filenames give the shared classifier equivalent context
-    /// before launch and, critically, are used by both the route line and the committed request.
+    private var usesHostPreview: Bool {
+        store.hostPreviewsIntelligence(project: selected?.id) && !routePreview.failed
+    }
+
+    /// The host hasn't answered for the draft on screen yet: the route line shows its skeleton,
+    /// and Start waits, because the pair it sends must be the pair the line showed.
+    private var routePending: Bool {
+        usesHostPreview && !orchestra && routePreview.isPending
+    }
+
+    private func routeDescription(at level: Int) -> String? {
+        let pair = composerOverride.map { (model: $0.model, effort: $0.effort) }
+            ?? route(at: level).map { (model: $0.model, effort: $0.effort) }
+        guard let model = pair?.model, let effort = pair?.effort else { return nil }
+        return "\(store.modelCatalog.displayName(model)), "
+            + "\(store.modelCatalog.effortNoun(forModel: model).lowercased()) "
+            + store.modelCatalog.effortDisplayName(effort)
+    }
+
+    /// The draft as the host should see it: the `/override:` token removed, and for an
+    /// attachment-only start the filenames standing in for the references the host adds to the
+    /// opening prompt, so the classifier has equivalent context before launch.
     private var routingPrompt: String {
-        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard text.isEmpty, !attachments.isEmpty else { return draft }
+        let text = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard text.isEmpty, !attachments.isEmpty else { return promptText }
         return "Work with the attached files: " + attachments.map(\.filename).joined(separator: ", ")
     }
 
-    private var orchestraActive: Bool { orchestra || MobileEfforts.isOrchestra(effort) }
+    /// The message the chat opens with: the draft minus any `/override:` token.
+    private var promptText: String {
+        composerOverride?.promptText(in: draft) ?? draft
+    }
+
+    /// A valid `/override:<model>-<effort>` in the draft, naming a model the host offers.
+    private var composerOverride: ComposerOverrideDirective? {
+        ComposerOverrideDirective.parse(in: draft, catalog: store.modelCatalog)
+    }
+
+    private func overrideLockReason(_ override: ComposerOverrideDirective) -> String {
+        "Locked by /override: \(store.modelCatalog.displayName(override.model)) · "
+            + store.modelCatalog.effortDisplayName(override.effort).localizedCapitalized
+    }
+
+    /// The stop an overridden pair sits closest to — the exact pair if any stop resolves to it,
+    /// else any stop on the same model — so the rail shows roughly where the pin lands.
+    private var overrideLevel: Int? {
+        guard let override = composerOverride else { return nil }
+        let routes = routePreview.preview?.routes ?? store.intelligenceCatalog.routes
+        return routes.first { $0.model == override.model && $0.effort == override.effort }?.level
+            ?? routes.first { $0.model == override.model }?.level
+            ?? intelligence
+    }
+
+    /// Everything the host preview depends on, as one `task` identity.
+    private struct PreviewContext: Equatable {
+        var prompt: String
+        var project: ProjectID?
+        var epoch: Int
+        var active: Bool
+    }
+
+    private var previewContext: PreviewContext {
+        PreviewContext(
+            prompt: routingPrompt, project: selected?.id, epoch: catalogEpoch,
+            active: store.routesIntelligence && !orchestra && composerOverride == nil)
+    }
+
+    private var orchestraActive: Bool {
+        (orchestra || MobileEfforts.isOrchestra(effort)) && composerOverride == nil
+    }
 
     private var canStart: Bool {
         guard selected != nil, store.canControl,
-              !(draft.trimmingCharacters(in: .whitespaces).isEmpty && attachments.isEmpty)
+              !(promptText.trimmingCharacters(in: .whitespaces).isEmpty && attachments.isEmpty)
         else { return false }
+        if composerOverride != nil { return true }
         guard store.routesIntelligence, !orchestra else { return true }
-        return committedRoute?.isAvailable == true
+        return !routePending && committedRoute?.isAvailable == true
     }
 
     /// Start the chat. When the rail is driving, the request carries both its stop and the exact
     /// concrete pair shown on screen. The stop preserves the rail position; the pair is the launch
     /// authority, preventing a second host-side classification from contradicting the route line.
+    /// A `/override:` pair is sent as a plain pin with no stop, exactly like the Mac's directive.
     private func start() {
         guard let project = selected else { return }
-        let routed = store.routesIntelligence && !orchestra
-        let route = routed ? committedRoute : nil
-        guard !routed || route?.isAvailable == true else { return }
-        let sentModel = routed ? route?.model : model
-        let sentEffort = orchestra
-            ? store.modelCatalog.orchestraSentinelOrFallback
-            : (routed ? route?.effort : effort)
-        let sentLevel = store.routesIntelligence ? intelligence : nil
+        let override = composerOverride
+        let message = promptText
+        let sentModel: String?
+        let sentEffort: String?
+        let sentLevel: Int?
+        if let override {
+            sentModel = override.model
+            sentEffort = override.effort
+            sentLevel = nil
+        } else {
+            let routed = store.routesIntelligence && !orchestra
+            let route = routed ? committedRoute : nil
+            guard !routed || (route?.isAvailable == true && !routePending) else { return }
+            sentModel = routed ? route?.model : model
+            sentEffort = orchestra
+                ? store.modelCatalog.orchestraSentinelOrFallback
+                : (routed ? route?.effort : effort)
+            sentLevel = store.routesIntelligence ? intelligence : nil
+        }
 
         if runOnMesh && meshAvailable {
             // Mesh dispatch: route to the best eligible host (attachments can't ride a dispatch,
             // same as a remote start).
             store.dispatchChatToMesh(
-                projectID: project.id, message: draft, model: sentModel,
+                projectID: project.id, message: message, model: sentModel,
                 effort: sentEffort, auto: effectiveAuto, intelligence: sentLevel)
         } else {
             let branch = baseBranch.trimmingCharacters(in: .whitespaces)
             store.startChat(
-                in: project.id, message: draft, model: sentModel, effort: sentEffort,
+                in: project.id, message: message, model: sentModel, effort: sentEffort,
                 baseBranch: branch.isEmpty ? nil : branch,
                 useWorktree: useWorktree, auto: effectiveAuto,
                 attachments: attachments.wireAttachments, intelligence: sentLevel)

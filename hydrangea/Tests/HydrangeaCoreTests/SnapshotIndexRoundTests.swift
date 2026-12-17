@@ -46,11 +46,11 @@ struct SnapshotIndexRoundTests {
         let git = try #require(idxGit())
 
         // P1: the session stream.
-        let session = try idxSession(base + "/s", git: git)
+        let session = try await idxSession(base + "/s", git: git)
         try idxWrite("changed\n", to: session.worktree + "/README.md")
         try idxWrite("new in a new folder\n", to: session.worktree + "/fresh/new.txt")
-        try idxRun(git, ["add", "README.md", "fresh/new.txt"], in: session.worktree)
-        let expected = try idxStagedTreeOfCopy(git, index: session.realIndex, in: session.worktree, base: base)
+        try await idxRun(git, ["add", "README.md", "fresh/new.txt"], in: session.worktree)
+        let expected = try await idxStagedTreeOfCopy(git, index: session.realIndex, in: session.worktree, base: base)
         let before = try #require(idxIdentity(session.realIndex))
         let store = await makeStore(base + "/s-store")
         let outcome = try await snapshotter(store).snapshotWorktree(context(session))
@@ -60,12 +60,12 @@ struct SnapshotIndexRoundTests {
         #expect(manifest.indexUnavailable == false)
 
         // P1b: the root lane, the same stale state in a root checkout.
-        let root = try idxRootRepository(base + "/r", git: git)
+        let root = try await idxRootRepository(base + "/r", git: git)
         try idxWrite("changed at the root\n", to: root + "/README.md")
         try idxWrite("new in a new folder\n", to: root + "/fresh/new.txt")
-        try idxRun(git, ["add", "README.md", "fresh/new.txt"], in: root)
+        try await idxRun(git, ["add", "README.md", "fresh/new.txt"], in: root)
         let rootIndex = root + "/.git/index"
-        let rootExpected = try idxStagedTreeOfCopy(git, index: rootIndex, in: root, base: base)
+        let rootExpected = try await idxStagedTreeOfCopy(git, index: rootIndex, in: root, base: base)
         let rootBefore = try #require(idxIdentity(rootIndex))
         let rootStore = await makeStore(base + "/r-store")
         let captured = try await snapshotter(rootStore).captureStableRootCheckout(
@@ -97,10 +97,10 @@ struct SnapshotIndexRoundTests {
         let base = try idxTemporary()
         defer { try? FileManager.default.removeItem(atPath: base) }
         let git = try #require(idxGit())
-        let session = try idxSession(base + "/s", git: git)
+        let session = try await idxSession(base + "/s", git: git)
         try idxWrite("changed, unstaged\n", to: session.worktree + "/README.md")
         try idxWrite("added by the agent mid-capture\n", to: session.worktree + "/extra.txt")
-        let preAdd = try idxStagedTreeOfCopy(git, index: session.realIndex, in: session.worktree, base: base)
+        let preAdd = try await idxStagedTreeOfCopy(git, index: session.realIndex, in: session.worktree, base: base)
         let store = await makeStore(base + "/store")
         let snap = snapshotter(store)
         let ctx = context(session)
@@ -108,14 +108,14 @@ struct SnapshotIndexRoundTests {
         let worktree = session.worktree
         let outcome = try await HydrangeaSnapshotter.$testAfterStagedCopy.withValue({ _, copy in
             seen.append(copy)
-            try? idxRun(git, ["add", "extra.txt"], in: worktree)
+            try? await idxRun(git, ["add", "extra.txt"], in: worktree)
         }) {
             try await snap.snapshotWorktree(ctx)
         }
         let manifest = try await manifestOf(outcome, store)
         #expect(manifest.indexTreeSHA == preAdd)
-        #expect(try idxOutput(git, ["ls-files", "--", "extra.txt"], in: worktree, base: base) == "extra.txt")
-        let postAdd = try idxStagedTreeOfCopy(git, index: session.realIndex, in: session.worktree, base: base)
+        #expect(try await idxOutput(git, ["ls-files", "--", "extra.txt"], in: worktree, base: base) == "extra.txt")
+        let postAdd = try await idxStagedTreeOfCopy(git, index: session.realIndex, in: session.worktree, base: base)
         #expect(postAdd != preAdd)
         let second = try await manifestOf(try await snap.snapshotWorktree(ctx), store)
         #expect(second.indexTreeSHA == postAdd)
@@ -148,11 +148,11 @@ struct SnapshotIndexRoundTests {
     /// bound removed ("300 B, last 20 zeroed" fails); the signature test removed ("byte 0" fails); the version test removed
     /// ("version 5" fails); the zero-trailer acceptance removed ("trailer zeroed" fails); the digest fixed to SHA-1 (the
     /// SHA-256 row with 32 fails).
-    @Test(.timeLimit(.minutes(2))) func theDamagedCopyTable() throws {
+    @Test(.timeLimit(.minutes(2))) func theDamagedCopyTable() async throws {
         let base = try idxTemporary()
         defer { try? FileManager.default.removeItem(atPath: base) }
         let git = try #require(idxGit())
-        let good = try idxNineEntryIndex(git, at: base + "/sha1", objectFormat: nil)
+        let good = try await idxNineEntryIndex(git, at: base + "/sha1", objectFormat: nil)
         #expect(good.count > 670)
         #expect(HydrangeaStagedTree.checkIndexBytes(good, hashLength: 20) == .intact)
 
@@ -173,7 +173,7 @@ struct SnapshotIndexRoundTests {
         #expect(check([]) == .damaged("short"))
         #expect(check(Array(good.prefix(12))) == .damaged("short"))
         let emptyIndexPath = base + "/empty-index"
-        try idxRun(git, ["read-tree", "--empty"], in: base + "/sha1", environment: ["GIT_INDEX_FILE": emptyIndexPath])
+        try await idxRun(git, ["read-tree", "--empty"], in: base + "/sha1", environment: ["GIT_INDEX_FILE": emptyIndexPath])
         let emptyIndex = [UInt8](try Data(contentsOf: URL(fileURLWithPath: emptyIndexPath)))
         #expect(check(emptyIndex) == .intact)
         #expect(check(Array(good.prefix(40))) == .damaged("entries"))
@@ -196,7 +196,7 @@ struct SnapshotIndexRoundTests {
         badVersion[7] = 5
         #expect(check(idxWithSHA1Trailer(badVersion)) == .damaged("version"))
 
-        let sha256 = try idxNineEntryIndex(git, at: base + "/sha256", objectFormat: "sha256")
+        let sha256 = try await idxNineEntryIndex(git, at: base + "/sha256", objectFormat: "sha256")
         #expect(HydrangeaStagedTree.checkIndexBytes(sha256, hashLength: 32) == .intact)
         #expect(HydrangeaStagedTree.checkIndexBytes(sha256, hashLength: 20) == .damaged("checksum"))
         #expect(HydrangeaStagedTree.checkIndexBytes(good, hashLength: 21) == .damaged("format"))
@@ -215,11 +215,11 @@ struct SnapshotIndexRoundTests {
     /// no trace variable at all.
     /// Fails with `HydrangeaSnapshotter.stagedWriteTreeEnvironment(copy:)` returning only `GIT_INDEX_FILE`: step 1 finds
     /// the inherited `1` in the child's environment and step 3 finds trace lines on standard error.
-    @Test(.timeLimit(.minutes(2))) func aTraceVariableInTheInheritedEnvironmentCannotReachTheWriteTreeCall() throws {
+    @Test(.timeLimit(.minutes(2))) func aTraceVariableInTheInheritedEnvironmentCannotReachTheWriteTreeCall() async throws {
         let base = try idxTemporary()
         defer { try? FileManager.default.removeItem(atPath: base) }
         let git = try #require(idxGit())
-        let root = try idxRootRepository(base + "/r", git: git)
+        let root = try await idxRootRepository(base + "/r", git: git)
         let copy = base + "/copy-index"
         try FileManager.default.copyItem(atPath: root + "/.git/index", toPath: copy)
         let names = [
@@ -251,12 +251,12 @@ struct SnapshotIndexRoundTests {
         #expect(control["GIT_TRACE2"] == "1")
 
         // (2) Real git: the variables alone print on standard error with exit 0.
-        let quiet = try idxWriteTree(git, in: root, base: base, environment: ["GIT_INDEX_FILE": copy])
+        let quiet = try await idxWriteTree(git, in: root, base: base, environment: ["GIT_INDEX_FILE": copy])
         #expect(quiet.status == 0)
         #expect(quiet.stderr.isEmpty)
         #expect(!quiet.stdout.isEmpty)
         for name in ["GIT_TRACE", "GIT_TRACE2"] {
-            let traced = try idxWriteTree(git, in: root, base: base, environment: ["GIT_INDEX_FILE": copy, name: "1"])
+            let traced = try await idxWriteTree(git, in: root, base: base, environment: ["GIT_INDEX_FILE": copy, name: "1"])
             #expect(traced.status == 0, "\(name)")
             #expect(!traced.stderr.isEmpty, "\(name) printed nothing on standard error")
             #expect(traced.stdout == quiet.stdout, "\(name)")
@@ -265,7 +265,7 @@ struct SnapshotIndexRoundTests {
         // (3) The helper's environment merged over the one that sets both: the same tree, nothing on standard error.
         var overInherited = ["GIT_TRACE": "1", "GIT_TRACE2": "1"]
         for (name, value) in helper { overInherited[name] = value }
-        let result = try idxWriteTree(git, in: root, base: base, environment: overInherited)
+        let result = try await idxWriteTree(git, in: root, base: base, environment: overInherited)
         #expect(result.status == 0)
         #expect(result.stderr.isEmpty, "standard error: \(result.stderr)")
         #expect(result.stdout == quiet.stdout)
@@ -275,7 +275,7 @@ struct SnapshotIndexRoundTests {
     /// variables, bounded at 60 s; what it printed on both streams (through files under `base`) and its exit status.
     private func idxWriteTree(
         _ git: String, in cwd: String, base: String, environment extra: [String: String]
-    ) throws -> (status: Int32, stdout: String, stderr: String) {
+    ) async throws -> (status: Int32, stdout: String, stderr: String) {
         let outPath = base + "/wt-out-\(UUID().uuidString)"
         let errPath = base + "/wt-err-\(UUID().uuidString)"
         guard FileManager.default.createFile(atPath: outPath, contents: nil),
@@ -300,12 +300,8 @@ struct SnapshotIndexRoundTests {
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = out
         process.standardError = err
-        let exited = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in exited.signal() }
-        try process.run()
-        if exited.wait(timeout: .now() + 60) == .timedOut {
-            process.terminate()
-            _ = exited.wait(timeout: .now() + 5)
+        // Suspends (no cooperative-pool thread held); past the bound the child is ended by its pid.
+        guard try await AsyncTestLatch.runProcess(process, within: 60) else {
             throw IdxFailure(what: "git write-tree ran past its bound")
         }
         let text = { (path: String) in
@@ -432,7 +428,7 @@ private func idxGit() -> String? {
 private func idxRun(
     _ git: String, _ args: [String], in cwd: String, environment extra: [String: String] = [:],
     stdoutPath: String? = nil
-) throws {
+) async throws {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: git)
     process.arguments = args
@@ -457,12 +453,8 @@ private func idxRun(
     }
     defer { try? output?.close() }
     process.standardError = FileHandle.nullDevice
-    let exited = DispatchSemaphore(value: 0)
-    process.terminationHandler = { _ in exited.signal() }
-    try process.run()
-    if exited.wait(timeout: .now() + 60) == .timedOut {
-        process.terminate()
-        _ = exited.wait(timeout: .now() + 5)
+    // Suspends (no cooperative-pool thread held); past the bound the child is ended by its pid.
+    guard try await AsyncTestLatch.runProcess(process, within: 60) else {
         throw IdxFailure(what: "git \(args.joined(separator: " ")) ran past its bound")
     }
     guard process.terminationReason == .exit, process.terminationStatus == 0 else {
@@ -473,72 +465,72 @@ private func idxRun(
 /// `idxRun` returning what git printed on standard output, trimmed (through a file under `base`, so no pipe can fill).
 private func idxOutput(
     _ git: String, _ args: [String], in cwd: String, base: String, environment: [String: String] = [:]
-) throws -> String {
+) async throws -> String {
     let path = base + "/output-\(UUID().uuidString)"
     defer { try? FileManager.default.removeItem(atPath: path) }
-    try idxRun(git, args, in: cwd, environment: environment, stdoutPath: path)
+    try await idxRun(git, args, in: cwd, environment: environment, stdoutPath: path)
     return String(decoding: FileManager.default.contents(atPath: path) ?? Data(), as: UTF8.self)
         .trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
 /// A repository on `main` at `path` with `README.md`, `doomed.txt` and `notes/a.txt` committed (or one empty commit).
-private func idxRepository(_ git: String, at path: String, committedFiles: Bool = true) throws -> String {
+private func idxRepository(_ git: String, at path: String, committedFiles: Bool = true) async throws -> String {
     try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
-    try idxRun(git, ["init", "-q", "-b", "main", path], in: path)
+    try await idxRun(git, ["init", "-q", "-b", "main", path], in: path)
     if committedFiles {
         try idxWrite("hello index round\n", to: path + "/README.md")
         try idxWrite("this file will be deleted\n", to: path + "/doomed.txt")
         try idxWrite("a note\n", to: path + "/notes/a.txt")
-        try idxRun(git, ["add", "-A"], in: path)
-        try idxRun(git, ["commit", "-q", "-m", "first"], in: path)
+        try await idxRun(git, ["add", "-A"], in: path)
+        try await idxRun(git, ["commit", "-q", "-m", "first"], in: path)
     } else {
-        try idxRun(git, ["commit", "-q", "--allow-empty", "-m", "first"], in: path)
+        try await idxRun(git, ["commit", "-q", "--allow-empty", "-m", "first"], in: path)
     }
     return HostGitHardening.canonicalPath(path) ?? path
 }
 
 /// A root checkout (the repository itself on `main`), canonical.
-private func idxRootRepository(_ base: String, git: String) throws -> String {
+private func idxRootRepository(_ base: String, git: String) async throws -> String {
     try FileManager.default.createDirectory(atPath: base, withIntermediateDirectories: true)
-    return try idxRepository(git, at: base + "/repo")
+    return try await idxRepository(git, at: base + "/repo")
 }
 
 /// A repository and a linked worktree on `idx/s1` forked from `main`.
-private func idxSession(_ base: String, git: String, committedFiles: Bool = true) throws -> IdxSession {
+private func idxSession(_ base: String, git: String, committedFiles: Bool = true) async throws -> IdxSession {
     try FileManager.default.createDirectory(atPath: base, withIntermediateDirectories: true)
-    let repo = try idxRepository(git, at: base + "/repo", committedFiles: committedFiles)
+    let repo = try await idxRepository(git, at: base + "/repo", committedFiles: committedFiles)
     let worktree = base + "/wt"
-    try idxRun(git, ["worktree", "add", "-q", "-b", "idx/s1", worktree, "main"], in: repo)
-    let gitDirectory = try idxOutput(git, ["rev-parse", "--absolute-git-dir"], in: worktree, base: base)
-    let baseSHA = try idxOutput(git, ["rev-parse", "main"], in: repo, base: base)
+    try await idxRun(git, ["worktree", "add", "-q", "-b", "idx/s1", worktree, "main"], in: repo)
+    let gitDirectory = try await idxOutput(git, ["rev-parse", "--absolute-git-dir"], in: worktree, base: base)
+    let baseSHA = try await idxOutput(git, ["rev-parse", "main"], in: repo, base: base)
     return IdxSession(
         repo: repo, worktree: HostGitHardening.canonicalPath(worktree) ?? worktree, gitDirectory: gitDirectory,
         baseSHA: baseSHA)
 }
 
 /// The staged tree git computes from a COPY of the index at `index` (the real index is only read).
-private func idxStagedTreeOfCopy(_ git: String, index: String, in cwd: String, base: String) throws -> String {
+private func idxStagedTreeOfCopy(_ git: String, index: String, in cwd: String, base: String) async throws -> String {
     let copy = base + "/expected-index-\(UUID().uuidString)"
     defer {
         try? FileManager.default.removeItem(atPath: copy)
         try? FileManager.default.removeItem(atPath: copy + ".lock")
     }
     try FileManager.default.copyItem(atPath: index, toPath: copy)
-    return try idxOutput(git, ["write-tree"], in: cwd, base: base, environment: ["GIT_INDEX_FILE": copy])
+    return try await idxOutput(git, ["write-tree"], in: cwd, base: base, environment: ["GIT_INDEX_FILE": copy])
 }
 
 /// A good index of 9 entries made by git (`add -A` of 9 files with long names, so it is larger than 670 bytes), in a
 /// throwaway repository at `path` of the given object format (nil: SHA-1).
-private func idxNineEntryIndex(_ git: String, at path: String, objectFormat: String?) throws -> [UInt8] {
+private func idxNineEntryIndex(_ git: String, at path: String, objectFormat: String?) async throws -> [UInt8] {
     try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
     var initArgs = ["init", "-q", "-b", "main"]
     if let objectFormat { initArgs.append("--object-format=\(objectFormat)") }
-    try idxRun(git, initArgs + [path], in: path)
+    try await idxRun(git, initArgs + [path], in: path)
     for number in 1...9 {
         try idxWrite(
             "entry \(number) of the table\n", to: path + "/table-entry-number-\(number)-of-nine-with-a-long-name.txt")
     }
-    try idxRun(git, ["add", "-A"], in: path)
+    try await idxRun(git, ["add", "-A"], in: path)
     return [UInt8](try Data(contentsOf: URL(fileURLWithPath: path + "/.git/index")))
 }
 

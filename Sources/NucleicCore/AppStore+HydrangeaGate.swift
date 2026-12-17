@@ -21,6 +21,201 @@ enum HydrangeaGateTraceFeed {
     }
     static var environments: [Key: HydrangeaTraceEnvironment] = [:]
 
+    /// The marker pid the app declares before it knows the pid the kernel gate would report for the
+    /// agent's process: a value no kernel record carries (the gate's pid is a tgid below 2^22), so
+    /// the node, which reclassifies the events of the marked pid as the agent runtime's, matches
+    /// nothing. The marker still says where the agent's own tool calls run.
+    static let unconfirmedAgentPid = UInt32.max
+
+    /// One session's agent CLI as the port launched it, while its run lasts. Written when the port
+    /// reports the start, removed (pid-guarded) when it reports the end.
+    struct LiveAgent: Equatable {
+        let launch: AgentExecTap.Launch
+        /// Whether the real pid may no longer be declared for this launch: it was declared (at most
+        /// once per launch), or the container's gate left `.active` (a new VM generation may reuse
+        /// the pid for another process, so nothing is confirmed any more).
+        var upgraded = false
+        var container: String { launch.container }
+    }
+    static var liveAgents: [SessionID: LiveAgent] = [:]
+
+    /// The launches that have ended, newest last, bounded. A notice for one of them that arrives
+    /// again, or late (a `started` after its `ended`), changes nothing: an ended launch is never
+    /// brought back to life, whatever order the notices were delivered in.
+    static var endedLaunches: [AgentExecTap.Launch] = []
+    static let endedLaunchLimit = 256
+
+    /// One exec the kernel gate reported: what is needed to tell whether it is the launch of an
+    /// agent CLI. No arguments, no environment, no path directory.
+    struct SeenExec: Equatable {
+        let container: String
+        let pid: UInt32
+        /// The executable's file name, and the process's comm (the kernel truncates it to 15).
+        let executable: String
+        let comm: String
+        let at: Date
+    }
+    /// Newest last. Bounded in count and age; filled only while a trace feed is installed.
+    static var recentExecs: [SeenExec] = []
+    static let recentExecLimit = 128
+    static let recentExecAge: TimeInterval = 60
+
+    /// Remember the gate's exec records of `events` and return the live agents whose launch one of
+    /// them now confirms (their real pid may be declared). A record counts for a launch only when it
+    /// is in the launch's container, is for its pid, is not older than the launch call, and names
+    /// the executable the port launched: that is the launch's own exec (a wrapper that execs the real
+    /// CLI keeps the pid, and a later exec of the same pid is not looked at). Anything else leaves
+    /// the sentinel in place: a pid that belongs to another process of the container, a stale
+    /// record, a renamed binary.
+    static func noteExecs(_ events: [HydrangeaGateEvent], now: Date = Date()) -> [AgentExecTap.Launch] {
+        var seen: [SeenExec] = []
+        for event in events where event.kind == .exec {
+            seen.append(SeenExec(
+                container: event.containerID, pid: event.pid,
+                executable: (event.target as NSString).lastPathComponent, comm: event.command,
+                at: event.timestamp))
+        }
+        guard !seen.isEmpty else { return [] }
+        recentExecs.append(contentsOf: seen)
+        recentExecs.removeAll { now.timeIntervalSince($0.at) > recentExecAge }
+        if recentExecs.count > recentExecLimit {
+            recentExecs.removeFirst(recentExecs.count - recentExecLimit)
+        }
+        return liveAgents.values.compactMap { live in
+            confirms(live) ? live.launch : nil
+        }
+    }
+
+    /// Whether a remembered exec confirms `live` (not yet upgraded, an engine whose pid is the
+    /// gate's).
+    static func confirms(_ live: LiveAgent) -> Bool {
+        guard !live.upgraded, live.launch.pidMatchesGate else { return false }
+        let launch = live.launch
+        // The kernel truncates a comm to 15 BYTES: a longer executable name matches by that prefix.
+        // A cut that falls inside a multi-byte character is not text, so it matches nothing (the
+        // sentinel stays: the safe side).
+        let truncated = launch.executable.utf8.count > 15
+            ? String(bytes: Array(launch.executable.utf8.prefix(15)), encoding: .utf8) : nil
+        return recentExecs.contains { exec in
+            exec.container == launch.container && Int64(exec.pid) == Int64(launch.pid)
+                && exec.at >= launch.launchedAt
+                && (exec.executable == launch.executable
+                    || (truncated != nil && exec.comm == truncated))
+        }
+    }
+
+    /// Forget what the gate of `container` reported (it went away).
+    static func forgetExecs(of container: String) {
+        recentExecs.removeAll { $0.container == container }
+    }
+
+    // MARK: The agent marker (state; the store ingests what these return)
+
+    /// The marked `environment` of `session`'s `container`: what the gate last said about it, with
+    /// `markerPid` as the agent's pid. Remembered, so the gate's later declarations carry the
+    /// mark for as long as the agent lives.
+    static func declareAgent(
+        _ session: SessionID, container: String, markerPid: UInt32
+    ) -> HydrangeaTraceEnvironment {
+        let key = Key(container: container, session: session)
+        // A session the gate has not reported yet borrows what it last said about the container,
+        // since the node keeps coverage per environment and `.unknown` would overwrite it.
+        let last = environments[key] ?? environments.first { $0.key.container == container }?.value
+        let environment = HydrangeaTraceEnvironment(
+            environment: last?.environment ?? HydrangeaTraceEnvironmentRef(.container, id: container),
+            coverage: last?.coverage ?? .unknown, gate: last?.gate ?? "",
+            // Roots are per session (its own worktree), never borrowed from a neighbour.
+            roots: environments[key]?.roots ?? [],
+            hostServices: last?.hostServices ?? [], agentPid: markerPid)
+        environments[key] = environment
+        return environment
+    }
+
+    /// The port launched `launch`: the declarations to ingest, in order. The marker with the
+    /// sentinel pid at once; the real pid too when the gate's exec record already confirms it (it
+    /// can arrive before the port returns the pid).
+    static func start(_ launch: AgentExecTap.Launch) -> [HydrangeaTraceEnvironment] {
+        // A launch that has already ended is never revived (a late or repeated notice), and neither
+        // is a launch an issued-later one of the session has replaced.
+        guard !endedLaunches.contains(launch) else { return [] }
+        if let current = liveAgents[launch.session]?.launch, launch.serial > 0,
+            current.serial > launch.serial
+        {
+            return []
+        }
+        let live = LiveAgent(launch: launch)
+        liveAgents[launch.session] = live
+        var out = [declareAgent(
+            launch.session, container: launch.container, markerPid: unconfirmedAgentPid)]
+        if confirms(live), let confirmed = confirm(launch) { out.append(confirmed) }
+        return out
+    }
+
+    /// The declaration with `launch`'s real pid, once, while `launch` is the session's live agent
+    /// on an engine whose pid is the gate's. Nil after the end, for a launch a newer one replaced,
+    /// or when already declared.
+    static func confirm(_ launch: AgentExecTap.Launch) -> HydrangeaTraceEnvironment? {
+        guard var live = liveAgents[launch.session], live.launch == launch, !live.upgraded,
+            launch.pidMatchesGate, launch.pid > 0
+        else { return nil }
+        live.upgraded = true
+        liveAgents[launch.session] = live
+        return declareAgent(launch.session, container: launch.container, markerPid: UInt32(launch.pid))
+    }
+
+    /// The end of `launch`'s run. Idempotent, and guarded by the launch itself: the late end of a
+    /// process a restart replaced changes nothing. The session's stored marker goes (a gate change
+    /// no longer carries a dead pid forward) and so does its live agent (its shell is no longer the
+    /// agent's).
+    static func end(_ launch: AgentExecTap.Launch) {
+        // Remembered whether or not it was ever seen live: a `started` that arrives after this
+        // (delivery out of order) must find the launch already over.
+        if !endedLaunches.contains(launch) {
+            endedLaunches.append(launch)
+            if endedLaunches.count > endedLaunchLimit {
+                endedLaunches.removeFirst(endedLaunches.count - endedLaunchLimit)
+            }
+        }
+        guard liveAgents[launch.session]?.launch == launch else { return }
+        liveAgents[launch.session] = nil
+        let key = Key(container: launch.container, session: launch.session)
+        if let stored = environments[key], stored.agentPid != nil {
+            environments[key] = withAgentPid(nil, stored)
+        }
+    }
+
+    /// `stored` with another agent pid (and nothing else changed).
+    private static func withAgentPid(
+        _ pid: UInt32?, _ stored: HydrangeaTraceEnvironment
+    ) -> HydrangeaTraceEnvironment {
+        HydrangeaTraceEnvironment(
+            environment: stored.environment, coverage: stored.coverage, gate: stored.gate,
+            roots: stored.roots, hostServices: stored.hostServices, agentPid: pid)
+    }
+
+    /// The gate of `container` is not `.active` (it left, or never was). Its VM generation may be
+    /// gone, so nothing the app learned about the guest's pids holds any more: the exec records are
+    /// forgotten, no live agent of the container can have its real pid confirmed later (a new
+    /// generation may give that pid to another process), and a REAL pid in a stored declaration is
+    /// replaced by the sentinel (while the session's agent is live: the marker still says where it
+    /// runs) or dropped (once it is not). The sentinel hides no evidence, so the gate's next
+    /// declarations carry it without harm. The node keeps its own copy of a real pid until the
+    /// run's `runFinished`, or until the next `environment` event of that (container, session)
+    /// overwrites it, which the declarations this change produces do at once.
+    static func gateLeft(container: String) {
+        forgetExecs(of: container)
+        for (session, live) in liveAgents where live.container == container && !live.upgraded {
+            var disowned = live
+            disowned.upgraded = true
+            liveAgents[session] = disowned
+        }
+        for (key, stored) in environments where key.container == container {
+            guard let pid = stored.agentPid, pid != unconfirmedAgentPid else { continue }
+            let alive = liveAgents[key.session]?.container == container
+            environments[key] = withAgentPid(alive ? unconfirmedAgentPid : nil, stored)
+        }
+    }
+
     /// The sink the engines report attributed execs and stops through (C3 E1): one per node, so a
     /// re-created node closes the previous node's before installing its own.
     static var engineSink: WorkspaceTraceSink?
@@ -111,6 +306,9 @@ extension AppStore {
     /// counter into a `kernelRing` gap. A batch that spans two generations is two observations.
     func feedHydrangeaTrace(gateEvents events: [HydrangeaGateEvent]) {
         guard let trace = hydrangeaNode?.trace, trace.configuration.enabled else { return }
+        for launch in HydrangeaGateTraceFeed.noteExecs(events, now: now()) {
+            feedHydrangeaTrace(agentConfirmed: launch)
+        }
         var observations: [HydrangeaTraceObservation] = []
         let shed = HydrangeaGateTraceFeed.takeShed(total: hydrangeaGateDroppedEventCount)
         if shed > 0 {
@@ -150,9 +348,11 @@ extension AppStore {
             await self?.hydrangeaGateSessionInfo(session)?.worktree
         }
         // The tap the serving delegate made and installed; making another would replace it.
-        let vmSink = vmManager.map { _ in
+        let vmSink = vmManager.map { manager in
             NucleicVMEndpointSecurity.makePump(
-                downstream: sink, roots: worktrees.closure, leaseTap: HydrangeaLeaseGuestTaps.shared.tap)
+                downstream: sink, roots: worktrees.closure, leaseTap: HydrangeaLeaseGuestTaps.shared.tap,
+                source: NucleicVMEndpointSecurity.TraceGatedSource(
+                    base: manager.endpointSecuritySource, isTraceOn: { sink.status == .active }))
         }
         #endif
         Task {
@@ -262,6 +462,11 @@ extension AppStore {
             return
         }
         guard let trace = hydrangeaNode?.trace, trace.configuration.enabled else { return }
+        // The gate left (or never was): its exec records say nothing about a later generation, and
+        // a real agent pid it confirmed must not be carried into one (it becomes the sentinel).
+        if case .active = change.status {} else {
+            HydrangeaGateTraceFeed.gateLeft(container: change.logicalName)
+        }
         let atMs = Self.hydrangeaTraceMs(now())
         var observations: [HydrangeaTraceObservation] = []
         for member in change.members {
@@ -282,20 +487,42 @@ extension AppStore {
     /// the engine's session exec once the process has started.
     func feedHydrangeaTrace(agentExec sessionID: SessionID, container: String, pid: Int32) {
         guard pid > 0, let trace = hydrangeaNode?.trace, trace.configuration.enabled else { return }
-        let key = HydrangeaGateTraceFeed.Key(container: container, session: sessionID)
-        // A session the gate has not reported yet borrows what it last said about the container,
-        // since the node keeps coverage per environment and `.unknown` would overwrite it.
-        let last = HydrangeaGateTraceFeed.environments[key]
-            ?? HydrangeaGateTraceFeed.environments.first { $0.key.container == container }?.value
-        let environment = HydrangeaTraceEnvironment(
-            environment: last?.environment ?? HydrangeaTraceEnvironmentRef(.container, id: container),
-            coverage: last?.coverage ?? .unknown, gate: last?.gate ?? "",
-            // Roots are per session (its own worktree), never borrowed from a neighbour.
-            roots: HydrangeaGateTraceFeed.environments[key]?.roots ?? [],
-            hostServices: last?.hostServices ?? [], agentPid: UInt32(pid))
-        HydrangeaGateTraceFeed.environments[key] = environment
+        let environment = HydrangeaGateTraceFeed.declareAgent(
+            sessionID, container: container, markerPid: UInt32(pid))
         trace.ingest([.environment(
             sessionID: sessionID, environment: environment, atMs: Self.hydrangeaTraceMs(now()))])
+    }
+
+    /// The port launched a session's agent CLI in `container`. The marker is declared at once with
+    /// the sentinel pid (it says where the agent's own tool calls run, and reclassifies nothing),
+    /// and the real pid follows once the gate's own exec record of that process, named like the
+    /// executable the port launched, confirms it (``feedHydrangeaTrace(agentConfirmed:)``).
+    func feedHydrangeaTrace(agentStarted launch: AgentExecTap.Launch) {
+        guard let trace = hydrangeaNode?.trace, trace.configuration.enabled else { return }
+        let atMs = Self.hydrangeaTraceMs(now())
+        trace.ingest(HydrangeaGateTraceFeed.start(launch).map {
+            .environment(sessionID: launch.session, environment: $0, atMs: atMs)
+        })
+    }
+
+    /// The gate's exec record confirms `launch`'s pid: declare it, once, while the launch is the
+    /// session's live agent. After the end, or for a launch a newer one replaced, nothing.
+    func feedHydrangeaTrace(agentConfirmed launch: AgentExecTap.Launch) {
+        guard let trace = hydrangeaNode?.trace, trace.configuration.enabled,
+            let environment = HydrangeaGateTraceFeed.confirm(launch)
+        else { return }
+        trace.ingest([.environment(
+            sessionID: launch.session, environment: environment,
+            atMs: Self.hydrangeaTraceMs(now()))])
+    }
+
+    /// The port reports the end of `launch`'s run. Idempotent, and guarded by the launch itself: the
+    /// late end of a process a restart replaced changes nothing. The session's stored marker goes, so
+    /// a later gate change no longer carries a dead pid forward, and its shell is no longer the
+    /// agent's. The declarations already in the trace stay as written; the summary reads them by
+    /// run.
+    func feedHydrangeaTrace(agentEnded launch: AgentExecTap.Launch) {
+        HydrangeaGateTraceFeed.end(launch)
     }
 
     /// One member's view of a container's environment: the gate text, the coverage that gate
@@ -307,7 +534,12 @@ extension AppStore {
         var facets: Set<HydrangeaTraceCoverage.Facet> = []
         let gate: String
         if case .active = change.status {
-            facets = [.processExec, .fileWrites, .network]
+            // NOT `.network`: the gate reports `connect` only. An unconnected `sendto`/`sendmsg`
+            // leaves no event, so "no connect seen" does not prove the step did not reach the
+            // network (the owner's decision of 2026-12-14: stop claiming it until a send hook
+            // exists). Put `.network` back with that hook. A declaration without the facet means
+            // "network not covered" to every reader, old or new.
+            facets = [.processExec, .fileWrites]
             // A scratch box has no hydrashell of its own.
             if !change.isScratch { facets.insert(.shellCommands) }
             if change.credentialRules > 0 { facets.insert(.credentialReads) }

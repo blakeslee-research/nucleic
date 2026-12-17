@@ -143,8 +143,13 @@ import Testing
         #expect(files == 2 * (client.count + host.count))
         // 264 at the v2 freeze; 270 with B5's three lane kinds (2026-10-14, reviewed exception);
         // 272 with B9 W4's `laneRoleSwitch` (2026-11-08, owner decision: a new vector); 288 with
-        // the eight bridged-direct kinds (2026-12-06, owner-approved plan, reviewed exception).
-        #expect(files == 288)
+        // the eight bridged-direct kinds (2026-12-06, owner-approved plan, reviewed exception);
+        // 292 with `previewIntelligence` / `intelligencePreview` (2026-12-14, remote rail preview,
+        // capability-gated by `canPreviewIntelligence`; pending owner review).
+        // 296 (per tree: 4 more files) with the batched lock request and its decision (OPT-1.5 wire part, 2026-12-14, names
+        // owner-approved): `hydrangeaLockTryAcquire` / `hydrangeaLockTryDecision`, one spelling in
+        // both dialects, so the four new pairs are byte-identical in `v1/` and `v2/`.
+        #expect(files == 296)
     }
 
     private static func discriminator(of json: Data) throws -> String? {
@@ -245,6 +250,18 @@ import Testing
         requestID: "request-1", projectUUID: uuid, domainRef: "main",
         sessionID: sid.rawValue, paths: ["Sources/App.swift"], requiredHeads: [hydrangeaHead])
 
+    /// OPT-1.5: the batched lock request and its decision (no epoch: the plain shape; the
+    /// epoch-bearing forms are pinned inline below).
+    private static let hydrangeaLockTry = HydrangeaLockTryRequest(
+        requestID: "request-1", projectUUID: uuid, domainRef: "main",
+        sessionID: "user@device-1#01234567-89ab-cdef-0123-456789abcdef",
+        paths: ["Sources/App.swift", "Sources/Lib.swift"])
+
+    private static let hydrangeaLockTryDecision = HydrangeaLockTryDecision(
+        requestID: "request-1", projectUUID: uuid, domainRef: "main",
+        sessionID: "user@device-1#01234567-89ab-cdef-0123-456789abcdef",
+        granted: ["Sources/App.swift"], denied: ["Sources/Lib.swift"])
+
     private static let directOffer = DirectPunchOffer(candidates: [], natClass: .cone, token: bytes)
 
     private static let tombstone = CredentialTombstone(
@@ -344,6 +361,7 @@ import Testing
         .hydrangeaShardAck(HydrangeaShardAck(requestID: "request-1", ids: ["shard-1"])),
         .hydrangeaLockAcquire(hydrangeaLock),
         .hydrangeaLockRelease(hydrangeaLock),
+        .hydrangeaLockTryAcquire(hydrangeaLockTry),
         .registerLiveActivity("push-token", "activity-1"),
         .endLiveActivity("activity-1"),
         .registerPushToStartToken("push-to-start-token"),
@@ -367,6 +385,8 @@ import Testing
         .composerTyping(WireComposerTyping(sessionID: sid, text: "draft", active: true)),
         .updateSettings(SyncedSettings(resolveApprovalsViaCloud: true)),
         .setSessionIntelligence(sid, 4),
+        .previewIntelligence(WireIntelligencePreviewRequest(
+            requestID: "preview-1", prompt: "fix the crash on launch", sessionID: sid)),
         .directOffer(directOffer),
         .directSelect(DirectSelect(ip: "127.0.0.1", port: 51900)),
         .agentLoginBegin(WireAgentLoginBegin(
@@ -464,6 +484,7 @@ import Testing
         .hydrangeaLockDecision(HydrangeaLockDecisionMsg(
             requestID: "request-1", projectUUID: uuid, domainRef: "main",
             sessionID: sid.rawValue, outcome: .granted)),
+        .hydrangeaLockTryDecision(hydrangeaLockTryDecision),
         .hydrangeaLockLedgerAdvanced(hydrangeaHead),
         .toolSummaries(ToolSummaryBatch(
             sessionID: sid, summaries: [ToolSummaryLine(toolCallID: "tool-1", line: "Ran git status")])),
@@ -489,6 +510,9 @@ import Testing
             batchIndex: 0, casts: [], complete: true, tipSeq: 2, reset: true)),
         .settings(SyncedSettings(resolveApprovalsViaCloud: true)),
         .intelligenceCatalog(intelligenceCatalog),
+        .intelligencePreview(WireIntelligencePreview(
+            requestID: "preview-1", purpose: "debugging",
+            routes: intelligenceCatalog.routes, error: nil)),
         .directAnswer(directOffer),
         .directGo,
         .directDecline("symmetric NAT"),
@@ -1158,5 +1182,121 @@ private extension Data {
         #expect(advertised.canServeHydrangeaTrace)
         let cbor = try CBOREncoder().encode(advertised)
         #expect(try CBORDecoder().decode(WireClientCapabilities.self, from: cbor) == advertised)
+    }
+}
+
+/// OPT-1.5 wire part: the batched lock request and its decision. The corpus holds the plain forms
+/// (`hydrangeaLockTryAcquire.json`, `hydrangeaLockTryDecision.json`, both dialects, byte-identical:
+/// the names are new, so there is no `carbon*` spelling); this suite pins what the corpus does not:
+/// the epoch-bearing forms (the optional `authorityEpoch` is carried from the first release so the
+/// wire form never changes again), the refusal spellings, the limit, the same spelling in both
+/// dialects, and the capability key `canTryAcquireLocks` (encoded only when true).
+@Suite struct HydrangeaLockTryWireFormTests {
+    private static let uuid = UUID(uuidString: "01234567-89AB-CDEF-0123-456789ABCDEF")!
+
+    private static func pin<T: Codable & Equatable>(
+        _ value: T, json: String, cborHex: String, sourceLocation: SourceLocation = #_sourceLocation
+    ) throws {
+        for wireDialect in HydrangeaWireDialect.allCases {
+            let encodedJSON = String(
+                decoding: try ProtocolJSON.encode(value, wireDialect: wireDialect), as: UTF8.self)
+            #expect(encodedJSON == json, sourceLocation: sourceLocation)
+            let encodedCBOR = try CBOREncoder(wireDialect: wireDialect).encode(value)
+            #expect(encodedCBOR.hexString == cborHex, sourceLocation: sourceLocation)
+            #expect(
+                try ProtocolJSON.decode(T.self, from: Data(json.utf8)) == value,
+                sourceLocation: sourceLocation)
+            #expect(
+                try CBORDecoder().decode(T.self, from: Data(hex: cborHex)) == value,
+                sourceLocation: sourceLocation)
+        }
+    }
+
+    @Test func theRequestCarriesAnEpochOnlyWhenOneIsGiven() throws {
+        let plain = HydrangeaLockTryRequest(
+            requestID: "request-1", projectUUID: Self.uuid, domainRef: "main",
+            sessionID: "user@device-1", paths: ["a"])
+        #expect(plain.authorityEpoch == nil)
+        let text = String(decoding: try ProtocolJSON.encode(plain), as: UTF8.self)
+        #expect(!text.contains("authorityEpoch"), "omitted when nil: the plain frame is unchanged")
+        try Self.pin(
+            HydrangeaLockTryRequest(
+                requestID: "request-1", projectUUID: Self.uuid, domainRef: "main",
+                sessionID: "user@device-1", paths: ["a"], authorityEpoch: 7),
+            json: #"{"authorityEpoch":7,"domainRef":"main","formatVersion":1,"paths":["a"],"projectUUID":"01234567-89AB-CDEF-0123-456789ABCDEF","requestID":"request-1","sessionID":"user@device-1"}"#,
+            cborHex: "a765706174687381616169646f6d61696e526566646d61696e6972657175657374494469726571756573742d316973657373696f6e49446d75736572406465766963652d316b70726f6a65637455554944782430313233343536372d383941422d434445462d303132332d3435363738394142434445466d666f726d617456657273696f6e016e617574686f7269747945706f636807")
+    }
+
+    @Test func theDecisionCarriesAnEpochAndARefusalOnlyWhenGiven() throws {
+        let plain = HydrangeaLockTryDecision(
+            requestID: "request-1", projectUUID: Self.uuid, domainRef: "main",
+            sessionID: "user@device-1", granted: ["a"], denied: ["b"])
+        let text = String(decoding: try ProtocolJSON.encode(plain), as: UTF8.self)
+        #expect(!text.contains("authorityEpoch") && !text.contains("refusal"))
+        try Self.pin(
+            HydrangeaLockTryDecision(
+                requestID: "request-1", projectUUID: Self.uuid, domainRef: "main",
+                sessionID: "user@device-1", granted: [], denied: [], refusal: .staleEpoch,
+                authorityEpoch: 9),
+            json: #"{"authorityEpoch":9,"denied":[],"domainRef":"main","granted":[],"projectUUID":"01234567-89AB-CDEF-0123-456789ABCDEF","refusal":"staleEpoch","requestID":"request-1","sessionID":"user@device-1"}"#,
+            cborHex: "a86664656e69656480676772616e74656480677265667573616c6a7374616c6545706f636869646f6d61696e526566646d61696e6972657175657374494469726571756573742d316973657373696f6e49446d75736572406465766963652d316b70726f6a65637455554944782430313233343536372d383941422d434445462d303132332d3435363738394142434445466e617574686f7269747945706f636809")
+    }
+
+    @Test func theRefusalSpellingsAndTheLimitAreFrozen() {
+        typealias R = HydrangeaLockTryDecision.Refusal
+        #expect(R.notAuthority.rawValue == "notAuthority")
+        #expect(R.staleEpoch.rawValue == "staleEpoch")
+        #expect(R.tooManyPaths.rawValue == "tooManyPaths")
+        #expect(R.closing.rawValue == "closing")
+        #expect(R.notPermitted.rawValue == "notPermitted")
+        #expect(HydrangeaLockTryLimits.maxPaths == 256)
+    }
+
+    /// New after the rename: one spelling in both dialects, for the tag and for the payload key.
+    @Test(arguments: HydrangeaWireDialect.allCases)
+    func theTagsAndPayloadKeysHaveOneSpellingInBothDialects(wireDialect: HydrangeaWireDialect) throws {
+        let request = ClientMsg.hydrangeaLockTryAcquire(HydrangeaLockTryRequest(
+            requestID: "r", projectUUID: Self.uuid, domainRef: "main", sessionID: "s", paths: []))
+        let decision = HostMsg.hydrangeaLockTryDecision(HydrangeaLockTryDecision(
+            requestID: "r", projectUUID: Self.uuid, domainRef: "main", sessionID: "s",
+            granted: [], denied: []))
+        #expect(ProtocolJSON.tag(of: request, wireDialect: wireDialect) == "hydrangeaLockTryAcquire")
+        #expect(ProtocolJSON.tag(of: decision, wireDialect: wireDialect) == "hydrangeaLockTryDecision")
+        let requestJSON = try JSONSerialization.jsonObject(
+            with: ProtocolJSON.encode(request, wireDialect: wireDialect)) as? [String: Any]
+        let decisionJSON = try JSONSerialization.jsonObject(
+            with: ProtocolJSON.encode(decision, wireDialect: wireDialect)) as? [String: Any]
+        #expect(requestJSON?.keys.sorted() == ["hydrangeaLockTry", "t"])
+        #expect(decisionJSON?.keys.sorted() == ["hydrangeaLockTryDecision", "t"])
+        #expect(try ProtocolJSON.decode(ClientMsg.self, from: ProtocolJSON.encode(request, wireDialect: wireDialect)) == request)
+        #expect(try ProtocolJSON.decode(HostMsg.self, from: ProtocolJSON.encode(decision, wireDialect: wireDialect)) == decision)
+    }
+
+    @Test func theCapabilityIsEncodedOnlyWhenTrueAndDefaultsFalse() throws {
+        var caps = WireCapabilities(canModifyToolInput: true, allowAlwaysScopes: [])
+        #expect(!caps.canTryAcquireLocks)
+        let off = try ProtocolJSON.encodeToString(caps)
+        #expect(!off.contains("canTryAcquireLocks"), "every Welcome an older host sends stays byte-identical")
+        let cborOff = try CBOREncoder().encode(caps)
+        caps.canTryAcquireLocks = true
+        let on = try ProtocolJSON.encodeToString(caps)
+        #expect(on.contains(#""canTryAcquireLocks":true"#))
+        // The only difference between the two documents is that one key.
+        guard case .object(var object) = try JSONValue(parsing: Data(on.utf8)) else {
+            Issue.record("capabilities did not encode as an object")
+            return
+        }
+        object["canTryAcquireLocks"] = nil
+        #expect(try ProtocolJSON.encodeToString(JSONValue.object(object)) == off)
+        // CBOR, the actual wire.
+        let cborOn = try CBOREncoder().encode(caps)
+        #expect(cborOn != cborOff)
+        #expect(try CBORDecoder().decode(WireCapabilities.self, from: cborOn).canTryAcquireLocks)
+        #expect(!(try CBORDecoder().decode(WireCapabilities.self, from: cborOff)).canTryAcquireLocks)
+        #expect(try ProtocolJSON.decode(WireCapabilities.self, fromString: off).canTryAcquireLocks == false)
+        // An older reader (a struct that has never heard of the key) ignores it.
+        struct Older: Codable { let canModifyToolInput: Bool; let allowAlwaysScopes: [AlwaysScope] }
+        let older = try ProtocolJSON.decode(Older.self, fromString: on)
+        #expect(older.canModifyToolInput)
     }
 }
