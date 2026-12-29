@@ -16495,6 +16495,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         sessionActivities[sessionID]
     }
 
+    /// The Home status area's live half: what each local *top-level* chat is doing right now, and
+    /// how many workers under each supervisor are mid-turn. A separate observable (and a `let`
+    /// here, so reaching it tracks nothing on the store) so its per-tool-call writes wake only the
+    /// Home rows that read it — see `ChatActivityBoard`.
+    public let chatActivity = ChatActivityBoard()
+
     /// Each worker's recent lock moments, folded from the same batches as `sessionActivities` and
     /// published in its session facet — a peer never receives a worker's events, and the ledger
     /// attributes the locks to the supervisor, so the facet is the only way a remote Workers panel
@@ -19866,6 +19872,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         runtimePruneCheckedUpdates[id] = nil
         runtimePrunePendingUpdates[id] = nil
         sessionActivities[id] = nil  // nothing left to be doing anything
+        chatActivity.forget(id)
         workerTokenTallies[id] = nil  // …and nothing left to have cost anything
         workerLockTrails[id] = nil
         publishedPullRequestFacets[id] = nil
@@ -22375,6 +22382,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             let next = SessionActivity.advanced(
                 from: current, by: batch, relativeTo: snapshot.session.worktreePath)
             if next != current { sessionActivities[sessionID] = next }
+            // …whether it counts toward its supervisor's "N subagents working" on the Home area…
+            chatActivity.noteWorker(
+                sessionID,
+                root: snapshot.session.rootSpawnedBySessionID
+                    ?? snapshot.session.spawnedBySessionID ?? sessionID,
+                active: next != nil)
             // …the lock moments a remote Workers panel shows (published in the facet below)…
             let locks = batch.compactMap { event -> NoteLock? in
                 guard case .note(let note) = event.kind else { return nil }
@@ -22387,6 +22400,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // …and what it has cost so far, so the supervisor's header token count follows its
             // workers' spend live rather than only after a relaunch's transcript fold.
             advanceWorkerTokens(sessionID, by: batch)
+        } else {
+            // A user-started chat's live line, for the Home status area. On its own observable
+            // rather than `sessionActivities`, so the Workers panel and the session facet (which
+            // publishes `sessionActivities` as `workerActivity`) are untouched by it.
+            chatActivity.fold(batch, for: sessionID, relativeTo: snapshot.session.worktreePath)
         }
         // This batch may have flipped whether any chat in the project is mid-turn — the gate the
         // auto-integrate countdown waits on. Re-evaluate it: a turn ending in the last working chat

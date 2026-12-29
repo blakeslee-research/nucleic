@@ -457,18 +457,8 @@ private struct WorkerPanelRow: View {
             .padding(.bottom, 6)
     }
 
-    /// The glyph for a live reading: the tool's own icon when it's in a tool call, and a phase
-    /// glyph otherwise — so the row's second line is legible at a glance, before it's read.
-    private func glyph(for activity: SessionActivity) -> String {
-        guard let toolName = activity.toolName else {
-            switch activity.kind {
-            case .thinking: return "brain"
-            case .responding: return "text.bubble"
-            default: return "ellipsis"
-            }
-        }
-        return TranscriptRow.toolIcon(toolName)
-    }
+    /// The glyph for a live reading (shared with the Home status area — `SessionActivity.glyph`).
+    private func glyph(for activity: SessionActivity) -> String { activity.glyph }
 
     private var detail: some View {
         VStack(alignment: .leading, spacing: 6) {
