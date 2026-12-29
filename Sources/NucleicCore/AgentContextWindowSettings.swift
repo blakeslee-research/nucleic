@@ -8,7 +8,7 @@ import Foundation
 /// 900K headroom point. Keeping both launch shapes here prevents the Settings toggle from quietly
 /// meaning something different depending on the selected harness.
 ///
-/// Claude's own 1M-window models (Fable 5.2, Opus/Sonnet/Haiku 5.5, `[1m]` SKUs) are a separate
+/// Claude's own 1M-window models (Fable 5.2, Opus/Sonnet 5.6, Opus/Sonnet/Haiku 5.5, `[1m]` SKUs) are a separate
 /// case: Claude Code 2.1.3xx moved their "auto" compaction point from 1M down to 400K to cut cost on
 /// long sessions. Nucleic follows that default unless the user opts back into 1M, and Orchestra runs
 /// (the supervisor and every spawned worker) always get 1M: a supervisor that compacts away its plan
@@ -45,8 +45,11 @@ public enum AgentContextWindowSettings {
     public static func isClaudeOneMillionModel(_ model: String?) -> Bool {
         guard let model, model.hasPrefix("claude-") else { return false }
         if model.contains("[1m]") { return true }
-        return ["claude-fable", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]
-            .contains { model.hasPrefix($0) }
+        return [
+            "claude-fable",
+            "claude-opus-5-6", "claude-sonnet-5-6",
+            "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5",
+        ].contains { model.hasPrefix($0) }
     }
 
     /// Whether a Claude run of `model` compacts at 1M rather than Claude Code's 400K default:

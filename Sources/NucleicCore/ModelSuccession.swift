@@ -13,8 +13,10 @@ public enum ModelSuccession {
     public static let successors: [String: String] = [
         "claude-fable-5": "claude-fable-5-2",
         "claude-fable-5-1": "claude-fable-5-2",
-        "claude-opus-5": "claude-opus-5-5",
-        "claude-sonnet-5": "claude-sonnet-5-5",
+        "claude-opus-5": "claude-opus-5-6",
+        "claude-opus-5-5": "claude-opus-5-6",
+        "claude-sonnet-5": "claude-sonnet-5-6",
+        "claude-sonnet-5-5": "claude-sonnet-5-6",
         "gpt-5.6-sol": "gpt-6.1-sol",
         "gpt-6-sol": "gpt-6.1-sol",
         "gpt-5.6-luna": "gpt-6-luna",

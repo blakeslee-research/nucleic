@@ -108,7 +108,7 @@ public enum OrchestrationMode {
     /// The model a routed worker falls back to when the router can't resolve one — no provider
     /// probed yet at launch, or every candidate is quota-blocked. Matches the fixed worker default
     /// Orchestra shipped with, so the fallback is the behavior users already knew.
-    public static let intelligentWorkerFallbackModel = "claude-sonnet-5-5"
+    public static let intelligentWorkerFallbackModel = "claude-sonnet-5-6"
 
     /// Whether the worker-model setting selects Intelligent (routed per task) rather than a SKU.
     public static func isIntelligentWorkerModel(_ model: String?) -> Bool {
