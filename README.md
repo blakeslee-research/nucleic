@@ -2,275 +2,214 @@
 
 **Nucleic is where agents live.**
 
-Nucleic is a macOS app for running many coding agents at once. Each agent works in its own git worktree and branch, asks before it does anything risky, and hands back a diff you can review and merge. A companion iPhone app lets you follow sessions and answer approvals when you are away from the Mac.
+Nucleic is a native macOS app for running many coding agents at once, across every machine you own. Each agent gets an isolated workspace, asks before it does anything risky, and keeps its work backed up on your other devices as it goes. An iPhone app lets you follow sessions and answer approvals from anywhere.
 
-It drives the agent CLIs you already have, using your existing accounts: Claude Code, Codex, Grok, and any agent that speaks the [Agent Client Protocol](https://agentclientprotocol.com) (ACP).
+It works with Claude Code, Codex, Grok, Gemini through Google Antigravity, and any agent that speaks the [Agent Client Protocol](https://agentclientprotocol.com).
 
-Nucleic is pre-1.0 beta software. The Mac and iPhone apps are in active use; the Windows and Linux desktop apps are still being built.
+**[Download the latest canary for macOS](https://updates.nucleic.blakeslee.xyz/canary/latest)**
+
+Requires macOS 27 on Apple silicon. Releases are signed with a Developer ID, notarized by Apple and updated in the app. Canary is the earliest public channel, so expect some rough edges.
+
+## At a glance
+
+- A Swift 6 codebase with strict concurrency, shared by the Mac app, the iPhone app and headless Linux and Windows hosts
+- A peer-to-peer storage and sync layer with end-to-end encryption, content-addressed storage and distributed locks
+- A custom Linux distribution, a Rust-based shell and a Linux security module, all built for agents
+- Linux containers and full macOS and Linux virtual machines, run in-process on Apple's virtualization frameworks
+- More than 4,000 automated tests, plus frozen wire-format fixtures that catch protocol breaks between releases
 
 ## Contents
 
-- [How it works](#how-it-works)
-- [Features](#features)
+- [Hydrangea](#hydrangea)
+- [The agent runtime](#the-agent-runtime)
+- [The app](#the-app)
 - [Supported agents](#supported-agents)
-- [Requirements](#requirements)
-- [Getting started](#getting-started)
 - [Architecture](#architecture)
-- [Repository layout](#repository-layout)
-- [Development](#development)
-- [Branches and releases](#branches-and-releases)
 - [Security and privacy](#security-and-privacy)
-- [Documentation](#documentation)
+- [Project status](#project-status)
+- [Repository guide](#repository-guide)
 - [License](#license)
 
-## How it works
+## Hydrangea
 
-1. Add a git repository to Nucleic as a project.
-2. Start a session: choose a model, a base branch and an effort level, then write a prompt.
-3. Nucleic creates a worktree on a new `nucleic/<name>` branch, runs the project's setup script if there is one, and launches the agent there.
-4. The transcript and diff update as the agent works. When it wants to run a gated command or edit, the session pauses until you answer.
-5. When the work is done, merge, rebase or squash it, open a pull request, or discard it.
+A coding agent is normally one process on one computer. If the laptop closes, the work stops. If the disk fails, uncommitted work is gone.
 
-Because every session has its own checkout, several agents can work on one repository without overwriting each other's files. Sessions that need an answer are listed first.
+Hydrangea is the layer that removes that dependency. It joins a person's devices into a private mesh, keeps encrypted copies of each session on several of them, and lets a session continue on a different machine. There is no central server holding the data. Hydrangea is its own Swift package, with a headless daemon, `hydrangead`, for machines that don't run the Mac app.
 
-## Features
+### Encrypted, content-addressed storage
 
-### Sessions and review
+Hydrangea captures each session's transcript, unpushed git history, uncommitted files and git index. It splits them into shards of up to 2 MB, encrypts them, and names each one by the SHA-256 hash of its ciphertext.
 
-- Streaming transcripts with collapsible reasoning and tool calls, stored locally and replayed when you reopen a session.
-- Diffs measured from a fixed base commit, including uncommitted changes.
-- File tree, editor and terminal panels beside the chat.
-- A Build & Run panel that detects a project's build commands and streams their output.
-- An idea inbox: press <kbd>⌘T</kbd> to save a task, then dispatch it as a session later.
+- Encryption is AES-256-GCM with HKDF-derived keys for each project. The nonce is derived from the plaintext with HMAC, so identical data encrypts to the same shard and is stored and sent only once.
+- Any device can check a shard by hashing it, without having the key to read it. Shards are checked on every read and write, and damaged ones are quarantined.
+- Replica placement uses rendezvous hashing. Every device works out the same placement from the same device list, so there is no placement map to keep in sync.
 
-### Approvals
+[Sharding design](docs/HYDRANGEA_SHARDING.md)
 
-Requests are classified by risk, such as read-only, write, network or destructive. You can allow or deny a request, allow a tool for the rest of the session, or edit the input before allowing it if the agent supports that. A request can be answered from the Mac or a paired iPhone, and the first answer applies everywhere.
+### Private networking
 
-### Nucleic Control
+Devices connect over the local network, a tailnet or a relay. All three carry the same traffic, encrypted end to end with the [Noise protocol](https://noiseprotocol.org): `XXpsk0` for pairing and `IK` for reconnecting.
 
-Control projects are repositories that Nucleic clones and manages under `~/.nucleic/control/`. New projects use Control by default. Their sessions run in a Linux container built on Apple's [`containerization`](https://github.com/apple/containerization) framework. Shims around `git` and `gh` report what each command did, so Nucleic does not have to infer it from the agent's output.
+A relayed connection can upgrade to a direct one through UDP hole punching. The punched socket then carries a custom reliable, ordered transport written against POSIX sockets, so it works the same way on macOS and Linux. The relay is a Cloudflare Worker that only forwards ciphertext.
 
-Three features depend on Control:
+[Sync protocol](docs/SYNC_PROTOCOL.md)
 
-| Feature | What it does |
-| --- | --- |
-| Autoship | Merges a session's branch when its work is complete. A queue handles one merge at a time per target branch, and a conflict stops the merge and asks for help. |
-| Orchestra | Lets one agent split a task among worker sessions. Each worker has its own transcript, approvals and file-lock scope. Most developed for Claude Code. |
-| nvrsion (beta) | Replaces per-session worktrees with a shared trunk. Agents lock one file for one edit, and each edit is committed as it lands. Off by default. |
+### Distributed file locks
+
+When several agents share a codebase, they need to agree on who may edit each file, even when they run on different machines. Hydrangea records locks in an append-only ledger, and every device rebuilds the same lock table by replaying it.
+
+Releases are fenced. A device does not treat a file as unlocked until it has received the version written by the previous holder. This prevents an agent from taking a lock and then editing a stale copy.
+
+[Locking design](docs/LOCKING.md)
+
+### Continuity and failover
+
+Sessions can be sent to another machine or queued for whichever one is free. Hydrangea can also elect a warm standby for a live session. The standby follows the session's files and transcript so that it can take over if the original host disappears.
+
+Each session has an ownership generation that increases when it changes hands. If the old host comes back, it sees the newer generation and steps down, so two machines don't continue the same session. Automatic failover is opt-in.
+
+[Session transfer](docs/MESH_TRANSFER.md) · [Failover design](docs/AGENT_RESUSCITATION.md)
+
+## The agent runtime
+
+Agents need an environment that is isolated, reproducible and observable. Nucleic provides most of that stack itself.
+
+### hydrangeaOS
+
+hydrangeaOS is a Debian-based Linux distribution for agent workloads. It is built from a pinned package snapshot and has its own packages, init process and image tiers. It is the default operating system inside Nucleic's agent containers.
+
+[hydrangeaOS design](docs/HYDRANGEAOS.md)
+
+### hydrashell
+
+hydrashell is a Bash-compatible shell built on a fork of [brush](https://github.com/reubeno/brush), which is written in Rust. It replaces the system shell in hydrangeaOS and reports commands as structured events. Nucleic can then show what an agent ran without parsing terminal output. A differential test corpus compares its behavior with Bash.
+
+[hydrashell design](docs/HYDRASHELL.md)
+
+### Kernel gate
+
+The kernel gate is a Linux security module that observes and controls file access by agents. It connects Hydrangea's file locks to the kernel, so a write to a file locked by another agent can be refused whichever program attempts it. It is tested under QEMU and is not yet enabled in shipped builds.
+
+[Kernel gate design](docs/HYDRANGEAOS_KERNEL_GATE.md)
 
 ### Containers and virtual machines
 
-Agents can request disposable Linux containers, Linux VMs and macOS VMs for work that should not run on your machine. The VMs have a screen the agent can see and control, which is useful for testing GUI apps. macOS VMs can run Xcode builds and the iOS Simulator. The tools available vary by agent.
+Nucleic runs containers inside lightweight VMs using a patched copy of Apple's [`containerization`](https://github.com/apple/containerization) framework, with no background service. The patches add features such as process-group signals and a memory balloon that returns unused memory to the Mac. Approvals and git events travel over vsock, so the container's control plane needs no open network port.
 
-### Hydrangea
+Agents can also request full macOS and Linux VMs. A native agent inside each VM lets them read the accessibility tree, take screenshots, click and type. An agent can build a Mac app, launch it and check the result on screen in a disposable machine.
 
-Hydrangea is the storage and networking layer under Nucleic. It keeps encrypted snapshots of sessions and their working trees, replicates them between your devices, coordinates file locks, and moves sessions from one host to another. Devices connect over the local network, a tailnet, or an encrypted relay. It is a separate Swift package in [`hydrangea/`](hydrangea/README.md).
+[Container isolation](docs/CONTAINER_ISOLATION.md) · [macOS VMs](docs/MACOS_VM.md) · [Linux VMs](docs/LINUX_VM.md)
 
-### Other integrations
+## The app
 
-- [Knowledge graph](docs/KNOWLEDGE_GRAPH.md): project notes and decisions that agents can search and update across sessions.
-- [Obsidian](docs/OBSIDIAN_INTEGRATION.md): permission-gated access to a local vault.
-- [MCP](docs/MCP.md): connect your own MCP servers to agents.
+### Parallel sessions
+
+Each session normally has its own git worktree and branch, so agents can work on one repository without overwriting each other. The app streams each transcript, tracks the diff and lists the sessions that need an answer first. Finished work can be merged, rebased, squashed, opened as a pull request or discarded.
+
+### Approvals
+
+Requests are classified by risk, including network access, destructive commands and commands that run on the Mac itself. You can allow or deny a request, allow a tool for the rest of the session, or edit the input first if the agent supports it. You can answer on the Mac or the iPhone, and the first answer applies everywhere.
+
+### Nucleic Control
+
+New projects use Nucleic Control, where Nucleic manages the repository and runs its agents in containers. Three features build on it:
+
+| Feature | What it does |
+| --- | --- |
+| Autoship | Merges a session's branch when the work is complete. A queue handles one merge at a time per target branch and stops for help on a conflict. |
+| Orchestra | Lets one agent plan a task and split it among worker sessions, each with its own transcript, approvals and file locks. |
+| nvrsion (beta) | Replaces separate branches with a shared trunk. Agents lock one file for one edit, and each edit is committed as it lands. |
+
+### Shared context
+
+- A [knowledge graph](docs/KNOWLEDGE_GRAPH.md) for each project stores decisions and lessons that agents can search and update across sessions.
+- An [Obsidian integration](docs/OBSIDIAN_INTEGRATION.md) gives agents permission-gated access to a local vault.
+- [MCP support](docs/MCP.md) connects agents to external tools.
 
 ## Supported agents
 
 | Agent | Connection |
 | --- | --- |
-| Claude Code | `claude`, using stream-json and an MCP approval server |
-| Codex | `codex app-server`, with `codex exec` for unattended runs |
-| Grok | `grok -p`, with approvals through a pre-tool hook |
-| OpenCode | ACP |
-| OpenClaw | ACP; requires a running OpenClaw Gateway |
-| Hermes | ACP |
-| Cursor Agent | ACP |
+| Claude Code | Streaming JSON with an MCP approval server |
+| Codex | JSON-RPC app server, with a separate mode for unattended runs |
+| Grok | Streaming JSON with approvals through a pre-tool hook |
 | Google Antigravity | ACP; runs Gemini models |
-| Custom | Any ACP-compatible executable you configure |
+| OpenCode, OpenClaw, Hermes, Cursor Agent | ACP |
+| Custom | Any ACP-compatible executable |
 
-Choosing a model also chooses the agent that runs it. Features vary between agents; [Backend adapters](docs/ADAPTERS.md) covers the differences.
-
-## Requirements
-
-To run Nucleic:
-
-- An Apple silicon Mac with macOS 27
-- At least one supported agent and an account for it
-- For the companion app, an iPhone with iOS 18.1 or later
-- Optionally, the [`gh`](https://cli.github.com) CLI for pull requests
-
-To build it, you also need:
-
-- Xcode with the macOS 27 SDK
-- The Swift toolchain named in [`.swift-version`](.swift-version)
-- Node.js and npm for the Cloudflare Workers and the Obsidian plugin
-- Go, only if you build the optional Tailnet transport
-
-## Getting started
-
-```sh
-git clone https://github.com/blakeslee-research/nucleic.git
-cd nucleic
-git switch dev
-./scripts/install-git-hooks.sh
-make run
-```
-
-`make run` builds and launches the development version, whose process is named `nucleic-local`. The first build takes longer because SwiftPM has to fetch and compile the dependencies.
-
-To build an app bundle instead, run `make app-dev`. This also builds TailscaleKit, so it needs Xcode and Go. The result is `dist/Nucleic Dev.app`.
-
-The container kernel and sandbox images are downloaded the first time they are needed. If those packages are private, Nucleic needs a GitHub token with the `read:packages` scope. See [Container runtime](BUILD.md#container-runtime-sandboxing).
-
-### iPhone app
-
-Open `ios/NucleicRemote/NucleicRemote.xcodeproj` in Xcode and run the `NucleicRemote` scheme. Pair it by scanning the QR code shown by the Mac app, or choose "Explore a demo" to try it without a Mac. The [iPhone app README](ios/NucleicRemote/README.md) has more detail.
+You use your own agent accounts. Features vary between agents; [Backend adapters](docs/ADAPTERS.md) covers the differences.
 
 ## Architecture
 
 ```text
- Claude Code   Codex   Grok   ACP agents
-       \         |       |        /
-        +--------+-------+-------+
-                     |
-              backend adapters
-                     |
-             SessionController       one per session, sole writer
-                     |
-       +-------------+--------------+
-       |             |              |
-    Mac app     local storage    sync host
-                JSONL, SQLite       |
-                              iPhone and other hosts
+      Claude Code, Codex, Grok, ACP agents
+                       |
+               backend adapters
+                       |
+               SessionController         one actor per session, sole writer
+                       |
+       +---------------+----------------+
+       |               |                |
+    Mac app      local storage      Hydrangea
+                 JSONL, SQLite          |
+                           +------------+------------+
+                           |            |            |
+                        iPhone     other Macs   Linux hosts
 ```
 
-Each adapter converts its agent's output into a shared event format. A `SessionController` actor gives those events a single order and is the only writer of session state. The Mac app, the database and remote clients all subscribe to it.
+The agents have different protocols, approval models and session formats. An adapter for each one converts its output into a shared stream of events.
 
-Transcripts are append-only JSONL files. Session metadata is stored in SQLite through [GRDB](https://github.com/groue/GRDB.swift).
+A `SessionController` actor gives those events a single order and is the only code that writes a session's state. The interface, database and remote devices all subscribe to the same stream. This keeps them consistent without locks spread through the app, and a slow phone connection cannot hold up an agent.
 
-`NucleicCore` holds the application logic and has no UI code. It is shared by the Mac app and two headless hosts: `nucleicd` on Linux and `nucleic-hostd` on Windows.
+The core has no UI code. The same Swift code runs in the Mac app, in a static Linux binary for cloud runners and in the Windows host, where a WinUI interface is in development.
 
-Start with [Runtime architecture](docs/RUNTIME_ARCHITECTURE.md) for the object graph, event pipeline and concurrency model.
-
-## Repository layout
-
-| Path | Contents |
-| --- | --- |
-| `Sources/NucleicApp` | SwiftUI Mac app |
-| `Sources/NucleicCore` | Sessions, agents, git, approvals, containers, VMs and persistence |
-| `Sources/nucleicd` | Headless Linux host |
-| `Sources/nucleic-hostd` | Headless Windows host |
-| `Tests` | Tests for the root Swift package |
-| `hydrangea` | Hydrangea SDK, agent plugins, hydrangeaOS, the hydrashell shell and vendored dependencies |
-| `ios` | iPhone app and widgets |
-| `windows` | WinUI app, sandbox broker and Windows build script |
-| `guest` | Agents and base images used inside VMs |
-| `containers` | Sandbox and cloud runner images |
-| `cloud` | Cloudflare Workers for the relay, runners, updates and website |
-| `website` | Website source |
-| `obsidian-bridge` | Obsidian plugin |
-| `ml` | Training and evaluation for the on-device prompt classifier |
-| `fixtures` | Recorded agent output and wire-format fixtures |
-| `scripts`, `tools` | Build, release, diagnostic and repository tools |
-| `docs` | Design documents, guides and incident reports |
-
-## Development
-
-### Common commands
-
-| Command | Purpose |
-| --- | --- |
-| `make run` | Build and launch the development app |
-| `make dev` | Build the development app |
-| `make test` | Run the root package's tests |
-| `make test-compile` | Compile every test target without running it |
-| `make check-portability` | Run the Linux, iOS and package-boundary checks |
-| `make tailscalekit` | Build the optional Tailnet dependency |
-| `make edge-test` | Test the relay Worker |
-| `make runner-test` | Test the runner Worker |
-| `make clean` | Remove build products |
-
-Use `make test` instead of `swift test`. It adds a time limit and reports which tests were still running if the suite hangs.
-
-Hydrangea has its own tests:
-
-```sh
-cd hydrangea
-swift test --disable-automatic-resolution
-```
-
-The files in `fixtures/protocol-abi` and `hydrangea/fixtures/protocol-abi` record the wire format shared by released apps. If one of those tests fails, treat it as a compatibility problem and do not regenerate the fixtures to make it pass.
-
-### Linux
-
-The Linux build produces the headless host. It does not include a desktop app.
-
-```sh
-swift build --product nucleicd
-```
-
-[`scripts/build-nucleicd-linux.sh`](scripts/build-nucleicd-linux.sh) creates the static x86-64 binary used by the cloud runner image. It requires the exact Swift version set at the top of the script.
-
-### Windows
-
-The Windows port is in progress. From PowerShell:
-
-```powershell
-.\windows\build.ps1 -Target all -Test
-```
-
-See the [Windows port plan](docs/WINDOWS_PORT.md) for its design and setup.
-
-### Contributing changes
-
-- Branch from `dev` and merge back into `dev`.
-- Install the git hooks. They reject unusually large commits, which are usually build output added by mistake.
-- Run `make test` before merging. Run `make check-portability` as well if you changed shared code.
-- Update the relevant document in `docs/` when you change a protocol, a storage format or documented behavior.
-
-## Branches and releases
-
-Changes normally move through the branches in this order:
-
-```text
-feature -> dev -> canary -> staging -> rc -> main
-```
-
-| Branch | Channel | Build | Package |
-| --- | --- | --- | --- |
-| `dev` | Development | `make dev` | `make app-dev` |
-| `canary` | Canary | `make canary` | `make app-canary` |
-| `staging` | Beta | `make beta` | `make app-beta` |
-| `rc` | Release candidate | `make rc` | `make app-rc` |
-| `main` | Stable | `make stable` | `make app-stable` |
-
-Each channel has its own bundle ID, so the apps can be installed side by side. The `make release-*` targets sign, notarize and publish a build. They need the credentials described in [`signing/README.md`](signing/README.md).
-
-Version numbers live in [`VERSION`](VERSION) for the Mac app and [`ios/VERSION`](ios/VERSION) for the iPhone app. The release scripts update them. [BUILD.md](BUILD.md) documents the full process.
+[Runtime architecture](docs/RUNTIME_ARCHITECTURE.md) · [Backend protocol](docs/BACKEND_PROTOCOL.md)
 
 ## Security and privacy
 
-- Repositories, transcripts and metadata are stored on your own machines. Agents still send prompts and code to their model providers under the terms of your accounts with them.
-- Connections between devices are end-to-end encrypted with the Noise protocol. The relay forwards ciphertext and cannot read session content.
-- Nucleic stores its own secrets in the macOS Keychain.
-- Control sessions run in a container by default, but some approved tools can run commands on the Mac itself. Read those requests carefully.
-- Released Mac builds send at most one anonymous heartbeat a day to count active installs. It contains a random install ID, app and macOS versions, release channel, processor type and language. You can turn it off, and local development builds never send it.
+- Repositories, transcripts and metadata are stored on your own devices. Agents still send prompts and code to their model providers under the terms of your accounts with them.
+- Traffic between devices is end-to-end encrypted. The relay cannot read session content.
+- Nucleic keeps its own secrets in the macOS Keychain.
+- Agents in Nucleic Control projects run in containers by default. Some approved tools can still run commands on the Mac, so read those requests carefully.
+- The Mac app sends at most one anonymous heartbeat a day to count active installs. It contains a random install ID, app and macOS versions, release channel, processor type and language. You can turn it off.
 - Problem reports are sent only when you submit one. A report includes the session transcript and the current git patch.
 
-Do not put credentials, private transcripts or unreleased security details in a public issue.
+## Project status
 
-## Documentation
+Nucleic is pre-1.0 and changes quickly.
 
-| Topic | Documents |
+| Area | Status |
 | --- | --- |
-| Product | [Product concept](NUCLEIC_CONCEPT.md), [Mac UX](docs/UX_MACOS.md), [iPhone UX](docs/UX_IOS.md) |
-| Core design | [Runtime architecture](docs/RUNTIME_ARCHITECTURE.md), [Backend protocol](docs/BACKEND_PROTOCOL.md), [Backend adapters](docs/ADAPTERS.md) |
-| Git and concurrency | [Worktrees](docs/WORKTREE_MANAGER.md), [File locking](docs/LOCKING.md), [nvrsion](docs/NVRSION.md) |
-| Isolation | [Containers](docs/CONTAINER_ISOLATION.md), [macOS VMs](docs/MACOS_VM.md), [Linux VMs](docs/LINUX_VM.md) |
-| Devices and sync | [Hydrangea](hydrangea/README.md), [Sync protocol](docs/SYNC_PROTOCOL.md), [Session transfer](docs/MESH_TRANSFER.md) |
-| Cloud | [Infrastructure](docs/CLOUD_INFRA.md), [Cloud runners](docs/HYDRANGEA_RUNNER.md) |
-| Building and testing | [Build and release guide](BUILD.md), [Observability and testing](docs/OBSERVABILITY_AND_TESTING.md) |
+| Mac app | Available on the [canary channel](https://updates.nucleic.blakeslee.xyz/canary/latest) |
+| iPhone app | Beta |
+| Hydrangea storage, sync, locks and session transfer | In use |
+| nvrsion | Beta, off by default |
+| Kernel gate | In development |
+| Credential vault, for signing agents in to sites without showing them the password | In development |
+| Windows and Linux desktop apps | In development |
 
-Some design documents describe planned work or an earlier state of the project. Check the status note at the top of each one, and rely on the code where the two disagree.
+The notarized releases are the only supported way to run Nucleic.
+
+## Repository guide
+
+These are good places to start reading:
+
+| Path | Contents |
+| --- | --- |
+| [`Sources/NucleicCore`](Sources/NucleicCore) | Sessions, agent adapters, git, approvals, containers and VMs |
+| [`Sources/NucleicApp`](Sources/NucleicApp) | SwiftUI Mac app |
+| [`hydrangea/Sources/HydrangeaCore`](hydrangea/Sources/HydrangeaCore) | Encryption, sharding, replica placement and the lock ledger |
+| [`hydrangea/Sources/HydrangeaProtocol`](hydrangea/Sources/HydrangeaProtocol) | Wire format, Noise channel, hole punching and direct transport |
+| [`hydrangea/Sources/HydrangeaNode`](hydrangea/Sources/HydrangeaNode) | Node lifecycle, dispatch, standbys and failover |
+| [`hydrangea/shell`](hydrangea/shell) | hydrashell and the hydrangeaOS init process |
+| [`hydrangea/os`](hydrangea/os) | hydrangeaOS packages, images and kernel gate |
+| [`guest`](guest) | Automation agents that run inside VMs |
+| [`cloud`](cloud) | Relay, cloud runner, update and website Workers |
+| [`ios`](ios) | iPhone app and widgets |
+| [`windows`](windows) | Windows interface and sandbox broker |
+| [`docs`](docs) | Design documents and incident reports |
+
+Some design documents describe planned work or an earlier state of the project. Each one has a status note near the top.
 
 ## License
 
