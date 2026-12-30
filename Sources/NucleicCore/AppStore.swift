@@ -16528,13 +16528,30 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     @discardableResult
     public func newSession(in project: Project) async -> SessionID? {
         do {
-            let id = try await createSession(in: project, title: RandomName.generate(), prompt: "")
+            let selection = idleChatSelection()
+            let id = try await createSession(
+                in: project, title: RandomName.generate(), prompt: "",
+                model: selection?.model, effort: selection?.effort, routing: selection?.routing)
             openSessionID = id
             return id
         } catch {
             lastError = "New session failed: \(error)"
             return nil
         }
+    }
+
+    /// What a chat created with no prompt and no pick runs: the route for the default Intelligence
+    /// level, recorded so the chat's rail opens on that level. With no recorded level the rail
+    /// infers one from the default model and effort, which need not match the Settings level.
+    /// The purpose is `.general` because there is no prompt to classify.
+    ///
+    /// `nil` leaves the chat on the default model and effort: routing is off, or the default effort
+    /// is Orchestra, which `createSession` resolves to its supervisor.
+    private func idleChatSelection() -> (model: String, effort: String, routing: RoutingNote)? {
+        guard intelligenceRoutingEnabled, !OrchestrationMode.isOrchestra(defaultEffort)
+        else { return nil }
+        let resolution = routeRemote(purpose: .general, level: defaultIntelligenceLevel)
+        return (resolution.model, resolution.effort, RoutingNote(resolution))
     }
 
     /// The live session whose own branch is `branch`, if any — used at creation to detect a
@@ -24328,7 +24345,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
               let controller = controllers[sessionID]
         else { return false }
         let snapshot = await controller.snapshot
-        let eligible = ContextSwitchEvaluator.preflight(
+        // A chat with no turn yet has no context to switch from.
+        let eligible = snapshot.userTurnCount > 0 && ContextSwitchEvaluator.preflight(
             session: snapshot.session,
             enabled: true,
             controllerIsIdle: snapshot.isBetweenTurns,
@@ -32935,6 +32953,14 @@ extension AppStore: SyncHostBridge {
                     level: level,
                     reason: "Remote Intelligence preview selected \(model) · \(effort). "
                         + "Classified by \(verdict.source.rawValue): \(verdict.reason)"))
+        }
+        // A bare "New chat" on a peer's project page names nothing to run or classify, so it
+        // starts the way this Mac's own "New chat" button does.
+        if request.model == nil, request.effort == nil, request.intelligence == nil,
+           request.message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           request.attachments.isEmpty, let idle = idleChatSelection()
+        {
+            return (idle.model, idle.effort, idle.routing)
         }
         guard request.model == nil,
               !OrchestrationMode.isOrchestra(request.effort),
