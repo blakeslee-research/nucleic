@@ -14,7 +14,10 @@ import Testing
         ] {
             #expect(routed(sku, defaults: defaults) == .claudeCode)
         }
-        for sku in ["grok-4.7", "grok-build", "claude-opus-5-5", "claude-haiku-4-5"] {
+        for sku in [
+            "grok-4.7", "grok-build", "claude-opus-5-6", "claude-sonnet-5-6",
+            "claude-opus-5-5", "claude-haiku-4-5",
+        ] {
             #expect(routed(sku, defaults: defaults) == BackendID.forModel(sku))
         }
     }

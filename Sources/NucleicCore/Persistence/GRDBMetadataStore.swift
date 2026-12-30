@@ -1362,6 +1362,11 @@ public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPer
                 ON project_remote_pin(project_id) WHERE role = 'push-and-fetch';
                 """)
         }
+        migrator.registerMigration("v59-fast-mode") { db in
+            // Per-chat Claude fast mode (`Session.fastMode`). Additive with a default: an older build
+            // ignores the column and its inserts read back as standard speed, so no data-root format bump.
+            try db.execute(sql: "ALTER TABLE session ADD COLUMN fast_mode INTEGER NOT NULL DEFAULT 0;")
+        }
         return migrator
     }
 
@@ -3341,6 +3346,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
     var behind: Int?
     var auto: Bool
     var auto_ship: Bool
+    var fast_mode: Bool
     var ship_branch: String?
     var favorite: Bool
     var archived: Bool
@@ -3407,6 +3413,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
         container["behind"] = behind
         container["auto"] = auto
         container["auto_ship"] = auto_ship
+        container["fast_mode"] = fast_mode
         container["ship_branch"] = ship_branch
         container["favorite"] = favorite
         container["archived"] = archived
@@ -3473,6 +3480,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
         behind = s.behind
         auto = s.auto
         auto_ship = s.autoShip
+        fast_mode = s.fastMode
         ship_branch = s.shipBranch
         favorite = s.favorite
         archived = s.archived
@@ -3549,6 +3557,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
             behind: behind,
             auto: auto,
             autoShip: auto_ship,
+            fastMode: fast_mode,
             shipBranch: ship_branch,
             favorite: favorite,
             archived: archived,

@@ -447,6 +447,12 @@ struct AppPalette: Equatable {
     var logAttention: Color
     var logSuccess: Color
     var logDanger: Color
+    /// The accent a Control project's lavender replaced; `nil` when nothing was swapped.
+    var uncontrolledAccent: Color? = nil
+
+    /// Nucleic's own accent, whichever kind of project is showing — for signature controls
+    /// (the Intelligence rail) that shouldn't take on the controlled-workspace tint.
+    var brandAccent: Color { uncontrolledAccent ?? accent }
 
     static func make(_ mode: ColorVisionMode, controlled: Bool = false) -> AppPalette {
         // Cached so the resolved (dark-softened) colors keep a stable identity
@@ -465,6 +471,7 @@ struct AppPalette: Equatable {
         // (and tritanopia's is already violet).
         guard controlled, mode == .standard else { return base }
         var controlledPalette = base
+        controlledPalette.uncontrolledAccent = base.accent
         controlledPalette.accent = controlAccent
         return controlledPalette
     }

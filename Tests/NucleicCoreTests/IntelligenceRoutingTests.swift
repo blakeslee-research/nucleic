@@ -18,7 +18,7 @@ import Testing
 @Suite struct IntelligenceRoutingTests {
     private let allLevels = IntelligenceLevel.allCases
     private let allPurposes = PromptPurpose.allCases
-    private let fallback = (model: "claude-opus-5-5", effort: "high")
+    private let fallback = (model: "claude-opus-5-6", effort: "high")
     private let routedLanes: [BackendID] = [.claudeCode, .codex, .antigravity, .grok]
     /// Every subset of the routed lanes, the empty set first.
     private let connectedCombos: [Set<BackendID>] = {
@@ -186,6 +186,20 @@ import Testing
         }
     }
 
+    @Test func opusAndSonnet56NeverRouteAtMax() {
+        for (purpose, row) in IntelligenceRouter.matrix {
+            for (level, cell) in row {
+                for candidate in cell
+                    where candidate.sku == "claude-opus-5-6" || candidate.sku == "claude-sonnet-5-6"
+                {
+                    #expect(
+                        candidate.effort != "max",
+                        "\(purpose)/\(level): \(candidate.sku) must not route at max")
+                }
+            }
+        }
+    }
+
     // MARK: Constraints
 
     // MARK: Competence
@@ -211,8 +225,8 @@ import Testing
                 providerUtilization: [.claudeCode: 60, .codex: 60],
                 providerResets: [.claudeCode: halfway, .codex: halfway], asOf: now),
             .init(
-                modelUtilization: ["claude-opus-5-5": 99, "claude-fable-5-2": 99],
-                modelResets: ["claude-opus-5-5": halfway, "claude-fable-5-2": halfway],
+                modelUtilization: ["claude-opus-5-6": 99, "claude-fable-5-2": 99],
+                modelResets: ["claude-opus-5-6": halfway, "claude-fable-5-2": halfway],
                 asOf: now),
             // The Google lane under pressure, and the other two pressured while it is not.
             .init(
@@ -317,7 +331,7 @@ import Testing
             claudeRateLimit: nil, now: now)
 
         #expect(limits.providers == [.claudeCode, .codex])
-        #expect(limits.models.contains("claude-opus-5-5"))
+        #expect(limits.models.contains("claude-opus-5-6"))
         #expect(limits.models.contains("claude-fable-5-2"))
         // The same stale snapshots stop excluding routes as soon as their reset passes.
         let reset = IntelligenceRouter.Limits(
@@ -472,6 +486,12 @@ struct ModelSuccessionTests {
         #expect(ModelSuccession.upgradeStoredModel(&s))
         #expect(s.model == "claude-fable-5-2")
         #expect(!ModelSuccession.upgradeStoredModel(&s))
+        s.model = "claude-opus-5-5"
+        #expect(ModelSuccession.upgradeStoredModel(&s))
+        #expect(s.model == "claude-opus-5-6")
+        s.model = "claude-sonnet-5-5"
+        #expect(ModelSuccession.upgradeStoredModel(&s))
+        #expect(s.model == "claude-sonnet-5-6")
         s.model = nil
         #expect(!ModelSuccession.upgradeStoredModel(&s))
     }

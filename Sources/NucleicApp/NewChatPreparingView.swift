@@ -255,6 +255,13 @@ struct NewChatPreparingView: View {
             }
             ComposerAttachButton(isEnabled: true) { _ in }
             Spacer()
+            if pending.fastMode {
+                FastModeControl(
+                    presentation: FastModePresentation(
+                        enabled: true, model: pending.model, orchestra: pending.orchestra),
+                    accent: composerAccent
+                ) { _ in }
+            }
             VStack(alignment: .leading, spacing: Self.intelligenceCaptionSpacing) {
                 IntelligenceSlider(
                     level: .constant(pending.intelligenceLevel ?? .balanced),
@@ -268,7 +275,8 @@ struct NewChatPreparingView: View {
                 // The route the send resolved to — or the same skeleton the real composer shows
                 // when the classifier hadn't finished choosing one yet.
                 IntelligenceRoutePreview(
-                    model: pending.model, effort: pending.effort,
+                    model: FastMode.runModel(for: pending.model, fastMode: pending.fastMode),
+                    effort: pending.effort,
                     isPending: pending.model == nil,
                     idleLevel: pending.intelligenceLevel)
             }

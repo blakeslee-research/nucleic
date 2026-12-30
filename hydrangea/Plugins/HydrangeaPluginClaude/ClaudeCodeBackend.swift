@@ -879,6 +879,7 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
         guard nativeID == warm.handle.identity.backendSessionID,
               run.sessionID == previous.sessionID, run.worktree == previous.worktree,
               run.model == previous.model, run.effort == previous.effort,
+              hostData.fastMode(run) == hostData.fastMode(previous),
               run.container?.name == previous.container?.name,
               run.container?.workdir == previous.container?.workdir,
               run.container?.env == previous.container?.env,
@@ -1088,6 +1089,9 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
                 ?? mcpConfig
 
             // 2. Spawn.
+            let fastMode = hostData.fastMode(run)
+            let runSettings = ClaudeCommandLine.settings(
+                base: configuration.settings, fastMode: fastMode)
             var args = [
                 "-p",
                 "--output-format", "stream-json",
@@ -1122,20 +1126,20 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
                 // A4: the configured settings with the PreToolUse http hook merged in, as a
                 // private file because the hook's header carries this run's bearer token.
                 let document = ClaudeStepBoundary.mergedSettings(
-                    base: configuration.settings,
+                    base: runSettings,
                     hookSettings: ClaudeStepBoundary.hookSettings(
                         baseURL: "http://\(controlHost):\(port)", token: token)
                 ).canonicalString()
                 if let path = writeStepHookSettingsFile(document, run: run) {
                     args += ["--settings", path]
-                } else if let settings = configuration.settings {
+                } else if let settings = runSettings {
                     // No private place for the token: run without step boundaries.
                     stepTracker = nil
                     args += ["--settings", settings]
                 } else {
                     stepTracker = nil
                 }
-            } else if let settings = configuration.settings {
+            } else if let settings = runSettings {
                 args += ["--settings", settings]
             }
             var allowedTools = configuration.allowedTools
@@ -1208,6 +1212,7 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
                     // Each is dereferenced by its server's `/bin/sh -c` wrapper at exec time, so no
                     // secret value reaches argv or any file.
                     .merging(mcpHarnessEnv) { _, new in new }
+                    .merging(fastMode ? ClaudeCommandLine.fastModeEnv : [:]) { _, new in new }
                     .merging(run.extraEnv) { _, new in new }
                 // The lease's hook env points the in-container git/gh/command interceptor at the host
                 // control endpoint (the loopback control bridge, forwarding to the relayed socket); it
@@ -1291,6 +1296,7 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
                 var hostEnv = Self.pinnedChildEnv
                     // See the container branch: resolved MCP secrets ride the environment only.
                     .merging(mcpHarnessEnv) { _, new in new }
+                    .merging(fastMode ? ClaudeCommandLine.fastModeEnv : [:]) { _, new in new }
                     .merging(run.extraEnv) { _, new in new }
                     .merging(hostManagedGitEnv) { _, new in new }
                 // hydrangeaOS host (the Hydrangea runner container — docs/HYDRANGEAOS.md N3): the spawned
@@ -1383,7 +1389,7 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
             }
 
             // 6. Decode loop — the single consuming task of the native stream.
-            let decoder = ClaudeStreamDecoder()
+            let decoder = ClaudeStreamDecoder(fastModeRequested: fastMode)
             // The exact host directory the host's command tool runs in for this run — the same
             // `workdir` its handler uses. Recorded onto each of its tool calls below so the
             // transcript's in-chat host card resolves `$PWD` to precisely the directory the command

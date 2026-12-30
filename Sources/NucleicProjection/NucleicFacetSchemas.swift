@@ -475,6 +475,8 @@ public struct NucleicSessionFacet: Sendable, Codable, Equatable {
     public let lockWait: NucleicLockWaitFacet?
     /// The branch the owner would open this chat's pull request against by default.
     public let pullRequestBase: String?
+    /// Claude's fast mode is on for this chat. Absent from an older owner.
+    public let fastMode: Bool?
 
     public init(
         version: Int = 1,
@@ -495,7 +497,8 @@ public struct NucleicSessionFacet: Sendable, Codable, Equatable {
         pullRequest: NucleicPullRequestFacet? = nil,
         waitingForAccess: Bool? = nil,
         lockWait: NucleicLockWaitFacet? = nil,
-        pullRequestBase: String? = nil
+        pullRequestBase: String? = nil,
+        fastMode: Bool? = nil
     ) {
         self.version = version
         self.orchestra = orchestra
@@ -516,6 +519,7 @@ public struct NucleicSessionFacet: Sendable, Codable, Equatable {
         self.waitingForAccess = waitingForAccess
         self.lockWait = lockWait
         self.pullRequestBase = pullRequestBase
+        self.fastMode = fastMode
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -523,6 +527,7 @@ public struct NucleicSessionFacet: Sendable, Codable, Equatable {
         case routedLevel, routedPurpose, autoShipFailed, autoShipConflict, lastEventWasAutoship
         case contextSwitchOffer, projectMisroute, autoshipPRSuggestion
         case workerActivity, workerLocks, pullRequest, waitingForAccess, lockWait, pullRequestBase
+        case fastMode
     }
 
     public init(from decoder: Decoder) throws {
@@ -552,6 +557,7 @@ public struct NucleicSessionFacet: Sendable, Codable, Equatable {
         waitingForAccess = container.decodeLenient(Bool.self, forKey: .waitingForAccess)
         lockWait = container.decodeLenient(NucleicLockWaitFacet.self, forKey: .lockWait)
         pullRequestBase = container.decodeLenient(String.self, forKey: .pullRequestBase)
+        fastMode = container.decodeLenient(Bool.self, forKey: .fastMode)
     }
 }
 

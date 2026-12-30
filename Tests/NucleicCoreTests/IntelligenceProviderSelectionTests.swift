@@ -7,7 +7,7 @@ import Testing
 /// Settings › Agents › Intelligence › Providers as a multi-select: any combination of providers,
 /// stored under the original single-provider key so existing choices and older mesh peers carry over.
 @Suite struct IntelligenceProviderSelectionTests {
-    private let fallback = (model: "claude-opus-5-5", effort: "high")
+    private let fallback = (model: "claude-opus-5-6", effort: "high")
     private let allLanes: Set<BackendID> = [.claudeCode, .codex, .antigravity, .grok]
 
     @Test func storageRoundTripsAndReadsTheLegacySingleValue() {
@@ -69,6 +69,6 @@ import Testing
         let r = IntelligenceRouter.route(
             purpose: .analysis, level: .deep, connected: [.claudeCode, .codex],
             pinned: [.claudeCode, .antigravity], fallback: fallback)
-        #expect(r.model == "claude-opus-5-5")
+        #expect(r.model == "claude-opus-5-6")
     }
 }

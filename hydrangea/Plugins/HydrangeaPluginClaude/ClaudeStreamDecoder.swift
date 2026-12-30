@@ -41,7 +41,14 @@ public final class ClaudeStreamDecoder {
     /// once the tool_result confirms success (a denied/failed Write changed nothing).
     private var pendingFileChanges: [String: FileChange] = [:]
 
-    public init() {}
+    /// The run asked for fast mode, so a turn served at standard speed is worth a line.
+    private let fastModeRequested: Bool
+    /// The last fast-mode state surfaced: a run's later turns repeat it only when it changes.
+    private var reportedFastModeState = "on"
+
+    public init(fastModeRequested: Bool = false) {
+        self.fastModeRequested = fastModeRequested
+    }
 
     public func decode(line: Data) -> [Decoded] {
         guard !line.isEmpty else { return [] }
@@ -89,6 +96,14 @@ public final class ClaudeStreamDecoder {
                 toolNames: root["tools"]?.arrayValue?.compactMap(\.stringValue) ?? [],
                 nativeTranscriptPath: nil)
             return [Decoded(nativeType: nativeType, kind: .sessionStarted(started))]
+        case "notification" where root["key"]?.stringValue == "fast-mode-overage-rejected":
+            // The API refused the turn's fast request for want of usage credits. The CLI carries on
+            // at standard speed and keeps reporting the state as "on", so this line is the only signal.
+            return [
+                Decoded(
+                    nativeType: nativeType,
+                    kind: .note(NoteEvent(text: Self.fastModeOutOfCreditsText, icon: Self.fastModeIcon)))
+            ]
         case "api_retry":
             return [
                 Decoded(
@@ -356,8 +371,30 @@ public final class ClaudeStreamDecoder {
 
     // MARK: result
 
+    static let fastModeIcon = "hare"
+    static let fastModeOutOfCreditsText =
+        "Fast mode needs usage credits and this account is out of them. Continuing at standard speed."
+    static let fastModeCooldownText =
+        "Fast mode hit its rate limit. Continuing at standard speed until it resets."
+    static let fastModeRefusedText =
+        "Fast mode isn't available for this account or organization. Continuing at standard speed."
+
+    /// A line for a fast run whose turn did not finish in fast mode. Every refusal is recovered by the
+    /// CLI at standard speed without an error, so without this the user would believe they had it.
+    private func fastModeNote(_ root: JSONValue) -> Decoded? {
+        guard fastModeRequested, let state = root["fast_mode_state"]?.stringValue,
+            state != reportedFastModeState
+        else { return nil }
+        reportedFastModeState = state
+        guard state != "on" else { return nil }
+        let text = state == "cooldown" ? Self.fastModeCooldownText : Self.fastModeRefusedText
+        return Decoded(
+            nativeType: "result", kind: .note(NoteEvent(text: text, icon: Self.fastModeIcon)))
+    }
+
     private func decodeResult(_ root: JSONValue) -> [Decoded] {
         var out: [Decoded] = []
+        if let note = fastModeNote(root) { out.append(note) }
         var usage: Usage?
         if let usageObject = root["usage"] {
             // Context-window occupancy is the *final* model call's input, not the turn's

@@ -8,7 +8,7 @@ import Testing
 /// 2026. These pin the placement decisions of docs/research/GEMINI4_ROUTING_2026-12.md, so a later
 /// edit can't quietly tilt the matrix toward or away from any provider.
 @Suite struct GeminiRoutingTests {
-    private let fallback = (model: "claude-opus-5-5", effort: "high")
+    private let fallback = (model: "claude-opus-5-6", effort: "high")
     private let allLanes: Set<BackendID> = [.claudeCode, .codex, .antigravity, .grok]
     private let geminiSKUs: Set<String> = ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"]
 
@@ -54,10 +54,10 @@ import Testing
             providerUtilization: [.claudeCode: 95, .codex: 0, .antigravity: 0],
             providerResets: [.claudeCode: halfway, .codex: halfway, .antigravity: halfway],
             asOf: now)
-        // Backend · Deep: Opus 95, Neon 94, Astra 93 — Neon is the strongest unpressured peer.
+        // Backend · Deep: Opus 5.6 96, Neon 94, Astra 93 — Neon is the strongest unpressured peer.
         let unpressured = IntelligenceRouter.route(
             purpose: .backendImpl, level: .deep, connected: allLanes, fallback: fallback)
-        #expect(unpressured.model == "claude-opus-5-5")
+        #expect(unpressured.model == "claude-opus-5-6")
         let shed = IntelligenceRouter.route(
             purpose: .backendImpl, level: .deep, connected: allLanes, limits: pressured, fallback: fallback)
         #expect(shed.model == "gemini-4-neon", "routed \(shed.model)")

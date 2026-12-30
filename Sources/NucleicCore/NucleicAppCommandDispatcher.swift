@@ -252,6 +252,11 @@ struct NucleicAppCommandDispatcher {
             await store.markSessionDone(id)
             return .done()
 
+        case .setFastMode(let session, let enabled):
+            guard let id = localSession(session) else { return .failed(Self.unknownSession) }
+            await store.setSessionFastMode(id, enabled)
+            return .done()
+
         case .note(let session, let text, let icon):
             guard let id = localSession(session) else { return .failed(Self.unknownSession) }
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -89,7 +89,7 @@ struct ContextSwitchTests {
     private func routing(
         connected: Set<BackendID> = [.claudeCode],
         limits: IntelligenceRouter.Limits = .init(),
-        fallbackModel: String = "claude-opus-5-5", fallbackEffort: String = "high"
+        fallbackModel: String = "claude-opus-5-6", fallbackEffort: String = "high"
     ) -> ContextSwitchRoutingContext {
         ContextSwitchRoutingContext(
             connected: connected, limits: limits,
@@ -134,11 +134,11 @@ struct ContextSwitchTests {
         #expect(offer.fromPurpose == .backendImpl)
         #expect(offer.toPurpose == .frontendImpl)
         #expect(offer.level == .deep)
-        #expect(offer.resolution.model == "claude-sonnet-5-5")
+        #expect(offer.resolution.model == "claude-sonnet-5-6")
         #expect(offer.resolution.effort == "xhigh")
         #expect(offer.targetBackend == .claudeCode)
         #expect(offer.phase == .offered)
-        #expect(offer.identity == .init(toPurpose: .frontendImpl, model: "claude-sonnet-5-5"))
+        #expect(offer.identity == .init(toPurpose: .frontendImpl, model: "claude-sonnet-5-6"))
         #expect(offer.verdict.reason == "test signal")
         #expect(offer.trigger == .draft("Build the settings screen and SwiftUI toolbar"))
     }
@@ -204,7 +204,7 @@ struct ContextSwitchTests {
             routing: routing(connected: [.claudeCode]))
         let initialTarget = try initial.get()
         #expect(initialTarget.backend == .claudeCode)
-        #expect(initialTarget.resolution.model == "claude-sonnet-5-5")
+        #expect(initialTarget.resolution.model == "claude-sonnet-5-6")
 
         let movedQuota = ContextSwitchTargetResolver.resolve(
             session: chat, detectedPurpose: .frontendImpl,
@@ -402,7 +402,7 @@ struct ContextSwitchAppStoreTests {
             }
         }
         store.contextSwitchEnabled = true
-        store.defaultModel = "claude-opus-5-5"
+        store.defaultModel = "claude-opus-5-6"
         store.defaultEffort = "high"
         // The reply half of the turn-end watcher runs on AFM, which no test process has. Standing in
         // for it keeps this test about the wiring — schedule, classify, publish a card for the right
@@ -425,7 +425,7 @@ struct ContextSwitchAppStoreTests {
         #expect(store.openContextSwitchOffer?.id == offer.id)
         #expect(offer.fromPurpose == .backendImpl)
         #expect(offer.toPurpose == .frontendImpl)
-        #expect(offer.resolution.model == "claude-opus-5-5")
+        #expect(offer.resolution.model == "claude-opus-5-6")
         guard case .turnEnd(let seq) = offer.trigger else {
             Issue.record("turn-end hook produced a draft offer")
             return
@@ -492,7 +492,7 @@ struct ContextSwitchAppStoreTests {
         }
         let newBackend = ScriptedBackend { emitter, _ in
             emitter.emit(.sessionStarted(SessionStarted(
-                backendSessionID: "new-native", model: "claude-opus-5-5", cwd: root,
+                backendSessionID: "new-native", model: "claude-opus-5-6", cwd: root,
                 toolNames: [])))
             emitter.emit(.assistantText(TextChunk(
                 messageID: "new", text: "The settings UI is underway.", isPartial: false)))
@@ -507,7 +507,7 @@ struct ContextSwitchAppStoreTests {
             session.backend == .codex ? oldBackend : newBackend
         }
         store.contextSwitchEnabled = true
-        store.defaultModel = "claude-opus-5-5"
+        store.defaultModel = "claude-opus-5-6"
         store.defaultEffort = "high"
 
         let project = try #require(await store.addProject(
@@ -537,7 +537,7 @@ struct ContextSwitchAppStoreTests {
             "Write a complete handover brief") == true)
         let firstNewRun = try #require(newBackend.lastRun)
         #expect(newBackend.lastResume == nil)
-        #expect(firstNewRun.model == "claude-opus-5-5")
+        #expect(firstNewRun.model == "claude-opus-5-6")
         #expect(firstNewRun.prompt.plainText?.contains("The API is complete") == true)
         #expect(firstNewRun.prompt.plainText?.contains(draft) == true)
         #expect(store.openSession?.backend == .claudeCode)

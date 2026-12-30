@@ -65,7 +65,7 @@ extension GrokBuildBackend {
             obsidianEvents: resume.obsidianEvents,
             pullRequestReview: resume.pullRequestReview,
             monitorEventSink: resume.monitorEventSink,
-            mcp: resume.mcp,
+            mcp: resume.mcp, fastMode: resume.fastMode,
             appendSystemPrompt: resume.appendSystemPrompt)
     }
 

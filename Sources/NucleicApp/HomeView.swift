@@ -3,8 +3,9 @@ import Foundation
 import NucleicCore
 import HydrangeaProtocol
 
-/// The home dashboard shown when no chat is selected: a greeting, activity and streak,
-/// a composer, and rollup stats alongside subscription usage.
+/// The home dashboard shown when no chat is selected: a greeting with live agent counts, activity
+/// and streak, a composer, the in-flight agents and what each is doing, and rollup stats alongside
+/// subscription usage.
 struct HomeView: View {
     @Environment(AppStore.self) private var store
     @Environment(\.appPalette) private var palette
@@ -58,7 +59,10 @@ struct HomeView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Hi, \(firstName)")
                             .font(.system(size: 36, weight: .bold))
-                        Text(subtitle).foregroundStyle(.secondary)
+                        // Live agent counts ("3 running · 1 needs you"), or the chat/project
+                        // rollup when nothing is in flight. Its own view, so the sidebar
+                        // snapshot it reads re-renders the strip rather than the whole page.
+                        HomeAgentStatusStrip()
                     }
 
                     // Keep the activity story together: the chart leads directly into the
@@ -72,6 +76,10 @@ struct HomeView: View {
                     // the largest and nearest element on the page rather than one more card.
                     composer(draft: $store.homeDraft)
                 }
+
+                // Every in-flight chat across the mesh and what it's doing — directly under the
+                // composer, above the slower-moving totals. Absent when nothing is in flight.
+                HomeAgentStatusSection()
 
                 dashboardRow
 
@@ -204,14 +212,6 @@ struct HomeView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private var subtitle: String {
-        let stats = store.meshDashboard
-        if stats.chats == 0 {
-            return "No chats yet — pick a project below and start one from the chat bar."
-        }
-        let projectWord = stats.projects == 1 ? "project" : "projects"
-        return "\(stats.activeChats) active of \(stats.chats) chats across \(stats.projects) \(projectWord)."
-    }
 }
 
 /// A day-streak indicator aligned to the greeting: a lightning bolt and the run length.

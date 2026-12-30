@@ -494,7 +494,7 @@ struct IntelligenceSlider: View {
                 }
 
                 IntelligenceEnergyFill(
-                    fraction: standardFraction, accent: palette.accent,
+                    fraction: standardFraction, accent: palette.brandAccent,
                     animating: animationEligible && !reduceMotion,
                     pauseAfterCurrentSweep: !energyAnimating,
                     restartToken: energyRestartGeneration)
@@ -867,7 +867,7 @@ struct IntelligenceSlider: View {
     /// across the dynamic light/dark palette colors without color-space math).
     private func nubColor(fraction: Double) -> AnyShapeStyle {
         AnyShapeStyle(
-            palette.accent.blendedTowardOrchestra(fraction * fraction))
+            palette.brandAccent.blendedTowardOrchestra(fraction * fraction))
     }
 }
 

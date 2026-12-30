@@ -33,6 +33,36 @@ public enum ClaudeCommandLine {
         return (try? line.encodedData()) ?? Data()
     }
 
+    /// Set beside `fastMode` on a fast run. The CLI asks `api.anthropic.com` directly, with its own
+    /// credential, whether the organization allows fast mode, and drops to standard speed when that
+    /// check fails. A run behind the host's token proxy holds only a stand-in credential, so the check
+    /// can never pass there. Skipping it changes nothing about entitlement: the API still refuses a
+    /// fast request the account may not make, and the CLI retries that one at standard speed.
+    public static let fastModeEnv: [String: String] = [
+        "CLAUDE_CODE_SKIP_FAST_MODE_ORG_CHECK": "1",
+    ]
+
+    /// `base` (inline settings JSON, or a path to a settings file) as an object; empty when there is
+    /// none or it cannot be read as one.
+    static func settingsDocument(_ base: String?) -> [String: JSONValue] {
+        guard let base, !base.isEmpty else { return [:] }
+        let text: String? =
+            base.trimmingCharacters(in: .whitespaces).hasPrefix("{")
+            ? base : (try? String(contentsOfFile: base, encoding: .utf8))
+        guard let text, case .object(let object)? = try? JSONValue(parsing: text) else { return [:] }
+        return object
+    }
+
+    /// The `--settings` value for a run: `base` untouched at standard speed, else `base` with
+    /// `fastMode` on. In `-p` mode this flag is the only way in, and a `fastMode` in the user's own
+    /// settings file is ignored (verified against 2.1.358), so a run without it is never fast.
+    public static func settings(base: String?, fastMode: Bool) -> String? {
+        guard fastMode else { return base }
+        var document = settingsDocument(base)
+        document["fastMode"] = .bool(true)
+        return JSONValue.object(document).canonicalString()
+    }
+
     /// The launch switches that remove the native tools in `roles` from Claude's built-in set. A
     /// permission-time denial is too late to keep a native Task/Agent lifecycle out of the transcript,
     /// so the sub-agent spawn tools are removed at launch.

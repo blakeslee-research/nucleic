@@ -127,6 +127,8 @@ public struct HydrangeaChatDispatch: Codable, Sendable, Equatable {
     /// prefers a host with free capacity of them, inside the acquisition tier `rank` already
     /// picked (HYDRANGEA_RUNNER §4.1). A tie-break only: empty ranks exactly as before.
     public let environmentDemand: Set<EnvironmentClass>
+    /// Passed straight to `StartChatRequest.fastMode`.
+    public let fastMode: Bool?
 
     public init(
         projectID: ProjectID,
@@ -145,7 +147,8 @@ public struct HydrangeaChatDispatch: Codable, Sendable, Equatable {
         headBranch: String? = nil,
         materializationPin: HydrangeaMaterializationPin? = nil,
         hasDurableHeads: Bool = false,
-        environmentDemand: Set<EnvironmentClass> = []
+        environmentDemand: Set<EnvironmentClass> = [],
+        fastMode: Bool? = nil
     ) {
         self.projectID = projectID
         self.projectName = projectName
@@ -164,13 +167,14 @@ public struct HydrangeaChatDispatch: Codable, Sendable, Equatable {
         self.materializationPin = materializationPin
         self.hasDurableHeads = hasDurableHeads
         self.environmentDemand = environmentDemand
+        self.fastMode = fastMode
     }
 
     private enum CodingKeys: String, CodingKey {
         case projectID, projectName, project, cloneURL, cloneBranch, message
         case model, effort, auto, reveal, sshOverCloudflared, context
         case projectUUID, headBranch, materializationPin, hasDurableHeads
-        case environmentDemand
+        case environmentDemand, fastMode
     }
 
     public init(from decoder: any Decoder) throws {
@@ -196,6 +200,7 @@ public struct HydrangeaChatDispatch: Codable, Sendable, Equatable {
         environmentDemand = Set(
             (try c.decodeIfPresent([String].self, forKey: .environmentDemand) ?? [])
                 .compactMap(EnvironmentClass.init(rawValue:)))
+        fastMode = try c.decodeIfPresent(Bool.self, forKey: .fastMode)
     }
 
     /// Reproduces the old synthesized form for every old field — required keys encoded, optionals
@@ -214,6 +219,7 @@ public struct HydrangeaChatDispatch: Codable, Sendable, Equatable {
         try c.encodeIfPresent(auto, forKey: .auto)
         try c.encode(reveal, forKey: .reveal)
         try c.encodeIfPresent(sshOverCloudflared, forKey: .sshOverCloudflared)
+        try c.encodeIfPresent(fastMode, forKey: .fastMode)
         try c.encodeIfPresent(context, forKey: .context)
         try c.encodeIfPresent(projectUUID, forKey: .projectUUID)
         try c.encodeIfPresent(headBranch, forKey: .headBranch)
@@ -819,7 +825,8 @@ extension HydrangeaNode {
                     intentID: intentID, hostID: hostID, mode: "start", pin: pin),
                 hydrangeaOriginDeviceID: originDeviceID,
                 sshOverCloudflared: chat.sshOverCloudflared,
-                materializedCheckout: acquisition == .cloned ? nil : pin)
+                materializedCheckout: acquisition == .cloned ? nil : pin,
+                fastMode: chat.fastMode)
             guard await persistDispatchAssignment(
                 intentID: intentID, chat: chat, createdAt: createdAt,
                 assignment: HydrangeaDispatchAssignment(
@@ -956,7 +963,8 @@ extension HydrangeaNode {
                         intentID: record.id, hostID: hostID, mode: "start", pin: pin),
                     hydrangeaOriginDeviceID: originDeviceID,
                     sshOverCloudflared: chat.sshOverCloudflared,
-                    materializedCheckout: resolved == .cloned ? nil : pin)
+                    materializedCheckout: resolved == .cloned ? nil : pin,
+                    fastMode: chat.fastMode)
                 acquisition = resolved
                 startRequest = request
                 await persistDispatchAssignment(

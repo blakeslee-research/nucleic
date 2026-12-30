@@ -60,6 +60,8 @@ struct StashedComposerSettings: Codable, Equatable {
     var effort: String?
     var auto: Bool?
     var ship: Bool?
+    /// Fast mode was on. Recorded only when it was, so an ordinary entry gains nothing.
+    var fastMode: Bool? = nil
     /// Hydrangea: the chat was aimed at the mesh rather than this Mac.
     var runOnMesh: Bool?
     /// A peer-owned project was aimed explicitly at this Mac rather than its owner.
@@ -71,7 +73,7 @@ struct StashedComposerSettings: Codable, Equatable {
         projectID == nil && projectName == nil && branch == nil && useWorktree == nil
             && worktreeMode == nil
             && intelligence == nil && orchestra == nil && model == nil && effort == nil
-            && auto == nil && ship == nil && runOnMesh == nil && runHere == nil
+            && auto == nil && ship == nil && fastMode == nil && runOnMesh == nil && runHere == nil
             && ephemeral == nil
     }
 
@@ -734,6 +736,7 @@ private struct PromptStashRow: View {
                 if let effort = settings.effortDisplay { chip("gauge.with.dots.needle.50percent", effort) }
                 if settings.auto == true { chip("bolt.fill", "Auto") }
                 if settings.ship == true { chip("shippingbox.fill", "Ship") }
+                if settings.fastMode == true { chip("hare.fill", "Fast") }
                 if settings.runOnMesh == true { chip("circle.dotted.and.circle", "Hydrangea") }
                 if settings.runHere == true { chip(LocalMachine.symbolName, "Here") }
                 if settings.ephemeral == true { chip("bolt", "Scratch") }

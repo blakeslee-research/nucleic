@@ -26,7 +26,7 @@ import Testing
         defaults.set(
             true, forKey: AgentContextWindowSettings.gpt6SolOneMillionEnabledKey)
 
-        for model in ["gpt-6-astra", "gpt-6-luna", "gpt-5.5", "claude-opus-5-5"] {
+        for model in ["gpt-6-astra", "gpt-6-luna", "gpt-5.5", "claude-opus-5-6", "claude-opus-5-5"] {
             #expect(!AgentContextWindowSettings.usesOneMillionContext(
                 for: model, defaults: defaults))
             #expect(AgentContextWindowSettings.codexLaunchArguments(
@@ -40,6 +40,7 @@ import Testing
         let defaults = isolatedDefaults()
 
         for model in [
+            "claude-opus-5-6", "claude-sonnet-5-6",
             "claude-opus-5-5", "claude-fable-5-2", "claude-sonnet-5-5", "claude-haiku-5-5",
             "claude-opus-4-8[1m]",
         ] {
@@ -51,17 +52,19 @@ import Testing
 
         defaults.set(true, forKey: AgentContextWindowSettings.claudeOneMillionEnabledKey)
         #expect(AgentContextWindowSettings.claudeLaunchArguments(
-            for: "claude-opus-5-5", defaults: defaults) == ["--autocompact", "1000000"])
+            for: "claude-opus-5-6", defaults: defaults) == ["--autocompact", "1000000"])
+        #expect(AgentContextWindowSettings.claudeLaunchArguments(
+            for: "claude-sonnet-5-6", defaults: defaults) == ["--autocompact", "1000000"])
     }
 
     @Test func orchestraAlwaysGetsOneMillionOnClaudeOneMillionModels() {
         let defaults = isolatedDefaults()
 
         #expect(AgentContextWindowSettings.claudeLaunchArguments(
-            for: "claude-opus-5-5", orchestra: true, defaults: defaults)
+            for: "claude-opus-5-6", orchestra: true, defaults: defaults)
             == ["--autocompact", "1000000"])
         #expect(AgentContextWindowSettings.claudeLaunchArguments(
-            for: "claude-sonnet-5-5", orchestra: true, defaults: defaults)
+            for: "claude-sonnet-5-6", orchestra: true, defaults: defaults)
             == ["--autocompact", "1000000"])
     }
 
