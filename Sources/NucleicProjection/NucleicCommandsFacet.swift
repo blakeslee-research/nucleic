@@ -19,7 +19,7 @@ public struct NucleicCommandsFacet: Sendable, Codable, Equatable {
     /// the same change that lands its dispatcher case and its sender.
     public static let current = NucleicCommandsFacet(
         markSessionDone: 1, pullRequestDraft: 1, contextSwitchControls: 1,
-        misrouteCarryChoice: 1)
+        misrouteCarryChoice: 1, fastMode: 1)
 
     public var version: Int
     /// `NucleicAppCommand.markSessionDone`.
@@ -32,21 +32,25 @@ public struct NucleicCommandsFacet: Sendable, Codable, Equatable {
     public var contextSwitchControls: Int?
     /// The wrong-project card's "Bring my uncommitted changes over" choice on restart.
     public var misrouteCarryChoice: Int?
+    /// `NucleicAppCommand.setFastMode`, and `fastMode` on a chat started from another device.
+    public var fastMode: Int?
 
     public init(
         version: Int = 1, markSessionDone: Int? = nil, pullRequestDraft: Int? = nil,
-        contextSwitchControls: Int? = nil, misrouteCarryChoice: Int? = nil
+        contextSwitchControls: Int? = nil, misrouteCarryChoice: Int? = nil,
+        fastMode: Int? = nil
     ) {
         self.version = version
         self.markSessionDone = markSessionDone
         self.pullRequestDraft = pullRequestDraft
         self.contextSwitchControls = contextSwitchControls
         self.misrouteCarryChoice = misrouteCarryChoice
+        self.fastMode = fastMode
     }
 
     private enum CodingKeys: String, CodingKey {
         case version, markSessionDone, pullRequestDraft, contextSwitchControls
-        case misrouteCarryChoice
+        case misrouteCarryChoice, fastMode
     }
 
     public init(from decoder: Decoder) throws {
@@ -56,6 +60,7 @@ public struct NucleicCommandsFacet: Sendable, Codable, Equatable {
         pullRequestDraft = try? container.decodeIfPresent(Int.self, forKey: .pullRequestDraft)
         contextSwitchControls = try? container.decodeIfPresent(Int.self, forKey: .contextSwitchControls)
         misrouteCarryChoice = try? container.decodeIfPresent(Int.self, forKey: .misrouteCarryChoice)
+        fastMode = try? container.decodeIfPresent(Int.self, forKey: .fastMode)
     }
 
     /// Read the facet out of a host's `appFacets`. Nil when absent or malformed: such a host

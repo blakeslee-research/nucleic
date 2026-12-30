@@ -199,12 +199,16 @@ public struct SessionTransferRecord: Sendable, Codable, Equatable {
     /// activates one generation higher, so a moved session always outranks every stamp the source
     /// ever published. Nil from a pre-fence peer.
     public let ownerGeneration: UInt64?
+    /// Whether the chat runs in the provider's fast mode, so a move does not silently drop it. Nil at
+    /// standard speed and from an older peer.
+    public let fastMode: Bool?
 
     public init(
         sessionID: SessionID, backend: BackendID, backendSessionID: String?,
         title: String, branch: String, baseSHA: String,
         model: String?, effort: String?, lastSeq: UInt64, createdAt: Date,
-        hydrangeaOriginDeviceID: String? = nil, ownerGeneration: UInt64? = nil
+        hydrangeaOriginDeviceID: String? = nil, ownerGeneration: UInt64? = nil,
+        fastMode: Bool? = nil
     ) {
         self.sessionID = sessionID
         self.backend = backend
@@ -218,11 +222,12 @@ public struct SessionTransferRecord: Sendable, Codable, Equatable {
         self.createdAt = createdAt
         self.hydrangeaOriginDeviceID = hydrangeaOriginDeviceID
         self.ownerGeneration = ownerGeneration
+        self.fastMode = fastMode
     }
 
     private enum CodingKeys: String, CodingKey {
         case sessionID, backend, backendSessionID, title, branch, baseSHA
-        case model, effort, lastSeq, createdAt, ownerGeneration
+        case model, effort, lastSeq, createdAt, ownerGeneration, fastMode
         // Pinned to its pre-Hydrangea spelling — the wire key predates the rename.
         case hydrangeaOriginDeviceID = "covalenceOriginDeviceID"
         // Older wire key still emitted by peers from two renames ago. Decoded as a fallback and
@@ -247,6 +252,7 @@ public struct SessionTransferRecord: Sendable, Codable, Equatable {
         hydrangeaOriginDeviceID = try c.decodeIfPresent(String.self, forKey: .hydrangeaOriginDeviceID)
             ?? c.decodeIfPresent(String.self, forKey: .legacyHydrangeaOriginDeviceID)
         ownerGeneration = try c.decodeIfPresent(UInt64.self, forKey: .ownerGeneration)
+        fastMode = try c.decodeIfPresent(Bool.self, forKey: .fastMode)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -265,6 +271,7 @@ public struct SessionTransferRecord: Sendable, Codable, Equatable {
         // Dual-emit the legacy key so pre-rename peers still read the origin marker.
         try c.encodeIfPresent(hydrangeaOriginDeviceID, forKey: .legacyHydrangeaOriginDeviceID)
         try c.encodeIfPresent(ownerGeneration, forKey: .ownerGeneration)
+        try c.encodeIfPresent(fastMode, forKey: .fastMode)
     }
 }
 

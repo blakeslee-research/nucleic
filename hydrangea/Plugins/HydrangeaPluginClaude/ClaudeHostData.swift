@@ -14,6 +14,10 @@ public struct ClaudeHostData: Sendable {
     /// The CLI arguments that carry the host's context-window policy for a run: its model, and any
     /// host extension that changes the budget (a role that always needs the full window).
     public var contextWindowArguments: @Sendable (RunSpec) -> [String]
+    /// Whether a run asks for Claude's fast mode (the same model served faster at a higher price). The
+    /// host answers true only for a model that has a fast tier: the CLI silently runs any other at
+    /// standard speed.
+    public var fastMode: @Sendable (RunSpec) -> Bool
     /// The host tools a run pre-allows through `--allowedTools`, qualified, before the lease filters
     /// them to what it advertises (`ClaudeCommandLine.leasedAllowedTools`).
     public var preAllowedHostTools: @Sendable (RunSpec) -> [String]
@@ -55,6 +59,7 @@ public struct ClaudeHostData: Sendable {
     public init(
         resumeRun: @escaping @Sendable (ResumeSpec) -> RunSpec = { ClaudeHostData.plainResumeRun($0) },
         contextWindowArguments: @escaping @Sendable (RunSpec) -> [String] = { _ in [] },
+        fastMode: @escaping @Sendable (RunSpec) -> Bool = { _ in false },
         preAllowedHostTools: @escaping @Sendable (RunSpec) -> [String] = { _ in [] },
         preAllowAliases: [String: String] = [:],
         permissionPromptTool: String? = nil,
@@ -75,6 +80,7 @@ public struct ClaudeHostData: Sendable {
     ) {
         self.resumeRun = resumeRun
         self.contextWindowArguments = contextWindowArguments
+        self.fastMode = fastMode
         self.preAllowedHostTools = preAllowedHostTools
         self.preAllowAliases = preAllowAliases
         self.permissionPromptTool = permissionPromptTool

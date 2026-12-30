@@ -103,6 +103,7 @@ public struct SessionMetadataTransferPersistence: HydrangeaTransferPersistence {
             model: m.record.model, effort: m.record.effort, lastSeq: m.record.lastSeq,
             revertEpoch: m.revertEpoch, transcriptPath: m.transcriptURL.path,
             nativeTranscriptPath: m.nativeTranscriptPath,
+            fastMode: m.record.fastMode ?? false,
             arrivedFromDeviceID: m.sourceDeviceID, arrivedAt: activation.activatedAt,
             arrivedByResuscitation: ResuscitationProvenance.isResuscitation(transferID: m.transferID),
             hydrangeaOriginDeviceID: m.record.hydrangeaOriginDeviceID,
@@ -10276,12 +10277,14 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     public func beginPendingNewChat(
         in project: Project, message: String, attachmentCount: Int = 0,
         intelligenceLevel: IntelligenceLevel? = nil, orchestra: Bool = false,
-        model: String? = nil, effort: String? = nil, auto: Bool = false, autoShip: Bool = false
+        model: String? = nil, effort: String? = nil, auto: Bool = false, autoShip: Bool = false,
+        fastMode: Bool = false
     ) -> String {
         beginPendingNewChat(
             in: project.id, message: message, attachmentCount: attachmentCount,
             intelligenceLevel: intelligenceLevel, orchestra: orchestra,
-            model: model, effort: effort, auto: auto, autoShip: autoShip)
+            model: model, effort: effort, auto: auto, autoShip: autoShip,
+            fastMode: fastMode)
     }
 
     /// The same stand-in, addressed by project id — which is all it ever needed. A chat starting
@@ -10292,7 +10295,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     public func beginPendingNewChat(
         in projectID: ProjectID, message: String, attachmentCount: Int = 0,
         intelligenceLevel: IntelligenceLevel? = nil, orchestra: Bool = false,
-        model: String? = nil, effort: String? = nil, auto: Bool = false, autoShip: Bool = false
+        model: String? = nil, effort: String? = nil, auto: Bool = false, autoShip: Bool = false,
+        fastMode: Bool = false
     ) -> String {
         let title = RandomName.generate()
         openSessionID = nil
@@ -10302,7 +10306,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             message: message.trimmingCharacters(in: .whitespacesAndNewlines),
             attachmentCount: attachmentCount, startedAt: now(),
             intelligenceLevel: intelligenceLevel, orchestra: orchestra,
-            model: model, effort: effort, auto: auto, autoShip: autoShip)
+            model: model, effort: effort, auto: auto, autoShip: autoShip,
+            fastMode: fastMode)
         return title
     }
 
@@ -10329,6 +10334,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         in project: Project, message: String, model: String? = nil, effort: String? = nil,
         routing: RoutingNote? = nil,
         base: GitRef? = nil, useWorktree: Bool = true, auto: Bool? = nil, autoShip: Bool? = nil,
+        fastMode: Bool = false,
         attachments: [PendingAttachment] = [], reveal: Bool = true, title: String? = nil,
         hydrangeaOriginDeviceID: String? = nil
     ) async -> SessionID? {
@@ -10345,6 +10351,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 in: project, title: title ?? RandomName.generate(), prompt: text, base: base,
                 model: model, effort: effort, routing: routing,
                 useWorktree: useWorktree, auto: auto, autoShip: autoShip,
+                fastMode: fastMode,
                 attachments: attachments, hydrangeaOriginDeviceID: hydrangeaOriginDeviceID,
                 onRegistered: onRegistered)
             if reveal { openSessionID = id }
@@ -10366,7 +10373,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     @discardableResult
     public func startEphemeralChat(
         message: String, model: String? = nil, effort: String? = nil,
-        routing: RoutingNote? = nil, auto: Bool? = nil,
+        routing: RoutingNote? = nil, auto: Bool? = nil, fastMode: Bool = false,
         attachments: [PendingAttachment] = []
     ) async -> SessionID? {
         let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -10374,7 +10381,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             return try await createSession(
                 in: ephemeralProject, title: RandomName.generate(), prompt: text,
                 model: model, effort: effort, routing: routing,
-                useWorktree: false, auto: auto, autoShip: false,
+                useWorktree: false, auto: auto, autoShip: false, fastMode: fastMode,
                 attachments: attachments, ephemeral: true)
         } catch {
             lastError = "New scratch chat failed: \(error)"
@@ -16586,7 +16593,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         in project: Project, title: String, prompt: String = "", base: GitRef? = nil,
         model: String? = nil, effort: String? = nil, routing: RoutingNote? = nil,
         useWorktree: Bool = true, auto: Bool? = nil,
-        autoShip: Bool? = nil, shipBranch: String? = nil,
+        autoShip: Bool? = nil, shipBranch: String? = nil, fastMode: Bool = false,
         attachments: [PendingAttachment] = [], ephemeral: Bool = false,
         spawnedBy: SessionID? = nil, startRun: Bool = true, hydrangeaOriginDeviceID: String? = nil,
         inheritWorktreeFrom: Session? = nil,
@@ -16779,6 +16786,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             routedReason: routing?.reason,
             transcriptPath: transcriptURL.path, auto: resolvedAuto,
             autoShip: resolvedAutoShip,
+            fastMode: fastMode,
             // A ship destination fixed at creation, for a session whose target isn't the project's
             // (a worker ships home to the chat that spawned it — LOCKING §11.4). Set here rather
             // than after the fact so it is already in place before the first turn can edit anything:
@@ -17600,6 +17608,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         return (resolution.model, resolution.effort, RoutingNote(resolution))
     }
 
+    /// The speed a worker spawned by `parent` starts at: the parent's, read live. `parent` is the record
+    /// captured when its controller was bound, so its own `fastMode` misses every later toggle.
+    private func workerFastMode(parent: Session) async -> Bool {
+        guard let controller = controllers[parent.id] else { return parent.fastMode }
+        return await controller.snapshot.session.fastMode
+    }
+
     /// A worker session that exists, is registered with its supervisor, and has its write scope in
     /// place, but whose first turn has not started. Ordinary spawns start it immediately in a task;
     /// sequence dispatch prepares every step first so the complete chain appears in the sidebar,
@@ -17656,6 +17671,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 effort: selection.effort ?? OrchestrationMode.resolvedOrchestraEffort,
                 routing: selection.routing,
                 useWorktree: !project.nvrsionActive, auto: true, autoShip: false,
+                fastMode: await workerFastMode(parent: parent),
                 spawnedBy: parent.id, startRun: false, inheritWorktreeFrom: parent,
                 orchestraSequence: sequence, orchestraBatch: batch,
                 // The task label is this worker's identity for the rest of its life: a later
@@ -18215,6 +18231,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 routing: selection.routing,
                 useWorktree: !project.nvrsionActive, auto: true, autoShip: false,
                 shipBranch: handoffBranch,
+                fastMode: await workerFastMode(parent: parent),
                 spawnedBy: parent.id, startRun: false)
         } catch {
             return .denied(message: "Worker session could not be created: \(error)")
@@ -19150,6 +19167,45 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         await mutateOpenSession { await $0.setAutoShip(autoShip) }
     }
 
+    /// Turn fast mode on or off for the open chat, from its next turn, on whichever Mac owns it.
+    public func setOpenSessionFastMode(_ enabled: Bool) async {
+        guard let id = openSessionID else { return }
+        let outcome = await ownerRouter.setFastMode(
+            id, enabled, on: openHostID, about: openSession?.title)
+        // A peer-owned chat shows the change once its owner reports it done, without waiting for the
+        // refreshed summary. `delivered` is not enough: it also covers a command the owner failed.
+        if case .app(_, .completed) = outcome, openSessionID == id { openSession?.fastMode = enabled }
+    }
+
+    /// Turn a chat's fast mode on or off from its next turn, and bring its live workers along.
+    ///
+    /// Fast mode belongs to the whole fan-out: a worker inherits it when spawned (`workerFastMode`),
+    /// and one that already exists follows here, so a later turn of it (a supervisor's reply, a wake)
+    /// never runs at a speed the chat no longer shows. A turn already in flight keeps its speed.
+    public func setSessionFastMode(_ id: SessionID, _ enabled: Bool) async {
+        await mutateSession(id) { await $0.setFastMode(enabled) }
+        for worker in fastModeFollowers(of: id) {
+            await mutateSession(worker) { await $0.setFastMode(enabled) }
+        }
+    }
+
+    /// Every unarchived local worker spawned under `id`, at any depth.
+    private func fastModeFollowers(of id: SessionID) -> [SessionID] {
+        var found: Set<SessionID> = [id]
+        var ordered: [SessionID] = []
+        var grew = true
+        while grew {
+            grew = false
+            for row in summaries where !row.archived && row.hostID == nil && !found.contains(row.id) {
+                guard let spawner = row.spawnedBySessionID, found.contains(spawner) else { continue }
+                found.insert(row.id)
+                ordered.append(row.id)
+                grew = true
+            }
+        }
+        return ordered
+    }
+
     /// Set the autoship destination branch for the open session. `nil` clears the override so
     /// the session inherits the project's autoship branch (the project root repo by default).
     public func setOpenSessionShipBranch(_ branch: String?) async {
@@ -19290,7 +19346,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         purpose: PromptPurpose? = nil,
         auto: Bool = false,
         base: GitRef? = nil, useWorktree: Bool = true, worktreeMode: WorktreeMode? = nil,
-        ship: Bool? = nil, runOnMesh: Bool = false, runHere: Bool = false,
+        ship: Bool? = nil, fastMode: Bool = false, runOnMesh: Bool = false, runHere: Bool = false,
         attachments: [PendingAttachment] = [],
         reveal: Bool = false
     ) async -> SessionID? {
@@ -19330,7 +19386,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 intelligence: intelligence,
                 ship: ship, worktreeMode: worktreeMode?.rawValue,
                 startOnRequestingDevice: runHere,
-                purpose: purpose?.rawValue)
+                purpose: purpose?.rawValue, fastMode: fastMode ? true : nil)
         }
         guard meshPeers.first(where: { $0.deviceID == hostID })?.canStartChatDirect == true else {
             // A peer from before the direct verb: the legacy arm starts the chat and reports
@@ -23131,7 +23187,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // Carry the owner's automation truth — the header renders these, and a default
             // `auto: false` here made the detail view's control-project reconcile fire a
             // spurious setSessionAuto(true) at the owner on every open.
-            auto: s.auto, autoShip: s.autoShip, shipBranch: s.shipBranch,
+            auto: s.auto, autoShip: s.autoShip, fastMode: s.nucleicFacet?.fastMode ?? false,
+            shipBranch: s.shipBranch,
             favorite: s.favorite, archived: s.archived,
             queuedMessage: s.queuedMessage, queuedMessages: s.queuedMessages,
             createdAt: s.updatedAt, updatedAt: s.updatedAt)
@@ -24644,7 +24701,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         }
         do {
             newID = try await createSession(
-                in: target, title: title, prompt: firstMessage, startRun: false,
+                in: target, title: title, prompt: firstMessage,
+                fastMode: persistedSessionRecords[alert.sessionID]?.fastMode ?? false, startRun: false,
                 onRegistered: revealAtRegistration)
         } catch {
             lastError = "New chat failed: \(error)"
@@ -30126,7 +30184,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             lockWait: lockWaitFacet(for: session.id),
             pullRequestBase: projectsByID[session.projectID].map {
                 session.shipBaseBranch(in: $0).value
-            })
+            },
+            fastMode: session.fastMode)
     }
 
     // The composer cards' published shapes. The open chat's own cards render from these same
@@ -31594,7 +31653,8 @@ extension AppStore: SyncHostBridge {
             backendSessionID: session.backendSessionID, title: session.title,
             branch: branch, baseSHA: baseSHA, model: session.model, effort: session.effort,
             lastSeq: session.lastSeq, createdAt: session.createdAt,
-            hydrangeaOriginDeviceID: persistedOriginDeviceID, ownerGeneration: ownerGeneration)
+            hydrangeaOriginDeviceID: persistedOriginDeviceID, ownerGeneration: ownerGeneration,
+            fastMode: session.fastMode ? true : nil)
         let quiesce = TransferSourceQuiesceProof(
             leaseID: leaseID, sessionID: session.id, reservedAt: request.requestedAt,
             detachedAt: detachedAt, committedAt: committedAt, committedHeadSHA: tip,
@@ -32640,7 +32700,7 @@ extension AppStore: SyncHostBridge {
             worktreeMode: request.worktreeMode,
             sshOverCloudflared: request.sshOverCloudflared
                 ?? project.effectiveSandbox?.sshOverCloudflared,
-            purpose: request.purpose)
+            purpose: request.purpose, fastMode: request.fastMode)
         do {
             let outcome = try await lease.startDirectChat(
                 forwarded,
@@ -32822,6 +32882,7 @@ extension AppStore: SyncHostBridge {
                 model: selection.model, effort: selection.effort, routing: selection.routing,
                 useWorktree: useWorktree, auto: request.auto,
                 autoShip: request.ship,
+                fastMode: request.fastMode ?? false,
                 attachments: attachments,
                 hydrangeaOriginDeviceID: request.hydrangeaOriginDeviceID)
             await pushDashboard()
@@ -32935,7 +32996,7 @@ extension AppStore: SyncHostBridge {
             in: project, message: request.message,
             model: selection.model, effort: selection.effort, routing: selection.routing,
             base: request.baseBranch.map { GitRef($0) }, useWorktree: request.useWorktree,
-            auto: request.auto, attachments: attachments, reveal: false,
+            auto: request.auto, fastMode: request.fastMode ?? false, attachments: attachments, reveal: false,
             hydrangeaOriginDeviceID: request.hydrangeaOriginDeviceID)
         else {
             return WireChatStarted(
@@ -33294,7 +33355,8 @@ extension AppStore: SyncHostBridge {
                 in: project, title: RandomName.generate(),
                 prompt: request.message.trimmingCharacters(in: .whitespacesAndNewlines),
                 model: selection.model, effort: selection.effort, routing: selection.routing,
-                auto: request.auto, autoShip: request.ship, attachments: attachments,
+                auto: request.auto, autoShip: request.ship,
+                fastMode: request.fastMode ?? false, attachments: attachments,
                 hydrangeaOriginDeviceID: sourceDeviceID,
                 preparedCheckout: HydrangeaPreparedCheckout(
                     pin: pin, sourceDeviceID: sourceDeviceID, dispatchIntentID: requestID))
@@ -35037,14 +35099,15 @@ extension AppStore: SyncHostBridge {
     @discardableResult
     public func dispatchChatToMesh(
         project: Project, message: String, model: String? = nil, effort: String? = nil,
-        auto: Bool? = nil
+        auto: Bool? = nil, fastMode: Bool = false
     ) async -> (hostID: String, sessionID: SessionID)? {
         return await nodeDispatchChatToMesh(
             project: project,
             message: message,
             model: model,
             effort: effort,
-            auto: auto)
+            auto: auto,
+            fastMode: fastMode)
     }
 
     /// Node-owned placement. Stage G supplies only project facts; peer/presence scoring state is
@@ -35054,7 +35117,8 @@ extension AppStore: SyncHostBridge {
     /// of *that*: the barrier can take real time (it fences the project and produces heads), and a
     /// send that shows nothing until it finishes is exactly the toast-then-wait this card replaced.
     private func nodeDispatchChatToMesh(
-        project: Project, message: String, model: String?, effort: String?, auto: Bool?
+        project: Project, message: String, model: String?, effort: String?, auto: Bool?,
+        fastMode: Bool
     ) async -> (hostID: String, sessionID: SessionID)? {
         let descriptors = await projectDescriptors()
         guard let descriptor = descriptors.first(where: { $0.projectID == project.id }) else {
@@ -35123,6 +35187,7 @@ extension AppStore: SyncHostBridge {
             model: model,
             effort: effort,
             auto: auto,
+            fastMode: fastMode,
             reveal: true,
             pin: pin)
         switch await hydrangeaNode.dispatch(chat: chat, progress: { [weak self] progress in
@@ -35281,6 +35346,7 @@ extension AppStore: SyncHostBridge {
         model: String?,
         effort: String?,
         auto: Bool?,
+        fastMode: Bool = false,
         reveal: Bool,
         pin: HydrangeaMaterializationPin? = nil
     ) async -> HydrangeaChatDispatch {
@@ -35313,7 +35379,8 @@ extension AppStore: SyncHostBridge {
             hasDurableHeads: pin != nil,
             // The VM classes this project's chats have used lately here, so placement prefers a
             // host with room for them (a tie-break inside the acquisition tier).
-            environmentDemand: projectEnvironmentDemand(project.id))
+            environmentDemand: projectEnvironmentDemand(project.id),
+            fastMode: fastMode ? true : nil)
     }
 
     private func foldNodeDispatchLanding(
@@ -36849,13 +36916,13 @@ extension AppStore {
     public func startChatAwaitingModelSelection(
         in project: Project, message: String,
         base: GitRef? = nil, useWorktree: Bool = true, auto: Bool? = nil,
-        autoShip: Bool? = nil, attachments: [PendingAttachment] = [], reveal: Bool = true,
+        autoShip: Bool? = nil, fastMode: Bool = false, attachments: [PendingAttachment] = [], reveal: Bool = true,
         title: String? = nil,
         resolveModel: @escaping @MainActor @Sendable () async -> PendingChatModelSelection
     ) async -> SessionID? {
         await createChatAwaitingModelSelection(
             in: project, message: message, base: base, useWorktree: useWorktree,
-            auto: auto, autoShip: autoShip, attachments: attachments,
+            auto: auto, autoShip: autoShip, fastMode: fastMode, attachments: attachments,
             ephemeral: false, reveal: reveal, title: title, resolveModel: resolveModel)
     }
 
@@ -36863,19 +36930,19 @@ extension AppStore {
     /// empty transcript/controller exist so the caller can open the popup before routing finishes.
     @discardableResult
     public func startEphemeralChatAwaitingModelSelection(
-        message: String, auto: Bool? = nil, attachments: [PendingAttachment] = [],
+        message: String, auto: Bool? = nil, fastMode: Bool = false, attachments: [PendingAttachment] = [],
         resolveModel: @escaping @MainActor @Sendable () async -> PendingChatModelSelection
     ) async -> SessionID? {
         await createChatAwaitingModelSelection(
             in: ephemeralProject, message: message, useWorktree: false,
-            auto: auto, autoShip: false, attachments: attachments,
+            auto: auto, autoShip: false, fastMode: fastMode, attachments: attachments,
             ephemeral: true, reveal: false,
             resolveModel: resolveModel)
     }
 
     private func createChatAwaitingModelSelection(
         in project: Project, message: String, base: GitRef? = nil,
-        useWorktree: Bool, auto: Bool?, autoShip: Bool?,
+        useWorktree: Bool, auto: Bool?, autoShip: Bool?, fastMode: Bool,
         attachments: [PendingAttachment] = [], ephemeral: Bool,
         reveal: Bool, title: String? = nil,
         resolveModel: @escaping @MainActor @Sendable () async -> PendingChatModelSelection
@@ -36884,7 +36951,7 @@ extension AppStore {
         do {
             let id = try await createSession(
                 in: project, title: title ?? RandomName.generate(), prompt: "", base: base,
-                useWorktree: useWorktree, auto: auto, autoShip: autoShip,
+                useWorktree: useWorktree, auto: auto, autoShip: autoShip, fastMode: fastMode,
                 ephemeral: ephemeral,
                 // Park the prompt and navigate at the registration edge, in that order: the chat is
                 // on screen before `createSession` finishes, and it is already known to be awaiting

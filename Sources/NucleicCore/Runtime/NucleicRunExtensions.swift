@@ -61,6 +61,10 @@ public enum PullRequestReviewKey: RunExtensionKey {
 public enum MonitorEventSinkKey: RunExtensionKey {
     public static let defaultValue: MonitorEventSink? = nil
 }
+/// The run asks for Claude's fast mode. Set only beside a model that has a fast tier (`FastMode`).
+public enum FastModeKey: RunExtensionKey {
+    public static let defaultValue = false
+}
 public enum MCPLaunchKey: RunExtensionKey {
     public static let defaultValue: MCPLaunchSpec? = nil
 }
@@ -85,7 +89,8 @@ extension RunExtensions {
         obsidianEvents: MonitorEventSink?,
         pullRequestReview: PullRequestReviewHandlers?,
         monitorEventSink: MonitorEventSink?,
-        mcp: MCPLaunchSpec?
+        mcp: MCPLaunchSpec?,
+        fastMode: Bool
     ) -> RunExtensions {
         var bag = RunExtensions()
         if orchestraActive { bag[OrchestraActiveKey.self] = true }
@@ -117,6 +122,7 @@ extension RunExtensions {
         if let pullRequestReview { bag[PullRequestReviewKey.self] = pullRequestReview }
         if let monitorEventSink { bag[MonitorEventSinkKey.self] = monitorEventSink }
         if let mcp { bag[MCPLaunchKey.self] = mcp }
+        if fastMode { bag[FastModeKey.self] = true }
         return bag
     }
 }
@@ -208,6 +214,8 @@ extension NucleicRunExtensionReading {
     public var monitorEventSink: MonitorEventSink? { extensions[MonitorEventSinkKey.self] }
     /// The user-configured external MCP servers to launch alongside the agent.
     public var mcp: MCPLaunchSpec? { extensions[MCPLaunchKey.self] }
+    /// Run in Claude's fast mode. Re-applied every resumed turn; other backends ignore it.
+    public var fastMode: Bool { extensions[FastModeKey.self] }
 
     /// Whether this run is machine-driven Orchestra rather than a chat a human is watching: an
     /// active supervisor (`orchestraActive`), or a machine-spawned worker — the ask-supervisor
@@ -263,6 +271,7 @@ extension RunSpec {
         pullRequestReview: PullRequestReviewHandlers? = nil,
         monitorEventSink: MonitorEventSink? = nil,
         mcp: MCPLaunchSpec? = nil,
+        fastMode: Bool = false,
         appendSystemPrompt: String? = nil,
         extraEnv: [String: String] = [:],
         extraArgs: [String] = []
@@ -288,7 +297,7 @@ extension RunSpec {
                 orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
                 meshMessaging: meshMessaging, knowledge: knowledge, obsidian: obsidian,
                 obsidianEvents: obsidianEvents, pullRequestReview: pullRequestReview,
-                monitorEventSink: monitorEventSink, mcp: mcp))
+                monitorEventSink: monitorEventSink, mcp: mcp, fastMode: fastMode))
     }
 }
 
@@ -319,6 +328,7 @@ extension ResumeSpec {
         pullRequestReview: PullRequestReviewHandlers? = nil,
         monitorEventSink: MonitorEventSink? = nil,
         mcp: MCPLaunchSpec? = nil,
+        fastMode: Bool = false,
         appendSystemPrompt: String? = nil
     ) {
         self.init(
@@ -341,6 +351,6 @@ extension ResumeSpec {
                 orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
                 meshMessaging: meshMessaging, knowledge: knowledge, obsidian: obsidian,
                 obsidianEvents: obsidianEvents, pullRequestReview: pullRequestReview,
-                monitorEventSink: monitorEventSink, mcp: mcp))
+                monitorEventSink: monitorEventSink, mcp: mcp, fastMode: fastMode))
     }
 }

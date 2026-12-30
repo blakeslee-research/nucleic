@@ -103,6 +103,7 @@ extension ClaudeHostData {
                     for: run.model,
                     orchestra: run.orchestraActive || run.orchestraAskSupervisorHandler != nil)
             },
+            fastMode: { $0.fastMode },
             preAllowedHostTools: { ClaudeCodeBackend.preAllowedHostTools(for: $0) },
             preAllowAliases: ClaudeCodeBackend.preAllowAliases,
             permissionPromptTool: MCPApprovalServer.qualifiedToolName,
@@ -166,6 +167,7 @@ extension ClaudeCodeBackend {
             pullRequestReview: resume.pullRequestReview,
             monitorEventSink: resume.monitorEventSink,
             mcp: resume.mcp,
+            fastMode: resume.fastMode,
             appendSystemPrompt: resume.appendSystemPrompt)
     }
 

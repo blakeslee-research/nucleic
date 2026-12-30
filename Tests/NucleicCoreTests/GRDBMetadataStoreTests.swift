@@ -103,6 +103,7 @@ struct GRDBMetadataStoreTests {
         #expect(loaded?.orchestraBatch == nil)  // v40 migration column, default null
         #expect(loaded?.keywords == nil)  // v31 migration column, default null
         #expect(loaded?.contextSwitchMuted == false)  // v37 migration column, default false
+        #expect(loaded?.fastMode == false)  // v59 migration column, default false
 
         // Upsert: change status + lastSeq + diffstat + disposition + archive stamp.
         session.status = .finished
@@ -120,10 +121,12 @@ struct GRDBMetadataStoreTests {
             id: "batch-1", name: "implementation", purpose: "independent edits")
         session.keywords = "auth, login, session"
         session.contextSwitchMuted = true
+        session.fastMode = true
         try await store.saveSession(session)
 
         let reloaded = try await store.loadSession(id: session.id)
         #expect(reloaded?.keywords == "auth, login, session")  // v31 round-trip
+        #expect(reloaded?.fastMode == true)  // v59 round-trip
         #expect(reloaded?.status == .finished)
         #expect(reloaded?.lastSeq == 42)
         #expect(reloaded?.diffStat == DiffStat(filesChanged: 3, added: 20, removed: 5))

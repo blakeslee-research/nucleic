@@ -154,15 +154,7 @@ public enum ClaudeStepBoundary {
     /// cannot be read as a JSON object is ignored rather than passed alongside, because the CLI
     /// takes one `--settings`.
     public static func mergedSettings(base: String?, hookSettings: JSONValue) -> JSONValue {
-        var document: [String: JSONValue] = [:]
-        if let base, !base.isEmpty {
-            let text: String? =
-                base.trimmingCharacters(in: .whitespaces).hasPrefix("{")
-                ? base : (try? String(contentsOfFile: base, encoding: .utf8))
-            if let text, case .object(let object)? = try? JSONValue(parsing: text) {
-                document = object
-            }
-        }
+        var document = ClaudeCommandLine.settingsDocument(base)
         var hooks = document["hooks"]?.objectValue ?? [:]
         let existing = hooks["PreToolUse"]?.arrayValue ?? []
         let ours = hookSettings["hooks"]?["PreToolUse"]?.arrayValue ?? []

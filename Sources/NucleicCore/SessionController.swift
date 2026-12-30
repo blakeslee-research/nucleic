@@ -1028,6 +1028,17 @@ public actor SessionController {
     /// UI keeps showing "Orchestra" (`OrchestrationMode`).
     private var resolvedEffort: String? { OrchestrationMode.resolvedEffort(session.effort) }
 
+    /// Whether this turn launches in fast mode: the chat asked for it, on Claude Code, and its model
+    /// has a fast tier.
+    private var runsFast: Bool {
+        session.fastMode && session.backend == .claudeCode
+            && FastMode.servingModel(for: session.model) != nil
+    }
+
+    /// The SKU this turn launches at. Fast mode may serve the chosen model through a sibling; like
+    /// `resolvedEffort`, the result never flows back into `session.model`.
+    private var runModel: String? { FastMode.runModel(for: session.model, fastMode: runsFast) }
+
     /// Whether Orchestra is actually in effect this run: the user selected it AND the project
     /// is Nucleic Control. Orchestra is gated to Control projects (the hardened, sandboxed
     /// path), so a stray "orchestra" effort on a non-Control project — left over after a
@@ -2894,7 +2905,7 @@ public actor SessionController {
         let briefing = await knowledgeBriefingText()
         return RunSpec(
             sessionID: session.id, worktree: worktreePath, prompt: AgentInput(parts: []),
-            model: session.model, effort: resolvedEffort, autoApprove: session.auto,
+            model: runModel, effort: resolvedEffort, autoApprove: session.auto,
             approvalPolicy: .interactive, container: container, allowHostExec: allowsHostExec,
             allowMacVMExec: allowsMacVMExec, allowMacVMComputer: allowsMacVMComputer,
             allowLinuxVMExec: allowsLinuxVMExec, allowLinuxVMComputer: allowsLinuxVMComputer,
@@ -2912,7 +2923,7 @@ public actor SessionController {
             meshMessaging: meshMessagingHandlers, knowledge: knowledgeHandlers,
             obsidian: obsidianWiring, obsidianEvents: obsidianEventSink,
             pullRequestReview: activePullRequestReviewHandlers, monitorEventSink: monitorEventSink,
-            mcp: mcp, appendSystemPrompt: appendedSystemPrompt(knowledgeBriefing: briefing))
+            mcp: mcp, fastMode: runsFast, appendSystemPrompt: appendedSystemPrompt(knowledgeBriefing: briefing))
     }
 
     /// Begin a fresh run. Idempotent: a second call while running is a no-op.
@@ -2962,7 +2973,7 @@ public actor SessionController {
             sessionID: session.id,
             worktree: worktreePath,
             prompt: prompt,
-            model: session.model,
+            model: runModel,
             effort: resolvedEffort,
             autoApprove: session.auto,
             approvalPolicy: .interactive,
@@ -2990,7 +3001,7 @@ public actor SessionController {
             obsidianEvents: obsidianEventSink,
             pullRequestReview: activePullRequestReviewHandlers,
             monitorEventSink: monitorEventSink,
-            mcp: mcp,
+            mcp: mcp, fastMode: runsFast,
             appendSystemPrompt: appendedSystemPrompt(knowledgeBriefing: knowledgeBriefing))
         // The user's turn is already in the transcript (echoed above, before the preparation
         // awaits), so nothing is injected here.
@@ -3021,7 +3032,7 @@ public actor SessionController {
             sessionID: session.id,
             backendSessionID: backendSessionID,
             worktree: worktreePath,
-            model: session.model,
+            model: runModel,
             effort: resolvedEffort,
             container: container,
             allowHostExec: allowsHostExec,
@@ -3047,7 +3058,7 @@ public actor SessionController {
             obsidianEvents: obsidianEventSink,
             pullRequestReview: activePullRequestReviewHandlers,
             monitorEventSink: monitorEventSink,
-            mcp: mcp,
+            mcp: mcp, fastMode: runsFast,
             appendSystemPrompt: appendedSystemPrompt(knowledgeBriefing: knowledgeBriefing))
         consume(backend.resume(spec), injectingUserChunk: nil)
     }
@@ -3246,7 +3257,7 @@ public actor SessionController {
             let spec = ResumeSpec(
                 sessionID: session.id, backendSessionID: backendSessionID,
                 worktree: worktreePath, prompt: prompt,
-                model: session.model, effort: resolvedEffort, autoApprove: session.auto,
+                model: runModel, effort: resolvedEffort, autoApprove: session.auto,
                 container: container, allowHostExec: allowsHostExec,
                 allowMacVMExec: allowsMacVMExec,
                 allowMacVMComputer: allowsMacVMComputer,
@@ -3270,14 +3281,14 @@ public actor SessionController {
                 obsidianEvents: obsidianEventSink,
                 pullRequestReview: activePullRequestReviewHandlers,
                 monitorEventSink: monitorEventSink,
-                mcp: mcp,
+                mcp: mcp, fastMode: runsFast,
                 appendSystemPrompt: appendedSystemPrompt(knowledgeBriefing: knowledgeBriefing))
             consume(backend.resume(spec), injectingUserChunk: nil)
         } else {
             // No turn has run yet → this message starts the session.
             let run = RunSpec(
                 sessionID: session.id, worktree: worktreePath, prompt: prompt,
-                model: session.model, effort: resolvedEffort,
+                model: runModel, effort: resolvedEffort,
                 autoApprove: session.auto, approvalPolicy: .interactive,
                 container: container, allowHostExec: allowsHostExec,
                 allowMacVMExec: allowsMacVMExec,
@@ -3302,7 +3313,7 @@ public actor SessionController {
                 obsidianEvents: obsidianEventSink,
                 pullRequestReview: activePullRequestReviewHandlers,
                 monitorEventSink: monitorEventSink,
-                mcp: mcp,
+                mcp: mcp, fastMode: runsFast,
                 appendSystemPrompt: appendedSystemPrompt(knowledgeBriefing: knowledgeBriefing))
             consume(backend.start(run), injectingUserChunk: nil)
         }
@@ -3476,7 +3487,7 @@ public actor SessionController {
     private func currentPromptRoutingDecision() -> PromptRoutingDecision? {
         guard let purpose = session.routedPurpose,
               let level = session.routedLevel,
-              let model = session.model,
+              let model = runModel,
               let effort = resolvedEffort,
               let reason = session.routedReason
         else { return nil }
@@ -4021,6 +4032,15 @@ public actor SessionController {
             session.autoShipFailed = false
             session.autoShipConflict = false
         }
+        session.updatedAt = now()
+        try? await metadataStore?.saveSession(session)
+    }
+
+    /// Turn fast mode on or off from the next turn. Allowed on any chat, a running Orchestra
+    /// supervisor included: speed is not part of what the mode locks.
+    public func setFastMode(_ fastMode: Bool) async {
+        guard session.fastMode != fastMode else { return }
+        session.fastMode = fastMode
         session.updatedAt = now()
         try? await metadataStore?.saveSession(session)
     }
@@ -4583,7 +4603,7 @@ public actor SessionController {
                 sessionID: session.id,
                 backendSessionID: backendSessionID,
                 worktree: worktreePath,
-                model: session.model,
+                model: runModel,
                 effort: resolvedEffort,
                 autoApprove: session.auto,
                 container: prepared.container,
@@ -4610,7 +4630,7 @@ public actor SessionController {
                 obsidianEvents: obsidianEventSink,
                 pullRequestReview: activePullRequestReviewHandlers,
                 monitorEventSink: monitorEventSink,
-                mcp: prepared.mcp,
+                mcp: prepared.mcp, fastMode: runsFast,
                 appendSystemPrompt: appendedSystemPrompt(knowledgeBriefing: prepared.knowledgeBriefing))
             stream = backend.resume(at: checkpoint, spec: spec)
         }

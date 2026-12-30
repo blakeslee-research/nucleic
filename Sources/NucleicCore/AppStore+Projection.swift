@@ -2029,6 +2029,24 @@ public struct NucleicOwnerRouter {
             .markSessionDone(session: NucleicProjectionSessionKey(hostID: hostID, sessionID: id)))
     }
 
+    /// Turn a chat's fast mode on or off, on whichever Mac owns it. Like ``markSessionDone``, a peer is
+    /// reached through the Nucleic command table, so nothing in the SDK has to know about it.
+    @discardableResult
+    public func setFastMode(
+        _ id: SessionID, _ enabled: Bool, on hostID: String?, about title: String? = nil
+    ) async -> NucleicOwnerRouteOutcome {
+        guard let hostID, !isLocal(hostID) else {
+            await store.setSessionFastMode(id, enabled)
+            return .local
+        }
+        guard ownerAccepts(hostID, \.fastMode) else {
+            store.lastError = Self.unsupportedMessage(title, store.meshHostLabel(hostID))
+            return .unsupported(hostID: hostID)
+        }
+        return await route(.setFastMode(
+            session: NucleicProjectionSessionKey(hostID: hostID, sessionID: id), enabled: enabled))
+    }
+
     @discardableResult
     public func respondToApproval(
         _ id: ApprovalID, _ decision: Decision, on hostID: String?, by who: String

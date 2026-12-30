@@ -305,6 +305,9 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
     /// `startChatDirect`, which has no such setting) and the accepting host keeps its own value —
     /// the behaviour every client had before this field existed.
     public let sshOverCloudflared: Bool?
+    /// Start the chat in the provider's fast mode (served faster at a higher price). `nil` says nothing
+    /// and starts at standard speed, which is also what a host that predates the field does.
+    public let fastMode: Bool?
     /// Exact origin checkout to use for an applied-holder/materialized start.
     public let materializedCheckout: HydrangeaMaterializationPin?
 
@@ -316,7 +319,7 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
         ship: Bool? = nil, worktreeMode: String? = nil, sshOverCloudflared: Bool? = nil,
         startOnRequestingDevice: Bool = false,
         materializedCheckout: HydrangeaMaterializationPin? = nil,
-        purpose: String? = nil
+        purpose: String? = nil, fastMode: Bool? = nil
     ) {
         self.projectID = projectID
         self.message = message
@@ -335,12 +338,13 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
         self.worktreeMode = worktreeMode
         self.sshOverCloudflared = sshOverCloudflared
         self.materializedCheckout = materializedCheckout
+        self.fastMode = fastMode
     }
 
     private enum CodingKeys: String, CodingKey {
         case projectID, message, model, effort, baseBranch, useWorktree, auto, attachments
         case requestID, intelligence, purpose, ship, worktreeMode, sshOverCloudflared
-        case startOnRequestingDevice, materializedCheckout
+        case startOnRequestingDevice, materializedCheckout, fastMode
         // Pinned to its pre-Hydrangea spelling — the wire key predates the rename.
         case hydrangeaOriginDeviceID = "covalenceOriginDeviceID"
         // Older wire key still emitted by peers from two renames ago. Decoded as a fallback and
@@ -373,6 +377,7 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
         sshOverCloudflared = try c.decodeIfPresent(Bool.self, forKey: .sshOverCloudflared)
         materializedCheckout = try c.decodeIfPresent(
             HydrangeaMaterializationPin.self, forKey: .materializedCheckout)
+        fastMode = try c.decodeIfPresent(Bool.self, forKey: .fastMode)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -398,6 +403,7 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
         try c.encodeIfPresent(worktreeMode, forKey: .worktreeMode)
         try c.encodeIfPresent(sshOverCloudflared, forKey: .sshOverCloudflared)
         try c.encodeIfPresent(materializedCheckout, forKey: .materializedCheckout)
+        try c.encodeIfPresent(fastMode, forKey: .fastMode)
         // Dual-emit the legacy key so pre-rename peers still read the origin marker.
         try c.encodeIfPresent(hydrangeaOriginDeviceID, forKey: .legacyHydrangeaOriginDeviceID)
     }

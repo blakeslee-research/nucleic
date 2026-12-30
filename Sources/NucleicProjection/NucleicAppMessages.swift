@@ -126,6 +126,8 @@ public enum NucleicAppCommand: Sendable, Codable, Equatable {
     case diagnosticReport(session: NucleicProjectionSessionKey)
     /// Hand-mark an awaiting-input chat Done. Needs ``NucleicCommandsFacet/markSessionDone``.
     case markSessionDone(session: NucleicProjectionSessionKey)
+    /// Turn a chat's fast mode on or off from its next turn. Needs ``NucleicCommandsFacet/fastMode``.
+    case setFastMode(session: NucleicProjectionSessionKey, enabled: Bool)
 
     public var destination: NucleicCommandDestination {
         switch self {
@@ -139,7 +141,8 @@ public enum NucleicAppCommand: Sendable, Codable, Equatable {
              .note(let session, _, _),
              .export(let session),
              .diagnosticReport(let session),
-             .markSessionDone(let session):
+             .markSessionDone(let session),
+             .setFastMode(let session, _):
             .session(session)
         }
     }
@@ -147,7 +150,7 @@ public enum NucleicAppCommand: Sendable, Codable, Equatable {
     private enum CodingKeys: String, CodingKey { case type, payload }
     private enum PayloadKeys: String, CodingKey {
         case session, project, kind, action, text, icon, suggestionID, offerID, alertID
-        case pullRequest, pendingDraft, carryChanges
+        case pullRequest, pendingDraft, carryChanges, enabled
     }
     private enum Tag: String, Codable {
         case acknowledgeAutoShipAlarm
@@ -162,6 +165,7 @@ public enum NucleicAppCommand: Sendable, Codable, Equatable {
         case export
         case diagnosticReport
         case markSessionDone
+        case setFastMode
     }
 
     public init(from decoder: Decoder) throws {
@@ -221,6 +225,10 @@ public enum NucleicAppCommand: Sendable, Codable, Equatable {
         case .markSessionDone:
             self = .markSessionDone(
                 session: try payload.decode(NucleicProjectionSessionKey.self, forKey: .session))
+        case .setFastMode:
+            self = .setFastMode(
+                session: try payload.decode(NucleicProjectionSessionKey.self, forKey: .session),
+                enabled: try payload.decode(Bool.self, forKey: .enabled))
         }
     }
 
@@ -240,6 +248,7 @@ public enum NucleicAppCommand: Sendable, Codable, Equatable {
         case .export: tag = .export
         case .diagnosticReport: tag = .diagnosticReport
         case .markSessionDone: tag = .markSessionDone
+        case .setFastMode: tag = .setFastMode
         }
         try container.encode(tag, forKey: .type)
         var payload = container.nestedContainer(keyedBy: PayloadKeys.self, forKey: .payload)
@@ -250,6 +259,9 @@ public enum NucleicAppCommand: Sendable, Codable, Equatable {
              .diagnosticReport(let session),
              .markSessionDone(let session):
             try payload.encode(session, forKey: .session)
+        case .setFastMode(let session, let enabled):
+            try payload.encode(session, forKey: .session)
+            try payload.encode(enabled, forKey: .enabled)
         case .openPullRequest(let session, let pullRequest):
             try payload.encode(session, forKey: .session)
             try payload.encodeIfPresent(pullRequest, forKey: .pullRequest)

@@ -44,6 +44,7 @@ public struct PendingNewChat: Identifiable, Sendable, Equatable {
     public let effort: String?
     public let auto: Bool
     public let autoShip: Bool
+    public let fastMode: Bool
     /// A failure that killed the creation (worktree/transcript). Held so the pane can say what went
     /// wrong in place, rather than snapping back to the dashboard with only a transient toast.
     public var failure: String?
@@ -53,6 +54,7 @@ public struct PendingNewChat: Identifiable, Sendable, Equatable {
         attachmentCount: Int = 0, startedAt: Date = Date(),
         intelligenceLevel: IntelligenceLevel? = nil, orchestra: Bool = false,
         model: String? = nil, effort: String? = nil, auto: Bool = false, autoShip: Bool = false,
+        fastMode: Bool = false,
         failure: String? = nil
     ) {
         self.id = id
@@ -67,6 +69,7 @@ public struct PendingNewChat: Identifiable, Sendable, Equatable {
         self.effort = effort
         self.auto = auto
         self.autoShip = autoShip
+        self.fastMode = fastMode
         self.failure = failure
     }
 }

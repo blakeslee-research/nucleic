@@ -181,6 +181,8 @@ enum SharedPreferencesRegistry {
 
     /// Keys that stay on this Mac, by exact name: standalone keys of no family below.
     static let localKeys: Set<String> = [
+        // Fast mode's cost notice: whoever is at this Mac acknowledges the spend here.
+        "nucleic.fastMode.costAcknowledged",
         // Session-storage numbers and retention policies (`ModelCatalog.swift`): per Mac, they size
         // this disk.
         "nucleic.sessionDataRetentionPolicy", "nucleic.sessionStorageCompressionPolicy",

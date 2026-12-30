@@ -96,6 +96,9 @@ struct NewChatComposer: View {
     /// nil until the user explicitly toggles, so the button reflects the app default.
     @State private var autoOverride: Bool?
     @State private var shipOverride: Bool?
+    /// Fast mode for the chat about to be started. Per-chat, never sticky: it costs extra, so the next
+    /// chat starts at standard speed unless asked.
+    @State private var fastMode = false
     /// False until the composer's initial async state (project resolution, branch load) has
     /// settled, so the rows lay out in their final positions on open instead of animating in
     /// from a looser spacing and snapping into place. Flipped true after the first load so
@@ -691,6 +694,11 @@ struct NewChatComposer: View {
                     attachments.append(contentsOf: picked)
                 }
                 Spacer()
+                if fastModeOffered {
+                    FastModeControl(
+                        presentation: fastModePresentation, accent: composerPalette.accent
+                    ) { fastMode = $0 }
+                }
                 if intelligenceRoutingActive {
                     VStack(alignment: .leading, spacing: 1) {
                         IntelligenceSlider(
@@ -1162,6 +1170,26 @@ struct NewChatComposer: View {
         return routedPreviewResolution.model
     }
 
+    /// The model fast mode would apply to: the routed one once known, or the concrete pick where the
+    /// rail is not driving. Nil while there is nothing to route yet.
+    private var fastModeModel: String? {
+        intelligenceRoutingActive ? routedPreviewModel : effectiveModel
+    }
+
+    /// Hidden for a project whose Mac would drop the request, so the control never promises a speed
+    /// the chat won't get.
+    private var fastModeOffered: Bool {
+        guard isRemoteProject else { return true }
+        return store.ownerRouter.ownerAccepts(selectedSummary?.hostID, \.fastMode)
+    }
+
+    private var effectiveFastMode: Bool { fastMode && fastModeOffered }
+
+    private var fastModePresentation: FastModePresentation {
+        FastModePresentation(
+            enabled: fastMode, model: fastModeModel, orchestra: composerOrchestraActive)
+    }
+
     private var routedPreviewEffort: String? {
         if intelligenceLevelPreview == nil, let selection = composerModelOverride?.selection {
             return selection.effort
@@ -1199,7 +1227,7 @@ struct NewChatComposer: View {
     /// tech learns what a level will run without having to navigate to a separate element.
     private var routedAccessibilityDescription: String? {
         guard let model = routedPreviewModel, let effort = routedPreviewEffort else { return nil }
-        return "\(ModelCatalog.displayName(model)), "
+        return "\(ModelCatalog.displayName(FastMode.runModel(for: model, fastMode: effectiveFastMode) ?? model)), "
             + "\(ModelCatalog.effortNoun(for: model)) "
             + ModelCatalog.effortDisplayName(effort)
     }
@@ -1211,7 +1239,7 @@ struct NewChatComposer: View {
         let model = routedPreviewModel
         let effort = routedPreviewEffort
         return IntelligenceRoutePreview(
-            model: model,
+            model: FastMode.runModel(for: model, fastMode: effectiveFastMode),
             effort: effort,
             isPending: routedPreviewPending,
             idleLevel: draftIsBlank ? previewIntelligenceLevel : nil)
@@ -1609,6 +1637,7 @@ struct NewChatComposer: View {
                 ?? (intelligenceRoutingActive || orchestraSelected ? nil : effectiveEffort),
             auto: effectiveAuto,
             ship: ephemeralMode ? nil : effectiveShip,
+            fastMode: effectiveFastMode ? true : nil,
             runOnMesh: showsMeshSelector ? runOnMesh : nil,
             runHere: isRemoteProject && showsMeshSelector ? runsRemoteProjectHere : nil,
             ephemeral: ephemeralMode ? true : nil)
@@ -1673,6 +1702,7 @@ struct NewChatComposer: View {
         }
         if let auto = settings.auto { autoOverride = auto }
         if let ship = settings.ship { shipOverride = ship }
+        if let fast = settings.fastMode { fastMode = fast }
         if let mesh = settings.runOnMesh {
             runOnMesh = mesh
             if mesh { runRemoteProjectHere = false }
@@ -1713,6 +1743,8 @@ struct NewChatComposer: View {
             store.lastError = routedResolution.reason
             return
         }
+        // Captured here, for every destination below. The box starts the next chat at standard speed.
+        let fast = effectiveFastMode
         let typedOverride = composerModelOverride
         let picked = displayedStartSelection(composerOverride: typedOverride?.selection)
         let pendingRequest = picked == nil ? pendingAutomaticSelectionRequest : nil
@@ -1733,6 +1765,7 @@ struct NewChatComposer: View {
             guard !trimmed.isEmpty || !attachments.isEmpty else { return }
             let staged = attachments
             draft = ""
+            fastMode = false
             attachments = []
             let text = SingularityPreparation.prepare(trimmed)
             let auto = effectiveAuto
@@ -1746,10 +1779,11 @@ struct NewChatComposer: View {
                 if let picked {
                     id = await store.startEphemeralChat(
                         message: text, model: picked.model, effort: picked.effort,
-                        routing: picked.routing, auto: auto, attachments: pending)
+                        routing: picked.routing, auto: auto, fastMode: fast,
+                        attachments: pending)
                 } else {
                     id = await store.startEphemeralChatAwaitingModelSelection(
-                        message: text, auto: auto, attachments: pending,
+                        message: text, auto: auto, fastMode: fast, attachments: pending,
                         resolveModel: { PendingChatModelSelection(await pendingSelection!.value) })
                 }
                 if let id {
@@ -1771,6 +1805,7 @@ struct NewChatComposer: View {
             let staged = attachments
             let stagedCount = staged.count
             draft = ""
+            fastMode = false
             attachments = []
             let text = SingularityPreparation.prepare(trimmed)
             let auto = effectiveAuto
@@ -1792,7 +1827,8 @@ struct NewChatComposer: View {
                 store.beginPendingNewChat(
                     in: summary.id, message: trimmed, attachmentCount: stagedCount,
                     intelligenceLevel: level, orchestra: orchestra,
-                    model: picked?.model, effort: picked?.effort, auto: auto, autoShip: ship)
+                    model: picked?.model, effort: picked?.effort, auto: auto, autoShip: ship,
+                    fastMode: fast)
             }
             Task {
                 let resolved: NewChatStartSelection
@@ -1810,7 +1846,7 @@ struct NewChatComposer: View {
                     intelligence: routing?.level.rawValue ?? (orchestra ? level?.rawValue : nil),
                     purpose: routing?.purpose, auto: auto,
                     base: base, useWorktree: mode == .always, worktreeMode: mode,
-                    ship: ship, runOnMesh: mesh, runHere: here,
+                    ship: ship, fastMode: fast, runOnMesh: mesh, runHere: here,
                     attachments: pending, reveal: reveal)
             }
             if floating { closeFloatingPanel(holdingDraft: false) }
@@ -1828,6 +1864,7 @@ struct NewChatComposer: View {
         if runOnMesh, let project = selectedProject, store.meshDispatchOfferable(for: project) {
             guard !trimmed.isEmpty else { return }
             draft = ""
+            fastMode = false
             if !attachments.isEmpty {
                 store.lastError = "Attachments can't ride a mesh dispatch yet — the chat started without them."
             }
@@ -1839,7 +1876,7 @@ struct NewChatComposer: View {
                 else { resolved = await pendingSelection!.value }
                 await store.dispatchChatToMesh(
                     project: project, message: text, model: resolved.model,
-                    effort: resolved.effort, auto: auto)
+                    effort: resolved.effort, auto: auto, fastMode: fast)
             }
             if floating { closeFloatingPanel(holdingDraft: false) }
             return
@@ -1854,6 +1891,7 @@ struct NewChatComposer: View {
         // Per-chat, not sticky: the next chat from this same composer starts isolated again.
         worktreeEnabled = true
         draft = ""
+        fastMode = false
         attachments = []
         let text = SingularityPreparation.prepare(trimmed)
         let base = GitRef(effectiveBranch)
@@ -1874,7 +1912,8 @@ struct NewChatComposer: View {
                 in: project, message: trimmed, attachmentCount: staged.count,
                 intelligenceLevel: intelligenceRoutingActive ? intelligenceLevel : nil,
                 orchestra: orchestraSelected,
-                model: picked?.model, effort: picked?.effort, auto: auto, autoShip: ship)
+                model: picked?.model, effort: picked?.effort, auto: auto, autoShip: ship,
+                fastMode: fast)
             : nil
         Task {
             // Read each attachment's bytes off the main thread — media can be large.
@@ -1884,11 +1923,12 @@ struct NewChatComposer: View {
                     in: project, message: text, model: picked.model, effort: picked.effort,
                     routing: picked.routing,
                     base: base, useWorktree: worktree, auto: auto, autoShip: ship,
+                    fastMode: fast,
                     attachments: pending, reveal: reveal, title: reservedTitle)
             } else {
                 await store.startChatAwaitingModelSelection(
                     in: project, message: text, base: base, useWorktree: worktree,
-                    auto: auto, autoShip: ship, attachments: pending, reveal: reveal,
+                    auto: auto, autoShip: ship, fastMode: fast, attachments: pending, reveal: reveal,
                     title: reservedTitle,
                     resolveModel: { PendingChatModelSelection(await pendingSelection!.value) })
             }

@@ -149,6 +149,10 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
     /// conflict is surfaced via `autoShipConflict` (so it retries on the next merge). A hard
     /// merge *error* still disables autoship via `autoShipFailed`.
     public var autoShip: Bool
+    /// Claude's fast mode for this chat: up to 2.5x faster at a higher price. Read at each launch, so a
+    /// change applies from the next turn, and inherited by every worker the chat spawns. A stored
+    /// preference: it stays set on a chat whose current model has no fast tier (see `FastMode`).
+    public var fastMode: Bool
     /// Per-session override for where autoship sends this session's work: a branch name to merge
     /// into, or `ShipDestination.pushToken` to push this session's own branch to its default
     /// upstream instead of merging. `nil` → inherit the project's `resolvedAutoShipBranch` (which
@@ -305,6 +309,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         behind: Int? = nil,
         auto: Bool = false,
         autoShip: Bool = false,
+        fastMode: Bool = false,
         shipBranch: String? = nil,
         favorite: Bool = false,
         archived: Bool = false,
@@ -366,6 +371,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         self.behind = behind
         self.auto = auto
         self.autoShip = autoShip
+        self.fastMode = fastMode
         self.shipBranch = shipBranch
         self.favorite = favorite
         self.archived = archived

@@ -1232,6 +1232,27 @@ struct SessionDetailView: View {
         return effectiveModel
     }
 
+    /// Whether this chat gets the fast-mode control: a Claude chat, or an Orchestra whose workers may
+    /// be, on an owner that takes the command.
+    private var fastModeOffered: Bool {
+        guard let session, session.backend == .claudeCode || isOrchestra else { return false }
+        return store.ownerRouter.ownerAccepts(store.openHostID, \.fastMode)
+    }
+
+    private var fastModePresentation: FastModePresentation {
+        FastModePresentation(
+            enabled: session?.fastMode == true,
+            model: awaitingInitialModelSelection ? nil : sessionPreviewModel,
+            orchestra: sessionPreviewOrchestraActive)
+    }
+
+    /// The model the next turn actually runs, which fast mode may serve through a sibling of the pick.
+    private var sessionServingModel: String {
+        FastMode.runModel(
+            for: sessionPreviewModel, fastMode: fastModeOffered && session?.fastMode == true)
+            ?? sessionPreviewModel
+    }
+
     private var sessionPreviewEffort: String {
         if sliderIntelligenceLevelPreview == nil,
            let effort = composerModelOverride?.selection.effort
@@ -1259,7 +1280,7 @@ struct SessionDetailView: View {
     /// subtext below it renders, carried on the control so assistive tech needn't go find it.
     private var sessionRouteAccessibilityDescription: String {
         if awaitingInitialModelSelection { return "Selecting model" }
-        return "\(ModelCatalog.displayName(sessionPreviewModel)), "
+        return "\(ModelCatalog.displayName(sessionServingModel)), "
             + "\(ModelCatalog.effortNoun(for: sessionPreviewModel)) "
             + ModelCatalog.effortDisplayName(sessionPreviewEffort)
     }
@@ -1270,7 +1291,7 @@ struct SessionDetailView: View {
         let model = sessionPreviewModel
         let effort = sessionPreviewEffort
         return IntelligenceRoutePreview(
-            model: awaitingInitialModelSelection ? nil : model,
+            model: awaitingInitialModelSelection ? nil : sessionServingModel,
             effort: awaitingInitialModelSelection ? nil : effort,
             isPending: awaitingInitialModelSelection)
             .overlay {
@@ -4114,6 +4135,16 @@ struct SessionDetailView: View {
                     attachments.append(contentsOf: picked)
                 }
                 Spacer()
+                // Speed belongs with the model it applies to, so it sits against the rail rather than
+                // among the automation toggles. The Spacer absorbs its width when it names itself.
+                if fastModeOffered {
+                    FastModeControl(
+                        presentation: fastModePresentation, hasHistory: true,
+                        isEnabled: !awaitingInitialModelSelection, accent: composerAccent
+                    ) { enabled in
+                        Task { await store.setOpenSessionFastMode(enabled) }
+                    }
+                }
                 // Reserve the rail + route-preview stack even while the selected session's
                 // backend metadata is unavailable. The fallback Model/Effort menus are shorter;
                 // without this invariant footprint the composer begins one caption-line lower
@@ -4477,7 +4508,8 @@ struct SessionDetailView: View {
                 ? sessionPreviewEffort
                 : (intelligenceRoutingActive || isOrchestra ? nil : effectiveEffort)),
             auto: autoOn,
-            ship: session?.autoShip)
+            ship: session?.autoShip,
+            fastMode: session?.fastMode == true ? true : nil)
     }
 
     /// Load a prompt pulled out of the stash back into this composer, media and all — and

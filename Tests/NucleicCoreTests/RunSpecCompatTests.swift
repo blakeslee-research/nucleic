@@ -19,7 +19,7 @@ struct RunSpecCompatTests {
         case orchestraSuperviseHandler, orchestraReplyToWorkerHandler
         case orchestraArchiveSubsessionHandler, orchestraUpdateWorkerHandler, orchestraLedgerHandler
         case orchestraAskSupervisorHandler, meshMessaging, knowledge, obsidian, obsidianEvents
-        case pullRequestReview, monitorEventSink, mcp
+        case pullRequestReview, monitorEventSink, mcp, fastMode
 
         func isSet(in bag: RunExtensions) -> Bool {
             switch self {
@@ -41,6 +41,7 @@ struct RunSpecCompatTests {
             case .pullRequestReview: bag.contains(PullRequestReviewKey.self)
             case .monitorEventSink: bag.contains(MonitorEventSinkKey.self)
             case .mcp: bag.contains(MCPLaunchKey.self)
+            case .fastMode: bag.contains(FastModeKey.self)
             }
         }
     }
@@ -85,7 +86,7 @@ struct RunSpecCompatTests {
             orchestraAskSupervisorHandler: { _ in .answered("ask") },
             meshMessaging: mesh, knowledge: knowledge, obsidian: obsidian,
             obsidianEvents: { _, _ in }, pullRequestReview: PullRequestReviewHandlers { _ in "pr" },
-            monitorEventSink: { _, _ in }, mcp: launch, appendSystemPrompt: "guidance")
+            monitorEventSink: { _, _ in }, mcp: launch, fastMode: true, appendSystemPrompt: "guidance")
     }
 
     @Test @MainActor func everyLegacyLabelRoundTrips() async {
@@ -105,6 +106,7 @@ struct RunSpecCompatTests {
         #expect(resume.obsidianEvents != nil)
         #expect(resume.monitorEventSink != nil)
         #expect(resume.mcp == Self.launch)
+        #expect(resume.fastMode)
         #expect(resume.orchestraPlanHandler != nil)
         #expect(resume.orchestraReplyToWorkerHandler != nil)
         #expect(resume.orchestraArchiveSubsessionHandler != nil)
