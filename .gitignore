@@ -50,6 +50,9 @@ dist/
 xcuserdata/
 *.xcuserstate
 DerivedData/
+# xcodebuild output for the iPhone client. Its XCBuildData records the build environment,
+# including any GitHub token the session was given.
+/ios/NucleicRemote/build/
 .DS_Store
 # Agent scratch / transcript files that land in the working copy during runs —
 # untracked, they dirty the autoship merge target and block integration.
